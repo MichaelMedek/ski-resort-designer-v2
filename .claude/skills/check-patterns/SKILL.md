@@ -56,7 +56,9 @@ This is a zero-tolerance gate: the owner must never have to hand-catch a fallbac
    - The same multi-line block in 2+ places.
 
    **Docs and tests:**
-   - Any line break inside a sentence in any `.md` file (Rule 0).
+   - Any line break inside a sentence in any `.md` file.
+   - Any volatile reference in any file: a section number, a cross-file heading anchor, a line number or a path to something that moves, instead of the concept's stable name.
+   - Anything in `docs/ALGORITHM.md` that is not theoretical mathematics: a code, file, module, function or library name, a data format, hosting, caching, worker, rendering, UI, run-time or performance statement, or any other architecture or implementation detail.
    - Non-final wording in docs: TODO, "later", "will be added", "draft", "POC", status notes.
    - README, `docs/DETAILS_UI.md` or `docs/ALGORITHM.md` out of sync with the changed behaviour.
    - A behaviour change without an updated test plus a regression test; a fail-fast path without a test asserting it raises; e2e waits keyed on status text.

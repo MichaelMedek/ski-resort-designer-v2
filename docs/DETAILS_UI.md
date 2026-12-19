@@ -106,7 +106,7 @@ You never pick a colour. The planner tries every difficulty and keeps the **easi
 | 🔴 Red | Intermediate |
 | ⚫ Black | Advanced and expert |
 
-The class boundaries are learned from 5,699 real Alpine runs and match the Austrian, German and Swiss piste norms (see [ALGORITHM.md §6](ALGORITHM.md#6-difficulty-classification)).
+The class boundaries are learned from 5,699 real Alpine runs and match the Austrian, German and Swiss piste norms (see [ALGORITHM.md](ALGORITHM.md)).
 To get a harder slope, sketch it down steeper ground; to get an easier one, sketch a traverse across the slope.
 
 ### Step 3: Width follows terrain and traffic

@@ -11,7 +11,7 @@ The planner core is a pure numpy/scipy Python package that runs unchanged in CPy
 Sources of truth, in this order:
 
 1. [docs/DETAILS_UI.md](docs/DETAILS_UI.md): what the user can do, bounded by the product rules below.
-2. [docs/ALGORITHM.md](docs/ALGORITHM.md): every formula, constant and its provenance.
+2. [docs/ALGORITHM.md](docs/ALGORITHM.md): every formula, constant and its provenance. It is **pure theoretical mathematics**: models, formulas, definitions, constants with provenance tags, and validation metrics and results. It NEVER mentions code, files, modules, functions, libraries, data formats, hosting, caching, workers, rendering, UI, run times or any other architecture or implementation detail; those belong in code and CLAUDE.md.
 3. `rules.json`: every learned or free parameter as data. Code reads parameters from here and never hard-codes them.
 
 Repository layout:
@@ -27,6 +27,7 @@ Repository layout:
 ## Product rules (binding)
 
 **NO line breaks inside a sentence in ANY markdown file.** Every sentence sits on one physical line, however long; never hard-wrap prose. This applies to README, docs, CLAUDE.md, skills and every other `.md` file.
+**NO volatile references anywhere.** Never cite section numbers, heading anchors of another file, line numbers or paths of things that move; refer to a concept by its stable name ("the reversible-tram capacity formula"). Only the layout table above and links to whole top-level docs name files; external norms keep their own paragraph numbers.
 - **One valid path.** Every interaction has exactly one way to do it. No options, settings, debug panels, metrics, held-out toggles or traces of how the app was built. The lift type is the only user choice.
 - **Fail fast, radically.** A data deviation (schema, NaN, missing field, unknown type), invalid input or an unexpected code path stops the app with a full-screen crash message (what failed plus Reload). Nothing is silently repaired, defaulted or skipped. There are no warning toasts.
 - **Bounded retry only for external transient failures.** CDN and Hugging Face (HF) downloads during loading get 3 retries with linear backoff and a watchdog message after 25 s of no progress; after that, crash. Own code is strict.
@@ -53,7 +54,7 @@ Repository layout:
 - Every project-owned function is called with complete, explicit keyword arguments; no hidden defaults on internal callables.
 - JavaScript: vanilla ES modules, no bundler, no framework, no build step. Pin every library version and vendor the runtime (Pyodide core + numpy/scipy wheels, MapLibre, deck.gl) into `web/`. Keep a strict Content-Security-Policy in `index.html`.
 - Look and feel: Inter stack, ink `#15251d`, accent `#116149`, background `#f4f7f4`, borders `#d6dfd9`, translucent floating panels, pill buttons. Difficulty colours green `#2ec27e`, blue `#1f6feb`, red `#d1242f`, black `#111111`.
-- Docs: state allowed behaviour affirmatively (and see Rule 0).
+- Docs: state allowed behaviour affirmatively, with no line breaks inside sentences and no volatile references.
 
 ## Testing
 

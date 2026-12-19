@@ -36,7 +36,7 @@ The `area/<id>.json` fields are:
 
 ## Data rules
 
-Colour mapping is `novice`=green, `easy`=blue, `intermediate`=red, `advanced`=black, `expert`=black (double).
+Colour mapping is `novice`=green, `easy`=blue, `intermediate`=red, `advanced`=black, `expert`=black.
 Groomed km is the sum of `dh` over novice…expert, and it excludes `freeride`, `extreme` and `other`, which are ski routes, off-piste and unclassified.
 The `dh` sums are OpenSkiMap's published, de-duplicated lengths, so trust them and do not recompute by default.
 If you ever recompute from raw geometry, count LineString and MultiLineString only and exclude Polygon features, because snow parks and open fields mapped as areas contribute a meaningless perimeter that roughly doubles the total.
@@ -48,7 +48,7 @@ A single area's `bbox` can span two countries for a cross-border domain.
 
 ## Planner lift types
 
-The planner knows four lift types; the script maps alpinfans types exactly as `docs/ALGORITHM.md` §8.1 does:
+The planner knows four lift types; the script maps alpinfans types exactly as the planner's lift-type table does:
 
 | Planner type | alpinfans types |
 |---|---|
@@ -83,7 +83,7 @@ python3 scripts/af_query.py runstats  <id1> ... | --cc AT --min 50 --top 20   # 
 ```
 
 A **lift row** has `planner_type`, `length_m`, `vertical_m` (`ele_max − ele_min`), `rise_per_length_pct` (`100 · vertical / length`), `capacity_pph`, `occupancy`, `duration_s`, `speed_m_s` (`length / duration`) and, for cable cars, `tram_dwell_s`.
-The dwell inverts the reversible-tram capacity formula `Q = 3600 · n / (T + dwell)` from `docs/ALGORITHM.md` §8.5, giving `dwell = 3600 · occupancy / capacity − duration`, so it can be compared with the 60 s used by the planner.
+The dwell inverts the reversible-tram capacity formula `Q = 3600 · n / (T + dwell)` of the planner, giving `dwell = 3600 · occupancy / capacity − duration`, so it can be compared with the 60 s used by the planner.
 A **run row** has `class` (alpinfans `diff`), `length_m`, `drop_m` and `mean_grade_pct` (`100 · drop / length`).
 `liftstats` and `runstats` print p1 / p10 / p50 / p90 / p99 and `n` per field, matching the percentiles stored in `rules.json`.
 

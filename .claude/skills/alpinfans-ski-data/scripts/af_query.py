@@ -37,7 +37,7 @@ CACHE = os.path.join(tempfile.gettempdir(), "af_ski_cache")
 os.makedirs(CACHE, exist_ok=True)
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
 AF = "https://explorer.alpinfans.com/"  # alpinfans explorer base (serves OpenSkiMap / OpenStreetMap)
-GROOMED = ("novice", "easy", "intermediate", "advanced", "expert")  # green, blue, red, black, double-black
+GROOMED = ("novice", "easy", "intermediate", "advanced", "expert")  # green, blue, red, black, black
 ROUTES = ("freeride", "extreme")  # ski routes / off-piste
 LIFT_KEYS = (
     "name",
@@ -53,7 +53,7 @@ LIFT_KEYS = (
     "heating",
     "sections",
 )
-# alpinfans lift type -> planner type, exactly as docs/ALGORITHM.md §8.1; anything else is reported as unmapped.
+# alpinfans lift type -> planner type, exactly as the planner's lift-type table; anything else is reported as unmapped.
 PLANNER_TYPE = {
     "drag_lift": "surface_lift",
     "t-bar": "surface_lift",
@@ -157,7 +157,7 @@ def lift_row(lf: dict) -> dict:
     vertical = emax - emin if emin is not None and emax is not None else None
     rise = 100 * vertical / length if vertical is not None and length else None
     speed = length / dur if length and dur else None
-    # reversible tram: Q = 3600·n / (T + dwell)  =>  dwell = 3600·n / Q − T   (docs/ALGORITHM.md §8.5)
+    # reversible tram: Q = 3600·n / (T + dwell)  =>  dwell = 3600·n / Q − T
     dwell = 3600 * occ / cap - dur if lf.get("type") == "cable_car" and cap and occ and dur else None
     return {
         "name": lf.get("name"),
