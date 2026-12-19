@@ -398,7 +398,7 @@ Pylon and cable design values (ENG) and typical line speeds (W Leitner; Wikipedi
 | gondola | 35 m | 6 m | 75–300 m | 20 m | 0.06 | 6 m/s |
 | aerial_tram | 60 m | 10 m | ≥ 100 m | 30 m | 0.06 | 10 m/s |
 
-The minimum lift length is $3\,s_{\min}$ (ENG). The bottom station is the lower of the two stations.
+The minimum lift length is $3\,s_{\min}$ (ENG) for placed and generated lifts; a real lift keeps its mapped stations whatever its length. The bottom station is the lower of the two stations.
 
 ### Cable: a true catenary
 
@@ -450,7 +450,7 @@ where $O_{ij}$ is the span's clearance in excess of the soft cap $2.5\,h_{\min}$
 The soft cap has a legal rationale for open vehicles: the maximum vehicle-to-ground distance must take account of the risk of fall and of rescue, and passengers must be brought to safety within a set time (W EU Regulation 2016/424, Annex II 3.1.3 and 7.2); for chairlifts and surface lifts it is a safety preference, for cabins only an aesthetic one. The numeric limits sit in the paywalled harmonised standards, so the clearances stay the ENG values.
 The objective is therefore mainly the pylon count, with a light preference for short pylons and for cables that do not float far above the ground.
 
-**Feasibility ladder:** strict → 50 % clearance → 2× span; a solution found on a relaxed rung is a relaxed solution. Automatic extension admits strict solutions only.
+**Feasibility ladder:** strict → 50 % clearance → 2× span; a solution found on a relaxed rung is a relaxed solution. Automatic extension admits strict solutions only. A real lift with no solution on any rung keeps its mapped stations and a pylon-free cable and is marked infeasible; a placed lift with no solution does not exist.
 The ladder mirrors the classic three-phase placer (clearance violations → max spacing → re-check).
 
 On all 491 real validation lifts: 432 feasible and 431 strict; the median pylons per km are 5.6 for chairlifts, 3.8 for gondolas and 1.5 for aerial trams (MEAS).
@@ -460,13 +460,14 @@ On all 491 real validation lifts: 432 feasible and 431 strict; the median pylons
 The ride time is $T = L_{\text{incl}} / v$, with the inclined length $L_{\text{incl}} = \sqrt{L^2 + \Delta z^2}$.
 Capacity is sized so that the lift's skiers can ski down.
 
-**Circulating lifts** (surface, chair, gondola): with $Q_{\text{req}}$ the flow the runs at the top can carry (*Capacity as maximum flow*),
+**Circulating lifts** (surface, chair, gondola): with $Q_{\text{req}}$ the maximum flow from the lift's top alone into the network, with every run edge at its capacity $k\,W_{\max,\kappa}$ (*Capacity as maximum flow*),
 
 ```math
 Q = \operatorname{clip}\!\left(Q_{\text{req}},\ Q_{p1},\ Q_{p99}\right)
 ```
 
 So $Q$ is typical ($Q_{p10} \le Q \le Q_{p90}$) whenever $Q_{\text{req}}$ is, and leaves the typical range only as far as $Q_{\text{req}}$ requires, never beyond the extremes.
+Since run capacities are the constants $k\,W_{\max,\kappa}$, $Q_{\text{req}}$ depends neither on other lifts nor on widths; the joint flow with all sized lifts then gives each run's flow $F_r$ and its width, in that order, with no iteration.
 
 **Aerial tram** (reversible jig-back, two cabins of $n$ persons). One cabin departs uphill every ride plus dwell, so
 
@@ -634,10 +635,10 @@ If $A$ contains nodes of $m \ge 2$ loaded resorts whose networks are not yet str
 After the build loop, while the largest components $K_1 \ne K_2$ of two such resorts both meet $A$:
 
 1. **Slopes first.** Add the best admitted run from $K_1$ into $K_2$ and the best admitted run from $K_2$ into $K_1$, each with the lift that returns its skiers, exactly as in *Lift and system*.
-2. **Bidirectional lift otherwise.** If no admitted run exists in one direction, join the two closest stations of $K_1$ and $K_2$ inside $A$ by a gondola or an aerial tram, whichever fits the learned ranges with a strict pylon solution. Both types run both ways, so one such lift merges $K_1$ and $K_2$ into one component; chairlifts and surface lifts run uphill only and cannot do this alone.
+2. **Bidirectional lift otherwise.** If no admitted run exists in one direction, join a station of $K_1$ to a station of $K_2$ by a gondola or an aerial tram: station pairs inside $A$ are taken in order of increasing distance, and the first pair whose lift fits the learned ranges, has a strict pylon solution, crosses no lift and lies inside $A$ is used. Its endpoints are existing stations, so the station-separation rule of *Lift and system* does not apply to them. Both types run both ways, so one such lift merges $K_1$ and $K_2$ into one component; chairlifts and surface lifts run uphill only and cannot do this alone.
 
 Each successful step merges two components, so after at most $m - 1$ steps the loaded resorts in $A$ form one network.
-A step fails only when neither an admitted run nor a bidirectional lift with typical values and a strict pylon solution fits inside $A$, for example when the closest stations are farther apart than any real gondola or aerial tram; then that pair stays unconnected, and *Regression thresholds* bounds how often this happens.
+A step fails only when neither an admitted run nor a bidirectional lift with typical values and a strict pylon solution fits inside $A$, for example when no station pair yields such a lift; then that pair stays unconnected, and *Regression thresholds* bounds how often this happens.
 
 ---
 
@@ -723,7 +724,7 @@ The measured results above are the minimum bar every re-learning and model chang
 | Lifts | ≥ 85 % of real validation lifts strictly feasible; clearance and span per type; catenary mid-span sag within 1 % of $f = \text{sag}\cdot L$; the reversible-tram capacity formula |
 | Connectivity | SCC gate cases; no hub link ever points uphill; mean core share of the validation resorts under the learned hub rules ≥ 0.94; Grimentz–Zinal ≥ 0.95 |
 | Automatic extension | SCC gate 20/20, never violated; every generated element strictly inside $A$; every generated lift strict, typical and capacity-sized, with capacity never a gate; generated type mix within the learned shares ± one lift |
-| Connecting resorts | for pairs of neighbouring validation resorts with a lasso covering both, one strongly connected network results in more than 90 % of cases, by slopes wherever an admitted run exists, otherwise by a gondola or aerial tram |
+| Connecting resorts | for pairs of neighbouring validation resorts that are not already strongly connected in the data, with a lasso covering both, one strongly connected network results in more than 90 % of cases, by slopes wherever an admitted run exists, otherwise by a gondola or aerial tram |
 
 ---
 

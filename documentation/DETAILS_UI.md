@@ -220,7 +220,7 @@ While a lift is selected, click another type button. Pylons, cable and capacity 
 A **profile** shows terrain, cable and pylons side by side.
 
 **ℹ️ Notes** compare the lift with real lifts of its type, for example "longer than 90 % of real chairlifts: fine, just large". They are information, not problems.
-**⚠️ Warnings** appear only for values outside 98 % of real lifts of the type, when no pylon layout meets the type's full clearance and spacing, and for the two connectivity warnings described for slopes.
+**⚠️ Warnings** appear only for values outside 98 % of real lifts of the type, when no pylon layout meets the type's full clearance and spacing (a real lift for which no layout exists at all is drawn between its stations without pylons), and for the two connectivity warnings described for slopes.
 
 Actions are the same as for slopes: ✏️ Rename, 🗑️ Delete, ✖️ Close.
 
