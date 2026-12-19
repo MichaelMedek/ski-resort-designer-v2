@@ -2,7 +2,7 @@
 
 This document is the mathematical theory of the planner: terrain, slope routing, difficulty, width, lifts and pylons, connectivity, capacity and automatic extension, and how each model was validated.
 
-**Provenance tags.** Every constant carries exactly one tag.
+**Provenance tags.** Every constant carries exactly one tag. Final values are only learned from real data (LRN) or derived from engineering practice, norms and theory (ENG, W); a hand-tuned CHOICE value is not final and is replaced by a learned or derived one.
 
 | Tag | Meaning |
 |---|---|
@@ -10,7 +10,7 @@ This document is the mathematical theory of the planner: terrain, slope routing,
 | LRN | Learned from 60 real Alpine resorts (*Learning from real resorts*) |
 | W | Literature or norm, listed in *References* |
 | MEAS | Measured on the held-out validation set (*Validation*) |
-| CHOICE | Free parameter, chosen by ablation against the validation set, listed in *Free-parameter register* |
+| CHOICE | Hand-tuned value awaiting replacement by a learned or derived one, listed in *Free-parameter register* |
 
 ---
 
@@ -90,7 +90,7 @@ Planning grids are regular in this frame: 10 m for routing, 20 m for extension f
 
 ### Gradient, fall line, along-grade and cross-slope
 
-On a grid of spacing $h$, central differences give $\nabla z = (\partial_x z, \partial_y z)$ (W Zevenbergen & Thorne 1987); bilinear interpolation already smooths the cell noise, so Horn's (1981) wider 3 × 3 stencil is not needed (W).
+On a grid of spacing $h$, central differences give $\nabla z = (\partial_x z, \partial_y z)$ (W Zevenbergen & Thorne 1987); bilinear interpolation already smooths the cell noise, so Horn's (1981) wider 3 × 3 stencil is not needed (CHOICE).
 Learning uses $h = 15$ m (CHOICE).
 
 ```math
@@ -112,7 +112,8 @@ Example: a target of 22 % on 50 % terrain needs $\theta = \arccos(22/50) \approx
 ## Learning from real resorts
 
 All learned values are order statistics of real lifts and runs of the **60 largest non-overlapping Alpine domains**, draped on the terrain of *Terrain model*.
-Umbrella passes and domains that duplicate another domain's features are excluded, and the 20 validation resorts (*Validation*) share no feature with the 60.
+Domains are taken in order of descending piste length and kept if their country is AT, CH, FR, IT, DE or SI, their centre lies in 5.5–16.5° E and 44–48.2° N, they have at least 25 km of piste, their bounding box lies in 4.6–16.9° E and 42.8–48.4° N inside the terrain grid, they are not an umbrella pass (Dolomiti Superski, Ski amadé), and at least 60 % of their feature ids (the base id of a multi-part feature) are not yet taken by an earlier domain; selection stops at 60 (CHOICE).
+The 20 validation resorts (*Validation*) share no feature with the 60.
 
 ### Sample of meaningful runs
 
@@ -149,7 +150,7 @@ The normalised frequency of fall-line bearings among real runs (LRN):
 |---|---|---|---|---|---|---|---|
 | 0.98 | 0.97 | 0.84 | 0.60 | 0.41 | 0.45 | 0.83 | 1.00 |
 
-North-facing slopes dominate, consistent with snow-reliability practice (W Mitterwallner et al. 2024).
+North-facing slopes dominate, consistent with north-facing terrain being named as a snow-reliability option for new ski terrain (W Mitterwallner et al. 2024).
 
 ### Learned lift rules
 
@@ -185,7 +186,7 @@ For each of 1,166 serious lifts with a known capacity, with $\mathcal{R}(\ell)$ 
 k_\ell = \frac{Q_\ell}{\sum_{r \in \mathcal{R}(\ell)} \bar{W}_r}, \qquad k = \operatorname{p90}(k_\ell) = 50.9\ \text{pph per metre}
 ```
 
-Choosing p90 means 90 % of real lift tops are not bottlenecks.
+Choosing p90 means that 90 % of real lift tops are carried by their runs at mid-band width.
 p75 (33 pph/m) makes a single blue run unable to carry even a small chairlift, so the extension degenerates into low-capacity aerial trams (MEAS).
 
 ---
@@ -233,7 +234,7 @@ For a move of length $\Delta s$ with along-grade $g$, cross-slope $c$, distance 
 \text{cost} = \Delta s\left[1 + w_g P_g(g) + 1.5\,P_x(c) + 2.5\left(\frac{d}{W_c}\right)^2 + 3.0\,b\right] + 0.35\,h\left(\frac{\Delta\theta}{22.5°}\right)^2
 ```
 
-with $w_g = 1$ initially and grid step $h = 10$ m. The weights 1 / 1.5 / 2.5 / 3 / 0.35 come from a five-variant ablation (CHOICE). The 16 move directions are not evenly spaced (alternately 26.6° and 18.4° apart), so $22.5°$ is their mean spacing.
+with $w_g = 1$ initially and grid step $h = 10$ m. The weights 1 / 1.5 / 2.5 / 3 / 0.35 come from a five-variant ablation (CHOICE). The 16 move directions are not evenly spaced (each 45° octant splits into gaps of 26.6° and 18.4°, mirrored in the next octant), so $22.5°$ is their mean spacing.
 
 **Grade term** around the learned class target $t$ and cap $\bar g = \text{cap100}$ (*Learned run rules*), with the constants $-6\%$, 30, 4, 0.6, 4, 2.5 and 3 chosen by the same ablation (CHOICE):
 
@@ -274,21 +275,18 @@ The path is smoothed by Chaikin ×3, resampled at 10 m and draped. The run must 
 
 ### Automatic difficulty
 
-The class is not an input. For each class $\kappa$, route $r_\kappa$ and measure its mean deviation $D_\kappa$ from the sketch. Then:
+The class is not an input. For each class $\kappa$, route $r_\kappa$; let $K$ be the set of classes whose routing meets its cap, and $D_\kappa$ the mean deviation of $r_\kappa$ from the sketch. Then:
 
 ```math
-D^* = \min_\kappa D_\kappa, \qquad \kappa^\dagger = \text{easiest } \kappa \text{ with } D_\kappa \le 1.15\,D^* + 10\ \text{m}
+D^* = \min_{\kappa \in K} D_\kappa, \qquad \kappa^\dagger = \text{easiest } \kappa \in K \text{ with } D_\kappa = D^*
 ```
 
-The result is $r_{\kappa^\dagger}$, and its **label is the terrain classification of that run** (*Difficulty classification*), not $\kappa^\dagger$ itself (CHOICE tolerance).
+If $K = \varnothing$, no run is produced, and the certificate is the steepest unavoidable section of *Penalty escalation for the 300 m cap*.
 
-On 849 validation runs (MEAS):
+The class whose run follows the sketch most closely wins, and only exact ties go to the easier class; there is no tolerance constant. The result is $r_{\kappa^\dagger}$, and its **label is the terrain classification of that run** (*Difficulty classification*), not $\kappa^\dagger$ itself.
 
-- 99.9 % routed;
-- median distance to the real run 23–27 m (p90 41–49 m), closer than with a forced class.
-
-The chosen class equals the mapped label 38 % of the time and is within one class 88 % of the time. Mapped labels agree with their own terrain only 39–64 % of the time.
-The main bias is easy → novice (140 of 848), a direct consequence of preferring the easiest fitting class.
+Since $D_{\kappa^\dagger} = D^* \le D_\kappa$ for every $\kappa \in K$, the chosen run is never farther from the sketch than the forced-class run of the mapped label, whose accuracy is given in *Router accuracy with a forced class*.
+Mapped labels agree with their own terrain only 39–64 % of the time (MEAS), so agreement with the mapped label is a weak target; *Regression thresholds* fixes the bar.
 
 ### Router accuracy with a forced class
 
@@ -302,7 +300,8 @@ The main bias is easy → novice (140 of 848), a direct consequence of preferrin
 | advanced | 137 | 26 / 61 m | 100 / 69 % | 69 / 39 % | 17.2 / 16.5 % |
 
 848 of 849 runs are routed (1 infeasible corridor).
-Real mapped lines are less cap-compliant because of mapping noise and genuinely short steep pitches, which the norms exempt.
+Real mapped lines are less cap-compliant because of mapping noise and genuinely short steep pitches, which the norms exempt; European grading is only loosely tied to slope (W *Piste*).
+The routed run stays within about one piste width of the real one.
 
 ---
 
@@ -367,8 +366,9 @@ W = \operatorname{clip}\!\left(\max(W_{\text{terrain}},\ W_{\text{cap}}),\ W_{\m
 | easy | 20–35 m |
 | intermediate | 25–40 m |
 | advanced | 20–35 m |
+| expert | 20–35 m |
 
-If $W_{\text{cap}} > W_{\max,\kappa}$, the run is a **bottleneck**.
+Since the run edge capacity is $k\,W_{\max,\kappa}$ (*Capacity as maximum flow*), $W_{\text{cap}} \le W_{\max,\kappa}$ always holds; a run whose edge is saturated in a minimum cut, so that $W_{\text{cap}} = W_{\max,\kappa}$ and the arriving demand exceeds it, is a **bottleneck**.
 
 ---
 
@@ -389,7 +389,7 @@ Railways are excluded. Automatic extension generates chairlifts, gondolas and ae
 
 ### Per-type parameters
 
-Pylon and cable design values (ENG) and typical line speeds (W Leitner, Poma):
+Pylon and cable design values (ENG) and typical line speeds (W Leitner; Wikipedia *Schlepplift*, *Sesselbahn*, *Umlaufseilbahn*, *Pendelbahn*):
 
 | Type | Pylon height $H_p$ | Station height $H_s$ | Span $[s_{\min}, s_{\max}]$ | Clearance $h_{\min}$ | Sag factor | Speed $v$ |
 |---|---|---|---|---|---|---|
@@ -426,7 +426,7 @@ The mid-span sag of a level catenary is $a(\cosh\frac{L}{2a} - 1) \approx \frac{
 a = \frac{L}{8\,\text{sag}}
 ```
 
-reproduces the design mid-span sag $f = \text{sag}\cdot L$ in the small-sag limit; with $x = L/2a = 4\,\text{sag}$, the relative error is $\frac{\cosh x - 1}{x^2/2} - 1 \approx \frac{x^2}{12} = \frac{4}{3}\,\text{sag}^2$, below 0.5 % for $\text{sag} \le 0.06$.
+reproduces the design mid-span sag $f = \text{sag}\cdot L$ in the small-sag limit; with $\chi = L/2a = 4\,\text{sag}$, the relative error is $\frac{\cosh \chi - 1}{\chi^2/2} - 1 \approx \frac{\chi^2}{12} = \frac{4}{3}\,\text{sag}^2$, below 0.5 % for $\text{sag} \le 0.06$.
 
 ### Pylon placement: tower spotting by dynamic programming
 
@@ -447,6 +447,7 @@ C(j, H') = \min_{(i,H)\ \text{feasible}} \Big[ C(i, H) + 1 + 0.03\,H' + 0.05\,O_
 ```
 
 where $O_{ij}$ is the span's clearance in excess of the soft cap $2.5\,h_{\min}$ (CHOICE weights).
+The soft cap has a legal rationale for open vehicles: the maximum vehicle-to-ground distance must take account of the risk of fall and of rescue, and passengers must be brought to safety within a set time (W EU Regulation 2016/424, Annex II 3.1.3 and 7.2); for chairlifts and surface lifts it is a safety preference, for cabins only an aesthetic one. The numeric limits sit in the paywalled harmonised standards, so the clearances stay the ENG values.
 The objective is therefore mainly the pylon count, with a light preference for short pylons and for cables that do not float far above the ground.
 
 **Feasibility ladder:** strict → 50 % clearance → 2× span; a solution found on a relaxed rung is a relaxed solution. Automatic extension admits strict solutions only.
@@ -462,10 +463,10 @@ Capacity is sized so that the lift's skiers can ski down.
 **Circulating lifts** (surface, chair, gondola): with $Q_{\text{req}}$ the flow the runs at the top can carry (*Capacity as maximum flow*),
 
 ```math
-Q = \operatorname{clip}\!\left(Q_{\text{req}},\ Q_{p10},\ Q_{p90}\right)
+Q = \operatorname{clip}\!\left(Q_{\text{req}},\ Q_{p1},\ Q_{p99}\right)
 ```
 
-The clamp widens to $[Q_{p1}, Q_{p99}]$ only if required.
+So $Q$ is typical ($Q_{p10} \le Q \le Q_{p90}$) whenever $Q_{\text{req}}$ is, and leaves the typical range only as far as $Q_{\text{req}}$ requires, never beyond the extremes.
 
 **Aerial tram** (reversible jig-back, two cabins of $n$ persons). One cabin departs uphill every ride plus dwell, so
 
@@ -474,11 +475,11 @@ Q = \frac{3600\,n}{T + t_{\text{dwell}}}, \qquad T = \frac{L_{\text{incl}}}{10\ 
 ```
 
 The 60 s dwell is fitted against 129 real trams with known occupancy, duration and capacity: median relative error 17 %, against 19 % for 30 s and 22 % for 120 s (MEAS).
-The cabin size $n$ is the smallest learned size in $\{20, 75, 125\}$ with $Q \ge Q_{\text{req}}$, so a long tram is not automatically high-capacity.
+The cabin size $n$ is the smallest integer in the learned range $[n_{p10}, n_{p90}] = [20, 125]$ persons with $Q \ge Q_{\text{req}}$, and $n_{p90}$ if none suffices, because capacity never blocks a lift (LRN); a long tram is therefore not automatically high-capacity.
 
 ### Typical and extreme ranges
 
-A lift value is **typical** inside p10–p90 of real lifts of its type, so 20 % of real lifts are atypical by construction, and **extreme** outside p1–p99 (chairlift: length 252–2362 m, inclination 9–46 %, vertical 32–713 m) (LRN).
+A lift value is **typical** inside p10–p90 of real lifts of its type, so 20 % of real lifts are atypical by construction, and **extreme** outside p1–p99 (chairlift: length 252–2362 m, inclination 9–46 %, vertical 32–713 m) (percentile choice CHOICE, values LRN).
 Automatic extension requires typical values.
 
 ---
@@ -491,23 +492,22 @@ The nodes are endpoint clusters; the edges are directed:
 
 - a run $r$: start → end;
 - a lift $\ell$: bottom → top, and additionally top → bottom for gondolas and aerial trams (ENG);
-- a walk connection (*Hubs and walk connections*): one or both directions.
+- a hub link (*Hubs and walk connections*): downhill or level only.
 
 ### Hubs and walk connections
 
-Real maps model walks between stations and pistes as connection ways, but many are unmapped, which leaves gaps that do not exist in reality (W).
-A blind merge (100 m hub, 200 m lift-pull) closes those gaps, but it also makes steep gaps walkable *uphill*. The graph therefore uses four rules:
+Real maps model walks between stations and pistes as connection ways, "ways that connect ski lifts with each other", with a one-way restriction where the incline demands it, but many are unmapped, which leaves gaps that do not exist in reality (W OpenStreetMap *piste:type=connection*).
+A blind merge closes those gaps, but it also makes steep gaps walkable *uphill*, which no skier can do. The graph therefore uses three learned rules:
 
 1. **Merge** endpoints within the learned p75 gap of 35.5 m (LRN; close to the 30 m snap distance).
-2. **Connection edges** join nodes up to 200 m apart (ENG lift-pull). They are two-way if nearly flat ($\lvert\Delta z\rvert \le 10$ m) and downhill-only otherwise (CHOICE).
-3. **Flat walks** up to 400 m with $\lvert\Delta z\rvert \le 10$ m, about 5 minutes on foot (CHOICE, motivated by the measured Grimentz–Zinal gap of 359 m).
-4. An endpoint near a run's **interior** connects to a new node on that run, so lifts can start beside a run.
+2. **Hub links** join a node $a$ to a node $b$ at most $d_{\text{link}}$ apart, where $d_{\text{link}}$ is the p95 of the distance from real lift stations to their nearest run endpoint (LRN). A hub link never leads uphill: $a \to b$ exists if and only if $z_b \le z_a + \varepsilon_z$, where $\varepsilon_z$ is the learned elevation noise of the terrain, the p95 of $\lvert z_a - z_b\rvert$ over endpoint pairs merged into one node (LRN). Level pairs ($\lvert z_a - z_b\rvert \le \varepsilon_z$) are therefore linked both ways, downhill pairs one way, and uphill pairs never.
+3. An endpoint within $d_{\text{link}}$ of a run's **interior** links to a new node on that run under the same direction rule, so lifts can start beside a run.
 
 New and generated entities snap to existing nodes within 30 m (ENG).
 
 ### Core resort
 
-Strongly connected components follow from Tarjan's algorithm (W Tarjan 1972):
+Strongly connected components follow from Tarjan's algorithm (W Tarjan 1972); the 5-lift threshold below only decides when the object warnings start (CHOICE):
 
 ```math
 \mathcal{C} = \arg\max_{\text{SCC } K} \lvert K \rvert, \qquad \text{core exists} \iff \#\{\ell : \ell \subset \mathcal{C}\} \ge 5
@@ -523,20 +523,13 @@ For an entity $e = (u \to v)$ with SCC label function $\text{scc}(\cdot)$:
 
 A bidirectional lift is never one-way, because its reverse edge keeps both ends in one SCC.
 Both properties are undefined while no core exists.
-The **strict gate** of automatic extension is that every generated entity is in core.
+The **strict gate** of automatic extension is that every generated entity is in $\mathcal{C}$, whatever its size.
 
 ### Connectivity of real data
 
-On the 20 validation resorts (MEAS):
-
-| Model | Mean core share | Grimentz–Zinal |
-|---|---|---|
-| Blind merge | 0.947 | 0.90 |
-| Connections ≤ 200 m | 0.905 | 0.53 |
-| Final: + 400 m flat walks | **0.944** | **0.98** |
-
-The blind merge reaches its share partly through false steep two-way merges.
-At 0.53, the whole Zinal/Sorebois sector separates: the Grimentz–Zinal cable car's bottom station is 359 m from any mapped piste at $\Delta z = -3$ m, a walk that exists in reality but not in the map data.
+A blind merge (endpoints within 100 m merged, run ends within 200 m pulled onto lifts, all two-way) reaches a mean core share of 0.947 on the validation resorts, partly through false steep two-way merges, so a high share alone is no proof of a correct graph (MEAS).
+The data also has real gaps: at Grimentz–Zinal two lift bottom stations lie 359 m from any mapped piste at $\Delta z = -3$ m, a walk that exists in reality but is unmapped (MEAS).
+Under the learned hub rules, the core share of the validation resorts is measured as a regression value (*Regression thresholds*).
 The remaining outside-core ends are gaps in the data, not in reality, and the model does not invent edges to close them.
 
 ---
@@ -549,7 +542,7 @@ Skier flow is a maximum-flow problem (W Dinic 1970; max-flow = min-cut) on the g
 \begin{aligned}
 s \to \text{top}(\ell) &: \quad Q_\ell && \text{for every lift } \ell \\
 \text{start}(r) \to \text{end}(r) &: \quad k\,W_{\max,\kappa(r)} && \text{for every run } r \\
-\text{walk edges} &: \quad \infty \\
+\text{hub links} &: \quad \infty \\
 \text{bottom}(\ell) \to t &: \quad \infty && \text{for every lift } \ell
 \end{aligned}
 ```
@@ -562,7 +555,8 @@ It yields:
 - the **served share** $\phi = \text{maxflow} / \sum_\ell Q_\ell$;
 - the **bottlenecks**, the saturated run edges of a minimum cut.
 
-Run capacity uses the class's maximum width $W_{\max}$, so that a bottleneck means "even the widest allowed piste is too narrow" (CHOICE).
+Run capacity uses the class's maximum width $W_{\max}$, which is what makes a bottleneck mean "even the widest allowed piste is too narrow".
+Capacity is a best-effort estimate: it sizes lifts and widths and breaks ties between otherwise equal alternatives, and it never makes a slope, lift or proposal infeasible.
 Example: the real Schmittenhöhe network serves 72 % with 9 bottleneck runs (MEAS).
 
 ---
@@ -610,14 +604,14 @@ The slopeline is traced and **re-routed with the router of *Sketch → slope rou
 | Length | ≥ learned p25 |
 | Sinuosity | ≤ learned p90 (no zig-zag reds on black terrain) |
 | On learned terrain band | ≥ 60 % of length |
-| Inside $A$ | ≥ 50 % of length |
+| Inside $A$ | the whole run |
 
 ### Lift and system
 
 1. **Type.** The lift runs from the run's network end to its fresh end, typed as the first of chairlift → gondola → aerial tram whose learned length, inclination, vertical and top-elevation ranges all fit.
-2. **Lift constraints.** It must not cross existing lifts, must keep at least 400 m to every other station, and must have a strict pylon solution (*Pylon placement: tower spotting by dynamic programming*).
+2. **Lift constraints.** Both stations and the whole line lie inside $A$. It must not cross existing lifts, must keep at least 400 m to every other station, and must have a strict pylon solution (*Pylon placement: tower spotting by dynamic programming*).
 3. **More runs.** Further runs of other classes from or to the same new station are added when distinct (mean gap > 80 m) and admitted by the gates.
-4. **Capacity.** $Q = \min(Q_{p50},\ \sum_r k\,W_r)$; the system is rejected if $Q < Q_{p10}$ (its runs cannot carry the lift).
+4. **Capacity.** The lift is sized exactly as in *Ride time and capacity*, with $Q_{\text{req}}$ the flow its runs can carry; capacity never rejects a system.
 5. **Score**, with $n_r$ the number of runs and $n_p$ the pylon count:
 
 ```math
@@ -629,15 +623,21 @@ Here $\pi_{\text{type}}$ is the learned type prior and $\beta_{\text{blue}} = 1.
 ### Build loop
 
 - Each round admits at most 2 systems, at least 500 m apart and non-crossing.
-- Generated type counts are capped by the learned type mix (aerial trams are about 6 % of real lifts, so at most 1 per build of ≤ 8 lifts).
-- Every admitted system must pass the **SCC gate** (*Core resort*) and the **capacity gate** (no new bottleneck):
-
-```math
-\text{maxflow}_{\text{after}} - \text{maxflow}_{\text{before}} \ge 0.95\,Q_{\text{new}}
-```
-
-- Each round re-plans on the grown network, so lifts chain, until the lift budget is reached or no system passes.
+- Generated type counts are capped by the learned type mix $\pi_\tau$ (chairlift 0.65, gondola 0.29, aerial tram 0.06 of real serious lifts, LRN): of $n$ generated lifts, at most $\lceil \pi_\tau\,n \rceil$ are of type $\tau$. Since $\sum_\tau \lceil \pi_\tau n \rceil \ge n$, some type is always admissible; for $n \le 8$ at most one aerial tram is generated.
+- Every admitted system must pass the **SCC gate** (*Core resort*). Systems are ranked by score; capacity only breaks ties between systems of equal score, in favour of one that adds no bottleneck, $\text{maxflow}_{\text{after}} - \text{maxflow}_{\text{before}} \ge Q_{\text{new}}$, and never excludes one.
+- Each round re-plans on the grown network, so lifts chain, until no further system passes, so every valid system in $A$ is proposed.
 - A system built on an earlier one passes the gates only together with it.
+
+### Connecting resorts
+
+If $A$ contains nodes of $m \ge 2$ loaded resorts whose networks are not yet strongly connected, the extension **must** end with all of them in one strongly connected component.
+After the build loop, while the largest components $K_1 \ne K_2$ of two such resorts both meet $A$:
+
+1. **Slopes first.** Add the best admitted run from $K_1$ into $K_2$ and the best admitted run from $K_2$ into $K_1$, each with the lift that returns its skiers, exactly as in *Lift and system*.
+2. **Bidirectional lift otherwise.** If no admitted run exists in one direction, join the two closest stations of $K_1$ and $K_2$ inside $A$ by a gondola or an aerial tram, whichever fits the learned ranges with a strict pylon solution. Both types run both ways, so one such lift merges $K_1$ and $K_2$ into one component; chairlifts and surface lifts run uphill only and cannot do this alone.
+
+Each successful step merges two components, so after at most $m - 1$ steps the loaded resorts in $A$ form one network.
+A step fails only when neither an admitted run nor a bidirectional lift with typical values and a strict pylon solution fits inside $A$, for example when the closest stations are farther apart than any real gondola or aerial tram; then that pair stays unconnected, and *Regression thresholds* bounds how often this happens.
 
 ---
 
@@ -650,14 +650,14 @@ All derived quantities (route, class, width, capacity, pylons, core membership) 
 - each lift ending there is rebuilt by *Lifts: types, catenary, pylons, capacity*;
 - each run ending there or linked by a connection is re-routed by *Sketch → slope routing*, with its previous line resampled to 6 points as the sketch and only the moved end replaced.
 
-A moved run is therefore exactly as realistic as a drawn one; if no descending run exists, the move is infeasible.
+A moved run is therefore exactly as realistic as a drawn one. A run for which no descending route to the new position exists keeps its previous geometry exactly and detaches: its end stays at its old position as a node of its own, ready to be reconnected, for example by a lift. Nothing is interpolated.
 
 **Chain operations.** A path is a chain $[n_0, \dots, n_N]$, and every operation keeps the invariant that each segment joins two distinct existing nodes and the chain stays connected:
 
-- **Merge:** the merged nodes become one node at the component-wise median of their positions, and every segment incident to them becomes incident to it; infeasible above a 500 m span; zero-length segments collapse.
+- **Merge:** the merged nodes become one node at the component-wise median of their positions, and every segment incident to them becomes incident to it; infeasible above a 500 m span (CHOICE); zero-length segments collapse.
 - **Delete:** an interior node fuses its two segments; a clean endpoint of a multi-segment path trims that end; lift stations, shared junctions and sole segments are infeasible.
 - **Cut:** removes the segment joining two adjacent nodes, splitting the path into before and after chains.
-- **Insert:** projects a point onto the centreline and splits there; infeasible within 30 m of an endpoint.
+- **Insert:** projects a point onto the centreline and splits there; infeasible within 30 m of an endpoint (the snap distance, ENG).
 
 ---
 
@@ -672,7 +672,7 @@ w_{\text{fewest lifts}}(e) = \begin{cases} 1 & e \text{ is a lift} \\ \varepsilo
 w_{\text{shortest slope}}(e) = \begin{cases} \varepsilon & e \text{ is a lift} \\ L_e + \mu\,\lvert\Delta z_e\rvert + \varepsilon & e \text{ is a slope} \end{cases}
 ```
 
-$\mu$ is a light drop weight (CHOICE), which breaks near-ties in favour of gentler descents.
+$\mu = 0.1$ is a light drop weight (ENG), which breaks near-ties in favour of gentler descents.
 
 ---
 
@@ -680,7 +680,8 @@ $\mu$ is a light drop weight (CHOICE), which breaks near-ties in favour of gentl
 
 ### Protocol
 
-- **Validation set:** 20 Alpine resorts (AT/CH/FR/IT/DE, 15–120 km of piste, ≥ 8 lifts, inside the terrain grid) sharing no feature with the 60 learning resorts.
+- **Validation set:** continuing in the same order as the learning set, the first 20 areas in AT/CH/FR/IT/DE with 15–120 km of piste, ≥ 8 lifts and a bounding box in 4.7–16.9° E and 42.9–48.4° N, sharing no feature id with the learning set or an earlier validation area (CHOICE). On source data build 202612170004 they are Zinal / Grimentz, Monterosa Ski, 3 Zinnen Dolomites, Dévoluy, Arabba, Bad Kleinkirchheim, Wildkogel, Obergurgl-Hochgurgl, Villars/Gryon/Les Diablerets, Ski Juwel Alpbachtal Wildschönau, Seiser Alm – Mont de Sëuc – Alpe di Siusi, Auron, Villard de Lans – Corrençon, Corviglia, Les 7 Laux, Schönried – Saanenmöser – Zweisimmen – St. Stephan, Flumserberg, Schmittenhöhe Zell am See, Le Grand-Bornand and Belvedere – Col Rodella – Passo Pordoi.
+- **Isolation:** no learned value is tuned on the validation set.
 - **Router:** the sketch protocol of *Router accuracy with a forced class*.
 - **Pylons:** every real validation lift (*Pylon placement: tower spotting by dynamic programming*).
 - **Half rebuild:** keep the half of each resort on one side of the median lift midpoint along its long axis, and use the hidden half's bounding box as $A$. The metrics are:
@@ -695,10 +696,11 @@ $\mu$ is a light drop weight (CHOICE), which breaks near-ties in favour of gentl
 |---|---|---|---|---|---|
 | A. Gates without capacity (score / random) | 20/20 | 6 | 0.29 / 0.25 | 0.31 / 0.26 | 0.43 / 0.40 |
 | B. A + capacity gate and sizing (score / random) | 20/20 | 6 | 0.20 / 0.21 | 0.26 / 0.22 | 0.38 / 0.38 |
-| C. B + learned type quota (final, score / random) | 20/20 | 4 | 0.18 / 0.23 | 0.21 / 0.19 | 0.34 / 0.35 |
+| C. B + learned type quota (score / random) | 20/20 | 4 | 0.18 / 0.23 | 0.21 / 0.19 | 0.34 / 0.35 |
 
 In B, aerial trams pass the capacity gate cheaply (p10 is only 500 pph), so their share rises sharply.
 C caps the mix: 48 chairlifts, 25 gondolas and 13 trams generated, against a real mix of 65 / 29 / 6 %.
+The extension of *Automatic extension* is A plus the learned type quota, with capacity reduced to sizing and tie-breaking; B and C measure the effect of a capacity gate, which the model does not have.
 
 **Interpretation.** One real layout is one plausible answer among many, so exact reproduction is not the goal.
 What matters is:
@@ -706,9 +708,22 @@ What matters is:
 1. The connectivity gate is never violated.
 2. Every generated lift has a strict pylon solution, typical values and a capacity sized to its runs.
 3. Generated runs fall where real runs exist (precision 0.34–0.43).
-4. After the capacity gate, the gates dominate the ranking, so the score adds little beyond them.
+4. Scoring beats random order without the capacity gate; with it, the gates dominate the ranking and the score adds little beyond them.
 
 **Failure modes:** very high-alpine resorts drift toward trams (the quota limits this); two resorts with low-lying hidden halves produce nothing (below the 130 m drop or outside the terrain band); hairpin reds on steep flanks are rejected by the sinuosity gate.
+
+### Regression thresholds
+
+The measured results above are the minimum bar every re-learning and model change must keep (MEAS):
+
+| Model | Threshold |
+|---|---|
+| Learning | class boundaries 19.7 / 26.8 / 36.4 / 44.6 % within ±1 point; $k = 50.9$ pph/m within ±10 %; all other learned values within ±5 % on the same source data |
+| Router | ≥ 99 % routed; median distance to the real run ≤ 30 m; 100 % of returned runs within their class cap300; automatic difficulty within one class of the mapped label ≥ 85 % |
+| Lifts | ≥ 85 % of real validation lifts strictly feasible; clearance and span per type; catenary mid-span sag within 1 % of $f = \text{sag}\cdot L$; the reversible-tram capacity formula |
+| Connectivity | SCC gate cases; no hub link ever points uphill; mean core share of the validation resorts under the learned hub rules ≥ 0.94; Grimentz–Zinal ≥ 0.95 |
+| Automatic extension | SCC gate 20/20, never violated; every generated element strictly inside $A$; every generated lift strict, typical and capacity-sized, with capacity never a gate; generated type mix within the learned shares ± one lift |
+| Connecting resorts | for pairs of neighbouring validation resorts with a lasso covering both, one strongly connected network results in more than 90 % of cases, by slopes wherever an admitted run exists, otherwise by a gondola or aerial tram |
 
 ---
 
@@ -718,13 +733,12 @@ What matters is:
 |---|---|
 | Grids | 10 m routing, 20 m planning, 20 m learning resample, 15 m learning gradient step |
 | Router | weights 1 / 1.5 / 2.5 / 3 / 0.35; grade-term constants −6 % / 30 / 4 / 0.6 / 2.5 / 3; 16 headings; max turn 70°; corridor $0.3L$ in [160, 450] m; flat 4 %; uphill ≤ 30 m; escalation ×2 up to 3 times |
-| Automatic difficulty | tolerance $1.15\,D^* + 10$ m |
 | Pylon DP | positions $L/140$; heights 0.5–1.5×, 8 levels; costs 0.03 / 0.05; soft cap 2.5×; station ramp 0.8× |
-| Hubs | connections two-way if $\lvert\Delta z\rvert \le 10$ m; flat walks ≤ 400 m |
-| Capacity | run capacity from $W_{\max}$; tram dwell 60 s (fitted) |
-| Extension | ring 250–3000 m; NMS 400 m; 14 peaks; drop ≥ 130 m; realism ≥ 0.35; novelty 800 m; ≥ 60 % on band; ≥ 50 % inside $A$; run gap 80 m; station separation 400 m; 2 per round; 500 m between systems; capacity tolerance 0.95; blue bonus 1.15; typicality weights 0.4 / 0.6; score weights 0.1 / 0.01 |
-| Route planning | drop weight $\mu$ |
-| Mapping and protocol | rope tows, moving carpets → surface lift; funiculars → aerial tram; validation set size 20; half split at the median |
+| Capacity | tram dwell 60 s (fitted) |
+| Lift ranges | typical = p10–p90, extreme = outside p1–p99 |
+| Graph | core-warning threshold 5 lifts; node-merge span 500 m |
+| Extension | ring 250–3000 m; NMS 400 m; 14 peaks; drop ≥ 130 m; realism ≥ 0.35; novelty 800 m; ≥ 60 % on band; run gap 80 m; station separation 400 m; 2 per round; 500 m between systems; blue bonus 1.15; typicality weights 0.4 / 0.6; score weights 0.1 / 0.01 |
+| Mapping and protocol | rope tows, moving carpets → surface lift; funiculars → aerial tram; learning set: AT/CH/FR/IT/DE/SI, centre 5.5–16.5° E and 44–48.2° N, ≥ 25 km of piste, ≥ 60 % untaken features, 60 domains; validation set: 20 areas in AT/CH/FR/IT/DE, 15–120 km of piste, ≥ 8 lifts; half split at the median |
 
 ---
 
@@ -733,21 +747,24 @@ What matters is:
 **Norms and grading**
 
 - SKUS RABU 2025 (Richtlinien Schneesportanlagen) §14, §18, §20–24: https://www.skus.ch/de/recht-2.html
-- ÖNORM S 4611 classification excerpt, Tirol Pistengütesiegel report: https://www.tirol.gv.at
+- ÖNORM S 4611 classification excerpt, Tirol Pistengütesiegel report: https://www.tirol.gv.at/fileadmin/themen/sport/berg-und-ski/downloads_berg_und_ski/guetesiegel/Pistenguetesiegel_Bericht.pdf
 - DIN 32912 / ÖNORM S 4610: https://de.wikipedia.org/wiki/Skipiste
 - *Piste*: https://en.wikipedia.org/wiki/Piste
 
 **Ropeways and lifts**
 
-- Leitner: https://www.leitner.com and Poma: https://www.poma.net
+- Leitner: https://www.leitner.com
+- Wikipedia: *Schlepplift* https://de.wikipedia.org/wiki/Schlepplift, *Sesselbahn* https://de.wikipedia.org/wiki/Sesselbahn, *Umlaufseilbahn* https://de.wikipedia.org/wiki/Umlaufseilbahn, *Pendelbahn* https://de.wikipedia.org/wiki/Pendelbahn
 - EN 12929-1:2015+A1:2022 (title and scope only; paywalled, so the ENG clearances are used)
+- EU Regulation 2016/424 on cableway installations, Annex II: https://eur-lex.europa.eu/legal-content/EN/TXT/?uri=CELEX:32016R0424
+- OpenStreetMap, *piste:type=connection*: https://wiki.openstreetmap.org/wiki/Tag:piste:type%3Dconnection
 
 **Mathematics**
 
 - Catenary: https://en.wikipedia.org/wiki/Catenary
 - Dijkstra, E. W. (1959). A note on two problems in connexion with graphs. doi:10.1007/BF01386390
 - Tarjan, R. (1972). Depth-first search and linear graph algorithms. doi:10.1137/0201010
-- Dinic, E. A. (1970). Algorithm for solution of a problem of maximum flow in networks with power estimation. *Soviet Math. Doklady* 11.
+- Dinic, E. A. (1970). Algorithm for solution of a problem of maximum flow in a network with power estimation. *Soviet Math. Doklady* 11, 1277–1280.
 - Penalty method: https://en.wikipedia.org/wiki/Penalty_method
 - Chaikin, G. M. (1974). An algorithm for high-speed curve generation. doi:10.1016/0146-664X(74)90028-8
 - Douglas, D. H. (1994). Least-cost path in GIS using an accumulated cost surface and slopelines. *Cartographica* 31(3). doi:10.3138/D327-0323-2JUT-016M
@@ -756,5 +773,6 @@ What matters is:
 - Medeiros et al. (2021), tower spotting. doi:10.1002/2050-7038.13000
 - Viera & Toledo (2006). doi:10.1109/tdcla.2006.311568
 - Lin Zheng (1993). doi:10.1109/tencon.1993.320683
-- Zevenbergen, L. W. & Thorne, C. R. (1987) and Horn, B. K. P. (1981), terrain slope: https://pro.arcgis.com/en/pro-app/latest/tool-reference/spatial-analyst/how-slope-works.htm
+- Zevenbergen, L. W. & Thorne, C. R. (1987). Quantitative analysis of land surface topography. doi:10.1002/esp.3290120107
+- Horn, B. K. P. (1981). Hill shading and the reflectance map. doi:10.1109/PROC.1981.11918
 - Mitterwallner et al. (2024). doi:10.1371/journal.pone.0299735

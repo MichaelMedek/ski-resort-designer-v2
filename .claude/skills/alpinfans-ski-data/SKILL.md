@@ -57,7 +57,7 @@ The planner knows four lift types; the script maps alpinfans types exactly as th
 | gondola | gondola, mixed_lift |
 | aerial_tram | cable_car, funicular |
 
-Any other type (for example `railway`) is reported as `unmapped`.
+Funiculars map to aerial_tram for connectivity only; the planner never generates them. Any other type (for example `railway`) is reported as `unmapped`, the planner's single documented exclusion.
 
 ## Lookup commands
 
