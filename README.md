@@ -1,2 +1,100 @@
-# ski-resort-designer-v2
-Ski Resort Planner V2 - Design Your Dream Resort on real Terrain with faster Maps and better Slopes including automatic planning
+# Ski Resort Designer v2
+
+Design your dream ski resort on real Alpine terrain, right in your browser.
+Pick a real resort, sketch a slope with a few clicks, drop in a lift, or let the planner extend the resort into new terrain for you.
+
+![Full resort in 3D](docs/images/00-hero.png)
+
+## Open the app
+
+No install, no account: open **https://michaelmedek.github.io/ski-resort-designer-v2/** in a desktop browser (Chrome, Edge, Firefox or Safari).
+
+The first visit takes about 10 seconds behind a loading screen while the planner (about 15 MB) and the terrain of your resort download. Later visits are faster because the planner is cached.
+
+## What you can do
+
+| | |
+|---|---|
+| 🏔️ **Start from a real resort** | Search any resort in the Alps. Its real lifts and slopes load onto a 3D terrain map, together with its neighbours. |
+| ⛷️ **Sketch a slope** | Click a few points down the line you like. The planner routes a realistic run near your sketch, then works out its difficulty and width from the terrain. You never pick a colour. |
+| 🚡 **Build a lift** | Choose a lift type and click the two stations. Pylons, the hanging cable and the capacity are computed for you. |
+| 🪄 **Extend the resort** | Draw a lasso around new terrain. The planner proposes slopes and the lifts that serve them, and every proposal keeps the resort fully connected without overloading any slope. |
+| 🔗 **Edit everything** | Drag a station and every lift and slope attached to it follows and re-routes. Merge, delete or split nodes. Undo anything. |
+| 🧭 **Plan a route** | Pick two points and see the way down with the fewest lifts or the shortest skiing, for each difficulty level. |
+| 💾 **Keep your work** | Save and load your design as a file, or export your slopes as GPX tracks. |
+
+## Get started in one minute
+
+1. Type a resort name, for example *Serfaus*, into 🔍 and press **Enter**.
+2. Click **⛷️ Slope**, then click 3–6 points downhill along the line you want. Double-click the last point.
+3. Click **💺 Chairlift**, click near the bottom of your new slope, then near its top.
+4. Click any slope or lift to see its statistics, profile and warnings in the right panel.
+
+The full walkthrough with screenshots is in the **[User Guide](docs/DETAILS_UI.md)**.
+
+## Documentation
+
+| Document | For | Contents |
+|---|---|---|
+| [User Guide](docs/DETAILS_UI.md) | Everyone | Every screen, button and workflow, with screenshots |
+| [Algorithms](docs/ALGORITHM.md) | The curious, contributors | The mathematics: terrain, slope routing, difficulty, lifts and pylons, connectivity, capacity, auto-extension, and how it was validated |
+
+## Where the data comes from
+
+- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) is the one and only source. Its lift and slope geometry, names and lift attributes (type, capacity, occupancy) are extracted once per resort and republished on Hugging Face with alpinfans' consent. No other lift or slope source is used.
+- **Terrain:** [EuroDEM](https://www.mapsforeurope.org/datasets/euro-dem) (about 60 m resolution), cropped to the Alps and hosted on Hugging Face as [`MichaelMedek/alps_eurodem`](https://huggingface.co/datasets/MichaelMedek/alps_eurodem). It is the one and only terrain source.
+- **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA), as the background picture only.
+
+**Attribution:** the alpinfans data is built from [OpenSkiMap](https://openskimap.org), which in turn is built from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, and it is licensed under the [ODbL](https://opendatacommons.org/licenses/odbl/).
+
+The 3D terrain you see is exactly the terrain the planner computes on.
+
+## Predecessor
+
+[ski-resort-designer](https://github.com/MichaelMedek/ski-resort-designer) (*Alpin Architect*) is the original Streamlit and desktop app. Version 2 keeps its workflow and engineering rules, and adds:
+
+- a faster static 3D map;
+- real resorts as the starting point instead of a blank map;
+- sketch-to-slope routing with automatic difficulty;
+- lift capacity;
+- automatic resort extension.
+
+---
+
+## For developers
+
+The app is plain static files with no build step: MapLibre GL and deck.gl draw the map, and the Python planner `skicore` (numpy + scipy) runs in the browser through Pyodide in a Web Worker.
+
+```text
+src/skicore/   planner package (same code in CPython and in the browser)
+web/           static app served by GitHub Pages
+scripts/       laptop-only data build, learning and backtest tools
+tests/         pytest + node --test + Playwright
+rules.json     learned and tuned parameters
+```
+
+Set up, test and run locally (Python 3.11+ and Node 22+):
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest                                   # planner, data contracts, backtest regression
+ruff check . && mypy src                 # lint and types
+node --test tests/web                    # web modules
+python3 -m http.server 8000 --directory web   # open http://localhost:8000
+```
+
+Rebuild the data on your own machine (nothing runs on a schedule):
+
+```bash
+python scripts/build_data.py   # alpinfans → per-resort GeoJSON → Hugging Face dataset
+python scripts/learn.py        # learn rules.json from 60 real resorts
+python scripts/backtest.py     # held-out validation report
+python scripts/hub_audit.py    # connectivity of the data against reality
+```
+
+Read [CLAUDE.md](CLAUDE.md) before contributing.
+
+## License
+
+[MIT](LICENSE) for the code. Data keeps its own licences (ODbL for the lift and slope data, EuroDEM terms for terrain, CC-BY-SA for OpenTopoMap).
