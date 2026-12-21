@@ -1,0 +1,1197 @@
+{
+    "type": "FeatureCollection",
+    "id": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+    "name": "Grünten (Rettenberg)",
+    "bbox": [
+        10.315427,
+        47.55657,
+        10.33235,
+        47.582453
+    ],
+    "features": [
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.321156,
+                        47.582453
+                    ],
+                    [
+                        10.324359,
+                        47.576526
+                    ],
+                    [
+                        10.327068,
+                        47.571528
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "13b987da0ad7475e7608ded3535746a327b7f439",
+                "name": "Sesselbahn",
+                "ref": "",
+                "type": "chair_lift",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 2,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 1293,
+                "ele_min": 876,
+                "ele_max": 1195
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.320835,
+                        47.582258
+                    ],
+                    [
+                        10.319284,
+                        47.580257
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "1ac1f41946203bd99b90cb50f3d4c3de65a5828a",
+                "name": "Übungslift",
+                "ref": "",
+                "type": "drag_lift",
+                "status": "operating",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 251,
+                "ele_min": 878,
+                "ele_max": 909
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.324466,
+                        47.570713
+                    ],
+                    [
+                        10.327148,
+                        47.568325
+                    ],
+                    [
+                        10.32724,
+                        47.568241
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "234946f6bf92b785064d7423a5db3e48a7084601",
+                "name": "Wedellift",
+                "ref": "",
+                "type": "drag_lift",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 345,
+                "ele_min": 1207,
+                "ele_max": 1291
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.330367,
+                        47.565378
+                    ],
+                    [
+                        10.328527,
+                        47.561701
+                    ],
+                    [
+                        10.327889,
+                        47.560427
+                    ],
+                    [
+                        10.327148,
+                        47.559909
+                    ],
+                    [
+                        10.322385,
+                        47.556575
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "509cdc07b75425ce4b5c7e22e94a244c05bd2e2c",
+                "name": "Gipfellift",
+                "ref": "",
+                "type": "t-bar",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 1176,
+                "ele_min": 1390,
+                "ele_max": 1641
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.327352,
+                        47.571915
+                    ],
+                    [
+                        10.332347,
+                        47.564017
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "6a5f2051db06cf58f17fbd9bf6de18fd398e886d",
+                "name": "Berglift I",
+                "ref": "",
+                "type": "t-bar",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 955,
+                "ele_min": 1185,
+                "ele_max": 1445
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.327293,
+                        47.571893
+                    ],
+                    [
+                        10.332304,
+                        47.563999
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "cbb5a8f3e25a1a43bdacbc57d6c011c287b9d80d",
+                "name": "Berglift II",
+                "ref": "",
+                "type": "t-bar",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 955,
+                "ele_min": 1186,
+                "ele_max": 1445
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.321355,
+                        47.582348
+                    ],
+                    [
+                        10.324493,
+                        47.576526
+                    ],
+                    [
+                        10.326891,
+                        47.572074
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "e2cfe5fdaf8e84a70234543a3637f05d6a81a131",
+                "name": "Tallift",
+                "ref": "",
+                "type": "t-bar",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 1215,
+                "ele_min": 875,
+                "ele_max": 1188
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.320121,
+                        47.570417
+                    ],
+                    [
+                        10.327148,
+                        47.566117
+                    ],
+                    [
+                        10.327969,
+                        47.565614
+                    ],
+                    [
+                        10.330169,
+                        47.565179
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "ef6c8ab0cad68e16dce24ca9156f0aad669410aa",
+                "name": "Ideallift",
+                "ref": "",
+                "type": "t-bar",
+                "status": "disused",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 967,
+                "ele_min": 1178,
+                "ele_max": 1392
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.322347,
+                        47.568144
+                    ],
+                    [
+                        10.322261,
+                        47.568422
+                    ],
+                    [
+                        10.322406,
+                        47.56864
+                    ],
+                    [
+                        10.322589,
+                        47.568802
+                    ],
+                    [
+                        10.322653,
+                        47.568835
+                    ],
+                    [
+                        10.323018,
+                        47.568846
+                    ],
+                    [
+                        10.323404,
+                        47.568983
+                    ],
+                    [
+                        10.323517,
+                        47.569099
+                    ],
+                    [
+                        10.323517,
+                        47.569255
+                    ],
+                    [
+                        10.323404,
+                        47.569458
+                    ],
+                    [
+                        10.323238,
+                        47.569668
+                    ],
+                    [
+                        10.323232,
+                        47.570301
+                    ],
+                    [
+                        10.323463,
+                        47.570561
+                    ],
+                    [
+                        10.324418,
+                        47.570847
+                    ],
+                    [
+                        10.325507,
+                        47.57139
+                    ],
+                    [
+                        10.326564,
+                        47.571966
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "001924b111ff6ea989df21f0bacdca1d26cc5168",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.321859,
+                        47.567478
+                    ],
+                    [
+                        10.320196,
+                        47.567518
+                    ],
+                    [
+                        10.318919,
+                        47.568209
+                    ],
+                    [
+                        10.318045,
+                        47.568774
+                    ],
+                    [
+                        10.31767,
+                        47.569371
+                    ],
+                    [
+                        10.316275,
+                        47.570381
+                    ],
+                    [
+                        10.315819,
+                        47.571296
+                    ],
+                    [
+                        10.315427,
+                        47.572682
+                    ],
+                    [
+                        10.315449,
+                        47.574228
+                    ],
+                    [
+                        10.315604,
+                        47.575053
+                    ],
+                    [
+                        10.316613,
+                        47.576526
+                    ],
+                    [
+                        10.318066,
+                        47.578093
+                    ],
+                    [
+                        10.319236,
+                        47.5795
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "0cb5336d478f6d18d471461035a3596d7a5f7a1c",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.330018,
+                        47.565208
+                    ],
+                    [
+                        10.330748,
+                        47.565827
+                    ],
+                    [
+                        10.33034,
+                        47.566294
+                    ],
+                    [
+                        10.329579,
+                        47.566681
+                    ],
+                    [
+                        10.328629,
+                        47.567576
+                    ],
+                    [
+                        10.32828,
+                        47.568249
+                    ],
+                    [
+                        10.327492,
+                        47.568538
+                    ],
+                    [
+                        10.327148,
+                        47.568987
+                    ],
+                    [
+                        10.326794,
+                        47.570681
+                    ],
+                    [
+                        10.326644,
+                        47.571756
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "15a41aea98fb6634f3c9e47d7aed8d8f1fe4984f",
+                "name": "1a",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.330979,
+                        47.564673
+                    ],
+                    [
+                        10.329326,
+                        47.564025
+                    ],
+                    [
+                        10.328699,
+                        47.564043
+                    ],
+                    [
+                        10.327148,
+                        47.564582
+                    ],
+                    [
+                        10.325759,
+                        47.565476
+                    ],
+                    [
+                        10.325003,
+                        47.566091
+                    ],
+                    [
+                        10.324091,
+                        47.566443
+                    ],
+                    [
+                        10.323436,
+                        47.566946
+                    ],
+                    [
+                        10.321746,
+                        47.567518
+                    ],
+                    [
+                        10.320883,
+                        47.567728
+                    ],
+                    [
+                        10.320041,
+                        47.568307
+                    ],
+                    [
+                        10.319778,
+                        47.569125
+                    ],
+                    [
+                        10.320143,
+                        47.570239
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "2dd031008e6eef1de88e5ca4f651d4cfee91a665",
+                "name": "3",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.3193,
+                        47.579942
+                    ],
+                    [
+                        10.319193,
+                        47.580231
+                    ],
+                    [
+                        10.319445,
+                        47.580684
+                    ],
+                    [
+                        10.320137,
+                        47.581574
+                    ],
+                    [
+                        10.320808,
+                        47.582279
+                    ],
+                    [
+                        10.321065,
+                        47.582421
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "7e7550e670bcabcc922abf5209185f235274924e",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.330887,
+                        47.564814
+                    ],
+                    [
+                        10.327449,
+                        47.56569
+                    ],
+                    [
+                        10.327148,
+                        47.565827
+                    ],
+                    [
+                        10.324965,
+                        47.566823
+                    ],
+                    [
+                        10.323855,
+                        47.567402
+                    ],
+                    [
+                        10.322176,
+                        47.568227
+                    ],
+                    [
+                        10.321484,
+                        47.568886
+                    ],
+                    [
+                        10.320679,
+                        47.569396
+                    ],
+                    [
+                        10.320234,
+                        47.569899
+                    ],
+                    [
+                        10.320143,
+                        47.570239
+                    ],
+                    [
+                        10.319971,
+                        47.570478
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "82a9f76d74bd190ce9e558cfeddae3245b38f8b7",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.329165,
+                        47.568024
+                    ],
+                    [
+                        10.329396,
+                        47.569211
+                    ],
+                    [
+                        10.328967,
+                        47.570417
+                    ],
+                    [
+                        10.328334,
+                        47.571217
+                    ],
+                    [
+                        10.327438,
+                        47.571926
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "8c7f08a6866a85deefce5f49d74aea9f4d7e3448",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.32253,
+                        47.556596
+                    ],
+                    [
+                        10.323715,
+                        47.557114
+                    ],
+                    [
+                        10.32415,
+                        47.557382
+                    ],
+                    [
+                        10.325298,
+                        47.557914
+                    ],
+                    [
+                        10.325802,
+                        47.558207
+                    ],
+                    [
+                        10.32622,
+                        47.558982
+                    ],
+                    [
+                        10.327148,
+                        47.559612
+                    ],
+                    [
+                        10.327867,
+                        47.559985
+                    ],
+                    [
+                        10.328103,
+                        47.560322
+                    ],
+                    [
+                        10.328286,
+                        47.560669
+                    ],
+                    [
+                        10.329364,
+                        47.561701
+                    ],
+                    [
+                        10.32982,
+                        47.562113
+                    ],
+                    [
+                        10.330174,
+                        47.562595
+                    ],
+                    [
+                        10.330136,
+                        47.563377
+                    ],
+                    [
+                        10.330356,
+                        47.564083
+                    ],
+                    [
+                        10.330287,
+                        47.564633
+                    ],
+                    [
+                        10.330018,
+                        47.565035
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "9a7a10267178330a7940408b563755df9d2182cc",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.327143,
+                        47.568328
+                    ],
+                    [
+                        10.325131,
+                        47.569164
+                    ],
+                    [
+                        10.324579,
+                        47.569733
+                    ],
+                    [
+                        10.324359,
+                        47.570116
+                    ],
+                    [
+                        10.324354,
+                        47.570829
+                    ],
+                    [
+                        10.324541,
+                        47.570797
+                    ],
+                    [
+                        10.324509,
+                        47.570677
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "a450388a9336589ac81449dea470101764ce77c3",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.332245,
+                        47.56397
+                    ],
+                    [
+                        10.331563,
+                        47.564101
+                    ],
+                    [
+                        10.331075,
+                        47.564535
+                    ],
+                    [
+                        10.3307,
+                        47.565085
+                    ],
+                    [
+                        10.330641,
+                        47.56531
+                    ],
+                    [
+                        10.330748,
+                        47.565827
+                    ],
+                    [
+                        10.330641,
+                        47.566269
+                    ],
+                    [
+                        10.329943,
+                        47.567145
+                    ],
+                    [
+                        10.32857,
+                        47.568698
+                    ],
+                    [
+                        10.327733,
+                        47.569957
+                    ],
+                    [
+                        10.327148,
+                        47.570923
+                    ],
+                    [
+                        10.326644,
+                        47.571756
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "dbb51b7ffb77293350a83787a98c519fe0f38548",
+                "name": "1",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.326644,
+                        47.571756
+                    ],
+                    [
+                        10.326177,
+                        47.573001
+                    ],
+                    [
+                        10.324911,
+                        47.574687
+                    ],
+                    [
+                        10.324343,
+                        47.576062
+                    ],
+                    [
+                        10.323887,
+                        47.576526
+                    ],
+                    [
+                        10.323608,
+                        47.576978
+                    ],
+                    [
+                        10.323839,
+                        47.577333
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "dcf19fcc658992a793099b4c2122347a7c0ff9a8",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.319971,
+                        47.570478
+                    ],
+                    [
+                        10.319987,
+                        47.570884
+                    ],
+                    [
+                        10.31974,
+                        47.571636
+                    ],
+                    [
+                        10.320041,
+                        47.572491
+                    ],
+                    [
+                        10.32018,
+                        47.573555
+                    ],
+                    [
+                        10.320352,
+                        47.574514
+                    ],
+                    [
+                        10.320572,
+                        47.575198
+                    ],
+                    [
+                        10.321409,
+                        47.576526
+                    ],
+                    [
+                        10.322031,
+                        47.577456
+                    ],
+                    [
+                        10.323012,
+                        47.578523
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "f59dec396125d2b405b1657af0001ea8bff0cd63",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.323839,
+                        47.577333
+                    ],
+                    [
+                        10.323581,
+                        47.57755
+                    ],
+                    [
+                        10.323308,
+                        47.578053
+                    ],
+                    [
+                        10.322605,
+                        47.579182
+                    ],
+                    [
+                        10.321553,
+                        47.57924
+                    ],
+                    [
+                        10.319794,
+                        47.579298
+                    ],
+                    [
+                        10.319236,
+                        47.5795
+                    ],
+                    [
+                        10.319236,
+                        47.579848
+                    ],
+                    [
+                        10.319987,
+                        47.580977
+                    ],
+                    [
+                        10.321065,
+                        47.582421
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "f61638f203158eab0bf1344200dadc7baf7f3870",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.327143,
+                        47.568328
+                    ],
+                    [
+                        10.327127,
+                        47.569016
+                    ],
+                    [
+                        10.326473,
+                        47.569316
+                    ],
+                    [
+                        10.325861,
+                        47.570203
+                    ],
+                    [
+                        10.32541,
+                        47.57063
+                    ],
+                    [
+                        10.324418,
+                        47.570847
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "fbc571a298f8cfac80d7b2ad49a5eddfb99d21ef",
+                "name": "1a",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797",
+                "lit": 0,
+                "oneway": 1
+            }
+        }
+    ]
+}

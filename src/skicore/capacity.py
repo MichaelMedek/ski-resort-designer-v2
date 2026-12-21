@@ -1,0 +1,204 @@
+# Copyright (c) 2026 Michael Medek
+"""Lift capacity from the carrier, never from the runs: a published or set capacity, else carriers per hour.
+
+Carriers leave a station at a fixed interval, so a lift carries Q = 3600 n / tau persons per hour. A chairlift's or
+gondola's interval is a learned headway plus a learned boarding time per person, an aerial tram's one cabin cycle; for
+surface lifts and funiculars no carrier attribute predicts the capacity, so they take the type's median.
+"""
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+
+from skicore.errors import ContractError
+from skicore.geo import F64
+from skicore.kinds import CARRIER, CapacityBasis, Carrier, LiftType
+from skicore.rules import Rules
+
+SECONDS_PER_HOUR = 3600.0
+
+
+def published_valid(*, value: float) -> bool:
+    """Whether a published or set capacity or occupancy is a finite positive number.
+
+    Args:
+        value: Persons per hour, or persons per carrier.
+
+    Returns:
+        Whether it lies in the domain.
+    """
+    return math.isfinite(value) and value > 0
+
+
+def interval_capacity(*, n: F64, headway_s: float, per_person_s: float) -> F64:
+    """Persons per hour of circulating carriers of n persons each, one leaving every headway plus n boarding times.
+
+    Args:
+        n: Persons per carrier, any shape.
+        headway_s: The interval's fixed part, s.
+        per_person_s: The interval's part per person, s.
+
+    Returns:
+        The capacity per carrier size.
+    """
+    out: F64 = SECONDS_PER_HOUR * n / (headway_s + per_person_s * n)
+    return out
+
+
+def cycle_capacity(*, n: F64, cycle: F64) -> F64:
+    """Persons per hour of a reversible lift: one cabin of n persons leaves uphill every cycle (ride plus dwell).
+
+    Args:
+        n: Persons per cabin.
+        cycle: Ride time plus dwell, s, of the same shape.
+
+    Returns:
+        The capacity.
+    """
+    out: F64 = SECONDS_PER_HOUR * n / cycle
+    return out
+
+
+@dataclass(frozen=True)
+class LiftCapacity:
+    """A lift's capacity, its aerial-tram cabin and what it rests on."""
+
+    capacity: float  # persons per hour
+    cabin: int | None  # persons per aerial-tram cabin; None for every other type
+    basis: CapacityBasis
+
+
+def published(*, value: float, where: str) -> float | None:
+    """A capacity or occupancy as the data publishes it: a positive number, or 0 for unpublished.
+
+    Args:
+        value: The published number.
+        where: The feature, for errors.
+
+    Returns:
+        The value, or None when unpublished.
+
+    Raises:
+        ContractError: A negative value.
+        ValueError: A value that is no number.
+    """
+    if value > 0:
+        return value
+    elif value == 0:
+        return None
+    elif value < 0:
+        msg = f"{where}: a published value of {value} is negative"
+        raise ContractError(msg)
+    else:
+        raise ValueError(value)
+
+
+def carriers(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> float:
+    """Persons per carrier: the published occupancy, else the type's learned median.
+
+    Args:
+        lift_type: The lift type.
+        occupancy: The published occupancy, or None.
+        rules: The learned rules.
+
+    Returns:
+        Persons per chair, cabin or carrier.
+
+    Raises:
+        ValueError: Unreachable: the cases above are exhaustive.
+    """
+    if occupancy is not None:
+        return occupancy
+    elif occupancy is None:
+        return rules.lifts[lift_type].occupancy.p50
+    else:
+        raise ValueError(occupancy)
+
+
+def _tram_capacity(*, capacity: float | None, occupancy: float | None, ride: float, rules: Rules) -> LiftCapacity:
+    """A reversible tram: one cabin per ride plus dwell; a set capacity keeps the published cabin or the one it needs.
+
+    Args:
+        capacity: The published or user-set capacity, or None.
+        occupancy: The published persons per cabin, or None.
+        ride: The ride time, s.
+        rules: The learned rules.
+
+    Returns:
+        The capacity with its cabin.
+
+    Raises:
+        ValueError: Unreachable: the cases above are exhaustive.
+    """
+    cycle = ride + rules.tram.dwell_s
+    if capacity is not None and occupancy is not None:
+        return LiftCapacity(capacity=capacity, cabin=round(occupancy), basis=CapacityBasis.SET)
+    elif capacity is not None and occupancy is None:
+        cabin = math.ceil(capacity * cycle / SECONDS_PER_HOUR)
+        return LiftCapacity(capacity=capacity, cabin=cabin, basis=CapacityBasis.SET)
+    elif capacity is None:
+        n = carriers(lift_type=LiftType.AERIAL_TRAM, occupancy=occupancy, rules=rules)
+        rate = cycle_capacity(n=np.asarray([n]), cycle=np.asarray([cycle]))
+        return LiftCapacity(capacity=rate.item(0), cabin=round(n), basis=CapacityBasis.CARRIERS)
+    else:
+        raise ValueError(capacity)
+
+
+def _estimate(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> LiftCapacity:
+    """A circulating lift without a set capacity: its carriers at the learned interval, or its type's median.
+
+    Args:
+        lift_type: A lift type other than the aerial tram.
+        occupancy: The published persons per carrier, or None.
+        rules: The learned rules.
+
+    Returns:
+        The estimated capacity.
+
+    Raises:
+        ContractError: An interval type has no learned interval.
+        ValueError: A carrier model outside the closed set.
+    """
+    model = CARRIER[lift_type]
+    interval = rules.lifts[lift_type].interval
+    if model == Carrier.INTERVAL and interval is not None:
+        persons = np.asarray([carriers(lift_type=lift_type, occupancy=occupancy, rules=rules)])
+        rate = interval_capacity(n=persons, headway_s=interval.headway_s, per_person_s=interval.per_person_s)
+        return LiftCapacity(capacity=rate.item(0), cabin=None, basis=CapacityBasis.CARRIERS)
+    elif model == Carrier.INTERVAL and interval is None:
+        msg = f"lift type {lift_type} has no learned carrier interval"
+        raise ContractError(msg)
+    elif model == Carrier.MEDIAN:
+        return LiftCapacity(capacity=rules.lifts[lift_type].capacity.p50, cabin=None, basis=CapacityBasis.TYPE)
+    else:
+        raise ValueError(model)
+
+
+def lift_capacity(
+    *, lift_type: LiftType, capacity: float | None, occupancy: float | None, ride: float, rules: Rules
+) -> LiftCapacity:
+    """The lift's capacity: as published or set, else estimated from its carriers or as its type's median.
+
+    Args:
+        lift_type: The lift type.
+        capacity: The published or user-set capacity, or None.
+        occupancy: The published persons per carrier, or None.
+        ride: The ride time, s.
+        rules: The learned rules.
+
+    Returns:
+        The capacity with its tram cabin and basis.
+
+    Raises:
+        ValueError: Unreachable: the cases above are exhaustive.
+    """
+    model = CARRIER[lift_type]
+    if model == Carrier.CYCLE:
+        return _tram_capacity(capacity=capacity, occupancy=occupancy, ride=ride, rules=rules)
+    elif capacity is not None:
+        return LiftCapacity(capacity=capacity, cabin=None, basis=CapacityBasis.SET)
+    elif capacity is None:
+        return _estimate(lift_type=lift_type, occupancy=occupancy, rules=rules)
+    else:
+        raise ValueError(capacity)

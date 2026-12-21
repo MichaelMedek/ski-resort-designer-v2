@@ -1,0 +1,68 @@
+// The crash screen: a broken contract or an internal error stops the app with what failed and a Reload button.
+const status = { hasCrashed: false };
+
+/**
+ * The element a selector names inside a root, checked against the type the page defines for it.
+ * @template {Element} T
+ * @param {ParentNode} root - where to look
+ * @param {string} selector - the CSS selector
+ * @param {new () => T} type - the element class the page defines there
+ * @returns {T} the element
+ * @throws {Error} when the page holds no such element
+ */
+export const requireElement = (root, selector, type) => {
+  const found = root.querySelector(selector);
+  if (!(found instanceof type)) {
+    throw new TypeError(`the page has no ${type.name} ${selector}`);
+  }
+  return found;
+};
+
+/**
+ * The text a failure shows: its stack when it carries one, otherwise the given description.
+ * @param {unknown} reason - what was thrown or rejected
+ * @param {string} description - the text of a failure without a stack
+ * @returns {string} the text for the crash screen
+ */
+export const failureText = (reason, description) =>
+  typeof reason === "object" && reason !== null && "stack" in reason && typeof reason.stack === "string"
+    ? reason.stack
+    : description;
+
+/**
+ * Whether the crash screen is up.
+ * @returns {boolean} true once the app has crashed
+ */
+export const isCrashed = () => status.hasCrashed;
+
+/**
+ * Stop the app with the crash screen; only the first crash shows.
+ * @param {string} what - what failed
+ * @param {string} message - the details
+ */
+export const crash = (what, message) => {
+  if (status.hasCrashed) {
+    return;
+  }
+  status.hasCrashed = true;
+  const overlay = requireElement(document, "#crash", HTMLElement);
+  requireElement(overlay, "[data-crash-what]", HTMLElement).textContent = what;
+  requireElement(overlay, "[data-crash-message]", HTMLElement).textContent = message;
+  overlay.hidden = false;
+  requireElement(overlay, "button", HTMLButtonElement).focus();
+};
+
+/**
+ * Wire the Reload button and turn every uncaught error and rejection into the crash screen.
+ */
+export const installCrashHandlers = () => {
+  requireElement(document, "#crash button", HTMLButtonElement).addEventListener("click", () => {
+    location.reload();
+  });
+  addEventListener("error", (event) => {
+    crash("Internal error", failureText(event.error, event.message));
+  });
+  addEventListener("unhandledrejection", (event) => {
+    crash("Internal error", failureText(event.reason, String(event.reason)));
+  });
+};

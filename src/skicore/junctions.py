@@ -1,0 +1,397 @@
+# Copyright (c) 2026 Michael Medek
+"""Where the lines of the network meet, decided on the lines themselves, in three separate mechanisms.
+
+A node beside a run's interior is a stop of that run, two runs that cross on the ground share one node at the
+crossing, and every node gets its nearest place on each run within walking distance. Lifts pass above the ground and
+meet nothing on the way. Every distance is measured at the latitude of what it compares and every length along a run
+in the run's own frame, so loading terrain or resorts elsewhere moves no junction.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import numpy as np
+from numpy.typing import NDArray
+from scipy.spatial import cKDTree
+
+from skicore.constants import COORD_STEP_M, METRES_PER_DEG
+from skicore.errors import ContractError
+from skicore.geo import F64, Arr, LocalFrame, frame_for, orient, project_onto_segments
+from skicore.model import Model, Slope
+from skicore.polyline import cumulative_length
+from skicore.terrain import DemWindow, elevation
+
+Ints = NDArray[np.intp]
+# A point within a radius of a segment lies within this many radii of a sample, samples being a radius apart.
+SAMPLE_REACH = 1.5
+
+
+def _kx(*, lat: F64) -> F64:
+    """Metres per degree of longitude at each latitude."""
+    return np.asarray(METRES_PER_DEG * np.cos(np.radians(lat)))
+
+
+def _starts(*, counts: Ints) -> Ints:
+    """The offset of each group in a concatenation of groups of the given sizes."""
+    return np.asarray(np.cumsum(counts) - counts, dtype=np.intp)
+
+
+def ranks(*, counts: Ints) -> Ints:
+    """The position of every element within its group, for groups of the given sizes laid one after the other.
+
+    Args:
+        counts: The group sizes.
+
+    Returns:
+        0, 1, ... within each group, groups one after the other.
+    """
+    total = int(np.sum(counts))
+    return np.asarray(np.arange(total, dtype=np.intp) - np.repeat(_starts(counts=counts), counts), dtype=np.intp)
+
+
+def slope_arc(*, slope: Slope) -> F64:
+    """The arc length at each vertex of a slope in its own frame: the measure of every place along it.
+
+    Args:
+        slope: The slope.
+
+    Returns:
+        The arc length per vertex, m.
+    """
+    ll = slope.coords[:, :2]
+    kx = METRES_PER_DEG * float(np.cos(np.radians(0.5 * (np.amin(ll[:, 1]) + np.amax(ll[:, 1])))))
+    return cumulative_length(xy=np.column_stack((ll[:, 0] * kx, ll[:, 1] * METRES_PER_DEG)))
+
+
+@dataclass(frozen=True, eq=False)
+class Runs:
+    """Every slope's line, concatenated run after run, with its chain nodes; a place is a segment and a share of it."""
+
+    ids: tuple[str, ...]
+    lonlat: F64  # (V, 2)
+    z: F64  # (V,) the run's own heights
+    arc: F64  # (V,) arc length from the run's start in its own frame
+    length: F64  # (R,)
+    seg_run: Ints  # (S,) the run of each segment
+    seg_v: Ints  # (S,) its start vertex
+    brk_run: Ints  # (B,) the run of each chain node
+    brk_vertex: Ints  # (B,) its vertex
+    brk_node: Ints  # (B,) its graph node
+
+    def along(self, *, values: F64, seg: Ints, t: F64) -> F64:
+        """Per-vertex values (V, c) at a share t of each segment, linear along it.
+
+        A place at a segment's end is exactly that vertex, so it is recognised as the vertex it is.
+
+        Args:
+            values: (V, c) values per vertex.
+            seg: The segments.
+            t: The shares along them.
+
+        Returns:
+            (n, c) values at the places.
+        """
+        lo, hi = values[self.seg_v[seg]], values[self.seg_v[seg] + 1]
+        return np.asarray(np.where((t == 1)[:, None], hi, lo + t[:, None] * (hi - lo)))
+
+    def at_break(self, *, run: Ints, arc: F64) -> Arr:
+        """Whether each place lies exactly at a chain node of its run.
+
+        Args:
+            run: The run of each place.
+            arc: Its arc length.
+
+        Returns:
+            True at a chain node.
+        """
+        key = self.brk_run + 1j * self.arc[self.brk_vertex]  # (run, arc) as one exactly comparable number
+        return np.asarray(np.isin(run + 1j * arc, key))
+
+
+def runs_of(*, model: Model, index: Mapping[str, int]) -> Runs:
+    """The model's slopes as one concatenation.
+
+    Args:
+        model: The design model.
+        index: The graph index of every model node.
+
+    Returns:
+        The runs.
+    """
+    slopes = list(model.slopes.values())
+    n_vert = np.asarray([len(s.coords) for s in slopes], dtype=np.intp)
+    first = _starts(counts=n_vert)
+    seg_run = np.repeat(np.arange(len(slopes), dtype=np.intp), n_vert - 1)
+    seg_v = np.asarray(first[seg_run] + ranks(counts=n_vert - 1), dtype=np.intp)
+    coords = np.concatenate([np.zeros((0, 3)), *(s.coords for s in slopes)])
+    arc = np.concatenate([np.zeros(0), *(slope_arc(slope=s) for s in slopes)])
+    n_brk = np.asarray([len(s.breaks) for s in slopes], dtype=np.intp)
+    brk_run = np.repeat(np.arange(len(slopes), dtype=np.intp), n_brk)
+    brk_local = np.asarray([b for s in slopes for b in s.breaks], dtype=np.intp)
+    return Runs(
+        ids=tuple(s.id for s in slopes),
+        lonlat=coords[:, :2],
+        z=coords[:, 2],
+        arc=arc,
+        length=arc[first + n_vert - 1],
+        seg_run=seg_run,
+        seg_v=seg_v,
+        brk_run=brk_run,
+        brk_vertex=np.asarray(first[brk_run] + brk_local, dtype=np.intp),
+        brk_node=np.asarray([index[n] for s in slopes for n in s.nodes], dtype=np.intp),
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class Places:
+    """Places on runs: the run, the segment, the share along it, and there the arc length, lon/lat and run height."""
+
+    run: Ints
+    seg: Ints
+    t: F64
+    arc: F64
+    lonlat: F64
+    z: F64
+
+    def take(self, *, keep: Ints | Arr) -> "Places":
+        """The places at the given indices or mask.
+
+        Args:
+            keep: Indices or a mask.
+
+        Returns:
+            Those places.
+        """
+        return Places(
+            run=self.run[keep],
+            seg=self.seg[keep],
+            t=self.t[keep],
+            arc=self.arc[keep],
+            lonlat=self.lonlat[keep],
+            z=self.z[keep],
+        )
+
+
+def _places(*, runs: Runs, seg: Ints, t: F64) -> Places:
+    at = runs.along(values=np.column_stack((runs.arc, runs.lonlat, runs.z)), seg=seg, t=t)
+    return Places(run=runs.seg_run[seg], seg=seg, t=t, arc=at[:, 0], lonlat=at[:, 1:3], z=at[:, 3])
+
+
+def frame_pad(*, frame: LocalFrame, lonlat: F64) -> float:
+    """How much longer a distance can be in the frame than at the latitude of its points: a search-radius factor.
+
+    Args:
+        frame: The search frame.
+        lonlat: Every point searched, (n, 2).
+
+    Returns:
+        The factor, at least 1.
+    """
+    poleward = np.asarray([np.amax(np.abs(lonlat[:, 1]), initial=0.0)])
+    return max(1.0, frame.kx / _kx(lat=poleward).item(0))
+
+
+@dataclass(frozen=True, eq=False)
+class Search:
+    """The runs searched, in one frame around them and the nodes, with the frame's search-radius factor."""
+
+    runs: Runs
+    frame: LocalFrame
+    pad: float
+
+
+def search_of(*, runs: Runs, nodes: F64) -> Search:
+    """The search over the runs and the nodes, in the frame of their bounding box.
+
+    Args:
+        runs: The runs.
+        nodes: (n, 2) lon/lat of the nodes.
+
+    Returns:
+        The search; an empty design measures nothing, so any frame serves it.
+    """
+    every = np.vstack((nodes, runs.lonlat))
+    if every.shape[0] > 0:
+        frame = frame_for(lonlat=every)
+    elif every.shape[0] == 0:
+        frame = LocalFrame(lon0=0.0, lat0=0.0)
+    else:
+        msg = "unreachable: a point count is never negative"
+        raise ValueError(msg)
+    return Search(runs=runs, frame=frame, pad=frame_pad(frame=frame, lonlat=every))
+
+
+def _segment_samples(*, search: Search, spacing: float) -> tuple[F64, Ints]:
+    """Points along every segment at most `spacing` apart in the frame, both ends included, with their segment.
+
+    Args:
+        search: The runs and their frame.
+        spacing: The largest gap between neighbouring samples, m.
+
+    Returns:
+        The samples' frame coordinates and segments.
+    """
+    runs, frame = search.runs, search.frame
+    a = frame.xy_of(lonlat=runs.lonlat[runs.seg_v])
+    b = frame.xy_of(lonlat=runs.lonlat[runs.seg_v + 1])
+    n = np.asarray(np.ceil(np.hypot(*(b - a).T) / spacing), dtype=np.intp) + 1
+    seg = np.repeat(np.arange(n.size, dtype=np.intp), n)
+    share = ranks(counts=n) / np.maximum(n - 1, 1)[seg]
+    return a[seg] + share[:, None] * (b - a)[seg], seg
+
+
+def _near_segments(*, search: Search, points: F64, radius: float) -> tuple[Ints, Ints, F64, F64]:
+    """Every (point, segment) pair at most `radius` apart, measured at the point's latitude.
+
+    Args:
+        search: The runs, their frame and its search-radius factor.
+        points: (n, 2) lon/lat.
+        radius: The distance, m.
+
+    Returns:
+        Per pair the point, the segment, the distance and the share along the segment of the nearest place.
+    """
+    runs, frame = search.runs, search.frame
+    xy, sample_seg = _segment_samples(search=search, spacing=radius)
+    near = cKDTree(frame.xy_of(lonlat=points)).sparse_distance_matrix(
+        cKDTree(xy), max_distance=SAMPLE_REACH * radius * search.pad, output_type="ndarray"
+    )
+    pair = np.unique(np.column_stack((near["i"], sample_seg[near["j"]])).astype(np.int64), axis=0).reshape(-1, 2)
+    p, g = pair[:, 0].astype(np.intp), pair[:, 1].astype(np.intp)
+    # Measured in the frame at the point's own latitude: x shrinks by the cosine ratio.
+    stretch = np.column_stack((_kx(lat=points[p, 1]) / frame.kx, np.ones(p.size)))
+    d, t, _ = project_onto_segments(
+        points_xy=frame.xy_of(lonlat=points[p]) * stretch,
+        a=frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g]]) * stretch,
+        b=frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g] + 1]) * stretch,
+    )
+    ok = d <= radius
+    return p[ok], g[ok], d[ok], t[ok]
+
+
+def nearest_places(*, search: Search, points: F64, radius: float, stops: NDArray[np.int64]) -> tuple[Ints, Places, F64]:
+    """Each point's nearest place on every run within the radius that it is no stop of, strictly between chain nodes.
+
+    A place at one of the run's chain nodes, its two ends among them, is that node itself, so it does not count.
+
+    Args:
+        search: The runs, their frame and its search-radius factor.
+        points: (n, 2) lon/lat.
+        radius: The distance, m.
+        stops: The keys point * number of runs + run of the runs each point already is a stop of.
+
+    Returns:
+        Per (point, run) pair, point-major: the point, the place and its distance.
+    """
+    runs = search.runs
+    p, g, d, t = _near_segments(search=search, points=points, radius=radius)
+    key = p.astype(np.int64) * len(runs.ids) + runs.seg_run[g]
+    free = ~np.isin(key, stops)
+    p, g, d, t, key = p[free], g[free], d[free], t[free], key[free]
+    order = np.lexsort((g, d, key))  # per pair the nearest, the first segment on a tie
+    best = order[np.unique(key[order], return_index=True)[1]]
+    on = _places(runs=runs, seg=g[best], t=t[best])
+    inner = ~runs.at_break(run=on.run, arc=on.arc)
+    return p[best][inner], on.take(keep=inner), d[best][inner]
+
+
+@dataclass(frozen=True, eq=False)
+class Crossings:
+    """Where two runs cross on the ground between their chain nodes: the place on each run."""
+
+    on_a: Places
+    on_b: Places
+
+
+def _segment_pairs(*, search: Search, spacing: float) -> tuple[Ints, Ints]:
+    """Every pair of segments of two different runs that may meet, the first on the earlier run.
+
+    Two segments that meet share a point within half a spacing of a sample on each, so their samples lie within one
+    spacing of each other.
+    """
+    runs = search.runs
+    xy, seg = _segment_samples(search=search, spacing=spacing)
+    near = cKDTree(xy).query_pairs(r=spacing, output_type="ndarray")
+    g, h = seg[near[:, 0]], seg[near[:, 1]]
+    other = runs.seg_run[g] != runs.seg_run[h]
+    g, h = g[other], h[other]
+    swap = runs.seg_run[g] > runs.seg_run[h]
+    pair = np.unique(np.column_stack((np.where(swap, h, g), np.where(swap, g, h))).astype(np.int64), axis=0)
+    pair = pair.reshape(-1, 2)
+    return pair[:, 0].astype(np.intp), pair[:, 1].astype(np.intp)
+
+
+def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64]:
+    """The segment pairs that cross or touch, with the share along each where they meet.
+
+    A collinear overlap has no single meeting point and is left to the touches at its ends; where an end of one segment
+    lies on the other, its share is exact. The orientation test is affine invariant, so the frame decides nothing.
+    """
+    runs, frame = search.runs, search.frame
+    a0 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g]])
+    a1 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g] + 1])
+    b0 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[h]])
+    b1 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[h] + 1])
+    d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
+    d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
+    meet = (d1 * d2 <= 0) & (d3 * d4 <= 0) & ~((d1 == 0) & (d2 == 0))
+    r, w, q = a1 - a0, b1 - b0, b0 - a0
+    den = r[:, 0] * w[:, 1] - r[:, 1] * w[:, 0]
+    with np.errstate(divide="ignore", invalid="ignore"):  # a collinear pair has no share and is no meeting
+        t = (q[:, 0] * w[:, 1] - q[:, 1] * w[:, 0]) / den
+        u = (q[:, 0] * r[:, 1] - q[:, 1] * r[:, 0]) / den
+    t = np.where(d1 == 0, 0.0, np.where(d2 == 0, 1.0, t))
+    u = np.where(d3 == 0, 0.0, np.where(d4 == 0, 1.0, u))
+    return g[meet], h[meet], np.clip(t[meet], 0.0, 1.0), np.clip(u[meet], 0.0, 1.0)
+
+
+def crossings(*, search: Search, spacing: float) -> Crossings:
+    """Every place where two runs meet between their chain nodes, once per place.
+
+    A meeting at a chain node of either run is that node: the runs share it, the node is a stop of the other run, or
+    a walk joins the two nodes there, so only meetings between the chain nodes of both runs make a crossing.
+
+    Args:
+        search: The runs and their frame.
+        spacing: The sample spacing of the segment search, m.
+
+    Returns:
+        The crossings, ordered by run pair and place.
+    """
+    runs = search.runs
+    g, h = _segment_pairs(search=search, spacing=spacing)
+    g, h, t, u = _meetings(search=search, g=g, h=h)
+    on_a, on_b = _places(runs=runs, seg=g, t=t), _places(runs=runs, seg=h, t=u)
+    inner = ~runs.at_break(run=on_a.run, arc=on_a.arc) & ~runs.at_break(run=on_b.run, arc=on_b.arc)
+    order = np.flatnonzero(inner)[np.lexsort((on_b.arc[inner], on_a.arc[inner], on_b.run[inner], on_a.run[inner]))]
+    on_a, on_b = on_a.take(keep=order), on_b.take(keep=order)
+    # One place shows once: a meeting at a vertex appears in both segments beside it, and the coordinates resolve no
+    # finer than one coordinate step.
+    same = np.zeros(on_a.run.size, dtype=np.bool_)
+    same[1:] = (
+        (on_a.run[1:] == on_a.run[:-1])
+        & (on_b.run[1:] == on_b.run[:-1])
+        & (np.diff(on_a.arc) <= COORD_STEP_M)
+        & (np.abs(np.diff(on_b.arc)) <= COORD_STEP_M)
+    )
+    return Crossings(on_a=on_a.take(keep=~same), on_b=on_b.take(keep=~same))
+
+
+def terrain_height(*, window: DemWindow, lonlat: F64) -> F64:
+    """The terrain height of places on runs, where the terrain must exist.
+
+    Args:
+        window: The loaded DEM window.
+        lonlat: (n, 2) places.
+
+    Returns:
+        Their bilinear terrain heights.
+
+    Raises:
+        ContractError: The terrain is unknown at a place on a run.
+    """
+    z = elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])
+    if not np.all(np.isfinite(z)):
+        msg = "unknown terrain on a run"
+        raise ContractError(msg)
+    return z

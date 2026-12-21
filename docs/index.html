@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob: https://*.tile.opentopomap.org; connect-src 'self' https://huggingface.co https://*.hf.co https://*.tile.opentopomap.org; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Ski Resort Designer</title>
+    <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css" />
+    <link rel="stylesheet" href="app.css" />
+    <script src="vendor/deck.gl/dist.min.js"></script>
+    <script type="module" src="js/main.mjs"></script>
+  </head>
+  <body data-done="0">
+    <div id="map"></div>
+
+    <aside id="sidebar" class="floating">
+      <h1>⛷️ Ski Resort Designer</h1>
+      <div class="search">
+        <input id="search" type="search" placeholder="🔍 Search a resort, Enter loads it" autocomplete="off" spellcheck="false" />
+        <ul id="matches"></ul>
+      </div>
+      <section>
+        <div class="modes">
+          <button class="pill" data-mode="slope">⛷️ Slope</button>
+          <div class="lift-types">
+            <button class="pill" data-lift="surface_lift" title="Surface lift" aria-label="Surface lift">🎿</button>
+            <button class="pill" data-lift="chairlift" title="Chairlift" aria-label="Chairlift">💺</button>
+            <button class="pill" data-lift="gondola" title="Gondola" aria-label="Gondola">🚡</button>
+            <button class="pill" data-lift="aerial_tram" title="Aerial tram" aria-label="Aerial tram">🚠</button>
+            <button class="pill" data-lift="funicular" title="Funicular" aria-label="Funicular">🚞</button>
+          </div>
+          <button class="pill" data-mode="nodes">🔗 Node editor</button>
+          <button class="pill" data-mode="route">🧭 Route planner</button>
+          <button class="pill" data-mode="connect">🤝 Connect</button>
+          <button class="pill" data-mode="extend">🪄 Extend</button>
+        </div>
+        <div class="row">
+          <button class="pill" id="undo">↩️ Undo</button>
+          <button class="pill" id="reset-view">📷 Reset view</button>
+        </div>
+      </section>
+      <section>
+        <h2>💾 Resort data</h2>
+        <div class="row">
+          <button class="pill" id="save">💾 Save</button>
+          <button class="pill" id="load">📂 Load</button>
+          <input type="file" id="load-file" accept=".json,application/json" hidden />
+        </div>
+      </section>
+      <section id="summary">
+        <h2>📊 Resort summary</h2>
+        <div data-summary></div>
+      </section>
+    </aside>
+
+    <aside id="panel" class="floating" hidden>
+      <div id="panel-body"></div>
+      <div id="work" class="progress" hidden>
+        <ol data-steps></ol>
+        <progress max="1" value="0"></progress>
+        <p data-slow hidden>The download is slow; it is retried automatically.</p>
+      </div>
+    </aside>
+
+    <div id="loading" class="floating card progress">
+      <h2>Loading</h2>
+      <ol data-steps></ol>
+      <progress max="1" value="0"></progress>
+      <p data-slow hidden>The download is slow; it is retried automatically.</p>
+    </div>
+
+    <div id="crash" hidden>
+      <div class="card">
+        <h2>The app stopped</h2>
+        <p data-crash-what></p>
+        <pre data-crash-message></pre>
+        <button class="pill primary">Reload</button>
+      </div>
+    </div>
+
+    <footer id="attribution" class="floating">
+      Lifts and slopes ©
+      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>,
+      <a href="https://openskimap.org" target="_blank" rel="noopener">OpenSkiMap</a> and
+      <a href="https://alpinfans.com" target="_blank" rel="noopener">alpinfans</a> (ODbL) · Map ©
+      <a href="https://opentopomap.org" target="_blank" rel="noopener">OpenTopoMap</a> (CC-BY-SA) · Terrain EuroDEM ©
+      <a href="https://eurogeographics.org" target="_blank" rel="noopener">EuroGeographics</a>
+    </footer>
+  </body>
+</html>

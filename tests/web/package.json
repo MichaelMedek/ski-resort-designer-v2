@@ -1,0 +1,29 @@
+{
+    "name": "ski-resort-designer-web-tests",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "test": "node --test unit/*.test.mjs",
+        "e2e": "playwright test",
+        "preview": "node preview.mjs"
+    },
+    "devDependencies": {
+        "@eslint/js": "10.0.1",
+        "@playwright/test": "1.66.1",
+        "@types/node": "26.6.12",
+        "deck.gl": "9.4.2",
+        "eslint": "10.17.0",
+        "eslint-config-prettier": "10.2.0",
+        "eslint-plugin-jsdoc": "65.8.8",
+        "eslint-plugin-playwright": "2.12.3",
+        "eslint-plugin-sonarjs": "4.2.3",
+        "eslint-plugin-unicorn": "81.0.2",
+        "geotiff": "3.0.5",
+        "globals": "17.15.0",
+        "maplibre-gl": "6.22.0",
+        "prettier": "3.10.3",
+        "pyodide": "314.0.8",
+        "typescript": "6.0.3",
+        "typescript-eslint": "8.76.0"
+    }
+}

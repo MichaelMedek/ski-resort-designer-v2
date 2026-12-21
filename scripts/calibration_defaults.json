@@ -1,0 +1,117 @@
+{
+    "corridor_max_m": {
+        "value": 450,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "corridor_min_m": {
+        "value": 160,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "corridor_share": {
+        "value": 0.3,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_blue_bonus": {
+        "value": 1.15,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_peaks": {
+        "value": 14,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_per_round": {
+        "value": 2,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_score_pylons": {
+        "value": 0.01,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_score_runs": {
+        "value": 0.1,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_system_spacing_m": {
+        "value": 500,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_typ_w0": {
+        "value": 0.4,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "ext_typ_w1": {
+        "value": 0.6,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "grade_above_w": {
+        "value": 4,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grade_below_w": {
+        "value": 0.6,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grade_over_w": {
+        "value": 0.2778,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grade_uphill_base": {
+        "value": 30,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grade_uphill_limit": {
+        "value": -6,
+        "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+        "fitted_on": "not fitted"
+    },
+    "grade_uphill_slope": {
+        "value": 4,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grid_plan_m": {
+        "value": 20,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "grid_route_m": {
+        "value": 10,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "router_w_back": {
+        "value": 3,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "router_w_cross": {
+        "value": 0.75,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "router_w_sketch": {
+        "value": 10,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    },
+    "router_w_turn": {
+        "value": 0.0875,
+        "objective": "start value of the fit, kept as is without --calibrate",
+        "fitted_on": "not fitted"
+    }
+}

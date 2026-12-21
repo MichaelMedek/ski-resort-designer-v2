@@ -1,0 +1,4721 @@
+{
+    "type": "FeatureCollection",
+    "id": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+    "name": "Hochzeiger",
+    "bbox": [
+        10.75868,
+        47.14334,
+        10.794652,
+        47.174556
+    ],
+    "features": [
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780715,
+                        47.154233
+                    ],
+                    [
+                        10.785291,
+                        47.15984
+                    ],
+                    [
+                        10.786697,
+                        47.16158
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "05b5d85ca12431acc5f5a673a3a280741b254e17",
+                "name": "Doppelsesselbahn Sechszeiger",
+                "ref": "5",
+                "type": "chair_lift",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 2,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 934,
+                "ele_min": 2024,
+                "ele_max": 2370
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780061,
+                        47.151705
+                    ],
+                    [
+                        10.788574,
+                        47.147477
+                    ],
+                    [
+                        10.793032,
+                        47.145262
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "29f11f7681dd94dde25be5c08ceafef05ce80725",
+                "name": "Hochzeiger 2.5",
+                "ref": "4",
+                "type": "chair_lift",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 3200,
+                "duration": 300,
+                "occupancy": 8,
+                "bubble": 1,
+                "heating": 1,
+                "sections": 1,
+                "length": 1215,
+                "ele_min": 1980,
+                "ele_max": 2483
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.759462,
+                        47.151286
+                    ],
+                    [
+                        10.762358,
+                        47.15218
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "32ed7c6959ff13399c83a0fd9b49107c8e1b2d18",
+                "name": "Wiesenlift",
+                "ref": "",
+                "type": "platter",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 241,
+                "ele_min": 1468,
+                "ele_max": 1522
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.773227,
+                        47.170176
+                    ],
+                    [
+                        10.784283,
+                        47.166022
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "3e7ca60d46d9324021a8e4c44585c449d9907957",
+                "name": "Zirbenbahn",
+                "ref": "3",
+                "type": "chair_lift",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 2400,
+                "duration": 0,
+                "occupancy": 6,
+                "bubble": 0,
+                "heating": 1,
+                "sections": 1,
+                "length": 955,
+                "ele_min": 1959,
+                "ele_max": 2390
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780753,
+                        47.154128
+                    ],
+                    [
+                        10.782019,
+                        47.1557
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "5b650193e7f1bb286c7b71e6132fb1222c8a3be6",
+                "name": "Hahntennenlift",
+                "ref": "6",
+                "type": "platter",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 199,
+                "ele_min": 2024,
+                "ele_max": 2062
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.758743,
+                        47.152285
+                    ],
+                    [
+                        10.766602,
+                        47.152811
+                    ],
+                    [
+                        10.780587,
+                        47.153748
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "767dff3b63ac7fa95ae842b09a8c368e33f7efa6",
+                "name": "Hochzeigerbahn",
+                "ref": "",
+                "type": "gondola",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 8,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 1660,
+                "ele_min": 1467,
+                "ele_max": 2023
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.758684,
+                        47.152614
+                    ],
+                    [
+                        10.76305,
+                        47.154576
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "c63c120423ae59f58c47ff1131d0e66ac7dce238",
+                "name": "Lisslift",
+                "ref": "",
+                "type": "platter",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 396,
+                "ele_min": 1470,
+                "ele_max": 1575
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.779455,
+                        47.148922
+                    ],
+                    [
+                        10.781938,
+                        47.144897
+                    ],
+                    [
+                        10.782899,
+                        47.143343
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "c8a752441d0942201a66583798f642ed6e1b9471",
+                "name": "Zollberglift",
+                "ref": "6",
+                "type": "t-bar",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 0,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 673,
+                "ele_min": 1994,
+                "ele_max": 2229
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.772132,
+                        47.155226
+                    ],
+                    [
+                        10.782368,
+                        47.15984
+                    ],
+                    [
+                        10.786536,
+                        47.161718
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "lift",
+                "id": "e58365152d444d19a6727bad6c650765a73453e0",
+                "name": "Panoramabahn",
+                "ref": "2",
+                "type": "chair_lift",
+                "status": "operating",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "capacity": 0,
+                "duration": 0,
+                "occupancy": 6,
+                "bubble": 0,
+                "heating": 0,
+                "sections": 1,
+                "length": 1306,
+                "ele_min": 1802,
+                "ele_max": 2371
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.785007,
+                        47.161868
+                    ],
+                    [
+                        10.784846,
+                        47.162039
+                    ],
+                    [
+                        10.784503,
+                        47.162266
+                    ],
+                    [
+                        10.78328,
+                        47.16259
+                    ],
+                    [
+                        10.783011,
+                        47.162765
+                    ],
+                    [
+                        10.782411,
+                        47.163604
+                    ],
+                    [
+                        10.782239,
+                        47.163739
+                    ],
+                    [
+                        10.781831,
+                        47.163874
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "02c6038359d6379271663e864080feb4c6511fee",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.788167,
+                        47.155671
+                    ],
+                    [
+                        10.787539,
+                        47.155313
+                    ],
+                    [
+                        10.787142,
+                        47.155175
+                    ],
+                    [
+                        10.785618,
+                        47.154905
+                    ],
+                    [
+                        10.784578,
+                        47.154668
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "034709aa145a2c332857497ebd70db9b7939ae5f",
+                "name": "",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780098,
+                        47.151895
+                    ],
+                    [
+                        10.779723,
+                        47.151899
+                    ],
+                    [
+                        10.779514,
+                        47.152012
+                    ],
+                    [
+                        10.779305,
+                        47.152315
+                    ],
+                    [
+                        10.779031,
+                        47.152563
+                    ],
+                    [
+                        10.778822,
+                        47.152851
+                    ],
+                    [
+                        10.778398,
+                        47.153208
+                    ],
+                    [
+                        10.778081,
+                        47.153387
+                    ],
+                    [
+                        10.777599,
+                        47.153876
+                    ],
+                    [
+                        10.777368,
+                        47.154182
+                    ],
+                    [
+                        10.777255,
+                        47.154496
+                    ],
+                    [
+                        10.777159,
+                        47.154668
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "0470778ee8fc2270920ce5b397afe76ba8a9e349",
+                "name": "\"Hexenweg\"",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.783752,
+                        47.152782
+                    ],
+                    [
+                        10.782727,
+                        47.152851
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "06b5542ce7e3926e7a20f7c97952939eae28c485",
+                "name": "Halfpipe",
+                "ref": "",
+                "diff": "other",
+                "use": "snow_park",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 0
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.789958,
+                        47.150556
+                    ],
+                    [
+                        10.788574,
+                        47.150545
+                    ],
+                    [
+                        10.784411,
+                        47.150443
+                    ],
+                    [
+                        10.782432,
+                        47.150337
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "07295e61e4936e52bd48dcbe6b9e625c8b3ed4f2",
+                "name": "Skiroute A",
+                "ref": "",
+                "diff": "freeride",
+                "use": "downhill",
+                "groom": "backcountry",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.775238,
+                        47.170442
+                    ],
+                    [
+                        10.775099,
+                        47.170253
+                    ],
+                    [
+                        10.774895,
+                        47.170114
+                    ],
+                    [
+                        10.773683,
+                        47.169855
+                    ],
+                    [
+                        10.773329,
+                        47.169822
+                    ],
+                    [
+                        10.773162,
+                        47.169852
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "0b8d17fbff76df2adaa636ff8488e45eca27e4bd",
+                "name": "Zirben-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.793032,
+                        47.145262
+                    ],
+                    [
+                        10.792608,
+                        47.145116
+                    ],
+                    [
+                        10.792201,
+                        47.145138
+                    ],
+                    [
+                        10.789856,
+                        47.145456
+                    ],
+                    [
+                        10.789068,
+                        47.145642
+                    ],
+                    [
+                        10.788574,
+                        47.145697
+                    ],
+                    [
+                        10.788172,
+                        47.145744
+                    ],
+                    [
+                        10.787297,
+                        47.146014
+                    ],
+                    [
+                        10.786396,
+                        47.146237
+                    ],
+                    [
+                        10.785559,
+                        47.146488
+                    ],
+                    [
+                        10.784787,
+                        47.146631
+                    ],
+                    [
+                        10.783998,
+                        47.14686
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "0e7b187a12c56a4ebeb3d939420f8aab12ffc200",
+                "name": "",
+                "ref": "B",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "backcountry",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.771118,
+                        47.156648
+                    ],
+                    [
+                        10.77121,
+                        47.156623
+                    ],
+                    [
+                        10.771548,
+                        47.15601
+                    ],
+                    [
+                        10.771875,
+                        47.155773
+                    ],
+                    [
+                        10.771993,
+                        47.155649
+                    ],
+                    [
+                        10.772374,
+                        47.155412
+                    ],
+                    [
+                        10.77246,
+                        47.155178
+                    ],
+                    [
+                        10.772406,
+                        47.15508
+                    ],
+                    [
+                        10.772272,
+                        47.155065
+                    ],
+                    [
+                        10.772159,
+                        47.155113
+                    ],
+                    [
+                        10.772073,
+                        47.155189
+                    ],
+                    [
+                        10.772132,
+                        47.155226
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "1418ad42f5ca654954ec4c16bf6f8acdb41dccd3",
+                "name": "zur Panoramabahn",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.790779,
+                        47.156761
+                    ],
+                    [
+                        10.790403,
+                        47.157053
+                    ],
+                    [
+                        10.789948,
+                        47.15725
+                    ],
+                    [
+                        10.789669,
+                        47.157294
+                    ],
+                    [
+                        10.789186,
+                        47.15717
+                    ],
+                    [
+                        10.78895,
+                        47.15706
+                    ],
+                    [
+                        10.788574,
+                        47.156758
+                    ],
+                    [
+                        10.788252,
+                        47.156499
+                    ],
+                    [
+                        10.787748,
+                        47.155817
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "1880e4997f2246cd555aec354523fa6d97413e28",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.79043,
+                        47.154503
+                    ],
+                    [
+                        10.790017,
+                        47.154044
+                    ],
+                    [
+                        10.788574,
+                        47.153464
+                    ],
+                    [
+                        10.787759,
+                        47.153183
+                    ],
+                    [
+                        10.787292,
+                        47.153216
+                    ],
+                    [
+                        10.786842,
+                        47.153321
+                    ],
+                    [
+                        10.78667,
+                        47.153456
+                    ],
+                    [
+                        10.786176,
+                        47.153967
+                    ],
+                    [
+                        10.785753,
+                        47.154288
+                    ],
+                    [
+                        10.785087,
+                        47.154616
+                    ],
+                    [
+                        10.784578,
+                        47.154668
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "2a6727f4033c8178abf6055cb59624872a24e2c6",
+                "name": "FIS Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.775297,
+                        47.168823
+                    ],
+                    [
+                        10.775131,
+                        47.168499
+                    ],
+                    [
+                        10.775067,
+                        47.168448
+                    ],
+                    [
+                        10.774857,
+                        47.16844
+                    ],
+                    [
+                        10.774562,
+                        47.168612
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "2cc004cc360fedde4d919006e7369a5254061aa2",
+                "name": "Zirbenfall-Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.777845,
+                        47.162039
+                    ],
+                    [
+                        10.777802,
+                        47.162123
+                    ],
+                    [
+                        10.777261,
+                        47.162598
+                    ],
+                    [
+                        10.776971,
+                        47.163053
+                    ],
+                    [
+                        10.776708,
+                        47.163218
+                    ],
+                    [
+                        10.776413,
+                        47.163301
+                    ],
+                    [
+                        10.776043,
+                        47.163345
+                    ],
+                    [
+                        10.775743,
+                        47.16352
+                    ],
+                    [
+                        10.775566,
+                        47.163816
+                    ],
+                    [
+                        10.775351,
+                        47.163918
+                    ],
+                    [
+                        10.774814,
+                        47.16379
+                    ],
+                    [
+                        10.77445,
+                        47.16379
+                    ],
+                    [
+                        10.774289,
+                        47.163819
+                    ],
+                    [
+                        10.77423,
+                        47.163881
+                    ],
+                    [
+                        10.774208,
+                        47.16398
+                    ],
+                    [
+                        10.775206,
+                        47.165435
+                    ],
+                    [
+                        10.775372,
+                        47.165942
+                    ],
+                    [
+                        10.775608,
+                        47.166332
+                    ],
+                    [
+                        10.775818,
+                        47.166558
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "30b248950a79919ebefc29f72ca6950ae2e17043",
+                "name": "Sechszeiger-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781955,
+                        47.155612
+                    ],
+                    [
+                        10.782255,
+                        47.155419
+                    ],
+                    [
+                        10.782292,
+                        47.15531
+                    ],
+                    [
+                        10.782067,
+                        47.154992
+                    ],
+                    [
+                        10.781305,
+                        47.154175
+                    ],
+                    [
+                        10.780984,
+                        47.154084
+                    ],
+                    [
+                        10.780801,
+                        47.154069
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "38bff65f512318c73a7b1c412e02d100bba63882",
+                "name": "Sechszeiger-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786396,
+                        47.157006
+                    ],
+                    [
+                        10.786053,
+                        47.157006
+                    ],
+                    [
+                        10.78542,
+                        47.157141
+                    ],
+                    [
+                        10.784894,
+                        47.157298
+                    ],
+                    [
+                        10.784497,
+                        47.157575
+                    ],
+                    [
+                        10.784352,
+                        47.157615
+                    ],
+                    [
+                        10.784004,
+                        47.157619
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "3da59fd7fddb458822caf4aaee7992ffdaaf3afd",
+                "name": "Niederjöchl Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.782684,
+                        47.143869
+                    ],
+                    [
+                        10.782915,
+                        47.143898
+                    ],
+                    [
+                        10.782786,
+                        47.144102
+                    ],
+                    [
+                        10.78284,
+                        47.144259
+                    ],
+                    [
+                        10.782963,
+                        47.144383
+                    ],
+                    [
+                        10.783306,
+                        47.144584
+                    ],
+                    [
+                        10.783505,
+                        47.144814
+                    ],
+                    [
+                        10.783526,
+                        47.144897
+                    ],
+                    [
+                        10.783682,
+                        47.145499
+                    ],
+                    [
+                        10.784052,
+                        47.146153
+                    ],
+                    [
+                        10.783907,
+                        47.147813
+                    ],
+                    [
+                        10.783762,
+                        47.148495
+                    ],
+                    [
+                        10.783607,
+                        47.148827
+                    ],
+                    [
+                        10.782834,
+                        47.149381
+                    ],
+                    [
+                        10.782223,
+                        47.150045
+                    ],
+                    [
+                        10.782201,
+                        47.150293
+                    ],
+                    [
+                        10.782695,
+                        47.150779
+                    ],
+                    [
+                        10.782722,
+                        47.150917
+                    ],
+                    [
+                        10.782555,
+                        47.151468
+                    ],
+                    [
+                        10.782448,
+                        47.152212
+                    ],
+                    [
+                        10.782148,
+                        47.152614
+                    ],
+                    [
+                        10.781563,
+                        47.153059
+                    ],
+                    [
+                        10.78137,
+                        47.153154
+                    ],
+                    [
+                        10.780978,
+                        47.15377
+                    ],
+                    [
+                        10.780812,
+                        47.153971
+                    ],
+                    [
+                        10.780619,
+                        47.154102
+                    ],
+                    [
+                        10.780619,
+                        47.154212
+                    ],
+                    [
+                        10.780715,
+                        47.154233
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "402b83257d7e03e5d9ed5e6a1da9e0991d23135a",
+                "name": "Zollberg Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781246,
+                        47.162641
+                    ],
+                    [
+                        10.780935,
+                        47.162484
+                    ],
+                    [
+                        10.780715,
+                        47.162411
+                    ],
+                    [
+                        10.780318,
+                        47.162484
+                    ],
+                    [
+                        10.779814,
+                        47.1627
+                    ],
+                    [
+                        10.779514,
+                        47.162867
+                    ],
+                    [
+                        10.779133,
+                        47.16286
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "43d60e600035aa18fb5359b2d9dff790e66e1abc",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781064,
+                        47.152924
+                    ],
+                    [
+                        10.780613,
+                        47.152836
+                    ],
+                    [
+                        10.780227,
+                        47.15288
+                    ],
+                    [
+                        10.779964,
+                        47.153073
+                    ],
+                    [
+                        10.779744,
+                        47.153336
+                    ],
+                    [
+                        10.779117,
+                        47.154354
+                    ],
+                    [
+                        10.778822,
+                        47.154631
+                    ],
+                    [
+                        10.778425,
+                        47.154875
+                    ],
+                    [
+                        10.77814,
+                        47.154981
+                    ],
+                    [
+                        10.776644,
+                        47.15524
+                    ],
+                    [
+                        10.776268,
+                        47.155426
+                    ],
+                    [
+                        10.775946,
+                        47.155652
+                    ],
+                    [
+                        10.775378,
+                        47.156222
+                    ],
+                    [
+                        10.775147,
+                        47.156273
+                    ],
+                    [
+                        10.774192,
+                        47.155933
+                    ],
+                    [
+                        10.773634,
+                        47.1557
+                    ],
+                    [
+                        10.772712,
+                        47.155167
+                    ],
+                    [
+                        10.772406,
+                        47.15508
+                    ],
+                    [
+                        10.772567,
+                        47.154865
+                    ],
+                    [
+                        10.772889,
+                        47.154171
+                    ],
+                    [
+                        10.773033,
+                        47.153704
+                    ],
+                    [
+                        10.772889,
+                        47.153424
+                    ],
+                    [
+                        10.772223,
+                        47.152906
+                    ],
+                    [
+                        10.771435,
+                        47.152614
+                    ],
+                    [
+                        10.770829,
+                        47.152541
+                    ],
+                    [
+                        10.77055,
+                        47.152636
+                    ],
+                    [
+                        10.770239,
+                        47.152887
+                    ],
+                    [
+                        10.769858,
+                        47.15303
+                    ],
+                    [
+                        10.768093,
+                        47.152978
+                    ],
+                    [
+                        10.766602,
+                        47.152701
+                    ],
+                    [
+                        10.765362,
+                        47.152471
+                    ],
+                    [
+                        10.763662,
+                        47.152347
+                    ],
+                    [
+                        10.763308,
+                        47.152595
+                    ],
+                    [
+                        10.760797,
+                        47.152293
+                    ],
+                    [
+                        10.759134,
+                        47.152453
+                    ],
+                    [
+                        10.758711,
+                        47.152369
+                    ],
+                    [
+                        10.758743,
+                        47.152285
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "468599c5ceaea13bb73a1fc085a680db33de5ee6",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786048,
+                        47.161821
+                    ],
+                    [
+                        10.784765,
+                        47.161401
+                    ],
+                    [
+                        10.782813,
+                        47.161357
+                    ],
+                    [
+                        10.780769,
+                        47.16092
+                    ],
+                    [
+                        10.77872,
+                        47.16123
+                    ],
+                    [
+                        10.77799,
+                        47.161252
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "4a73a768a2f294f77e3a22d92d8687471d5be89e",
+                "name": "Skiroute C",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "backcountry",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.784283,
+                        47.166022
+                    ],
+                    [
+                        10.784433,
+                        47.16596
+                    ],
+                    [
+                        10.784444,
+                        47.165909
+                    ],
+                    [
+                        10.784358,
+                        47.165377
+                    ],
+                    [
+                        10.784342,
+                        47.165063
+                    ],
+                    [
+                        10.78446,
+                        47.164698
+                    ],
+                    [
+                        10.784487,
+                        47.164221
+                    ],
+                    [
+                        10.783274,
+                        47.163983
+                    ],
+                    [
+                        10.782346,
+                        47.163936
+                    ],
+                    [
+                        10.781831,
+                        47.163874
+                    ],
+                    [
+                        10.781252,
+                        47.16387
+                    ],
+                    [
+                        10.780517,
+                        47.163805
+                    ],
+                    [
+                        10.779975,
+                        47.163885
+                    ],
+                    [
+                        10.778886,
+                        47.164607
+                    ],
+                    [
+                        10.778645,
+                        47.16487
+                    ],
+                    [
+                        10.778478,
+                        47.16526
+                    ],
+                    [
+                        10.778452,
+                        47.165607
+                    ],
+                    [
+                        10.77857,
+                        47.165924
+                    ],
+                    [
+                        10.778618,
+                        47.166172
+                    ],
+                    [
+                        10.778543,
+                        47.166354
+                    ],
+                    [
+                        10.778334,
+                        47.166409
+                    ],
+                    [
+                        10.777985,
+                        47.166376
+                    ],
+                    [
+                        10.777379,
+                        47.16623
+                    ],
+                    [
+                        10.776746,
+                        47.166026
+                    ],
+                    [
+                        10.776199,
+                        47.165979
+                    ],
+                    [
+                        10.77593,
+                        47.166124
+                    ],
+                    [
+                        10.775764,
+                        47.16631
+                    ],
+                    [
+                        10.775818,
+                        47.166558
+                    ],
+                    [
+                        10.776418,
+                        47.167313
+                    ],
+                    [
+                        10.776719,
+                        47.167835
+                    ],
+                    [
+                        10.776799,
+                        47.168123
+                    ],
+                    [
+                        10.776665,
+                        47.168717
+                    ],
+                    [
+                        10.77673,
+                        47.169024
+                    ],
+                    [
+                        10.777389,
+                        47.17038
+                    ],
+                    [
+                        10.777475,
+                        47.170782
+                    ],
+                    [
+                        10.777797,
+                        47.17165
+                    ],
+                    [
+                        10.778553,
+                        47.173167
+                    ],
+                    [
+                        10.778596,
+                        47.173294
+                    ],
+                    [
+                        10.778553,
+                        47.173312
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "4ab50d9ae889865ac985bfc45c55273d581a5c3a",
+                "name": "Zirben-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.790607,
+                        47.152504
+                    ],
+                    [
+                        10.790007,
+                        47.152694
+                    ],
+                    [
+                        10.789481,
+                        47.152789
+                    ],
+                    [
+                        10.788574,
+                        47.153073
+                    ],
+                    [
+                        10.787759,
+                        47.153183
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "4ebcc49f9e7e9314e7aa60d51cbaab4d2c6bfcc5",
+                "name": "Benni Raich Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.783306,
+                        47.144584
+                    ],
+                    [
+                        10.783081,
+                        47.144897
+                    ],
+                    [
+                        10.781949,
+                        47.146506
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "532669d46159c3f6a70d2552528b32cb177101e4",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794201,
+                        47.147937
+                    ],
+                    [
+                        10.794083,
+                        47.147966
+                    ],
+                    [
+                        10.793719,
+                        47.147867
+                    ],
+                    [
+                        10.793526,
+                        47.147845
+                    ],
+                    [
+                        10.793005,
+                        47.147959
+                    ],
+                    [
+                        10.792721,
+                        47.147984
+                    ],
+                    [
+                        10.792549,
+                        47.147973
+                    ],
+                    [
+                        10.792158,
+                        47.147845
+                    ],
+                    [
+                        10.791857,
+                        47.147685
+                    ],
+                    [
+                        10.790935,
+                        47.146973
+                    ],
+                    [
+                        10.790833,
+                        47.146755
+                    ],
+                    [
+                        10.790672,
+                        47.146631
+                    ],
+                    [
+                        10.789813,
+                        47.146309
+                    ],
+                    [
+                        10.789529,
+                        47.146127
+                    ],
+                    [
+                        10.788934,
+                        47.145499
+                    ],
+                    [
+                        10.788574,
+                        47.145273
+                    ],
+                    [
+                        10.788215,
+                        47.145051
+                    ],
+                    [
+                        10.788108,
+                        47.144897
+                    ],
+                    [
+                        10.787995,
+                        47.144737
+                    ],
+                    [
+                        10.787796,
+                        47.14466
+                    ],
+                    [
+                        10.785753,
+                        47.144569
+                    ],
+                    [
+                        10.785179,
+                        47.144474
+                    ],
+                    [
+                        10.783596,
+                        47.144018
+                    ],
+                    [
+                        10.782915,
+                        47.143898
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "5abbdb82a4df2fb635e6d793ac3f9858a3419ea2",
+                "name": "Kanonenrohr",
+                "ref": "5",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781064,
+                        47.152924
+                    ],
+                    [
+                        10.781252,
+                        47.152712
+                    ],
+                    [
+                        10.781402,
+                        47.152107
+                    ],
+                    [
+                        10.781289,
+                        47.151654
+                    ],
+                    [
+                        10.781402,
+                        47.151257
+                    ],
+                    [
+                        10.781171,
+                        47.150903
+                    ],
+                    [
+                        10.780479,
+                        47.150374
+                    ],
+                    [
+                        10.780141,
+                        47.149816
+                    ],
+                    [
+                        10.779862,
+                        47.149637
+                    ],
+                    [
+                        10.78012,
+                        47.150337
+                    ],
+                    [
+                        10.780297,
+                        47.151348
+                    ],
+                    [
+                        10.780098,
+                        47.151559
+                    ],
+                    [
+                        10.77975,
+                        47.151727
+                    ],
+                    [
+                        10.779514,
+                        47.152012
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "60bcbe48145d4a3d638f788d4353a4e9f3d80ad4",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781504,
+                        47.148528
+                    ],
+                    [
+                        10.780613,
+                        47.148156
+                    ],
+                    [
+                        10.780238,
+                        47.148134
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "60f4824b1dc7f549053c03e62e0577dd45c445d1",
+                "name": "Zollberg Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.778822,
+                        47.154631
+                    ],
+                    [
+                        10.778403,
+                        47.15473
+                    ],
+                    [
+                        10.776821,
+                        47.154653
+                    ],
+                    [
+                        10.776402,
+                        47.154722
+                    ],
+                    [
+                        10.773726,
+                        47.154759
+                    ],
+                    [
+                        10.77246,
+                        47.154489
+                    ],
+                    [
+                        10.768774,
+                        47.153537
+                    ],
+                    [
+                        10.767567,
+                        47.153325
+                    ],
+                    [
+                        10.766602,
+                        47.153208
+                    ],
+                    [
+                        10.766602,
+                        47.153205
+                    ],
+                    [
+                        10.765046,
+                        47.153015
+                    ],
+                    [
+                        10.763914,
+                        47.152811
+                    ],
+                    [
+                        10.763308,
+                        47.152595
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "6916358f0084ccebed4d0a3e3a5955b898744401",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.768543,
+                        47.163374
+                    ],
+                    [
+                        10.768506,
+                        47.163396
+                    ],
+                    [
+                        10.768318,
+                        47.163863
+                    ],
+                    [
+                        10.768281,
+                        47.164133
+                    ],
+                    [
+                        10.767138,
+                        47.16309
+                    ],
+                    [
+                        10.766977,
+                        47.162842
+                    ],
+                    [
+                        10.766977,
+                        47.162565
+                    ],
+                    [
+                        10.767159,
+                        47.162309
+                    ],
+                    [
+                        10.767224,
+                        47.16201
+                    ],
+                    [
+                        10.767149,
+                        47.161846
+                    ],
+                    [
+                        10.766934,
+                        47.161664
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "75a5b5846edf2a1034aa786fbf44921593dd3d70",
+                "name": "Panorama-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786064,
+                        47.156521
+                    ],
+                    [
+                        10.786015,
+                        47.156254
+                    ],
+                    [
+                        10.785903,
+                        47.155973
+                    ],
+                    [
+                        10.785238,
+                        47.155634
+                    ],
+                    [
+                        10.785093,
+                        47.155302
+                    ],
+                    [
+                        10.784578,
+                        47.154668
+                    ],
+                    [
+                        10.784181,
+                        47.154481
+                    ],
+                    [
+                        10.783725,
+                        47.154226
+                    ],
+                    [
+                        10.783194,
+                        47.15416
+                    ],
+                    [
+                        10.782727,
+                        47.154266
+                    ],
+                    [
+                        10.782046,
+                        47.154277
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "761e012bd4bf3649e8eab38c631953eeaa7a0d12",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.789331,
+                        47.159628
+                    ],
+                    [
+                        10.789057,
+                        47.159457
+                    ],
+                    [
+                        10.788574,
+                        47.159264
+                    ],
+                    [
+                        10.786922,
+                        47.158603
+                    ],
+                    [
+                        10.785742,
+                        47.158184
+                    ],
+                    [
+                        10.784567,
+                        47.15787
+                    ],
+                    [
+                        10.783896,
+                        47.157571
+                    ],
+                    [
+                        10.781375,
+                        47.156889
+                    ],
+                    [
+                        10.780292,
+                        47.156513
+                    ],
+                    [
+                        10.778484,
+                        47.156065
+                    ],
+                    [
+                        10.777743,
+                        47.156119
+                    ],
+                    [
+                        10.777009,
+                        47.156258
+                    ],
+                    [
+                        10.776381,
+                        47.156408
+                    ],
+                    [
+                        10.775689,
+                        47.156418
+                    ],
+                    [
+                        10.775147,
+                        47.156273
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "78a0953cc5ef38273afb74c04c5bd3db6d5bb173",
+                "name": "Niederjöchl Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.788215,
+                        47.145051
+                    ],
+                    [
+                        10.785892,
+                        47.145689
+                    ],
+                    [
+                        10.784379,
+                        47.146309
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "7b20e8befd7920478f42d9f3a205af01b6ad8e96",
+                "name": "Skiroute B",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "backcountry",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.762154,
+                        47.152118
+                    ],
+                    [
+                        10.761908,
+                        47.152234
+                    ],
+                    [
+                        10.760797,
+                        47.152293
+                    ],
+                    [
+                        10.760052,
+                        47.152034
+                    ],
+                    [
+                        10.759585,
+                        47.15172
+                    ],
+                    [
+                        10.759462,
+                        47.151286
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "821929a2df6a091d28b7659909aa9903132040f3",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.783859,
+                        47.14805
+                    ],
+                    [
+                        10.782491,
+                        47.148779
+                    ],
+                    [
+                        10.781504,
+                        47.148528
+                    ],
+                    [
+                        10.780753,
+                        47.148896
+                    ],
+                    [
+                        10.780388,
+                        47.149232
+                    ],
+                    [
+                        10.779782,
+                        47.149443
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "87d55bdfa56a1144bf09cf5f78f8541f57cee35d",
+                "name": "Zollberg Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794116,
+                        47.146539
+                    ],
+                    [
+                        10.792839,
+                        47.14686
+                    ],
+                    [
+                        10.791852,
+                        47.147222
+                    ],
+                    [
+                        10.791621,
+                        47.147276
+                    ],
+                    [
+                        10.791353,
+                        47.147298
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "8c75b84a1c17a7429e0a8c77b1aece3133207e93",
+                "name": "Kanonenrohr",
+                "ref": "5",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786654,
+                        47.161824
+                    ],
+                    [
+                        10.786734,
+                        47.161784
+                    ],
+                    [
+                        10.787153,
+                        47.161102
+                    ],
+                    [
+                        10.787989,
+                        47.160529
+                    ],
+                    [
+                        10.788574,
+                        47.160208
+                    ],
+                    [
+                        10.789111,
+                        47.159913
+                    ],
+                    [
+                        10.78917,
+                        47.15984
+                    ],
+                    [
+                        10.789331,
+                        47.159628
+                    ],
+                    [
+                        10.789406,
+                        47.159431
+                    ],
+                    [
+                        10.789416,
+                        47.158957
+                    ],
+                    [
+                        10.789288,
+                        47.158498
+                    ],
+                    [
+                        10.788982,
+                        47.157783
+                    ],
+                    [
+                        10.788574,
+                        47.157064
+                    ],
+                    [
+                        10.788252,
+                        47.156499
+                    ],
+                    [
+                        10.787829,
+                        47.156262
+                    ],
+                    [
+                        10.787507,
+                        47.156225
+                    ],
+                    [
+                        10.787088,
+                        47.156353
+                    ],
+                    [
+                        10.786815,
+                        47.15678
+                    ],
+                    [
+                        10.786579,
+                        47.157024
+                    ],
+                    [
+                        10.786396,
+                        47.157006
+                    ],
+                    [
+                        10.786209,
+                        47.15682
+                    ],
+                    [
+                        10.786064,
+                        47.156521
+                    ],
+                    [
+                        10.785779,
+                        47.156411
+                    ],
+                    [
+                        10.785356,
+                        47.156364
+                    ],
+                    [
+                        10.784647,
+                        47.1562
+                    ],
+                    [
+                        10.784047,
+                        47.155955
+                    ],
+                    [
+                        10.782046,
+                        47.154277
+                    ],
+                    [
+                        10.781633,
+                        47.153901
+                    ],
+                    [
+                        10.781279,
+                        47.153818
+                    ],
+                    [
+                        10.781118,
+                        47.153745
+                    ],
+                    [
+                        10.780978,
+                        47.15377
+                    ],
+                    [
+                        10.780753,
+                        47.154128
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "8d5a6bcc1df7c35178a490f3426027a8f71aaae2",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780587,
+                        47.153748
+                    ],
+                    [
+                        10.780978,
+                        47.15377
+                    ],
+                    [
+                        10.781214,
+                        47.153234
+                    ],
+                    [
+                        10.781064,
+                        47.152924
+                    ],
+                    [
+                        10.780941,
+                        47.1528
+                    ],
+                    [
+                        10.780817,
+                        47.152559
+                    ],
+                    [
+                        10.780731,
+                        47.151869
+                    ],
+                    [
+                        10.780098,
+                        47.151895
+                    ],
+                    [
+                        10.779986,
+                        47.151793
+                    ],
+                    [
+                        10.780061,
+                        47.151705
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "8f661a7ef0a63c25ad1679e56ac7f23f40bf5602",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786697,
+                        47.16158
+                    ],
+                    [
+                        10.786707,
+                        47.161737
+                    ],
+                    [
+                        10.786584,
+                        47.161912
+                    ],
+                    [
+                        10.786487,
+                        47.161926
+                    ],
+                    [
+                        10.786359,
+                        47.161919
+                    ],
+                    [
+                        10.785854,
+                        47.16178
+                    ],
+                    [
+                        10.785436,
+                        47.161748
+                    ],
+                    [
+                        10.785179,
+                        47.161777
+                    ],
+                    [
+                        10.785007,
+                        47.161868
+                    ],
+                    [
+                        10.784149,
+                        47.161821
+                    ],
+                    [
+                        10.783499,
+                        47.161857
+                    ],
+                    [
+                        10.782571,
+                        47.16181
+                    ],
+                    [
+                        10.782078,
+                        47.161682
+                    ],
+                    [
+                        10.781617,
+                        47.161594
+                    ],
+                    [
+                        10.781386,
+                        47.161587
+                    ],
+                    [
+                        10.78056,
+                        47.161733
+                    ],
+                    [
+                        10.780281,
+                        47.161835
+                    ],
+                    [
+                        10.77975,
+                        47.16197
+                    ],
+                    [
+                        10.779224,
+                        47.161937
+                    ],
+                    [
+                        10.778553,
+                        47.162083
+                    ],
+                    [
+                        10.778055,
+                        47.16208
+                    ],
+                    [
+                        10.777845,
+                        47.162039
+                    ],
+                    [
+                        10.777813,
+                        47.162003
+                    ],
+                    [
+                        10.777808,
+                        47.161864
+                    ],
+                    [
+                        10.777845,
+                        47.161613
+                    ],
+                    [
+                        10.77814,
+                        47.160956
+                    ],
+                    [
+                        10.778591,
+                        47.160409
+                    ],
+                    [
+                        10.779353,
+                        47.15984
+                    ],
+                    [
+                        10.779567,
+                        47.159643
+                    ],
+                    [
+                        10.779793,
+                        47.159373
+                    ],
+                    [
+                        10.780206,
+                        47.159129
+                    ],
+                    [
+                        10.780764,
+                        47.158965
+                    ],
+                    [
+                        10.781343,
+                        47.158859
+                    ],
+                    [
+                        10.781917,
+                        47.158574
+                    ],
+                    [
+                        10.782158,
+                        47.158421
+                    ],
+                    [
+                        10.782384,
+                        47.158118
+                    ],
+                    [
+                        10.782496,
+                        47.157863
+                    ],
+                    [
+                        10.782942,
+                        47.157144
+                    ],
+                    [
+                        10.783011,
+                        47.156907
+                    ],
+                    [
+                        10.782904,
+                        47.156615
+                    ],
+                    [
+                        10.782443,
+                        47.155725
+                    ],
+                    [
+                        10.782067,
+                        47.154788
+                    ],
+                    [
+                        10.781997,
+                        47.154547
+                    ],
+                    [
+                        10.782046,
+                        47.154277
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "947a3c6dc598585de40c86a3727e29dd1a5c5f6c",
+                "name": "Sechszeiger-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794062,
+                        47.146393
+                    ],
+                    [
+                        10.792882,
+                        47.146255
+                    ],
+                    [
+                        10.791659,
+                        47.146474
+                    ],
+                    [
+                        10.79072,
+                        47.146671
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "9787ebce4cb15ec394548e650dc2792fc0451ba9",
+                "name": "",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.781574,
+                        47.162827
+                    ],
+                    [
+                        10.781246,
+                        47.162641
+                    ],
+                    [
+                        10.780984,
+                        47.162313
+                    ],
+                    [
+                        10.780651,
+                        47.162061
+                    ],
+                    [
+                        10.780281,
+                        47.161835
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "97a6eb0225e1fc9bde94279729507e13aad147dd",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794438,
+                        47.148801
+                    ],
+                    [
+                        10.794191,
+                        47.14921
+                    ],
+                    [
+                        10.793869,
+                        47.149586
+                    ],
+                    [
+                        10.793408,
+                        47.149837
+                    ],
+                    [
+                        10.793118,
+                        47.150078
+                    ],
+                    [
+                        10.792662,
+                        47.150589
+                    ],
+                    [
+                        10.79234,
+                        47.151107
+                    ],
+                    [
+                        10.792201,
+                        47.15176
+                    ],
+                    [
+                        10.791653,
+                        47.152052
+                    ],
+                    [
+                        10.791299,
+                        47.152139
+                    ],
+                    [
+                        10.790607,
+                        47.152504
+                    ],
+                    [
+                        10.789084,
+                        47.152493
+                    ],
+                    [
+                        10.788574,
+                        47.152453
+                    ],
+                    [
+                        10.78748,
+                        47.152369
+                    ],
+                    [
+                        10.786616,
+                        47.152409
+                    ],
+                    [
+                        10.786219,
+                        47.152592
+                    ],
+                    [
+                        10.785543,
+                        47.153121
+                    ],
+                    [
+                        10.784985,
+                        47.153354
+                    ],
+                    [
+                        10.782968,
+                        47.153555
+                    ],
+                    [
+                        10.781735,
+                        47.153559
+                    ],
+                    [
+                        10.781477,
+                        47.153599
+                    ],
+                    [
+                        10.780978,
+                        47.15377
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "99c8b202d121e2a5338f3822f5b8e86f0d25c8d2",
+                "name": "Benni Raich Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.784487,
+                        47.164221
+                    ],
+                    [
+                        10.783499,
+                        47.163546
+                    ],
+                    [
+                        10.783092,
+                        47.163236
+                    ],
+                    [
+                        10.78277,
+                        47.163112
+                    ],
+                    [
+                        10.782486,
+                        47.163035
+                    ],
+                    [
+                        10.782089,
+                        47.16297
+                    ],
+                    [
+                        10.781574,
+                        47.162827
+                    ],
+                    [
+                        10.780973,
+                        47.162802
+                    ],
+                    [
+                        10.780554,
+                        47.162897
+                    ],
+                    [
+                        10.780243,
+                        47.163115
+                    ],
+                    [
+                        10.779825,
+                        47.163524
+                    ],
+                    [
+                        10.779535,
+                        47.164024
+                    ],
+                    [
+                        10.779256,
+                        47.164345
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "9b516c05c61a11c9b9a73c699ffd32a41f4936f5",
+                "name": "Kalbenalm-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.783505,
+                        47.144814
+                    ],
+                    [
+                        10.78366,
+                        47.144897
+                    ],
+                    [
+                        10.783896,
+                        47.145022
+                    ],
+                    [
+                        10.784562,
+                        47.14558
+                    ],
+                    [
+                        10.784583,
+                        47.145901
+                    ],
+                    [
+                        10.784519,
+                        47.146164
+                    ],
+                    [
+                        10.784261,
+                        47.146437
+                    ],
+                    [
+                        10.784041,
+                        47.146423
+                    ],
+                    [
+                        10.78343,
+                        47.14651
+                    ],
+                    [
+                        10.782931,
+                        47.146466
+                    ],
+                    [
+                        10.781885,
+                        47.146506
+                    ],
+                    [
+                        10.781665,
+                        47.146609
+                    ],
+                    [
+                        10.781332,
+                        47.147028
+                    ],
+                    [
+                        10.780506,
+                        47.147816
+                    ],
+                    [
+                        10.780152,
+                        47.148236
+                    ],
+                    [
+                        10.779921,
+                        47.148557
+                    ],
+                    [
+                        10.779755,
+                        47.148933
+                    ],
+                    [
+                        10.779632,
+                        47.14909
+                    ],
+                    [
+                        10.779567,
+                        47.149082
+                    ],
+                    [
+                        10.779455,
+                        47.148922
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "a46de2fbf8e6683e984414243e98d50a6a976f72",
+                "name": "Zollberg Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.762739,
+                        47.152161
+                    ],
+                    [
+                        10.761602,
+                        47.151833
+                    ],
+                    [
+                        10.761141,
+                        47.151906
+                    ],
+                    [
+                        10.760797,
+                        47.152293
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "a9b513a55da5bc27e60c0882b7cde0f124a9de46",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.762723,
+                        47.15443
+                    ],
+                    [
+                        10.762798,
+                        47.15435
+                    ],
+                    [
+                        10.76297,
+                        47.153905
+                    ],
+                    [
+                        10.763115,
+                        47.152968
+                    ],
+                    [
+                        10.763083,
+                        47.15257
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "af64d0ab79ea53cd54cbd1f54c1c3d6b1518b421",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.776665,
+                        47.168717
+                    ],
+                    [
+                        10.776097,
+                        47.169016
+                    ],
+                    [
+                        10.775887,
+                        47.169009
+                    ],
+                    [
+                        10.775592,
+                        47.168954
+                    ],
+                    [
+                        10.774804,
+                        47.168619
+                    ],
+                    [
+                        10.774562,
+                        47.168612
+                    ],
+                    [
+                        10.774385,
+                        47.16867
+                    ],
+                    [
+                        10.774021,
+                        47.168863
+                    ],
+                    [
+                        10.773479,
+                        47.169308
+                    ],
+                    [
+                        10.773275,
+                        47.169556
+                    ],
+                    [
+                        10.773162,
+                        47.169852
+                    ],
+                    [
+                        10.773135,
+                        47.17007
+                    ],
+                    [
+                        10.773227,
+                        47.170176
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b1ddf279dda3e2d966889de2f6764325bfea7206",
+                "name": "Zirbenfall-Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794137,
+                        47.148229
+                    ],
+                    [
+                        10.793129,
+                        47.148637
+                    ],
+                    [
+                        10.792431,
+                        47.148809
+                    ],
+                    [
+                        10.791938,
+                        47.148845
+                    ],
+                    [
+                        10.790055,
+                        47.14871
+                    ],
+                    [
+                        10.788907,
+                        47.148466
+                    ],
+                    [
+                        10.788574,
+                        47.148484
+                    ],
+                    [
+                        10.787587,
+                        47.148542
+                    ],
+                    [
+                        10.786171,
+                        47.148823
+                    ],
+                    [
+                        10.783923,
+                        47.149505
+                    ],
+                    [
+                        10.783135,
+                        47.150027
+                    ],
+                    [
+                        10.782807,
+                        47.150188
+                    ],
+                    [
+                        10.78248,
+                        47.150268
+                    ],
+                    [
+                        10.782362,
+                        47.150428
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b20123a19c05e977c9880cb592b1ffea872dcba6",
+                "name": "Rotmoos Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.789813,
+                        47.146309
+                    ],
+                    [
+                        10.788574,
+                        47.146415
+                    ],
+                    [
+                        10.788252,
+                        47.146441
+                    ],
+                    [
+                        10.786155,
+                        47.146839
+                    ],
+                    [
+                        10.784449,
+                        47.146725
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b2407e1b8806405efdca36b8bf5b9d2d6b85c85c",
+                "name": "Skiroute B",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "backcountry",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.792201,
+                        47.15176
+                    ],
+                    [
+                        10.791433,
+                        47.153289
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b683d4b5bd08bd17c21637b261d86d7bb96426ed",
+                "name": "",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.793418,
+                        47.151461
+                    ],
+                    [
+                        10.792404,
+                        47.15168
+                    ],
+                    [
+                        10.792201,
+                        47.15176
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b725a92a6df525e9e4acdba21eea845fa40fc6b4",
+                "name": "Benni Raich Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.76297,
+                        47.153905
+                    ],
+                    [
+                        10.760733,
+                        47.152935
+                    ],
+                    [
+                        10.759714,
+                        47.152661
+                    ],
+                    [
+                        10.759134,
+                        47.152453
+                    ],
+                    [
+                        10.758684,
+                        47.152614
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b76dc7965b87ff863495066df3e47cd27151568e",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 1,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.779632,
+                        47.14909
+                    ],
+                    [
+                        10.779862,
+                        47.149637
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "b99a78db8b6a29baa32ff43a685d31534da3315b",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.774192,
+                        47.155933
+                    ],
+                    [
+                        10.77394,
+                        47.156167
+                    ],
+                    [
+                        10.77357,
+                        47.156411
+                    ],
+                    [
+                        10.773355,
+                        47.15648
+                    ],
+                    [
+                        10.772513,
+                        47.156619
+                    ],
+                    [
+                        10.77202,
+                        47.156583
+                    ],
+                    [
+                        10.771639,
+                        47.156652
+                    ],
+                    [
+                        10.771354,
+                        47.156747
+                    ],
+                    [
+                        10.770941,
+                        47.156812
+                    ],
+                    [
+                        10.770721,
+                        47.156754
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "ba6d4699bcdb59a15d46e4e4f5749dbfefc33fb7",
+                "name": "zur Stalderhütte",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.779964,
+                        47.153073
+                    ],
+                    [
+                        10.779744,
+                        47.153821
+                    ],
+                    [
+                        10.779836,
+                        47.154102
+                    ],
+                    [
+                        10.779787,
+                        47.154405
+                    ],
+                    [
+                        10.779272,
+                        47.154927
+                    ],
+                    [
+                        10.778403,
+                        47.15473
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "bfd8c6228e7bf14c391485eb1d3afc6975887bb4",
+                "name": "Talabfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.784401,
+                        47.165979
+                    ],
+                    [
+                        10.784487,
+                        47.165997
+                    ],
+                    [
+                        10.784519,
+                        47.166033
+                    ],
+                    [
+                        10.784299,
+                        47.166281
+                    ],
+                    [
+                        10.783054,
+                        47.166923
+                    ],
+                    [
+                        10.782845,
+                        47.166992
+                    ],
+                    [
+                        10.782378,
+                        47.167062
+                    ],
+                    [
+                        10.782099,
+                        47.167135
+                    ],
+                    [
+                        10.781697,
+                        47.167281
+                    ],
+                    [
+                        10.781187,
+                        47.167394
+                    ],
+                    [
+                        10.780249,
+                        47.167711
+                    ],
+                    [
+                        10.779262,
+                        47.168127
+                    ],
+                    [
+                        10.778452,
+                        47.168305
+                    ],
+                    [
+                        10.776992,
+                        47.168849
+                    ],
+                    [
+                        10.776097,
+                        47.169016
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "c607d7be55321c314feb7d23dc1d46a78e3a21f1",
+                "name": "Zirbenfall-Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.793032,
+                        47.145262
+                    ],
+                    [
+                        10.793193,
+                        47.145518
+                    ],
+                    [
+                        10.793751,
+                        47.145806
+                    ],
+                    [
+                        10.793874,
+                        47.145901
+                    ],
+                    [
+                        10.794142,
+                        47.146601
+                    ],
+                    [
+                        10.79418,
+                        47.14678
+                    ],
+                    [
+                        10.794282,
+                        47.146919
+                    ],
+                    [
+                        10.794545,
+                        47.147076
+                    ],
+                    [
+                        10.794615,
+                        47.147171
+                    ],
+                    [
+                        10.794652,
+                        47.147291
+                    ],
+                    [
+                        10.794625,
+                        47.147411
+                    ],
+                    [
+                        10.7944,
+                        47.147729
+                    ],
+                    [
+                        10.794201,
+                        47.147937
+                    ],
+                    [
+                        10.794137,
+                        47.148229
+                    ],
+                    [
+                        10.794438,
+                        47.148801
+                    ],
+                    [
+                        10.794513,
+                        47.149108
+                    ],
+                    [
+                        10.794432,
+                        47.149338
+                    ],
+                    [
+                        10.793858,
+                        47.150049
+                    ],
+                    [
+                        10.793633,
+                        47.1511
+                    ],
+                    [
+                        10.793418,
+                        47.151461
+                    ],
+                    [
+                        10.792978,
+                        47.152333
+                    ],
+                    [
+                        10.792834,
+                        47.153011
+                    ],
+                    [
+                        10.792034,
+                        47.154164
+                    ],
+                    [
+                        10.791337,
+                        47.155864
+                    ],
+                    [
+                        10.790779,
+                        47.156761
+                    ],
+                    [
+                        10.790597,
+                        47.157221
+                    ],
+                    [
+                        10.790226,
+                        47.157662
+                    ],
+                    [
+                        10.789846,
+                        47.157976
+                    ],
+                    [
+                        10.789524,
+                        47.158439
+                    ],
+                    [
+                        10.789454,
+                        47.15849
+                    ],
+                    [
+                        10.789288,
+                        47.158498
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "ca03a46f150076c414ef1be7c47492b9807d65c8",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.761602,
+                        47.151833
+                    ],
+                    [
+                        10.760706,
+                        47.151516
+                    ],
+                    [
+                        10.759724,
+                        47.151337
+                    ],
+                    [
+                        10.759531,
+                        47.151278
+                    ],
+                    [
+                        10.759462,
+                        47.151286
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "cca0155829e4e5e25f10caec02dc133d66305935",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.770721,
+                        47.156754
+                    ],
+                    [
+                        10.770823,
+                        47.156681
+                    ],
+                    [
+                        10.771118,
+                        47.156648
+                    ],
+                    [
+                        10.771236,
+                        47.156141
+                    ],
+                    [
+                        10.771365,
+                        47.155853
+                    ],
+                    [
+                        10.771864,
+                        47.155229
+                    ],
+                    [
+                        10.772363,
+                        47.154755
+                    ],
+                    [
+                        10.77246,
+                        47.154489
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "cce3c0dcc571c7bcadc93a226eb15706688fd2a2",
+                "name": "zur Talabfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.794438,
+                        47.148801
+                    ],
+                    [
+                        10.793992,
+                        47.148882
+                    ],
+                    [
+                        10.793021,
+                        47.149155
+                    ],
+                    [
+                        10.792522,
+                        47.149345
+                    ],
+                    [
+                        10.79028,
+                        47.150465
+                    ],
+                    [
+                        10.789513,
+                        47.150687
+                    ],
+                    [
+                        10.788842,
+                        47.150819
+                    ],
+                    [
+                        10.788574,
+                        47.15095
+                    ],
+                    [
+                        10.788413,
+                        47.15103
+                    ],
+                    [
+                        10.788059,
+                        47.151483
+                    ],
+                    [
+                        10.787598,
+                        47.151888
+                    ],
+                    [
+                        10.786605,
+                        47.152315
+                    ],
+                    [
+                        10.786219,
+                        47.152592
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "d0fa6ef461091eec80aeaa754fd79b1a96d2a367",
+                "name": "Benni Raich Abfahrt",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.784401,
+                        47.165979
+                    ],
+                    [
+                        10.784717,
+                        47.166011
+                    ],
+                    [
+                        10.784787,
+                        47.166037
+                    ],
+                    [
+                        10.784975,
+                        47.166223
+                    ],
+                    [
+                        10.785484,
+                        47.167109
+                    ],
+                    [
+                        10.785715,
+                        47.167445
+                    ],
+                    [
+                        10.785779,
+                        47.167835
+                    ],
+                    [
+                        10.785871,
+                        47.16929
+                    ],
+                    [
+                        10.786031,
+                        47.169786
+                    ],
+                    [
+                        10.78608,
+                        47.170041
+                    ],
+                    [
+                        10.785967,
+                        47.170165
+                    ],
+                    [
+                        10.785404,
+                        47.170289
+                    ],
+                    [
+                        10.785254,
+                        47.170461
+                    ],
+                    [
+                        10.785232,
+                        47.170665
+                    ],
+                    [
+                        10.785409,
+                        47.171092
+                    ],
+                    [
+                        10.785522,
+                        47.171653
+                    ],
+                    [
+                        10.785441,
+                        47.171916
+                    ],
+                    [
+                        10.785141,
+                        47.172233
+                    ],
+                    [
+                        10.784524,
+                        47.172787
+                    ],
+                    [
+                        10.784213,
+                        47.173312
+                    ],
+                    [
+                        10.783778,
+                        47.173918
+                    ],
+                    [
+                        10.783274,
+                        47.174498
+                    ],
+                    [
+                        10.783054,
+                        47.174556
+                    ],
+                    [
+                        10.782732,
+                        47.174545
+                    ],
+                    [
+                        10.781756,
+                        47.174151
+                    ],
+                    [
+                        10.780667,
+                        47.17375
+                    ],
+                    [
+                        10.779691,
+                        47.173524
+                    ],
+                    [
+                        10.778591,
+                        47.173334
+                    ],
+                    [
+                        10.778393,
+                        47.173188
+                    ],
+                    [
+                        10.776933,
+                        47.171708
+                    ],
+                    [
+                        10.776832,
+                        47.171631
+                    ],
+                    [
+                        10.775914,
+                        47.171256
+                    ],
+                    [
+                        10.775716,
+                        47.171113
+                    ],
+                    [
+                        10.77534,
+                        47.170672
+                    ],
+                    [
+                        10.775104,
+                        47.17006
+                    ],
+                    [
+                        10.774965,
+                        47.16991
+                    ],
+                    [
+                        10.774471,
+                        47.169502
+                    ],
+                    [
+                        10.773908,
+                        47.168958
+                    ],
+                    [
+                        10.773302,
+                        47.168313
+                    ],
+                    [
+                        10.771902,
+                        47.167222
+                    ],
+                    [
+                        10.771108,
+                        47.166205
+                    ],
+                    [
+                        10.770335,
+                        47.165541
+                    ],
+                    [
+                        10.769461,
+                        47.164651
+                    ],
+                    [
+                        10.768543,
+                        47.163374
+                    ],
+                    [
+                        10.768125,
+                        47.163057
+                    ],
+                    [
+                        10.767739,
+                        47.162401
+                    ],
+                    [
+                        10.767476,
+                        47.162083
+                    ],
+                    [
+                        10.767186,
+                        47.161784
+                    ],
+                    [
+                        10.76672,
+                        47.161532
+                    ],
+                    [
+                        10.766725,
+                        47.161376
+                    ],
+                    [
+                        10.767063,
+                        47.161157
+                    ],
+                    [
+                        10.76732,
+                        47.160891
+                    ],
+                    [
+                        10.767809,
+                        47.160529
+                    ],
+                    [
+                        10.768195,
+                        47.160033
+                    ],
+                    [
+                        10.768265,
+                        47.15984
+                    ],
+                    [
+                        10.768356,
+                        47.159585
+                    ],
+                    [
+                        10.768377,
+                        47.15934
+                    ],
+                    [
+                        10.768597,
+                        47.158808
+                    ],
+                    [
+                        10.768892,
+                        47.158421
+                    ],
+                    [
+                        10.768957,
+                        47.158188
+                    ],
+                    [
+                        10.769091,
+                        47.158027
+                    ],
+                    [
+                        10.770373,
+                        47.157447
+                    ],
+                    [
+                        10.770872,
+                        47.15736
+                    ],
+                    [
+                        10.771161,
+                        47.157247
+                    ],
+                    [
+                        10.771639,
+                        47.156652
+                    ],
+                    [
+                        10.771671,
+                        47.156462
+                    ],
+                    [
+                        10.771596,
+                        47.156152
+                    ],
+                    [
+                        10.771875,
+                        47.155773
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "d331df9c43a860de655b9dad6c3f8511bfbdf480",
+                "name": "Panorama-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.78667,
+                        47.153456
+                    ],
+                    [
+                        10.786015,
+                        47.153307
+                    ],
+                    [
+                        10.785318,
+                        47.153219
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "d47cf4498391d9dd24be2c036f262fbcc0de71cf",
+                "name": "",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.770679,
+                        47.152588
+                    ],
+                    [
+                        10.769396,
+                        47.152592
+                    ],
+                    [
+                        10.766602,
+                        47.152121
+                    ],
+                    [
+                        10.762836,
+                        47.151793
+                    ],
+                    [
+                        10.761682,
+                        47.151855
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "ddd84ae1d6c62864ec8ec298a20a0bbfea3b48f3",
+                "name": "Rennpiste",
+                "ref": "",
+                "diff": "advanced",
+                "use": "downhill",
+                "groom": "classic",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.792978,
+                        47.152333
+                    ],
+                    [
+                        10.79204,
+                        47.153041
+                    ],
+                    [
+                        10.791718,
+                        47.153205
+                    ],
+                    [
+                        10.791433,
+                        47.153289
+                    ],
+                    [
+                        10.791262,
+                        47.153413
+                    ],
+                    [
+                        10.790768,
+                        47.154292
+                    ],
+                    [
+                        10.79043,
+                        47.154503
+                    ],
+                    [
+                        10.788708,
+                        47.155459
+                    ],
+                    [
+                        10.788574,
+                        47.15551
+                    ],
+                    [
+                        10.787748,
+                        47.155817
+                    ],
+                    [
+                        10.787421,
+                        47.155995
+                    ],
+                    [
+                        10.787185,
+                        47.156192
+                    ],
+                    [
+                        10.787088,
+                        47.156353
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "e350e30ffe520bbbc531acb70d6048060870d32e",
+                "name": "Familienabfahrt",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.786536,
+                        47.161718
+                    ],
+                    [
+                        10.786654,
+                        47.161824
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "e64515de8da619f27706641ce2a186dfb1d418e1",
+                "name": "Sechszeiger-Abfahrt",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.763662,
+                        47.152347
+                    ],
+                    [
+                        10.762739,
+                        47.152161
+                    ],
+                    [
+                        10.762466,
+                        47.152198
+                    ],
+                    [
+                        10.761945,
+                        47.152216
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "f10a449ab1a98ca48950176461d5e22995fce06e",
+                "name": "",
+                "ref": "",
+                "diff": "easy",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        },
+        {
+            "type": "Feature",
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [
+                    [
+                        10.780243,
+                        47.163115
+                    ],
+                    [
+                        10.780013,
+                        47.163188
+                    ],
+                    [
+                        10.779777,
+                        47.163188
+                    ],
+                    [
+                        10.779621,
+                        47.163134
+                    ],
+                    [
+                        10.779133,
+                        47.16286
+                    ],
+                    [
+                        10.778902,
+                        47.162641
+                    ],
+                    [
+                        10.77814,
+                        47.16224
+                    ],
+                    [
+                        10.777845,
+                        47.162039
+                    ]
+                ]
+            },
+            "properties": {
+                "kind": "run",
+                "id": "f98b73731fa4536dd7cafa8d5c71b5091e062a64",
+                "name": "",
+                "ref": "",
+                "diff": "intermediate",
+                "use": "downhill",
+                "groom": "",
+                "status": "operating",
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
+                "lit": 0,
+                "oneway": 1
+            }
+        }
+    ]
+}

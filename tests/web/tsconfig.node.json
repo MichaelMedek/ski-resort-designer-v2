@@ -1,0 +1,26 @@
+{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": {
+        "lib": [
+            "es2024",
+            "esnext.typedarrays",
+            "dom",
+            "dom.iterable"
+        ],
+        "types": [
+            "node"
+        ]
+    },
+    "include": [
+        "**/*.mjs",
+        "../../eslint.config.mjs",
+        "types/deck.d.ts",
+        "types/e2e.d.ts"
+    ],
+    "exclude": [
+        "node_modules",
+        "test-results",
+        "playwright-report",
+        "fixtures"
+    ]
+}

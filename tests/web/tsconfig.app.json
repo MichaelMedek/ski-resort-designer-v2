@@ -1,0 +1,19 @@
+{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": {
+        "lib": [
+            "es2024",
+            "dom",
+            "dom.iterable"
+        ],
+        "types": []
+    },
+    "include": [
+        "../../docs/js/**/*.mjs",
+        "types/deck.d.ts"
+    ],
+    "exclude": [
+        "../../docs/js/worker.mjs",
+        "../../docs/js/terrain_worker.mjs"
+    ]
+}

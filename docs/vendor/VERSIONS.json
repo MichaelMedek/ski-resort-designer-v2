@@ -1,0 +1,61 @@
+{
+    "files": {
+        "deck.gl/dist.min.js": {
+            "sha256": "976eff45d3ff8416003626ace677239e8998243e900a14f8faee64a5c43eb951",
+            "size": 2091585
+        },
+        "maplibre-gl/maplibre-gl-worker.mjs": {
+            "sha256": "14531afed0d916ee11ae33d6be255a0ed815e705f4215cf7bf742c871290f850",
+            "size": 524620
+        },
+        "maplibre-gl/maplibre-gl.css": {
+            "sha256": "6ab12996c35314b14b2d5fdb0a151bc40c20a94a3b8ef02128c8e82202ce6cf2",
+            "size": 71387
+        },
+        "maplibre-gl/maplibre-gl.mjs": {
+            "sha256": "69aabd76b8f12c0ea23ad7baa1aa2450bf03779260c27cec184c17db25468dbc",
+            "size": 1130566
+        },
+        "pyodide/numpy-2.4.6-cp314-cp314-pyemscripten_2026_0_wasm32.whl": {
+            "sha256": "a292c1f5d7d8a2208cd5e94fc467604c131cabcd2fc14fed6eefde121e7fabdf",
+            "size": 2960568
+        },
+        "pyodide/pyodide-lock.json": {
+            "sha256": "01f639ae816b055f5b7b579f95f9273fe2bae2f32baa02f77ac5924e688836a2",
+            "size": 1194
+        },
+        "pyodide/pyodide.asm.mjs": {
+            "sha256": "22514b8be6980e28a02c8b1d6387ce8dfe666fc4edf8d547cff5dce29ff4d972",
+            "size": 1250259
+        },
+        "pyodide/pyodide.asm.wasm": {
+            "sha256": "e14d49ceca9b4a0e274ea918f3a898de2d3880b6e5573a6cfe1a2267ecc70329",
+            "size": 9597892
+        },
+        "pyodide/pyodide.mjs": {
+            "sha256": "1bb8cc14f9405aaa7cd4e00c12edd0a8539de9cc026618d6ee5a9663f367dc70",
+            "size": 17758
+        },
+        "pyodide/python_stdlib.zip": {
+            "sha256": "2bd3394a145bfbbe5bbc9d9d6ab9136abbb986c6fef6c142b3a2962227aa5c28",
+            "size": 2545550
+        },
+        "pyodide/scipy-1.18.0-cp314-cp314-pyemscripten_2026_0_wasm32.whl": {
+            "sha256": "17ee329a957863516d1bb6a6aaa0c60576fac027e9cd3d43de27f58b5b599b50",
+            "size": 14029750
+        },
+        "skicore/skicore-2.0.0-py3-none-any.whl": {
+            "sha256": "19a793d4604adb631d3804a1ba807efe92eb4e3a28f91841b2841e7d5644681b",
+            "size": 159950
+        }
+    },
+    "versions": {
+        "deck.gl": "9.4.2",
+        "maplibre-gl": "6.22.0",
+        "numpy": "2.4.6",
+        "pyodide": "314.0.8",
+        "python": "3.14.2",
+        "scipy": "1.18.0",
+        "skicore": "2.0.0"
+    }
+}

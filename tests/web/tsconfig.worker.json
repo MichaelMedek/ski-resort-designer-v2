@@ -1,0 +1,15 @@
+{
+    "extends": "./tsconfig.base.json",
+    "compilerOptions": {
+        "lib": [
+            "es2024",
+            "webworker",
+            "webworker.iterable"
+        ],
+        "types": []
+    },
+    "include": [
+        "../../docs/js/worker.mjs",
+        "../../docs/js/terrain_worker.mjs"
+    ]
+}

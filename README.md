@@ -18,7 +18,8 @@ The first visit takes about 10 seconds behind a loading screen while the planner
 | 🏔️ **Start from a real resort** | Search any resort in the Alps and load as many as you like. Their real lifts and slopes load onto a 3D terrain map. |
 | ⛷️ **Sketch a slope** | Click two or more points along the line you like. The planner routes a realistic run near your sketch, then works out its difficulty and width from the terrain. You never pick a colour. |
 | 🚡 **Build a lift** | Choose a lift type and click the two stations. Pylons, the hanging cable and the capacity are computed for you. |
-| 🪄 **Extend the resort** | Draw a lasso around new terrain. The planner proposes slopes and the lifts that serve them, strictly inside your lasso, and every proposal keeps the resort fully connected. A lasso across two resorts connects them. |
+| 🤝 **Connect resorts** | Draw a lasso over two or more resorts. The planner proposes a chain of as few lifts as it finds inside the lasso, each with its own slope back down, that joins them so you ski between them both ways. |
+| 🪄 **Extend the resort** | Draw a lasso around new terrain. The planner proposes slopes and the lifts that serve them, strictly inside your lasso, and every proposal keeps the resort fully connected. |
 | 🔗 **Edit everything** | Drag a station and every lift and slope attached to it follows and re-routes. Merge, delete or split nodes. Undo anything. |
 | 🧭 **Plan a route** | Pick two nodes and see the route between them with the fewest lifts or the shortest skiing, for each difficulty level. |
 | 💾 **Keep your work** | Save your design as a file on your computer and load it again any time; nothing is stored online and there is no autosave. |
@@ -41,7 +42,7 @@ The full walkthrough with screenshots is in the **[User Guide](documentation/DET
 
 ## Where the data comes from
 
-- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) is the one and only source. Its lift and slope geometry, names and lift attributes (type, capacity, occupancy) are extracted per ski area and republished on Hugging Face with alpinfans' consent, rebuilt by hand whenever the owner refreshes the data. No other lift or slope source is used.
+- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) is the one and only source. Its lift and slope geometry, names and lift attributes (type, capacity, occupancy) are extracted per ski area and republished on Hugging Face under the ODbL licence of the original data, rebuilt by hand whenever the owner refreshes the data. No other lift or slope source is used.
 - **Terrain:** [EuroDEM](https://www.mapsforeurope.org/datasets/euro-dem) © EuroGeographics (about 60 m resolution), cropped to the Alps and hosted on Hugging Face as [`MichaelMedek/alps_eurodem`](https://huggingface.co/datasets/MichaelMedek/alps_eurodem). It is the one and only terrain source.
 - **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA), as the background picture only.
 
@@ -74,24 +75,31 @@ tests/          pytest + node --test + Playwright
 rules.json      learned and theory-derived parameters
 ```
 
-Set up, test and run locally (Python 3.11+ and Node 22+):
+Set up, test and run locally (Python 3.14, the version the vendored Pyodide ships, and Node 22+):
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
-pre-commit run --all-files               # the single lint gate: ruff, mypy, node --check, file checks
-pytest                                   # planner, data contracts, backtest regression
-node --test tests/web                    # web modules
-python3 -m http.server 8000 --directory docs  # open http://localhost:8000
+python3.14 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev,data]" && (cd tests/web && npm ci) && pre-commit install
+pre-commit run --all-files               # the single lint gate: ruff (all rules), strict mypy, eslint, strict tsc --checkJs, prettier, file checks
+pytest                                   # planner, contracts, the worker protocol and the three must-join connections; needs the cached DEM and data/hf, and names their download if missing
+pytest -m slow                           # learning reproduction and the backtest regression
+cd tests/web && npx playwright install chrome
+npm test                                 # web modules, the TIFF-LZW decoder and the protocol in Pyodide under Node
+npm run e2e                              # Playwright with real mouse input; HF, DEM and tiles served from local files
+npm run preview                          # opens the app in Chrome with the local data build before it is published
+cd ../.. && python3 -m http.server 8000 --directory docs  # the static app as GitHub Pages serves it
 ```
 
 Rebuild the data on your own machine (nothing runs on a schedule):
 
 ```bash
-python scripts/build_data.py   # alpinfans → per-resort GeoJSON → Hugging Face dataset
-python scripts/learn.py        # learn rules.json from 60 real resorts
-python scripts/backtest.py     # held-out validation report
-python scripts/hub_audit.py    # connectivity of the data against reality
+python scripts/build_data.py             # alpinfans PMTiles → data/hf, with the quality figures
+python scripts/build_data.py --upload    # publish data/hf to the Hugging Face dataset (needs `hf auth login`)
+cd scripts && python learn.py --calibrate  # learn rules.json from the 60 learning resorts
+python backtest.py                       # held-out validation report and regression thresholds
+python hub_audit.py                      # connectivity of the data against reality
+python make_fixtures.py                  # the small committed test fixtures
+cd .. && python scripts/vendor_runtime.py  # pinned runtime and skicore wheel into docs/vendor, rules.json into docs
 ```
 
 Read [CLAUDE.md](CLAUDE.md) before contributing.

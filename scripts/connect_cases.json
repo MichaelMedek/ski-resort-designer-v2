@@ -1,0 +1,44 @@
+{
+    "budget_ms": 15000,
+    "cases": [
+        {
+            "ends": [
+                [
+                    "Ischgl/Samnaun – Silvretta Arena",
+                    "Piz Val Grondabahn"
+                ],
+                [
+                    "Scuol Motta Naluns",
+                    "Champatsch I"
+                ]
+            ],
+            "pad_deg": 0.02
+        },
+        {
+            "ends": [
+                [
+                    "Ski Arlberg",
+                    "Gampbergbahn"
+                ],
+                [
+                    "Kappl",
+                    "Alblittkopfbahn"
+                ]
+            ],
+            "pad_deg": 0.01
+        },
+        {
+            "ends": [
+                [
+                    "See",
+                    "Furglerblick"
+                ],
+                [
+                    "Serfaus Fiss Ladis",
+                    "Pezidbahn"
+                ]
+            ],
+            "pad_deg": 0.02
+        }
+    ]
+}

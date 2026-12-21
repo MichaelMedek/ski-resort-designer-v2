@@ -1,0 +1,882 @@
+{
+    "meta": {
+        "alpinfans_version": "202612170004",
+        "built_utc": "2026-12-21T09:50:36Z",
+        "learn_git_rev": "3a5aeaabd5249c246348948e926e3927f042634a sha256:08f8523fcd0423636fdebe75492d783fb459889cf54c6bd9da10fab2a370bcaf",
+        "n_resorts": 60,
+        "resorts": [
+            {
+                "id": "68b126bc3175516c9263aed7635d14e37ff360dc",
+                "name": "Les Trois Vallées"
+            },
+            {
+                "id": "0eb3f505504a5f672bc64284d65ed75802b3de95",
+                "name": "Ski Arlberg"
+            },
+            {
+                "id": "70b5c16a6a584808d97c9084dd340e4c8605acdb",
+                "name": "Les Portes du Soleil"
+            },
+            {
+                "id": "180faeea32aba7b22fbe1438b0a3a82f6a2a4ad8",
+                "name": "Skicircus Saalbach-Hinterglemm Leogang Fieberbrunn"
+            },
+            {
+                "id": "35a6ed0e1f5424feddcbc15b62e84b1b97f07624",
+                "name": "Sestriere"
+            },
+            {
+                "id": "af-pin61",
+                "name": "SkiWelt Wilder Kaiser-Brixental"
+            },
+            {
+                "id": "fc76f378a2f19efc5228c60d97c895dde82ac2c5",
+                "name": "Zermatt - Breuil-Cervinia, Breuil-Cervinia Ski Paradise"
+            },
+            {
+                "id": "a6e33a705cdc20bfc2dfa1e690f066bd8e1caa5b",
+                "name": "Tignes - Val d'Isère"
+            },
+            {
+                "id": "f47f7e05cc676b25b6a00f77f0b86a897f03018c",
+                "name": "La Plagne"
+            },
+            {
+                "id": "fa9477e20c9caa871737f7a1348b911870394799",
+                "name": "4 Vallées – Verbier/La Tzoumaz/Nendaz/Veysonnaz/Thyon"
+            },
+            {
+                "id": "0345d73f7a4bf0f49815ccb16306a3ec6371544b",
+                "name": "Espace Diamant"
+            },
+            {
+                "id": "dec537b602584db89d89ab114a619f1ae356398e",
+                "name": "Les Arcs"
+            },
+            {
+                "id": "e7c4c03bd7f9a3d907ff566775cfba1823bcf2ae",
+                "name": "Espace Lumière"
+            },
+            {
+                "id": "efaa82d7ae8e42868f19ed2abb8001f518a404d0",
+                "name": "Le Grand Massif"
+            },
+            {
+                "id": "1164f5d49e7b6c2d5f7ae7db3943116e7e15438e",
+                "name": "Alpe d'Huez Grand Domaine"
+            },
+            {
+                "id": "e587928ea763f20b3232a5069c5d2438d09b6908",
+                "name": "Serfaus Fiss Ladis"
+            },
+            {
+                "id": "4ae9b0cba5454d6f0921bf413c33a267f1d63cca",
+                "name": "Arosa Lenzerheide"
+            },
+            {
+                "id": "af-pin15",
+                "name": "KitzSki – Kitzbühel/Kirchberg"
+            },
+            {
+                "id": "94cb050e1e20e04e822c14216840885aea2eafcc",
+                "name": "Serre-Chevalier"
+            },
+            {
+                "id": "af-pin26",
+                "name": "Ischgl/Samnaun – Silvretta Arena"
+            },
+            {
+                "id": "775634f8f5f5b0724ecd27d82909b2008d58f7d5",
+                "name": "Les Sybelles"
+            },
+            {
+                "id": "d5ff708ce6a4ab382afaeb81310e7317494b6fbb",
+                "name": "Laax"
+            },
+            {
+                "id": "f8176e48416adcfc9118014d5c390cd2099a6a18",
+                "name": "La Rosière"
+            },
+            {
+                "id": "97a14cedc5b0e781e9bd9857df1426b9376c7462",
+                "name": "Megève"
+            },
+            {
+                "id": "0c1ee22aff92dce160be7b206226d0e3b73328b2",
+                "name": "Galibier-Thabor"
+            },
+            {
+                "id": "9d0b2c5e0fcac9deba9c727a834cac4b43a5d2c9",
+                "name": "Forêt Blanche : Vars/Risoul"
+            },
+            {
+                "id": "f5fcc0e543cfb0e4d50280c286081c27d975697f",
+                "name": "Le Grand Domaine"
+            },
+            {
+                "id": "4c2ced763a21c1b8a5229a4766ed1f5912b4fd90",
+                "name": "4-Berge-Skischaukel Schladming, 4-mountain ski area Schladming"
+            },
+            {
+                "id": "bbbfaa27816f58cfdfecc5b692b0ee59dde891f5",
+                "name": "Zillertal Arena"
+            },
+            {
+                "id": "04d84a3789b94eba19ce3c951fece8117d931c03",
+                "name": "Alta Badia"
+            },
+            {
+                "id": "e61adbd637839187e907618f82887995b324f482",
+                "name": "Silvretta Montafon"
+            },
+            {
+                "id": "0e7ba1fd10a2afbc6e188d1f9936f843cc665583",
+                "name": "Mayrhofen Hippach"
+            },
+            {
+                "id": "29b30f99e12f6399919a7bbd34ab3ad948bf6ede",
+                "name": "Folgarida-Marilleva"
+            },
+            {
+                "id": "0476a1aa89a08fae0039137271c0f9dd37b5d96f",
+                "name": "Les Deux Alpes"
+            },
+            {
+                "id": "fca6e2a27977f0cdca3016e8e9c4a9a643d53f2b",
+                "name": "Val Gardena, Gröden, Gherdëina"
+            },
+            {
+                "id": "78e5f98d8527df7216b08962f372659abcd4f711",
+                "name": "Sölden"
+            },
+            {
+                "id": "b2c9e0c9676494facd9255bdbf9ed4679bbff01e",
+                "name": "Aletsch Arena"
+            },
+            {
+                "id": "9cb83fdd2a49011eec76e3d1bbc2af8f582888a9",
+                "name": "La Clusaz"
+            },
+            {
+                "id": "de350ad7968df87ff7ca6ef38f27963ca0c2ec2a",
+                "name": "Val Cenis"
+            },
+            {
+                "id": "df4c0541e78ace196a344e169cb23e9464c26224",
+                "name": "Obersaxen"
+            },
+            {
+                "id": "1d111e0379650f6a9186eaa3d21dadf973340c88",
+                "name": "Grindelwald - Wengen (Kleine Scheidegg - Männlichen)"
+            },
+            {
+                "id": "b28af962323890eb2dc4f2705ed7b6893d894add",
+                "name": "Obertauern"
+            },
+            {
+                "id": "ebc3833ff7fe9a3a6978c81bac56683ecae63cd2",
+                "name": "Snow Space Salzburg"
+            },
+            {
+                "id": "af-pin83",
+                "name": "Adelboden/Lenk – Chuenisbärgli/Silleren/Hahnenmoos/Metsch"
+            },
+            {
+                "id": "31ba9e7c28dd9574c86fa6e4c0ead48553e45ba7",
+                "name": "Hochkönig"
+            },
+            {
+                "id": "4c87ad2b81e6af13513c56907fa5850c59fa5e32",
+                "name": "Livigno"
+            },
+            {
+                "id": "0295b1657f53d93d0eb1fd692993c0d2909d6d73",
+                "name": "Kronplatz - Plan de Corones, Kronplatz, Plan de Corones"
+            },
+            {
+                "id": "99cef648d8c6f7231b60448092fb29de26069d0f",
+                "name": "Hochzillertal-Hochfügen"
+            },
+            {
+                "id": "460ec79a25db5d4f4d274a2fbeb274810a25a490",
+                "name": "Artesina"
+            },
+            {
+                "id": "4f8cc7c822ff08fe15a457cfd10dacbe603a16cf",
+                "name": "Damüls"
+            },
+            {
+                "id": "403c8d67ddd348bfa3f7d02c6c21163479964926",
+                "name": "Parsenn"
+            },
+            {
+                "id": "5dc251b4f21c4dba246f745b3d00859d183d5d06",
+                "name": "Nassfeld, Mokrine"
+            },
+            {
+                "id": "7764d597cda909bb1bc7fd66a07bbfa6bb8ab695",
+                "name": "Crans-Montana"
+            },
+            {
+                "id": "af-pin365",
+                "name": "Les Portes du Mont-Blanc – Combloux/Megève le Jaillet/La Giettaz"
+            },
+            {
+                "id": "8ebbe708c3f7b24aac9cd9d3293dc3b53d405f92",
+                "name": "Ski Gastein - Schlossalm/Angertal/Stubnerkogel"
+            },
+            {
+                "id": "7fda1758b582daf60bb505e31bc3b7d5e4ce009b",
+                "name": "Zinal / Grimentz"
+            },
+            {
+                "id": "5ffd86e2374dc98261a846de36bfc510ab758dfc",
+                "name": "Monterosa Ski"
+            },
+            {
+                "id": "c443cc1044843c9e8087e6c40fe118eb8d8fa18b",
+                "name": "3 Zinnen Dolomites (Dobbiaco - San Candido - Braies - Sesto - Alta Pusteria)"
+            },
+            {
+                "id": "8e5dbdde0808be45e5e47253e905635c9f867c3b",
+                "name": "Dévoluy"
+            },
+            {
+                "id": "ab7961704073ef3c88692eee6638c6622112defc",
+                "name": "Arabba"
+            }
+        ],
+        "selection_rule": "descending downhill km; country AT/CH/FR/IT/DE/SI; centre 5.5-16.5 E, 44-48.2 N; >= 25 km; bbox inside 4.6-16.9 E, 42.8-48.4 N; not an umbrella pass; >= 60 % of its features not taken by an earlier domain; 60 domains",
+        "kept_runs": 5689,
+        "excluded": {
+            "connector or ski path by name or use": 321,
+            "drop < 50 m": 657,
+            "length < 300 m": 6451,
+            "mean grade < 5 %": 2,
+            "sinuosity > 2": 318
+        }
+    },
+    "runs": {
+        "novice": {
+            "target": 13.0415,
+            "cap100": 25.5795,
+            "cap300": 20.1193,
+            "cross_ok": 12.4723,
+            "cross_max": 34.5235,
+            "terrain_band": [
+                11.6077,
+                37.6651
+            ],
+            "min_length": 513.0038,
+            "max_sinuosity": 1.5213,
+            "n": 240
+        },
+        "easy": {
+            "target": 16.6581,
+            "cap100": 33.0631,
+            "cap300": 27.1054,
+            "cross_ok": 13.5095,
+            "cross_max": 38.2056,
+            "terrain_band": [
+                13.4814,
+                42.7694
+            ],
+            "min_length": 552.781,
+            "max_sinuosity": 1.5719,
+            "n": 2317
+        },
+        "intermediate": {
+            "target": 23.1213,
+            "cap100": 42.7391,
+            "cap300": 36.3313,
+            "cross_ok": 12.9589,
+            "cross_max": 36.6933,
+            "terrain_band": [
+                16.8109,
+                46.2232
+            ],
+            "min_length": 535.6998,
+            "max_sinuosity": 1.4588,
+            "n": 2482
+        },
+        "advanced": {
+            "target": 30.2422,
+            "cap100": 53.2372,
+            "cap300": 40.1434,
+            "cross_ok": 12.2701,
+            "cross_max": 35.9046,
+            "terrain_band": [
+                19.1102,
+                53.7065
+            ],
+            "min_length": 495.8262,
+            "max_sinuosity": 1.3364,
+            "n": 646
+        },
+        "expert": {
+            "target": 31.9034,
+            "cap100": 55.849,
+            "cap300": 43.5474,
+            "cross_ok": 19.9582,
+            "cross_max": 49.4174,
+            "terrain_band": [
+                19.4761,
+                60.1412
+            ],
+            "min_length": 407.3337,
+            "max_sinuosity": 1.2423,
+            "n": 4
+        }
+    },
+    "classify300": [
+        20.1193,
+        27.1054,
+        36.3313,
+        40.1434
+    ],
+    "aspect_weight": {
+        "N": 1.0,
+        "NE": 0.9881,
+        "E": 0.8523,
+        "SE": 0.618,
+        "S": 0.4283,
+        "SW": 0.4639,
+        "W": 0.8176,
+        "NW": 0.9968
+    },
+    "lifts": {
+        "surface_lift": {
+            "length": [
+                37.6479,
+                910.2059
+            ],
+            "inclination": [
+                5.5928,
+                28.8584
+            ],
+            "vertical": [
+                2.8217,
+                232.3357
+            ],
+            "extreme": {
+                "length": [
+                    17.0277,
+                    1458.8408
+                ],
+                "inclination": [
+                    0.7406,
+                    38.5543
+                ],
+                "vertical": [
+                    0.2999,
+                    377.1041
+                ]
+            },
+            "top_slope_max": 26.214,
+            "bottom_slope_max": 22.1565,
+            "top_elev_max": 2514.8195,
+            "overshoot_max": 0.2494,
+            "counter_max": 1.0586,
+            "capacity": {
+                "p1": 307.04,
+                "p10": 550.0,
+                "p50": 770.0,
+                "p90": 1023.2,
+                "p99": 1908.58
+            },
+            "occupancy": {
+                "p10": 1.0,
+                "p50": 1.0,
+                "p90": 2.0
+            },
+            "n": 1332,
+            "share": null,
+            "interval": null
+        },
+        "chairlift": {
+            "length": [
+                559.5006,
+                1830.1447
+            ],
+            "inclination": [
+                18.3539,
+                38.2351
+            ],
+            "vertical": [
+                128.1907,
+                553.7739
+            ],
+            "extreme": {
+                "length": [
+                    278.7115,
+                    2377.5961
+                ],
+                "inclination": [
+                    8.1418,
+                    46.3397
+                ],
+                "vertical": [
+                    32.1097,
+                    718.628
+                ]
+            },
+            "top_slope_max": 30.0038,
+            "bottom_slope_max": 28.2127,
+            "top_elev_max": 2731.0813,
+            "overshoot_max": 0.0,
+            "counter_max": 5.8164,
+            "capacity": {
+                "p1": 700.0,
+                "p10": 1398.0,
+                "p50": 2400.0,
+                "p90": 3000.0,
+                "p99": 4200.0
+            },
+            "occupancy": {
+                "p10": 3.0,
+                "p50": 4.0,
+                "p90": 6.0
+            },
+            "n": 1092,
+            "share": 0.6559,
+            "interval": {
+                "headway_s": 4.98,
+                "per_person_s": 0.554,
+                "n": 795,
+                "objective": "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q and occupancy n"
+            }
+        },
+        "gondola": {
+            "length": [
+                754.8263,
+                2560.7163
+            ],
+            "inclination": [
+                16.7691,
+                40.6041
+            ],
+            "vertical": [
+                180.2912,
+                786.4807
+            ],
+            "extreme": {
+                "length": [
+                    181.9073,
+                    3848.8172
+                ],
+                "inclination": [
+                    5.4602,
+                    48.7556
+                ],
+                "vertical": [
+                    8.1212,
+                    1157.4042
+                ]
+            },
+            "top_slope_max": 27.9934,
+            "bottom_slope_max": 24.2315,
+            "top_elev_max": 2793.7268,
+            "overshoot_max": 2.0757,
+            "counter_max": 42.1283,
+            "capacity": {
+                "p1": 583.25,
+                "p10": 1500.0,
+                "p50": 2400.0,
+                "p90": 3200.0,
+                "p99": 3900.0
+            },
+            "occupancy": {
+                "p10": 6.0,
+                "p50": 8.0,
+                "p90": 12.0
+            },
+            "n": 491,
+            "share": 0.2949,
+            "interval": {
+                "headway_s": 2.95,
+                "per_person_s": 1.145,
+                "n": 400,
+                "objective": "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q and occupancy n"
+            }
+        },
+        "aerial_tram": {
+            "length": [
+                455.4087,
+                2941.003
+            ],
+            "inclination": [
+                12.567,
+                50.7341
+            ],
+            "vertical": [
+                68.9337,
+                942.0558
+            ],
+            "extreme": {
+                "length": [
+                    129.3479,
+                    3716.3367
+                ],
+                "inclination": [
+                    1.953,
+                    68.4071
+                ],
+                "vertical": [
+                    7.8789,
+                    1160.2952
+                ]
+            },
+            "top_slope_max": 42.5501,
+            "bottom_slope_max": 29.0238,
+            "top_elev_max": 3285.6097,
+            "overshoot_max": 0.0,
+            "counter_max": 162.2274,
+            "capacity": {
+                "p1": 377.0,
+                "p10": 500.0,
+                "p50": 970.0,
+                "p90": 1472.0,
+                "p99": 2279.7
+            },
+            "occupancy": {
+                "p10": 30.0,
+                "p50": 80.0,
+                "p90": 150.0
+            },
+            "n": 82,
+            "share": 0.0492,
+            "interval": null
+        },
+        "funicular": {
+            "length": [
+                57.9019,
+                2056.6031
+            ],
+            "inclination": [
+                17.9892,
+                47.7237
+            ],
+            "vertical": [
+                16.9071,
+                764.7113
+            ],
+            "extreme": {
+                "length": [
+                    29.8179,
+                    2963.2261
+                ],
+                "inclination": [
+                    3.6032,
+                    70.359
+                ],
+                "vertical": [
+                    3.1802,
+                    875.7876
+                ]
+            },
+            "top_slope_max": 39.6322,
+            "bottom_slope_max": 40.514,
+            "top_elev_max": 3233.5662,
+            "overshoot_max": 0.3427,
+            "counter_max": 6.7183,
+            "capacity": {
+                "p1": 105.0,
+                "p10": 105.0,
+                "p50": 980.0,
+                "p90": 2375.0,
+                "p99": 2532.5
+            },
+            "occupancy": {
+                "p10": 8.0,
+                "p50": 8.0,
+                "p90": 200.0
+            },
+            "n": 30,
+            "share": null,
+            "interval": null
+        }
+    },
+    "tram": {
+        "dwell_s": 159.0
+    },
+    "topology": {
+        "top_to_run_start_p75": 40.2559,
+        "bottom_to_run_end_p75": 33.0364,
+        "runs_from_chair_top_median": 4.0
+    },
+    "hubs": {
+        "merge_m": 42.0114,
+        "link_m": 137.5334,
+        "walk_m": 314.2886,
+        "level_eps_m": 8.3809,
+        "transfer_dz_m": 19.6437
+    },
+    "names": {
+        "facility_words": {
+            "surface_lift": [],
+            "chairlift": [
+                "tsd"
+            ],
+            "gondola": [],
+            "aerial_tram": [],
+            "funicular": [],
+            "slope": [
+                "abfahrt",
+                "accès",
+                "chemin",
+                "myrtilles",
+                "piste",
+                "route",
+                "skiroute",
+                "skiweg",
+                "talabfahrt",
+                "variante",
+                "verbindung"
+            ]
+        },
+        "facility_suffixes": {
+            "lift": [
+                "bahn",
+                "lift"
+            ],
+            "slope": [
+                "abfahrt",
+                "hang",
+                "piste",
+                "tour",
+                "weg"
+            ]
+        },
+        "generics": [
+            "alm",
+            "baby",
+            "berg",
+            "col",
+            "eck",
+            "grand",
+            "horn",
+            "kar",
+            "mont",
+            "osses",
+            "petit",
+            "petite",
+            "plan",
+            "pré",
+            "ttes",
+            "tête"
+        ],
+        "ordinal": "arabic",
+        "ordinal_first": 1,
+        "ordinal_names": {
+            "arabic": 255,
+            "roman": 182
+        }
+    },
+    "calibration": {
+        "corridor_max_m": {
+            "value": 450,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "corridor_min_m": {
+            "value": 160,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "corridor_share": {
+            "value": 0.3,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "escalation_count": {
+            "value": 5.0,
+            "objective": "heuristic stopping rule: doublings until the grade weight at the cap exceeds 1 + the cross, sketch and back weights",
+            "fitted_on": "learning set"
+        },
+        "escalation_factor": {
+            "value": 2.0,
+            "objective": "doubling (exterior penalty method)",
+            "fitted_on": "learning set"
+        },
+        "ext_band_share": {
+            "value": 0.4576,
+            "objective": "p5 share of a real run on its class terrain band",
+            "fitted_on": "learning set"
+        },
+        "ext_blue_bonus": {
+            "value": 1.15,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_drop_min_m": {
+            "value": 128.1907,
+            "objective": "chairlift vertical p10",
+            "fitted_on": "learning set"
+        },
+        "ext_nms_m": {
+            "value": 443.5718,
+            "objective": "median distance from a real lift top to the nearest distinct top",
+            "fitted_on": "learning set"
+        },
+        "ext_novelty_m": {
+            "value": 1634.8353,
+            "objective": "p95 distance from a real lift top to the nearest other top",
+            "fitted_on": "learning set"
+        },
+        "ext_opposite_gap_m": {
+            "value": 255.4766,
+            "objective": "p5 distance between real lifts side by side in opposite directions",
+            "fitted_on": "learning set"
+        },
+        "ext_parallel_gap_m": {
+            "value": 22.1579,
+            "objective": "p5 distance between real lifts side by side in the same direction",
+            "fitted_on": "learning set"
+        },
+        "ext_peaks": {
+            "value": 14,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_per_round": {
+            "value": 2,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_realism_min": {
+            "value": 0.1824,
+            "objective": "p5 realism of real runs",
+            "fitted_on": "learning set"
+        },
+        "ext_ring_max_m": {
+            "value": 1298.5726,
+            "objective": "p95 distance from a real lift top to the other lifts' stations",
+            "fitted_on": "learning set"
+        },
+        "ext_ring_min_m": {
+            "value": 270.2968,
+            "objective": "median distance from a real lift top to the other lifts' stations",
+            "fitted_on": "learning set"
+        },
+        "ext_run_gap_m": {
+            "value": 70.383,
+            "objective": "p5 mean gap between distinct real runs from one lift top",
+            "fitted_on": "learning set"
+        },
+        "ext_score_pylons": {
+            "value": 0.01,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_score_runs": {
+            "value": 0.1,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_station_sep_m": {
+            "value": 270.2968,
+            "objective": "median distance from a real lift top to the other lifts' stations",
+            "fitted_on": "learning set"
+        },
+        "ext_system_spacing_m": {
+            "value": 500,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_typ_w0": {
+            "value": 0.4,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "ext_typ_w1": {
+            "value": 0.6,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "grade_above_w": {
+            "value": 2.0,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "grade_below_w": {
+            "value": 0.3,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "grade_flat": {
+            "value": 2.6708,
+            "objective": "p5 along-grade of real runs",
+            "fitted_on": "learning set"
+        },
+        "grade_over_w": {
+            "value": 0.0694,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "grade_uphill_base": {
+            "value": 30.0,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "grade_uphill_limit": {
+            "value": -6,
+            "objective": "CHOICE: hand-set design value listed in the free-parameter register",
+            "fitted_on": "not fitted"
+        },
+        "grade_uphill_slope": {
+            "value": 4.0,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "grid_plan_m": {
+            "value": 40.0,
+            "objective": "twice the routing step",
+            "fitted_on": "learning set"
+        },
+        "grid_route_m": {
+            "value": 20.0,
+            "objective": "largest routing step keeping re-routed learning runs within one class of the 5 m route",
+            "fitted_on": "learning set"
+        },
+        "learn_gradient_m": {
+            "value": 15.4611,
+            "objective": "a quarter of the coarser DEM cell side (sampling theorem)",
+            "fitted_on": "learning set"
+        },
+        "learn_resample_m": {
+            "value": 30.9222,
+            "objective": "half the coarser DEM cell side (sampling theorem)",
+            "fitted_on": "learning set"
+        },
+        "max_turn_deg": {
+            "value": 55.2469,
+            "objective": "p99 turn between consecutive routing-step segments of real runs",
+            "fitted_on": "learning set"
+        },
+        "router_w_back": {
+            "value": 3.0,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "router_w_cross": {
+            "value": 0.375,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "router_w_sketch": {
+            "value": 40.0,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "router_w_turn": {
+            "value": 0.0219,
+            "objective": "coordinate search: median distance of re-routed to real learning runs, routed count kept",
+            "fitted_on": "learning set"
+        },
+        "uphill_max_m": {
+            "value": 19.317,
+            "objective": "p99 cumulative uphill of real runs",
+            "fitted_on": "learning set"
+        }
+    }
+}

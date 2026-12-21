@@ -1,0 +1,120 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skicore"
+version = "2.0.0"
+description = "Ski-resort planner core: terrain, slope routing, lifts, connectivity, capacity and automatic extension."
+readme = "README.md"
+license = "MIT"
+# The vendored Pyodide runtime ships CPython 3.14; numpy and scipy are pinned to its exact wheel versions.
+requires-python = ">=3.14"
+dependencies = ["numpy==2.4.6", "scipy==1.18.0"]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-timeout>=2.3",
+    "hypothesis>=6.100",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    "scipy-stubs==1.18.1.1",
+    "pre-commit>=4",
+    "tifffile>=2025.1",
+    "imagecodecs>=2025.3",
+    "platformdirs>=4",
+    "requests>=2.32",
+    "build>=1.2",
+]
+data = ["pmtiles>=3.4", "mapbox-vector-tile>=2.1", "huggingface_hub>=0.30", "requests>=2.32"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+skicore = ["py.typed"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+# scripts/ and tests/ are sys.path roots (standalone laptop tools and pytest), not packages.
+namespace-packages = ["scripts", "tests"]
+
+[tool.ruff.lint]
+# Every rule, preview rules included; a rule is ignored only where it contradicts the formatter or a binding rule of
+# CLAUDE.md, or where it demands boilerplate that prevents no defect.
+preview = true
+select = ["ALL"]
+ignore = [
+    # The rules the ruff formatter documents as conflicting with it.
+    "W191", "E111", "E114", "E117", "D206", "D300", "Q000", "Q001", "Q002", "Q003", "Q004", "COM812", "COM819",
+    # CLAUDE.md: a closed set raises `ValueError` in its `else` with a message that names what failed, not a bespoke exception class.
+    "TRY003",
+    # CLAUDE.md: no `.get()` with a default around the code's own data; SIM401 rewrites strict branches into exactly that.
+    "SIM401",
+    # CLAUDE.md: a closed set ends in `else: raise ValueError`; these rules would delete that else after a return or raise.
+    "RET505", "RET506",
+    # CLAUDE.md: mapping tables are checked by import-time bijection asserts.
+    "S101",
+    # CLAUDE.md: the worker protocol drives an extension's route batches through generators that return their result.
+    "B901",
+    # CLAUDE.md: docstrings are at most 2-3 lines of prose with Args in Google style; Returns, Yields and Raises sections
+    # would repeat the annotations and the fail-fast raises.
+    "DOC201", "DOC402", "DOC501",
+    # CLAUDE.md: `skicore.api` is the worker's one entry point, with one session method per protocol call.
+    "PLR0904",
+]
+
+[tool.ruff.lint.per-file-ignores]
+# CLAUDE.md: a test's name is the sentence that describes it (a docstring would only repeat it), and a test compares
+# against the literal value it expects, which is data, not an algorithmic constant.
+"tests/**" = ["D1", "PLR2004"]
+# The learning revision comes from git, which only a subprocess can ask; the shipped package and the tests never
+# start one.
+"scripts/**" = ["S404", "S603"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+# The size limits both languages share; the JavaScript gate states the same values.
+max-statements = 50
+max-args = 5
+max-nested-blocks = 5
+
+[tool.ruff.lint.pydocstyle]
+# CLAUDE.md: Args in Google style; the convention also settles the mutually exclusive D203/D211 and D212/D213 pairs.
+convention = "google"
+
+[tool.mypy]
+python_version = "3.14"
+mypy_path = "src:scripts:tests"
+explicit_package_bases = true
+strict = true
+warn_unreachable = true
+strict_bytes = true
+local_partial_types = true
+strict_equality_for_none = true
+disallow_any_unimported = true
+# disallow_any_expr stays off: numpy types every array's shape as tuple[Any, ...], so no numpy expression could pass it.
+disallow_any_decorated = true
+disallow_any_explicit = true
+enable_error_code = [
+    "redundant-self", "redundant-expr", "possibly-undefined", "truthy-bool", "truthy-iterable", "ignore-without-code",
+    "unused-awaitable", "explicit-override", "mutable-override", "unimported-reveal", "deprecated", "exhaustive-match",
+    "untyped-decorator",
+]
+
+[[tool.mypy.overrides]]
+# The one dependency that ships neither inline types nor a stub package; every value read from it is still checked as Any.
+module = ["mapbox_vector_tile"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow and not live' --timeout=900"
+markers = [
+    "slow: backtest and other long-running regression runs",
+    "live: needs network access to Hugging Face",
+]

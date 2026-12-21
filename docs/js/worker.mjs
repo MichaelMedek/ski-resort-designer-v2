@@ -1,0 +1,717 @@
+/*
+Planner worker: boots the vendored Pyodide runtime with numpy, scipy and the skicore wheel, then answers the protocol requests {id, method, args, buf} with {id, result} or {id, error}, one at a time, in arrival order.
+Progress is {progress: stage, pct}; pct = -1 is fatal. Planning happens only in Python; this file is glue.
+The planner also boots one route worker (this file in route mode) per further core, as many as the memory budget holds, and retires the last ones when a terrain window grows beyond it: each holds the same terrain windows, and every route batch an extension hands out is spread over the route workers and the planner itself.
+A route worker holds no design, only terrain, so every loaded design file renews its session, before the design's window arrives when it brings one.
+*/
+import { loadPyodide } from "../vendor/pyodide/pyodide.mjs";
+import { WITH_BUFFER } from "./protocol.mjs";
+import { fetchWithRetry } from "./hf.mjs";
+import { ASSUMED_DEVICE_GIB, admittedWorkers, createJobGate, runBatch } from "./pool.mjs";
+
+const VENDOR = new URL("../vendor/", import.meta.url);
+const RULES = new URL("../rules.json", import.meta.url);
+const RULES_PATH = "rules.json";
+const PERCENT = 100;
+const GLUE = `
+import numpy as _np
+from skicore.api import dispatch as _dispatch, new_session as _new_session, steps as _step_gen
+
+def _session(rules_json, js_progress):
+    def progress(stage, pct):
+        js_progress(stage, pct)
+    return _new_session(rules_json=rules_json, progress=progress)
+
+def _call(session, method, args_json, buf):
+    arr = None if buf is None else _np.frombuffer(buf.to_py(), dtype=_np.float32).copy()
+    return _dispatch(session=session, method=method, args_json=args_json, buf=arr)
+
+def _steps(session, method, args_json, buf):
+    arr = None if buf is None else _np.frombuffer(buf.to_py(), dtype=_np.float32).copy()
+    return _step_gen(session=session, method=method, args_json=args_json, buf=arr)
+`;
+
+const IS_ROUTE_WORKER = new URL(location.href).searchParams.has("route");
+// The route jobs of this route worker, withdrawn while they wait or started.
+const jobGate = createJobGate();
+
+/**
+ * A runtime download stage.
+ * @typedef {"runtime" | "packages" | "planner"} RuntimeStage
+ */
+/**
+ * One request of the protocol.
+ * @typedef {object} WorkerRequest
+ * @property {number} id - request id
+ * @property {string} method - planner method
+ * @property {import("./rpc.mjs").Arguments} args - its arguments
+ * @property {Float32Array | null} buf - the terrain buffer
+ */
+/**
+ * A route batch the planner hands out: JSON route_path jobs and a tick per answered job.
+ * @typedef {object} RouteBatch
+ * @property {{toJs: () => string[]}} jobs - the jobs as JSON argument strings
+ * @property {(done: number) => void} tick - report the number of answered jobs
+ * @property {() => void} destroy - release the proxy
+ */
+/**
+ * The planner's steps of one request: route batches, then the JSON reply.
+ * @typedef {object} StepGenerator
+ * @property {(answers?: string) => IteratorResult<RouteBatch, string>} next - send the answers of the last batch
+ * @property {() => void} destroy - release the proxy
+ */
+/**
+ * The Python session, opaque to JavaScript.
+ * @typedef {import("../vendor/pyodide/pyodide.mjs").PyodideAPI["globals"]} PySession
+ */
+/**
+ * The globals of the runtime, a Python dictionary.
+ * @typedef {InstanceType<import("../vendor/pyodide/pyodide.mjs").PyodideAPI["ffi"]["PyDict"]>} PyDict
+ */
+/**
+ * The glue's entry points on one booted session.
+ * @typedef {object} Planner
+ * @property {PySession} session - the planner session
+ * @property {(session: PySession, method: string, argsJson: string, buf: Float32Array | undefined) => string} call - one request in one go
+ * @property {(session: PySession, method: string, argsJson: string, buf: Float32Array | undefined) => StepGenerator} steps - one request as steps
+ */
+/**
+ * @typedef {import("./pool.mjs").MemberReply} MemberReply
+ */
+/**
+ * One route worker of the pool.
+ * @typedef {object} PoolMember
+ * @property {Worker} worker - the route worker
+ * @property {Map<number, (reply: MemberReply) => void>} pending - its open requests
+ * @property {boolean} ready - whether it has booted
+ */
+/**
+ * A message of a route worker: a planner message, or the confirmation of a withdrawn job.
+ * @typedef {import("./rpc.mjs").PlannerMessage | {id: number, withdrawn: true}} MemberMessage
+ */
+/**
+ * The route workers.
+ * @typedef {object} Pool
+ * @property {() => void} renew - give every route worker a fresh session without terrain
+ * @property {(demMeta: unknown, buf: Float32Array) => void} broadcast - forward a terrain window, with as many route workers as the memory budget holds with it
+ * @property {(jobs: string[], tick: (done: number) => void) => Promise<string[]>} run - answer a batch
+ */
+/**
+ * The session factory is kept so a route worker can replace its session with a fresh one.
+ * @type {{planner: Planner | null, renew: (() => PySession) | null, pool: Pool | null, queue: Promise<void>}}
+ */
+const runtime = { planner: null, renew: null, pool: null, queue: Promise.resolve() };
+
+/**
+ * Stop the app: a fatal progress message reaches the crash screen.
+ * @param {string} message - what failed
+ */
+const fatal = (message) => {
+  postMessage({ progress: `planner worker: ${message}`, pct: -1 });
+};
+
+/**
+ * An unhandled rejection is fatal.
+ * @param {unknown} reason - the rejection reason
+ */
+const fatalRejection = (reason) => {
+  fatal(String(reason));
+};
+
+/**
+ * A callback whose reports move nothing: the bytes of the runtime listing, the messages of the package loader and the reply of a route worker to a new terrain window, which it applies before any later job.
+ */
+const ignoreReport = () => {
+  // Nothing waits for these reports.
+};
+
+/**
+ * The watchdog notice of the runtime listing.
+ */
+const runtimeSlow = () => {
+  postMessage({ slow: "runtime" });
+};
+
+/**
+ * Planner progress of one stage.
+ * @param {string} stage - the stage
+ * @param {number} pct - its percentage
+ */
+const plannerProgress = (stage, pct) => {
+  postMessage({ progress: stage, pct });
+};
+
+/**
+ * Wait for the next task, so that messages that arrived meanwhile are handled first.
+ * @returns {Promise<void>} resolves in the next task
+ */
+const nextTask = async () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+/**
+ * Pyodide maps JS undefined, not null, to None.
+ * @param {Float32Array | null} buf - the terrain buffer of a request
+ * @returns {Float32Array | undefined} the buffer as the glue receives it
+ */
+const pyBuffer = (buf) => (buf === null ? undefined : buf);
+
+/**
+ * An entry point the glue defines, as the opaque value Pyodide returns for it.
+ * @param {PyDict} globals - the globals of the runtime
+ * @param {string} name - the name of the entry point
+ * @returns {unknown} the proxy of the Python function
+ */
+const glueEntry = (globals, name) => globals.get(name);
+
+/**
+ * The runtime stage a vendored file belongs to, for the loading card's byte progress.
+ * @param {string} path - path inside the vendor folder
+ * @returns {RuntimeStage} its stage
+ */
+const stageOf = (path) => {
+  if (path.startsWith("pyodide/") && path.endsWith(".whl")) {
+    return "packages";
+  }
+  if (path.startsWith("pyodide/")) {
+    return "runtime";
+  }
+  return "planner";
+};
+
+/**
+ * The vendor path a runtime request names; any other URL is a broken contract.
+ * @param {URL} url - the requested URL
+ * @param {Readonly<Record<string, {size: number}>>} files - the vendored files
+ * @returns {string} the vendor path, or rules.json
+ * @throws {Error} when the URL is foreign or not vendored
+ */
+const vendorPath = (url, files) => {
+  if (!url.href.startsWith(VENDOR.href)) {
+    if (url.href !== RULES.href) {
+      throw new Error(`the runtime requested a foreign URL ${url.href}`);
+    }
+    return RULES_PATH;
+  }
+  const path = url.href.slice(VENDOR.href.length);
+  if (path !== RULES_PATH && !Object.hasOwn(files, path)) {
+    throw new Error(`the runtime requested an unvendored file ${url.href}`);
+  }
+  return path;
+};
+
+/**
+ * Route every runtime download through the bounded retry and report bytes per stage. The Response keeps the original content type, above all application/wasm for streaming compilation.
+ * @param {Readonly<Record<string, {size: number}>>} files - the vendored files and their sizes
+ */
+const instrumentFetch = (files) => {
+  const totals = { runtime: 0, packages: 0, planner: 0 };
+  /**
+   * @type {Map<string, number>}
+   */
+  const received = new Map();
+  for (const [path, info] of Object.entries(files)) {
+    totals[stageOf(path)] += info.size;
+  }
+  /**
+   * Report the bytes of one stage.
+   * @param {RuntimeStage} stage - the stage
+   */
+  const report = (stage) => {
+    const sum = [...received].reduce((total, [path, bytes]) => (stageOf(path) === stage ? total + bytes : total), 0);
+    postMessage({ progress: stage, pct: Math.min(PERCENT, (PERCENT * sum) / totals[stage]) });
+  };
+  self.fetch = async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+    const path = vendorPath(url, files);
+    /**
+     * Bytes of this file so far.
+     * @param {number} bytes - received bytes
+     */
+    const onBytes = (bytes) => {
+      received.set(path, bytes);
+      if (path !== RULES_PATH) {
+        report(stageOf(path));
+      }
+    };
+    const onSlow = () => {
+      postMessage({ slow: stageOf(path) });
+    };
+    const { bytes, contentType } = await fetchWithRetry({ url: url.href, range: null, onBytes, onSlow });
+    if (contentType === null) {
+      throw new Error(`${url.href} has no content type`);
+    }
+    return new Response(bytes, { status: 200, headers: { "content-type": contentType } });
+  };
+};
+
+/**
+ * The vendored files of VERSIONS.json, with the runtime downloads instrumented.
+ * @returns {Promise<Readonly<Record<string, {size: number}>>>} path and size of every vendored file
+ */
+const readManifest = async () => {
+  const listing = await fetchWithRetry({
+    url: new URL("VERSIONS.json", VENDOR).href,
+    range: null,
+    onBytes: ignoreReport,
+    onSlow: runtimeSlow,
+  });
+  /**
+   * @type {unknown}
+   */
+  const parsed = JSON.parse(new TextDecoder().decode(listing.bytes));
+  const manifest =
+    /**
+     * @type {{files: Readonly<Record<string, {size: number}>>}}
+     */
+    (parsed);
+  instrumentFetch(manifest.files);
+  return manifest.files;
+};
+
+/**
+ * The glue's entry points on a new session, and the factory of further fresh sessions.
+ * @param {import("../vendor/pyodide/pyodide.mjs").PyodideAPI} py - the booted runtime with the glue defined
+ * @param {string} rules - rules.json
+ * @returns {{planner: Planner, renew: () => PySession}} the planner and the session factory
+ * @throws {Error} when the runtime's globals are no dictionary
+ */
+const plannerOf = (py, rules) => {
+  const { globals } = py;
+  if (!(globals instanceof py.ffi.PyDict)) {
+    throw new TypeError("the Pyodide globals are no dictionary");
+  }
+  const newSession =
+    /**
+     * @type {(rulesJson: string, progress: (stage: string, pct: number) => void) => PySession}
+     */
+    (glueEntry(globals, "_session"));
+  /**
+   * A fresh session with the same rules and progress callback.
+   * @returns {PySession} the session
+   */
+  const renew = () => newSession(rules, plannerProgress);
+  const planner = {
+    session: renew(),
+    call:
+      /**
+       * @type {Planner["call"]}
+       */
+      (glueEntry(globals, "_call")),
+    steps:
+      /**
+       * @type {Planner["steps"]}
+       */
+      (glueEntry(globals, "_steps")),
+  };
+  return { planner, renew };
+};
+
+/**
+ * Load the runtime, the packages and the planner wheel, and start a session.
+ * @returns {Promise<{planner: Planner, renew: () => PySession}>} the planner and the session factory
+ * @throws {Error} when the vendored runtime does not hold exactly one skicore wheel
+ */
+const bootRuntime = async () => {
+  const files = await readManifest();
+  const wheels = Object.keys(files).filter((path) => path.startsWith("skicore/"));
+  const [wheel] = wheels;
+  if (wheel === undefined || wheels.length !== 1) {
+    throw new Error(`expected one skicore wheel in the vendored runtime, found ${String(wheels.length)}`);
+  }
+  const py = await loadPyodide({
+    indexURL: new URL("pyodide/", VENDOR).href,
+    lockFileURL: new URL("pyodide/pyodide-lock.json", VENDOR).href,
+  });
+  postMessage({ progress: "runtime", pct: PERCENT });
+  await py.loadPackage(["numpy", "scipy"], {
+    messageCallback: ignoreReport,
+    errorCallback: (message) => {
+      fatal(`package load: ${message}`);
+    },
+  });
+  postMessage({ progress: "packages", pct: PERCENT });
+  await py.loadPackage(new URL(wheel, VENDOR).href, { messageCallback: ignoreReport });
+  const response = await fetch(RULES);
+  const rules = await response.text();
+  py.runPython(GLUE);
+  const booted = plannerOf(py, rules);
+  postMessage({ progress: "planner", pct: PERCENT });
+  return booted;
+};
+
+const poolIds = { next: 1 };
+
+/**
+ * Send one request to a route worker.
+ * @param {PoolMember} member - the route worker
+ * @param {{method: string, args: unknown, buf: Float32Array | null}} request - the request
+ * @param {(reply: MemberReply) => void} onReply - receives its one reply
+ * @returns {number} the id of the request
+ */
+const sendTo = (member, { method, args, buf }, onReply) => {
+  const id = poolIds.next;
+  poolIds.next += 1;
+  member.pending.set(id, onReply);
+  member.worker.postMessage({ id, method, args, buf });
+  return id;
+};
+
+/**
+ * The open request a route worker answers, which it answers once.
+ * @param {PoolMember} member - the route worker
+ * @param {number} id - the id of the request
+ * @returns {(reply: MemberReply) => void} the receiver of its reply
+ * @throws {Error} when the reply answers no open request
+ */
+const answered = (member, id) => {
+  const done = member.pending.get(id);
+  if (done === undefined) {
+    throw new Error(`a route worker answered the unknown request ${String(id)}`);
+  }
+  member.pending.delete(id);
+  return done;
+};
+
+/**
+ * One message of a route worker; a failure in any of them is fatal.
+ * @param {PoolMember} member - the route worker
+ * @param {MemberMessage} data - its message
+ */
+const memberMessage = (member, data) => {
+  if ("progress" in data) {
+    if (data.pct === -1) {
+      fatal(`route worker: ${data.progress}`);
+    }
+    return;
+  }
+  if ("slow" in data) {
+    // A stalled runtime download of a route worker shows the same watchdog message as the planner's own.
+    postMessage({ slow: data.slow });
+    return;
+  }
+  if ("error" in data) {
+    fatal(`route worker: ${data.error.message}`);
+    return;
+  }
+  if ("withdrawn" in data) {
+    answered(member, data.id)({ kind: "withdrawn" });
+    return;
+  }
+  answered(member, data.id)({ kind: "result", result: data.result });
+};
+
+/**
+ * Start one route worker and boot it with the planner's own boot arguments.
+ * @param {import("./rpc.mjs").Arguments} bootArgs - the arguments the planner booted with
+ * @returns {PoolMember} the route worker, ready once its boot is answered
+ */
+const createMember = (bootArgs) => {
+  const worker = new Worker(new URL("worker.mjs?route", import.meta.url), { type: "module" });
+  /**
+   * @type {PoolMember}
+   */
+  const member = { worker, pending: new Map(), ready: false };
+  worker.addEventListener(
+    "message",
+    /**
+     * One message of the route worker.
+     * @param {MessageEvent<MemberMessage>} event - the message
+     */
+    ({ data }) => {
+      memberMessage(member, data);
+    },
+  );
+  worker.addEventListener("error", (event) => {
+    fatal(`route worker: ${event.message}`);
+  });
+  sendTo(member, { method: "boot", args: bootArgs, buf: null }, () => {
+    member.ready = true;
+  });
+  return member;
+};
+
+/**
+ * The device memory the browser reports in GiB, or the assumed device where it reports none.
+ * @returns {number} the device memory in GiB
+ * @throws {TypeError} when the browser reports a device memory that is no number
+ */
+const deviceGib = () => {
+  if (!("deviceMemory" in navigator)) {
+    return ASSUMED_DEVICE_GIB;
+  }
+  if (typeof navigator.deviceMemory !== "number") {
+    throw new TypeError(`navigator.deviceMemory is ${String(navigator.deviceMemory)}, no number`);
+  }
+  return navigator.deviceMemory;
+};
+
+/**
+ * The route workers the memory budget admits on this device with a window of the given bytes.
+ * @param {number} windowBytes - the bytes of the largest window the route workers held, 0 without one
+ * @returns {number} the number of route workers
+ */
+const admitted = (windowBytes) =>
+  admittedWorkers({ cores: navigator.hardwareConcurrency, memoryGib: deviceGib(), windowBytes });
+
+/**
+ * One route worker as a batch sees it.
+ * @param {PoolMember} member - the route worker
+ * @returns {import("./pool.mjs").Lane} its lane
+ */
+const laneOf = (member) => ({
+  isReady: () => member.ready,
+  send: (argsJson, onReply) => {
+    /**
+     * @type {unknown}
+     */
+    const args = JSON.parse(argsJson);
+    return sendTo(member, { method: "route_path", args, buf: null }, onReply);
+  },
+  withdraw: (requestId) => {
+    member.worker.postMessage({ id: requestId, method: "withdraw", args: {}, buf: null });
+  },
+});
+
+/**
+ * The route workers: each boots on its own and answers route_path requests, in order, on the terrain windows the planner forwarded to it before. The pool holds as many as the memory budget admits with the largest window they held: a window beyond what the budget holds for all of them retires the last ones, and none is started again, since their heaps keep that window's size.
+ * @param {Planner} planner - the planner, which routes jobs itself while every route worker's queue is full
+ * @param {import("./rpc.mjs").Arguments} bootArgs - the arguments the planner booted with
+ * @returns {Pool} the pool
+ */
+const createPool = (planner, bootArgs) => {
+  /**
+   * @type {PoolMember[]}
+   */
+  const members = Array.from({ length: admitted(0) }, () => createMember(bootArgs));
+  // The window the route workers hold, so the same window is never sent again, a renewed session holds none; and the bytes of the largest window they held, since a WebAssembly heap never shrinks.
+  const held = { meta: "", peakBytes: 0 };
+  /**
+   * Retire the last route workers until the pool holds no more than the budget admits with the largest window they held; no batch runs meanwhile, since the planner answers one request at a time and broadcasts after its reply.
+   * @param {number} windowBytes - the bytes of the new window
+   */
+  const admit = (windowBytes) => {
+    held.peakBytes = Math.max(held.peakBytes, windowBytes);
+    for (const member of members.splice(admitted(held.peakBytes))) {
+      member.worker.terminate();
+    }
+  };
+  return {
+    // A loaded design replaces the planner's session, and with it the terrain the route workers must hold.
+    renew() {
+      held.meta = "";
+      for (const member of members) {
+        sendTo(member, { method: "renew", args: {}, buf: null }, ignoreReport);
+      }
+    },
+    // A new terrain window reaches every route worker the budget still admits with it, before any later route job.
+    broadcast(demMeta, buf) {
+      const meta = JSON.stringify(demMeta);
+      if (meta === held.meta) {
+        return;
+      }
+      held.meta = meta;
+      admit(buf.byteLength);
+      for (const member of members) {
+        sendTo(member, { method: "set_dem", args: { dem_meta: demMeta }, buf }, ignoreReport);
+      }
+    },
+    // The answers of the jobs of a batch in job order.
+    run: async (jobs, tick) =>
+      runBatch({
+        jobs,
+        tick,
+        lanes: members.map((member) => laneOf(member)),
+        route: (argsJson) => planner.call(planner.session, "route_path", argsJson, undefined),
+        schedule: (task) => {
+          setTimeout(task, 0);
+        },
+      }),
+  };
+};
+
+/**
+ * Answer the route batches of the steps of one request with the pool until the reply arrives.
+ * @param {Pool} pool - the route workers
+ * @param {StepGenerator} generator - the steps of the request
+ * @param {IteratorResult<RouteBatch, string>} step - the current step
+ * @returns {Promise<string>} the JSON reply
+ */
+const drive = async (pool, generator, step) => {
+  if (step.done === true) {
+    return step.value;
+  }
+  const batch = step.value;
+  const answers = await pool.run(batch.jobs.toJs(), (done) => {
+    batch.tick(done);
+  });
+  batch.destroy();
+  return drive(pool, generator, generator.next(`[${answers.join(",")}]`));
+};
+
+/**
+ * One request through the steps of the planner: every route batch it hands out is answered by the pool.
+ * @param {Planner} planner - the planner
+ * @param {WorkerRequest} request - the request
+ * @returns {Promise<string>} the JSON reply
+ * @throws {Error} when the planner worker has no pool
+ */
+const runSteps = async (planner, request) => {
+  const { pool } = runtime;
+  if (pool === null) {
+    throw new Error("the planner worker has no route pool");
+  }
+  const generator = planner.steps(planner.session, request.method, JSON.stringify(request.args), pyBuffer(request.buf));
+  const text = await drive(pool, generator, generator.next());
+  generator.destroy();
+  return text;
+};
+
+/**
+ * The planner of this worker, booting it for the boot request.
+ * @param {WorkerRequest} request - the request
+ * @returns {Promise<Planner>} the booted planner
+ * @throws {Error} when a request other than boot arrives before boot
+ */
+const plannerFor = async ({ method, args }) => {
+  if (method === "boot") {
+    const { planner, renew } = await bootRuntime();
+    runtime.planner = planner;
+    runtime.renew = renew;
+    if (!IS_ROUTE_WORKER) {
+      runtime.pool = createPool(planner, args);
+    }
+  }
+  if (runtime.planner === null) {
+    throw new Error(`${method} arrived before boot`);
+  }
+  return runtime.planner;
+};
+
+/**
+ * Replace a route worker's session with a fresh one, which holds no design and no terrain yet.
+ * @param {Planner} planner - the planner of the route worker
+ * @returns {Record<string, never>} the empty reply
+ * @throws {Error} when this worker is not a booted route worker
+ */
+const renewSession = (planner) => {
+  if (!IS_ROUTE_WORKER || runtime.renew === null) {
+    throw new Error("only a booted route worker renews its session");
+  }
+  planner.session.destroy();
+  planner.session = runtime.renew();
+  return {};
+};
+
+/**
+ * The reply of one request; a new terrain window also reaches every route worker.
+ * @param {WorkerRequest} request - the request
+ * @returns {Promise<import("./rpc.mjs").Reply | Record<string, never>>} the reply
+ */
+const answer = async (request) => {
+  const { method, args, buf } = request;
+  const planner = await plannerFor(request);
+  if (method === "renew") {
+    return renewSession(planner);
+  }
+  const text = IS_ROUTE_WORKER
+    ? planner.call(planner.session, method, JSON.stringify(args), pyBuffer(buf))
+    : await runSteps(planner, request);
+  /**
+   * @type {unknown}
+   */
+  const parsed = JSON.parse(text);
+  const result =
+    /**
+     * @type {import("./rpc.mjs").Reply}
+     */
+    (parsed);
+  const { pool } = runtime;
+  if (pool !== null && "state" in result) {
+    // Every loaded design renews the route workers, with or without terrain, before its window reaches them.
+    if (method === "load_project") {
+      pool.renew();
+    }
+    if (buf !== null && WITH_BUFFER.has(method)) {
+      pool.broadcast(args["dem_meta"], buf);
+    }
+  }
+  return result;
+};
+
+/**
+ * The error type of a failure: a broken contract or an internal error.
+ * @param {unknown} error - what the request threw
+ * @returns {"contract" | "internal"} the type
+ */
+const failureType = (error) =>
+  typeof error === "object" && error !== null && "type" in error && error.type === "ContractError"
+    ? "contract"
+    : "internal";
+
+/**
+ * The message of a failure.
+ * @param {unknown} error - what the request threw
+ * @returns {string} its message
+ */
+const failureMessage = (error) =>
+  String(typeof error === "object" && error !== null && "message" in error ? error.message : error);
+
+/**
+ * Answer one request with its result or its error.
+ * @param {WorkerRequest} request - the request
+ */
+const handle = async (request) => {
+  try {
+    postMessage({ id: request.id, result: await answer(request) });
+  } catch (error) {
+    postMessage({
+      id: request.id,
+      error: { type: failureType(error), message: failureMessage(error), where: request.method },
+    });
+  }
+};
+
+/**
+ * Answer a request once every earlier one is answered.
+ * @param {Promise<void>} previous - the answers of the earlier requests
+ * @param {WorkerRequest} request - the request
+ */
+const after = async (previous, request) => {
+  await previous;
+  if (IS_ROUTE_WORKER) {
+    // One task passes first, so a withdrawal that arrived meanwhile is read before the job starts; from here on the job has started, and a later withdrawal leaves it to its result.
+    await nextTask();
+    if (jobGate.start(request.id)) {
+      postMessage({ id: request.id, withdrawn: true });
+      return;
+    }
+  }
+  await handle(request);
+};
+
+addEventListener(
+  "message",
+  /**
+   * Requests are answered one at a time, in arrival order.
+   * @param {MessageEvent<WorkerRequest>} event - the request
+   */
+  ({ data }) => {
+    if (IS_ROUTE_WORKER && data.method === "withdraw") {
+      // Only a job that has not started is withdrawn; one that started answers with its result, so every job gets exactly one reply.
+      jobGate.withdraw(data.id);
+      return;
+    }
+    if (IS_ROUTE_WORKER) {
+      jobGate.arrive(data.id);
+    }
+    runtime.queue = after(runtime.queue, data);
+  },
+);
+addEventListener("error", (event) => {
+  fatal(event.message);
+});
+addEventListener("unhandledrejection", (event) => {
+  fatalRejection(event.reason);
+});

@@ -1,30 +1,85 @@
+# The single lint gate. Fixers run first, then every checker; each tool runs from the version pinned in pyproject.toml
+# (the .venv) or tests/web/package.json (tests/web/node_modules), so nothing here pins a second version that could drift.
+# Vendored runtime files are byte-pinned by their SHA-256 in VERSIONS.json and must never be rewritten by a fixer.
+exclude: ^docs/vendor/
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
-    rev: v4.5.0
+    rev: v6.0.0
     hooks:
-      - id: check-json
-      - id: check-yaml
+      - id: pretty-format-json
+        args: [--autofix, --indent=4, --no-sort-keys, --no-ensure-ascii]
       - id: end-of-file-fixer
       - id: trailing-whitespace
       - id: mixed-line-ending
-  - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.17.2
+        args: [--fix=lf]
+      - id: fix-byte-order-marker
+      - id: check-json
+      - id: check-yaml
+      - id: check-toml
+      - id: check-ast
+      - id: check-builtin-literals
+      - id: check-docstring-first
+      - id: debug-statements
+      - id: check-case-conflict
+      - id: check-merge-conflict
+      - id: check-symlinks
+      - id: destroyed-symlinks
+      - id: check-executables-have-shebangs
+      - id: check-shebang-scripts-are-executable
+      - id: detect-private-key
+      - id: forbid-submodules
+      - id: name-tests-test
+        args: [--pytest-test-first]
+        files: ^tests/[^/]+\.py$
+  - repo: https://github.com/abravalheri/validate-pyproject
+    rev: v0.27
     hooks:
-      - id: ruff-check
-        types_or: [python, pyi]
-        args: [--fix]
-      - id: ruff-format
-        types_or: [python, pyi]
-  - repo: https://github.com/pre-commit/mirrors-mypy
-    rev: v1.13.0
-    hooks:
-      - id: mypy
-        types_or: [python, pyi]
-        exclude: ^\.claude/
+      - id: validate-pyproject
   - repo: local
     hooks:
+      - id: no-inline-suppressions
+        name: no inline lint, type or format suppressions
+        description: Every finding is fixed in the code; nothing is silenced where it occurs.
+        language: pygrep
+        entry: '(#|//|/\*+)\s*((ruff|mypy|pyright|pylint)\s*:|noqa|type:\s*ignore|pragma:\s*no\s*cover|fmt:\s*(off|on|skip)|prettier-ignore|eslint-disable|eslint-enable|@ts-(ignore|expect-error|nocheck|check))'
+        files: \.(py|pyi|mjs|ts)$
+      - id: ruff-check
+        name: ruff check
+        entry: .venv/bin/ruff check --fix --exit-non-zero-on-fix
+        language: system
+        types_or: [python, pyi]
+        exclude: ^\.claude/
+      - id: ruff-format
+        name: ruff format
+        entry: .venv/bin/ruff format
+        language: system
+        types_or: [python, pyi]
+        exclude: ^\.claude/
+      - id: mypy
+        name: mypy
+        entry: .venv/bin/python -m mypy src scripts tests
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
+        exclude: ^\.claude/
+      - id: prettier
+        name: prettier
+        entry: tests/web/node_modules/.bin/prettier --config tests/web/prettier.json --write
+        language: system
+        files: \.mjs$
       - id: node-check
         name: node --check
         entry: node --check
         language: system
-        types_or: [javascript]
+        files: \.(js|mjs)$
+      - id: eslint
+        name: eslint
+        entry: tests/web/node_modules/.bin/eslint --max-warnings 0 --no-warn-ignored
+        language: system
+        files: \.(mjs|d\.ts)$
+      - id: typecheck-js
+        name: tsc --checkJs (strict)
+        entry: node tests/web/typecheck.mjs
+        language: system
+        files: (\.(mjs|d\.ts)$|^tests/web/(tsconfig\..*|package)\.json$)
+        pass_filenames: false
