@@ -292,10 +292,10 @@ def lzw_decode(*, data: bytes, size: int) -> bytes:
         size: The decoded strip size in bytes.
 
     Returns:
-        The first `size` decoded bytes.
+        The decoded strip, exactly `size` bytes.
 
     Raises:
-        ContractError: An invalid code, or fewer than `size` decoded bytes.
+        ContractError: An invalid code, or a strip that decodes to more or fewer than `size` bytes.
     """
     out = bytearray()
     table: list[bytes] = [*(bytes([i]) for i in range(LZW_CLEAR)), b"", b""]
@@ -322,10 +322,10 @@ def lzw_decode(*, data: bytes, size: int) -> bytes:
             raise ValueError(msg)
         out += entry
         prev = entry
-    if len(out) < size:
-        msg = f"LZW strip decodes to {len(out)} bytes, expected {size}"
+    if len(out) != size:
+        msg = f"LZW strip decodes to {len(out)} bytes, expected exactly {size}"
         raise ContractError(msg)
-    return bytes(out[:size])
+    return bytes(out)
 
 
 def read_window(*, path: Path, bounds: Bounds) -> DemWindow:

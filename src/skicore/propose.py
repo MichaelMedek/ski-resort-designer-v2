@@ -7,7 +7,7 @@ estimated from its type's carriers and never decides which system is proposed.
 
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, replace
-from typing import TypeAliasType
+from typing import TypeAliasType, TypeVar, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -53,6 +53,8 @@ from skicore.router import RoutedRun, admitted, class_path, finish_line, routed_
 from skicore.rules import Rules, count, generated_share
 from skicore.terrain import DemWindow
 from skicore.width import run_widths
+
+T = TypeVar("T")
 
 # Generated runs are blue, red or black: the terrain decides, and black includes expert terrain.
 ADMITTED_LABELS = frozenset({RunClass.EASY, RunClass.INTERMEDIATE, RunClass.ADVANCED, RunClass.EXPERT})
@@ -187,6 +189,55 @@ def lift_id(*, proposal_id: str, k: int) -> str:
     return f"{proposal_id}:l{k}"
 
 
+def gen_slope(*, sid: str, run: GenRun, start: str, end: str) -> Slope:
+    """A generated run as a slope of the design: its one final line, drawn as its own sketch.
+
+    Args:
+        sid: The slope id.
+        run: The generated run.
+        start: The node id it starts at.
+        end: The node id it ends at.
+
+    Returns:
+        The slope.
+    """
+    return Slope(
+        id=sid,
+        name=None,
+        source=None,
+        nodes=(start, end),
+        breaks=(0, len(run.lonlat) - 1),
+        coords=np.column_stack((run.lonlat, run.run.m.z)),
+        sketch=run.lonlat,
+        difficulty=None,
+    )
+
+
+def gen_lift(*, lid: str, lift: GenLift, bottom: str, top: str) -> Lift:
+    """A generated lift as a placed lift of the design, its capacity derived from its type.
+
+    Args:
+        lid: The lift id.
+        lift: The generated lift.
+        bottom: The bottom station's node id.
+        top: The top station's node id.
+
+    Returns:
+        The lift.
+    """
+    return Lift(
+        id=lid,
+        name=None,
+        source=None,
+        lift_type=lift.geo.lift_type,
+        origin=LiftOrigin.PLACED,
+        bottom=bottom,
+        top=top,
+        capacity=None,
+        occupancy=None,
+    )
+
+
 def working_model(*, base: Model, proposals: list[Proposal]) -> Model:
     """The model with the admitted proposals applied under their proposal-local ids.
 
@@ -202,29 +253,10 @@ def working_model(*, base: Model, proposals: list[Proposal]) -> Model:
         b.nodes.update(p.nodes)
         for k, r in enumerate(p.runs):
             sid = slope_id(proposal_id=p.id, k=k)
-            b.slopes[sid] = Slope(
-                id=sid,
-                name=None,
-                source=None,
-                nodes=(r.start, r.end),
-                breaks=(0, len(r.lonlat) - 1),
-                coords=np.column_stack((r.lonlat, r.run.m.z)),
-                sketch=r.lonlat,
-                difficulty=None,
-            )
+            b.slopes[sid] = gen_slope(sid=sid, run=r, start=r.start, end=r.end)
         for k, lift in enumerate(p.lifts):
             lid = lift_id(proposal_id=p.id, k=k)
-            b.lifts[lid] = Lift(
-                id=lid,
-                name=None,
-                source=None,
-                lift_type=lift.geo.lift_type,
-                origin=LiftOrigin.PLACED,
-                bottom=lift.bottom,
-                top=lift.top,
-                capacity=None,
-                occupancy=None,
-            )
+            b.lifts[lid] = gen_lift(lid=lid, lift=lift, bottom=lift.bottom, top=lift.top)
     return b.done()
 
 
@@ -363,7 +395,7 @@ def network(*, ctx: Ctx, model: Model) -> Network:
         infra.append(np.vstack((a, b)))
         if lift.bottom in in_core and lift.top in in_core:
             core_pts.append(np.vstack((a, b)))
-    core_xy = np.vstack(core_pts) if core_pts else np.zeros((0, 2))
+    core_xy: F64 = np.vstack([np.zeros((0, 2)), *core_pts])  # the empty block keeps a network without a core 2D
     cells: NDArray[np.intp] = ctx.pg.cells_of(xy=core_xy)
     act = ctx.pg.xy(cells=np.arange(ctx.pg.n))
     sources: NDArray[np.intp] = np.unique(cells[cells >= 0])
@@ -371,7 +403,7 @@ def network(*, ctx: Ctx, model: Model) -> Network:
     return Network(
         sources=sources,
         dist_core=_distances_to(pts=core_xy, act=act),
-        dist_infra=_distances_to(pts=np.vstack(infra) if infra else np.zeros((0, 2)), act=act),
+        dist_infra=_distances_to(pts=np.vstack([np.zeros((0, 2)), *infra]), act=act),
         stations_xy=stations_xy,
         lift_segments=lift_segments(ctx=ctx, model=model),
         core_nodes=in_core,
@@ -457,7 +489,12 @@ def _admissible(*, ctx: Ctx, fld: RunField, pattern: Pattern, net: Network, line
     """
     cal, pg, rules = ctx.rules.calibration, ctx.pg, ctx.rules
     cells = lines.cells
-    top_cells: NDArray[np.intp] = cells if pattern == Pattern.NEW_TOP else fld.source[cells]
+    if pattern == Pattern.NEW_TOP:
+        top_cells: NDArray[np.intp] = cells
+    elif pattern == Pattern.NEW_VALLEY:
+        top_cells = fld.source[cells]
+    else:
+        assert_never(pattern)
     steep = pg.terrain.steepness[pg.cy[top_cells], pg.cx[top_cells]]
     slope_ok = steep <= max(rules.lifts[t].top_slope_max for t in GENERATABLE)
     elev_ok = pg.z(cells=top_cells) <= max(rules.lifts[t].top_elev_max for t in GENERATABLE)
@@ -807,7 +844,31 @@ def generated_lift(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, lift_type: LiftType
         window=ctx.window,
         rules=ctx.rules,
     )
-    return None if isinstance(geo, Refusal) else geo
+    if isinstance(geo, Refusal):
+        return None
+    elif isinstance(geo, LiftGeometry):
+        return geo
+    else:
+        assert_never(geo)
+
+
+def first_layout(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, types: list[LiftType]) -> LiftGeometry | None:
+    """The generated lift of the first of the types, in order, that has a strict pylon layout on the line.
+
+    Args:
+        ctx: The extension state.
+        bottom_ll: The bottom station (lon, lat).
+        top_ll: The top station (lon, lat).
+        types: The types to try, best first.
+
+    Returns:
+        The lift, or None when none of them has a layout.
+    """
+    for t in types:
+        geo = generated_lift(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, lift_type=t)
+        if geo is not None:
+            return geo
+    return None
 
 
 def joining_lift(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, extra: dict[LiftType, int]) -> LiftGeometry | None:
@@ -827,11 +888,9 @@ def joining_lift(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, extra: dict[LiftType,
     """
     fit = preferred_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll)
     admitted = [t for t in fit if quota_ok(ctx=ctx, lift_type=t, fitting=fit, extra=extra)]
-    for t in [*admitted, *(t for t in fit if t not in admitted)]:
-        geo = generated_lift(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, lift_type=t)
-        if geo is not None:
-            return geo
-    return None
+    return first_layout(
+        ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, types=[*admitted, *(t for t in fit if t not in admitted)]
+    )
 
 
 def lift_conflicts(*, ctx: Ctx, bottom: F64, top: F64, segs: tuple[F64, F64]) -> bool:
@@ -879,7 +938,13 @@ def nearest_ref(*, model: Model, frame: LocalFrame, xy: F64) -> str | None:
     pts = frame.xy_of(lonlat=np.asarray(lonlats, dtype=np.float64))
     d = _distances(points_xy=pts, xy=xy)
     k = int(np.argmin(d))
-    return ids[k] if d.item(k) <= SNAP_M else None
+    near = d.item(k) <= SNAP_M
+    if near:
+        return ids[k]
+    elif not near:
+        return None
+    else:
+        assert_never(near)
 
 
 @dataclass(frozen=True, eq=False)
@@ -893,6 +958,26 @@ class System:
     lift: GenLift
     score: float
     fitting: tuple[LiftType, ...]  # every lift type that fits this line, for the quota's fallback
+
+
+def node_of(*, nodes: dict[str, Node], model: Model, ref: str) -> Node:
+    """A node of a system or proposal itself, else of the model it builds on.
+
+    Args:
+        nodes: The system's or proposal's own nodes.
+        model: The model it builds on.
+        ref: The node id.
+
+    Returns:
+        The node.
+    """
+    own = ref in nodes
+    if own:
+        return nodes[ref]
+    elif not own:
+        return model.nodes[ref]
+    else:
+        assert_never(own)
 
 
 def _node(*, nodes: dict[str, Node], model: Model, frame: LocalFrame, xy: F64, z: float) -> str:
@@ -950,11 +1035,23 @@ def score(*, ctx: Ctx, net: Network, runs: list[GenRun], geo: LiftGeometry, fres
     m = main.m
     skiable = _band_share(steepness=m.steepness, band=rules.runs[main.routed_as].terrain_band)
     cell = ctx.pg.cells_of(xy=fresh_xy[None, :]).item(0)
-    nu = float(min(net.dist_infra.item(cell), cal.ext_novelty_m)) if cell >= 0 else cal.ext_novelty_m
+    if cell >= 0:
+        nu = float(min(net.dist_infra.item(cell), cal.ext_novelty_m))
+    elif cell < 0:  # a station off the planning grid lies beyond the novelty cap of every infrastructure
+        nu = cal.ext_novelty_m
+    else:
+        msg = f"unreachable: plan cell {cell}"
+        raise ValueError(msg)
     aspect: list[float] = [_facing(fall_bearing=m.fall_bearing)]
     alpha = aspect_weight(bearing=np.asarray(aspect, dtype=np.float64), rules=rules).item(0)
     share = generated_share(rules=rules, lift_type=geo.lift_type)
-    blue = cal.ext_blue_bonus if any(r.run.label == RunClass.EASY for r in runs) else 1.0
+    has_easy = any(r.run.label == RunClass.EASY for r in runs)
+    if has_easy:
+        blue = cal.ext_blue_bonus
+    elif not has_easy:
+        blue = 1.0
+    else:
+        assert_never(has_easy)
     v_cap = rules.lifts[geo.lift_type].vertical[1]  # the type's own typical vertical
     return float(
         min(abs(m.drop), v_cap)
@@ -977,16 +1074,33 @@ def _ends(*, run: RoutedRun, pattern: Pattern) -> tuple[tuple[F64, float], tuple
 
     Returns:
         ((fresh xy, fresh z), (network xy, network z)).
-
-    Raises:
-        ValueError: The pattern is unknown.
     """
     first, last = (run.xy[0, :], run.m.z.item(0)), (run.xy[-1, :], run.m.z.item(-1))
     if pattern == Pattern.NEW_TOP:
         return first, last
-    if pattern == Pattern.NEW_VALLEY:
+    elif pattern == Pattern.NEW_VALLEY:
         return last, first
-    raise ValueError(pattern)
+    else:
+        assert_never(pattern)
+
+
+def bottom_top(*, pattern: Pattern, fresh: T, near: T) -> tuple[T, T]:
+    """The (bottom, top) of a lift from its fresh and network stations: a new top is the top, a new valley the bottom.
+
+    Args:
+        pattern: Whether the fresh station is a new top or a new valley station.
+        fresh: The fresh station.
+        near: The station at the network.
+
+    Returns:
+        (bottom, top).
+    """
+    if pattern == Pattern.NEW_TOP:
+        return near, fresh
+    elif pattern == Pattern.NEW_VALLEY:
+        return fresh, near
+    else:
+        assert_never(pattern)
 
 
 def _line_ok(*, ctx: Ctx, net: Network, ends: tuple[F64, F64], fresh_is_new: bool, pattern: Pattern) -> bool:
@@ -1006,14 +1120,10 @@ def _line_ok(*, ctx: Ctx, net: Network, ends: tuple[F64, F64], fresh_is_new: boo
     """
     fresh_xy, net_xy = ends
     sep = ctx.rules.calibration.ext_station_sep_m
+    bottom, top = bottom_top(pattern=pattern, fresh=fresh_xy, near=net_xy)
     return (
         segment_inside_polygon(a=fresh_xy, b=net_xy, polygon_xy=ctx.lasso_xy)
-        and not lift_conflicts(
-            ctx=ctx,
-            bottom=net_xy if pattern == Pattern.NEW_TOP else fresh_xy,
-            top=fresh_xy if pattern == Pattern.NEW_TOP else net_xy,
-            segs=net.lift_segments,
-        )
+        and not lift_conflicts(ctx=ctx, bottom=bottom, top=top, segs=net.lift_segments)
         and not (
             fresh_is_new and len(net.stations_xy) > 0 and _min_distance(points_xy=net.stations_xy, xy=fresh_xy) < sep
         )
@@ -1048,27 +1158,22 @@ def _attach_runs(
     frame = ctx.frame
     out: list[GenRun] = []
     for k, r in enumerate(runs_in):
-        if stations.pattern == Pattern.NEW_TOP:
-            far = (
-                stations.near
-                if k == 0
-                else _node(nodes=nodes, model=model, frame=frame, xy=r.xy[-1, :], z=r.m.z.item(-1))
-            )
-            start, end = stations.fresh, far
+        if k == 0:
+            far = stations.near
+        elif k > 0:
+            _, (far_xy, far_z) = _ends(run=r, pattern=stations.pattern)
+            far = _node(nodes=nodes, model=model, frame=frame, xy=far_xy, z=far_z)
         else:
-            far = (
-                stations.near
-                if k == 0
-                else _node(nodes=nodes, model=model, frame=frame, xy=r.xy[0, :], z=r.m.z.item(0))
-            )
-            start, end = far, stations.fresh
-        if start == end:
+            msg = f"unreachable: run index {k}"
+            raise ValueError(msg)
+        bottom, top = bottom_top(pattern=stations.pattern, fresh=stations.fresh, near=far)
+        if top == bottom:
             continue
         gen = snapped_run(
             ctx=ctx,
             run=r,
-            start=nodes[start] if start in nodes else model.nodes[start],
-            end=nodes[end] if end in nodes else model.nodes[end],
+            start=node_of(nodes=nodes, model=model, ref=top),
+            end=node_of(nodes=nodes, model=model, ref=bottom),
         )
         if gen is not None:
             out.append(gen)
@@ -1129,7 +1234,7 @@ def systems_from_run(*, ctx: Ctx, model: Model, net: Network, runs: list[RoutedR
     )
 
     def lonlat(ref: str) -> F64:
-        return (nodes[ref] if ref in nodes else model.nodes[ref]).lonlat
+        return node_of(nodes=nodes, model=model, ref=ref).lonlat
 
     # The stations are the nodes the run ends snap onto: every later check reads their final place.
     fresh_xy, net_xy = (ctx.frame.xy_of(lonlat=lonlat(ref)[None, :])[0, :] for ref in (fresh, near))
@@ -1137,16 +1242,9 @@ def systems_from_run(*, ctx: Ctx, model: Model, net: Network, runs: list[RoutedR
         ctx=ctx, net=net, ends=(fresh_xy, net_xy), fresh_is_new=fresh in nodes, pattern=pattern
     ):
         return []
-    bottom, top = (near, fresh) if pattern == Pattern.NEW_TOP else (fresh, near)
+    bottom, top = bottom_top(pattern=pattern, fresh=fresh, near=near)
     fit = preferred_types(ctx=ctx, bottom_ll=lonlat(bottom), top_ll=lonlat(top))
-    geo = next(
-        (
-            g
-            for t in fit
-            if (g := generated_lift(ctx=ctx, bottom_ll=lonlat(bottom), top_ll=lonlat(top), lift_type=t)) is not None
-        ),
-        None,
-    )
+    geo = first_layout(ctx=ctx, bottom_ll=lonlat(bottom), top_ll=lonlat(top), types=list(fit))
     if geo is None:
         return []
     gen_runs = _attach_runs(
@@ -1432,6 +1530,16 @@ def reaches_network(*, ctx: Ctx, proposals: list[Proposal]) -> bool:
     return _reached(ctx=ctx, grown=_grown(ctx=ctx, proposals=proposals), proposals=proposals)
 
 
+def next_proposal_id(*, ctx: Ctx) -> str:
+    """The id of the next proposal of the extension."""
+    return f"p{len(ctx.proposals) + 1}"
+
+
+def proposal_ref(*, pid: str, ref: str) -> str:
+    """A local node id moved into a proposal: the proposal id replaces the id's prefix."""
+    return f"{pid}:{ref.split(':', 1)[1]}"
+
+
 def rename_system(*, sys: System, pid: str) -> tuple[dict[str, Node], tuple[GenRun, ...], GenLift]:
     """The system's nodes, runs and lift with its new nodes renamed into a proposal.
 
@@ -1444,7 +1552,13 @@ def rename_system(*, sys: System, pid: str) -> tuple[dict[str, Node], tuple[GenR
     """
 
     def m(ref: str) -> str:
-        return f"{pid}:{ref.split(':', 1)[1]}" if ref.startswith(f"{_NEW_PREFIX}:") else ref
+        new = ref.startswith(f"{_NEW_PREFIX}:")
+        if new:
+            return proposal_ref(pid=pid, ref=ref)
+        elif not new:
+            return ref
+        else:
+            assert_never(new)
 
     nodes = {m(k): Node(id=m(k), lon=v.lon, lat=v.lat, z=v.z) for k, v in sys.nodes.items()}
     runs = tuple(GenRun(start=m(r.start), end=m(r.end), lonlat=r.lonlat, run=r.run) for r in sys.runs)
@@ -1563,7 +1677,7 @@ def _proposal_of(*, ctx: Ctx, sys: System) -> Proposal | None:
     Returns:
         The proposal, or None when the SCC gate excludes it.
     """
-    pid = f"p{len(ctx.proposals) + 1}"
+    pid = next_proposal_id(ctx=ctx)
     nodes, runs, lift = rename_system(sys=sys, pid=pid)
     prop = Proposal(id=pid, depends_on=(), nodes=nodes, runs=runs, lifts=(lift,), score=sys.score)
     if not scc_gate(ctx=ctx, proposals=[*ctx.proposals, prop]):
@@ -1634,13 +1748,13 @@ def round_tick(*, k: int, done: int, total: int) -> int:
     Args:
         k: The round, counted from the second one.
         done: The candidates evaluated so far.
-        total: The round's candidates.
+        total: The round's candidates, positive.
 
     Returns:
         The bar position in ticks.
     """
     lo = 1.0 - 0.5**k
-    return min(int(ROUND_TICKS * (lo + (0.5 ** (k + 1)) * done / max(total, 1))), ROUND_TICKS - 1)
+    return min(int(ROUND_TICKS * (lo + (0.5 ** (k + 1)) * done / total)), ROUND_TICKS - 1)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1682,8 +1796,10 @@ def _plan_round(*, ctx: Ctx, progress: Progress, first: bool, later: int) -> _Ro
     def report(done: int, total: int) -> None:
         if first:
             progress.advance(stage=Stage.CANDIDATES, done=done, total=total)
-        else:
+        elif not first:
             progress.advance(stage=Stage.ROUNDS, done=round_tick(k=later, done=done, total=total), total=ROUND_TICKS)
+        else:
+            assert_never(first)
 
     return _Round(model=model, net=net, cands=cands, traces=traces, report=report)
 
@@ -1750,7 +1866,13 @@ def resolve(*, ref: str, mapping: dict[str, str]) -> str:
     Returns:
         The design node id.
     """
-    return mapping[ref] if ":" in ref else ref
+    local = ":" in ref
+    if local:
+        return mapping[ref]
+    elif not local:
+        return ref
+    else:
+        assert_never(local)
 
 
 def accept(
@@ -1787,31 +1909,32 @@ def accept(
             mapping[nid] = b.new_node(lon=n.lon, lat=n.lat, z=n.z)
         for r in p.runs:
             sid = b.new_slope_id()
-            b.slopes[sid] = Slope(
-                id=sid,
-                name=None,
-                source=None,
-                nodes=(resolve(ref=r.start, mapping=mapping), resolve(ref=r.end, mapping=mapping)),
-                breaks=(0, len(r.lonlat) - 1),
-                coords=np.column_stack((r.lonlat, r.run.m.z)),
-                sketch=r.lonlat,
-                difficulty=None,
-            )
+            start, end = resolve(ref=r.start, mapping=mapping), resolve(ref=r.end, mapping=mapping)
+            b.slopes[sid] = gen_slope(sid=sid, run=r, start=start, end=end)
         for lift in p.lifts:
             lid = b.new_lift_id()
-            b.lifts[lid] = Lift(
-                id=lid,
-                name=None,
-                source=None,
-                lift_type=lift.geo.lift_type,
-                origin=LiftOrigin.PLACED,
-                bottom=resolve(ref=lift.bottom, mapping=mapping),
-                top=resolve(ref=lift.top, mapping=mapping),
-                capacity=None,
-                occupancy=None,
-            )
+            bottom, top = resolve(ref=lift.bottom, mapping=mapping), resolve(ref=lift.top, mapping=mapping)
+            b.lifts[lid] = gen_lift(lid=lid, lift=lift, bottom=bottom, top=top)
         mapping[f"{pid}:accepted"] = pid
     return b.done(), mapping
+
+
+def _pylons_json(*, pylons: F64) -> list[list[float]]:
+    """A lift's pylons for JSON; a lift without pylons holds no rows to round.
+
+    Args:
+        pylons: The pylons, one row each.
+
+    Returns:
+        The rounded rows.
+    """
+    some = len(pylons) > 0
+    if some:
+        return state.ll(a=pylons)
+    elif not some:
+        return []
+    else:
+        assert_never(some)
 
 
 def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
@@ -1832,12 +1955,12 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
             {
                 "id": slope_id(proposal_id=p.id, k=k),
                 "class": gr.run.label.value,
-                "coords": state.ll(np.column_stack((gr.lonlat, m.z))),
-                "width": [state.r(w.item(i), 1) for i in range(len(w))],
+                "coords": state.ll(a=np.column_stack((gr.lonlat, m.z))),
+                "width": [state.r(x=w.item(i), nd=1) for i in range(len(w))],
                 "stats": {
-                    "length": state.r(m.length, 0),
-                    "drop": state.r(m.drop, 0),
-                    "steep300": state.r(m.steep300, 1),
+                    "length": state.r(x=m.length, nd=0),
+                    "drop": state.r(x=m.drop, nd=0),
+                    "steep300": state.r(x=m.steep300, nd=1),
                 },
             }
         )
@@ -1849,13 +1972,13 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
             {
                 "id": lift_id(proposal_id=p.id, k=k),
                 "type": g.lift_type.value,
-                "cable": state.ll(g.cable),
-                "pylons": state.ll(g.pylons) if len(g.pylons) else [],
+                "cable": state.ll(a=g.cable),
+                "pylons": _pylons_json(pylons=g.pylons),
                 "stats": {
-                    "length": state.r(g.length, 0),
-                    "rise": state.r(g.rise, 0),
+                    "length": state.r(x=g.length, nd=0),
+                    "rise": state.r(x=g.rise, nd=0),
                     "n_pylons": g.n_pylons,
-                    "capacity": state.r(gl.capacity.capacity, 0),
+                    "capacity": state.r(x=gl.capacity.capacity, nd=0),
                     "cabin": gl.capacity.cabin,
                 },
                 "notes": notes,

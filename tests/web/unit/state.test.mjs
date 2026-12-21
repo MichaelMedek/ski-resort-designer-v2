@@ -5,7 +5,7 @@ import {
   cellsTouching,
   clipCells,
   colourOf,
-  dropCovered,
+  extremaOf,
   segmentMeetsBox,
   featuresBox,
   hubLinkFeatures,
@@ -16,8 +16,10 @@ import {
   pxPerMetreZ0,
   REFUSALS,
   refusalSentence,
+  routeLegs,
   searchIndex,
   slopeSegments,
+  union,
 } from "../../../docs/js/state.mjs";
 import { CLIENT_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
 import { itemAt } from "../../../docs/js/strict.mjs";
@@ -26,7 +28,6 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 /**
- * @typedef {import("../../../docs/js/state.mjs").Area} Area
  * @typedef {import("../../../docs/js/state.mjs").AreaFeature} AreaFeature
  * @typedef {import("../../../docs/js/state.mjs").CellRow} CellRow
  * @typedef {import("../../../docs/js/state.mjs").IndexRow} IndexRow
@@ -72,16 +73,6 @@ const index =
    */
   (readJson(new URL("index.json", hf)));
 
-/**
- * One area file of the fixture dataset.
- * @param {string} id - the area id
- * @returns {Area} the area
- */
-const area = (id) =>
-  /**
-   * @type {Area}
-   */
-  (readJson(new URL(`areas/${id.slice(0, 2)}/${id}.geojson`, hf)));
 const GRUENTEN = "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797";
 const KRANZEGG = "25ee088e6dc7293a78ff6d3cbeef6526c5495df3";
 
@@ -92,13 +83,6 @@ const KRANZEGG = "25ee088e6dc7293a78ff6d3cbeef6526c5495df3";
  * @returns {number} negative, zero or positive
  */
 const byCodeUnits = (left, right) => (left < right ? -1 : Number(left > right));
-
-/**
- * The ids of the areas, in order.
- * @param {readonly { id: string }[]} areas - the areas
- * @returns {string[]} their ids
- */
-const idsOf = (areas) => areas.map((item) => item.id);
 
 /**
  * A run feature on the given line.
@@ -129,7 +113,7 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     node_not_deletable: { why: "lift station" },
     not_adjacent: {},
     insert_too_close: { distance: 12, limit: 30 },
-    no_route: {},
+    no_route: { why: "separate" },
     same_node: {},
     no_valid_extension: {},
     proposal_depends: {},
@@ -155,6 +139,9 @@ await test("every refusal reason has its sentence, and the extension refusal rea
   );
   for (const why of ["lift station", "shared junction", "sole segment"]) {
     assert.match(refusalSentence({ reason: "node_not_deletable", detail: { why } }), /delete the/u);
+  }
+  for (const why of ["separate", "direction"]) {
+    assert.match(refusalSentence({ reason: "no_route", detail: { why } }), /^No route /u);
   }
   assert.throws(() => refusalSentence({ reason: "something_else", detail: {} }));
   assert.throws(() => refusalSentence({ reason: "node_not_deletable", detail: { why: "unknown" } }));
@@ -234,52 +221,6 @@ await test("choosing a resort fetches exactly that resort, never an overlapping 
   assert.deepEqual(areasToFetch(chosen, new Set()), [GRUENTEN]);
   assert.deepEqual(areasToFetch(chosen, new Set([KRANZEGG])), [GRUENTEN]);
   assert.deepEqual(areasToFetch(chosen, new Set([GRUENTEN])), []);
-});
-
-await test("an umbrella or duplicate area whose features all come with other areas is dropped", () => {
-  const gruenten = area(GRUENTEN);
-  const kranzegg = area(KRANZEGG);
-  const umbrella = {
-    ...gruenten,
-    id: "umbrella",
-    features: [
-      ...gruenten.features,
-      ...kranzegg.features.map((feature) => ({
-        ...feature,
-        properties: { ...feature.properties, id: `${feature.properties.id}#1` },
-      })),
-    ],
-  };
-  assert.deepEqual(idsOf(dropCovered([umbrella, gruenten, kranzegg], [])), [gruenten.id, kranzegg.id]);
-  assert.deepEqual(idsOf(dropCovered([gruenten], [gruenten])), []);
-  assert.deepEqual(idsOf(dropCovered([gruenten, kranzegg], [])), [gruenten.id, kranzegg.id]);
-});
-
-await test("an area whose distinct features only share ids with another area's features is kept", () => {
-  // Regression: alpinfans ids are not unique, so matching by base id alone dropped areas with features of their own.
-  const gruenten = area(GRUENTEN);
-  /** @type {Area} */
-  const twin = {
-    ...gruenten,
-    id: "twin",
-    features: gruenten.features.map((feature) => ({
-      ...feature,
-      geometry: {
-        type: "LineString",
-        coordinates: [
-          [0, 0],
-          [1, 1],
-        ],
-      },
-    })),
-  };
-  assert.deepEqual(idsOf(dropCovered([gruenten, twin], [])), [gruenten.id, "twin"]);
-});
-
-await test("a chosen area with no mapped lines is still loaded, never silently skipped", () => {
-  // Regression: an empty feature set counted as covered, so choosing such a resort loaded nothing.
-  const empty = { ...area(GRUENTEN), id: "empty", features: [] };
-  assert.deepEqual(idsOf(dropCovered([empty], [area(KRANZEGG)])), ["empty"]);
 });
 
 await test("the search lists no area without a lift or a downhill kilometre", () => {
@@ -431,4 +372,47 @@ await test("walk connections are drawn from their own end coordinates", () => {
     [10.1, 47],
   ]);
   assert.equal(itemAt(features, 0).properties.both, false);
+});
+
+await test("route legs join steps on one object by kind and id, never by display name", () => {
+  // Regression: two adjacent slopes that share a name ("Talabfahrt") became one instruction.
+  /** @type {import("../../../docs/js/protocol.mjs").RouteStep[]} */
+  const steps = [
+    { kind: "slope", id: "s1" },
+    { kind: "slope", id: "s1" },
+    { kind: "slope", id: "s2" },
+    { kind: "walk", id: "" },
+    { kind: "walk", id: "" },
+    { kind: "lift", id: "l1" },
+    { kind: "lift_down", id: "l1" },
+    { kind: "slope", id: "s1" },
+  ];
+  assert.deepEqual(
+    routeLegs(steps).map((step) => [step.kind, step.id]),
+    [
+      ["slope", "s1"],
+      ["slope", "s2"],
+      ["walk", ""],
+      ["lift", "l1"],
+      ["lift_down", "l1"],
+      ["slope", "s1"],
+    ],
+  );
+  assert.deepEqual(routeLegs([]), []);
+});
+
+await test("extrema and box unions stream over any number of values and refuse an empty input", () => {
+  // Regression: Math.min(...values) passed whole coordinate arrays as argument lists, which the engine caps.
+  const many = Array.from({ length: 1_000_000 }, (_value, index) => (-1) ** index * index);
+  assert.deepEqual(extremaOf(many), { min: -999_999, max: 999_998 });
+  assert.deepEqual(extremaOf([3]), { min: 3, max: 3 });
+  assert.throws(() => extremaOf([]), /no values/u);
+  const boxes = Array.from({ length: 300_000 }, (_value, index) => ({
+    west: index,
+    south: -index,
+    east: index + 1,
+    north: 1 - index,
+  }));
+  assert.deepEqual(union(boxes), { west: 0, south: -299_999, east: 300_000, north: 1 });
+  assert.throws(() => union([]), /no values/u);
 });

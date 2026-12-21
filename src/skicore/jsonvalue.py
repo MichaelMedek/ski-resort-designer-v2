@@ -6,11 +6,22 @@ Every helper raises a ContractError that starts with the caller's ``where``, so 
 
 import json
 import math
+from collections import Counter
 from typing import TypeAlias
 
 from skicore.errors import ContractError
 
 Json: TypeAlias = "bool | int | float | str | list[Json] | dict[str, Json] | None"
+
+
+def _unique_keys(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
+    """One parsed object; a repeated key breaks the document instead of silently keeping its last value."""
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        repeated = sorted(k for k, n in Counter(k for k, _ in pairs).items() if n > 1)
+        msg = f"JSON object repeats the keys {repeated}"
+        raise ContractError(msg)
+    return out
 
 
 def load_json(*, text: str) -> Json:
@@ -19,7 +30,11 @@ def load_json(*, text: str) -> Json:
     Args:
         text: The JSON document.
     """
-    value: Json = json.loads(text)
+    try:
+        value: Json = json.loads(text, object_pairs_hook=_unique_keys)
+    except RecursionError as e:  # the parser's own nesting limit: the document is broken, not the code
+        msg = f"JSON document of {len(text)} characters nests deeper than the parser allows"
+        raise ContractError(msg) from e
     return value
 
 

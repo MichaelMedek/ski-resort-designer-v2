@@ -81,7 +81,6 @@ if TYPE_CHECKING:
 LABEL = ALPINFANS_DIFFICULTY  # the one map, shared with the import
 CALIBRATION_DEFAULTS = ROOT / "scripts" / "calibration_defaults.json"
 HUB_NEIGHBOURS = 8  # nearest end points searched for the nearest end of another object
-PAIR_SIZE = 2  # a station pair needs two stations
 TRAM_DWELLS_S = 601  # dwell candidates 0..600 s in 1 s steps
 # The carrier-interval fit: a Nelder-Mead start (headway, boarding time per person, s), its tolerance and the rounding.
 INTERVAL_START_S = (4.0, 0.7)
@@ -722,9 +721,7 @@ def _transfer_heights(*, smp: AreaSample, link_m: float) -> list[Record]:
         The height differences, keyed by the station pair.
     """
     st = [e for e in smp.endpoints if e.is_lift]
-    if len(st) < PAIR_SIZE:
-        return []
-    pts = np.asarray([e.xy for e in st], dtype=np.float64)
+    pts = np.asarray([e.xy for e in st], dtype=np.float64).reshape(-1, 2)
     pairs = cKDTree(pts).query_pairs(r=link_m, output_type="ndarray")
     return [
         ((min(st[i].key, st[j].key), max(st[i].key, st[j].key)), abs(st[i].z - st[j].z))

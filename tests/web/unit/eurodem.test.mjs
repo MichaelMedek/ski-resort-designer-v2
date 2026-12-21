@@ -154,6 +154,16 @@ await test("a corrupt strip and a truncated strip throw instead of returning dat
   assert.throws(() => lzwDecode(corrupt, 2 * DEM.width));
 });
 
+await test("a complete strip that decodes to more or fewer bytes than its row holds throws", () => {
+  // Regression: only a short strip was rejected; an oversized one was silently cropped to the row.
+  const at = valueAt(header.offsets, fixture.row0) - fixture.blobStart;
+  const strip = strips.slice(at, at + valueAt(header.counts, fixture.row0));
+  const row = 2 * DEM.width;
+  assert.equal(lzwDecode(strip, row).length, row);
+  assert.throws(() => lzwDecode(strip, row - 2), /decodes to \d+ bytes, expected/v);
+  assert.throws(() => lzwDecode(strip, row + 2), /decodes to \d+ bytes, expected/v);
+});
+
 await test("a header with another grid is a broken contract", async () => {
   const broken = headerBytes.slice();
   const view = new DataView(broken.buffer);

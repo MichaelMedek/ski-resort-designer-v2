@@ -6,6 +6,7 @@ It derives classes, lift geometry, graph, core flags, capacities, widths, names 
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from typing import assert_never
 
 import numpy as np
 
@@ -232,13 +233,13 @@ def renamed(*, derived: Derived, object_id: str, name: str) -> Derived:
 
 def own_name(*, name: str | None, object_id: str) -> str:
     """An object's name: every derived model is named first, so one without a name is a broken invariant."""
-    if name is not None:
-        return name
     if name is None:
         msg = f"object {object_id} reached the derivation without a name"
         raise ContractError(msg)
-    msg = "unreachable: a name is a string or None"
-    raise ValueError(msg)
+    elif isinstance(name, str):
+        return name
+    else:
+        assert_never(name)
 
 
 def with_names(*, model: Model, names: ObjectNames) -> Model:

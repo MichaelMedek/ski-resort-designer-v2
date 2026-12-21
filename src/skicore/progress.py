@@ -2,7 +2,7 @@
 """Progress reporting: real progress per stage, forwarded to the main thread; done never decreases within a stage."""
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Protocol, override
 
 from skicore.errors import ContractError
@@ -41,19 +41,10 @@ class CallbackProgress(Progress):
 
 
 @dataclass
-class Silent(Progress):
-    """Checks progress events and reports none, for calls without a progress bar."""
-
-    @override
-    def advance(self, *, stage: Stage, done: int, total: int) -> None:
-        _check(stage=stage, done=done, total=total)
-
-
-@dataclass
 class Recorder(Progress):
     """For tests: every event, asserting that done never decreases within a stage."""
 
-    events: list[tuple[Stage, int, int]] = field(default_factory=list)
+    events: list[tuple[Stage, int, int]]
 
     @override
     def advance(self, *, stage: Stage, done: int, total: int) -> None:

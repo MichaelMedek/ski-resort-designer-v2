@@ -137,6 +137,13 @@ class Stage(StrEnum):
     CONNECT = "connect"
 
 
+class Outcome(StrEnum):
+    """The two results of a user action: carried out, or refused with the state unchanged."""
+
+    DONE = "done"
+    REFUSED = "refused"
+
+
 class RefusalReason(StrEnum):
     """Why a valid user action was refused; the right panel names it."""
 

@@ -22,6 +22,7 @@ HALF = 0.5  # a majority: more than half of the presences
 LIFT_KINDS = frozenset(t.value for t in LiftType)
 
 Presence = tuple[str, str, object]  # (item, kind or group, the unit it is present in)
+Form = tuple[str, str, tuple[str, str]]  # (item, group, (area, the distinct word or segment it is present in))
 Counts = dict[str, Counter[str]]  # item -> kind or group -> its number of distinct presences
 
 
@@ -187,9 +188,9 @@ def compounds(*, segs: list[Segment]) -> Compounds:
     return Compounds(closed={e: ends[e] for e in productive}, productive=productive)
 
 
-def compound_presences(*, segs: list[Segment], comp: Compounds) -> list[Presence]:
+def compound_presences(*, segs: list[Segment], comp: Compounds) -> list[Form]:
     """Every (ending, group, (area, word)): a word a productive ending closes, in a name of the group in one area."""
-    out: list[Presence] = []
+    out: list[Form] = []
     for s in segs:
         for w in s.words:
             out.extend((e, group_of(kind=s.kind), (s.area_id, w)) for e in comp.productive if w in comp.closed[e])
@@ -271,13 +272,13 @@ def generics(*, segs: list[Segment], comp: Compounds, facilities: Facilities) ->
     lead = heads(segs=segs)
     presences = compound_presences(segs=segs, comp=comp)
     presences += [
-        (s.words[0], group_of(kind=s.kind), (s.area_id, s.words))
+        (s.words[0], group_of(kind=s.kind), (s.area_id, " ".join(s.words)))
         for s in segs
         if len(s.words) > 1 and s.words[0] in lead
     ]
-    areas: defaultdict[str, set[object]] = defaultdict(set)
+    areas: defaultdict[str, set[str]] = defaultdict(set)
     for g, _, unit in presences:
-        areas[g].add(unit[0] if isinstance(unit, tuple) else unit)
+        areas[g].add(unit[0])
     out: list[str] = []
     for g, by_group in _counts(presences=presences).items():
         on_both = all(by_group[k] > 0 for k in NAME_GROUPS)

@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """The directed resort graph of runs, lifts and walks, its strong components and the core areas.
 
-Runs split at every junction and walks never let a skier climb. The nodes are the model's nodes, then one node per run crossing, then one per walk onto a run's interior. Everything
-here is a function of the model's geometry and the terrain alone, built anew after every edit.
+Runs split at every junction and walks never let a skier climb. The nodes are the model's nodes, then one node per
+run crossing, then one per walk onto a run's interior; all of it follows from the geometry and the terrain alone.
 """
 
 from collections import defaultdict
@@ -16,7 +16,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 
-from skicore.constants import COORD_STEP_M, CORE_LIFT_MIN
+from skicore.constants import CORE_LIFT_MIN
 from skicore.geo import F64, Arr, LocalFrame, pair_distance
 from skicore.junctions import (
     Crossings,
@@ -233,8 +233,9 @@ def _walk_edges(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rules: 
     u = np.concatenate((pairs.i, pairs.j))
     v = np.concatenate((pairs.j, pairs.i))
     keep = np.concatenate((w.ij, w.ji))
-    bounded = keep & ~np.tile(pairs.transfer | w.gentle, 2)
-    keep[bounded] = chain_bound(u=u[bounded], v=v[bounded], z=z, eps=rules.hubs.level_eps_m, step=COORD_STEP_M)
+    walkable = np.flatnonzero(keep)
+    free = np.tile(pairs.transfer | w.gentle, 2)[walkable]
+    keep[walkable] = chain_bound(u=u[walkable], v=v[walkable], z=z, free=free, eps=rules.hubs.level_eps_m)
     links, kinds = _links(pairs=pairs, ab=keep[: pairs.i.size], ba=keep[pairs.i.size :], kind=w.kind)
     zero = np.zeros(int(np.sum(keep)))
     edges = _Edges(

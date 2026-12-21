@@ -321,25 +321,27 @@ def _segment_pairs(*, search: Search, spacing: float) -> tuple[Ints, Ints]:
     return pair[:, 0].astype(np.intp), pair[:, 1].astype(np.intp)
 
 
+def _line_shares(*, p: F64, r: F64, q: F64, w: F64) -> tuple[F64, F64]:
+    """Where the lines p + t r and q + u w meet, as t and u; not finite where they are parallel."""
+    den = r[:, 0] * w[:, 1] - r[:, 1] * w[:, 0]
+    d = q - p
+    with np.errstate(divide="ignore", invalid="ignore"):  # parallel lines have no share
+        return (d[:, 0] * w[:, 1] - d[:, 1] * w[:, 0]) / den, (d[:, 0] * r[:, 1] - d[:, 1] * r[:, 0]) / den
+
+
 def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64]:
     """The segment pairs that cross or touch, with the share along each where they meet.
 
     A collinear overlap has no single meeting point and is left to the touches at its ends; where an end of one segment
     lies on the other, its share is exact. The orientation test is affine invariant, so the frame decides nothing.
     """
-    runs, frame = search.runs, search.frame
-    a0 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g]])
-    a1 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g] + 1])
-    b0 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[h]])
-    b1 = frame.xy_of(lonlat=runs.lonlat[runs.seg_v[h] + 1])
+    xy = search.frame.xy_of(lonlat=search.runs.lonlat)
+    a0, a1 = xy[search.runs.seg_v[g]], xy[search.runs.seg_v[g] + 1]
+    b0, b1 = xy[search.runs.seg_v[h]], xy[search.runs.seg_v[h] + 1]
     d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
     d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
     meet = (d1 * d2 <= 0) & (d3 * d4 <= 0) & ~((d1 == 0) & (d2 == 0))
-    r, w, q = a1 - a0, b1 - b0, b0 - a0
-    den = r[:, 0] * w[:, 1] - r[:, 1] * w[:, 0]
-    with np.errstate(divide="ignore", invalid="ignore"):  # a collinear pair has no share and is no meeting
-        t = (q[:, 0] * w[:, 1] - q[:, 1] * w[:, 0]) / den
-        u = (q[:, 0] * r[:, 1] - q[:, 1] * r[:, 0]) / den
+    t, u = _line_shares(p=a0, r=a1 - a0, q=b0, w=b1 - b0)
     t = np.where(d1 == 0, 0.0, np.where(d2 == 0, 1.0, t))
     u = np.where(d3 == 0, 0.0, np.where(d4 == 0, 1.0, u))
     return g[meet], h[meet], np.clip(t[meet], 0.0, 1.0), np.clip(u[meet], 0.0, 1.0)

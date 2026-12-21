@@ -8,7 +8,7 @@ what remains is a place when one of its words is or ends in a toponymic generic.
 import itertools
 import re
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -194,28 +194,28 @@ def ordinal_value(*, text: str, ordinal: Ordinal) -> int:
     """The number an ordinal of the given form writes."""
     if ordinal == Ordinal.ARABIC:
         return int(text)
-    if ordinal == Ordinal.ROMAN:
+    elif ordinal == Ordinal.ROMAN:
         total, rest = 0, text
         for letters, value in _ROMAN_VALUES:
             while rest.startswith(letters):
                 total, rest = total + value, rest[len(letters) :]
         return total
-    msg = f"unreachable: ordinal form {ordinal!r}"
-    raise ValueError(msg)
+    else:
+        assert_never(ordinal)
 
 
 def ordinal_text(*, number: int, ordinal: Ordinal) -> str:
     """A number written in the learned ordinal form."""
     if ordinal == Ordinal.ARABIC:
         return str(number)
-    if ordinal == Ordinal.ROMAN:
+    elif ordinal == Ordinal.ROMAN:
         out, rest = "", number
         for letters, value in _ROMAN_VALUES:
             while rest >= value:
                 out, rest = out + letters, rest - value
         return out
-    msg = f"unreachable: ordinal form {ordinal!r}"
-    raise ValueError(msg)
+    else:
+        assert_never(ordinal)
 
 
 def numbered(*, place: str, taken: frozenset[str], rules: NameRules) -> str:

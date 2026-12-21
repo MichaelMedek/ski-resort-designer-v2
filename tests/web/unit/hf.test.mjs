@@ -151,7 +151,7 @@ await test("a transient failure is retried with linear backoff and the bytes and
     seen.push([received, total]);
   };
   const { result, elapsed } = await drive(
-    hf.fetchWithRetry({ url: "https://x/a", range: null, onBytes, onSlow: ignore }),
+    hf.fetchWithRetry({ url: "https://huggingface.co/x/a", range: null, onBytes, onSlow: ignore }),
   );
   const { bytes, contentType } = await result;
   mock.timers.reset();
@@ -174,7 +174,7 @@ await test("a compressed body reports its size as unknown, since its Content-Len
   /** @type {[number, number][]} */
   const seen = [];
   const { bytes } = await hf.fetchWithRetry({
-    url: "https://x/compressed",
+    url: "https://huggingface.co/x/compressed",
     range: null,
     onBytes: (received, total) => {
       seen.push([received, total]);
@@ -198,7 +198,7 @@ await test("after the last retry the download fails for good", async () => {
     return new Response("busy", { status: 503 });
   };
   const { result } = await drive(
-    hf.fetchWithRetry({ url: "https://x/b", range: null, onBytes: ignore, onSlow: ignore }),
+    hf.fetchWithRetry({ url: "https://huggingface.co/x/b", range: null, onBytes: ignore, onSlow: ignore }),
   );
   await assert.rejects(result, /failed after 3 retries.*HTTP 503/u);
   mock.timers.reset();
@@ -229,7 +229,7 @@ await test("a stalled download reports slowness, is aborted and retried", async 
   };
   const { result, elapsed } = await drive(
     hf.fetchWithRetry({
-      url: "https://x/c",
+      url: "https://huggingface.co/x/c",
       range: null,
       onBytes: ignore,
       onSlow: () => {
@@ -267,7 +267,7 @@ await test("a range must come back as exactly that partial content", async () =>
     return partial(new Uint8Array([1, 2, 3, 4]), "bytes 10-13/100");
   };
   const { bytes } = await hf.fetchWithRetry({
-    url: "https://x/d",
+    url: "https://huggingface.co/x/d",
     range: [10, 14],
     onBytes: ignore,
     onSlow: ignore,
@@ -288,7 +288,7 @@ await test("a partial answer that names other bytes is a broken contract: no ret
         : partial(bytes, contentRange);
     };
     await assert.rejects(
-      hf.fetchWithRetry({ url: "https://x/e", range: [10, 14], onBytes: ignore, onSlow: ignore }),
+      hf.fetchWithRetry({ url: "https://huggingface.co/x/e", range: [10, 14], onBytes: ignore, onSlow: ignore }),
       /answered the range 10-13 with Content-Range/u,
     );
     assert.equal(counter.calls, 1);
@@ -297,7 +297,12 @@ await test("a partial answer that names other bytes is a broken contract: no ret
     await roundTrip();
     return partial(new Uint8Array([1, 2, 3, 4]), "bytes 10-13/*");
   };
-  const { bytes } = await hf.fetchWithRetry({ url: "https://x/f", range: [10, 14], onBytes: ignore, onSlow: ignore });
+  const { bytes } = await hf.fetchWithRetry({
+    url: "https://huggingface.co/x/f",
+    range: [10, 14],
+    onBytes: ignore,
+    onSlow: ignore,
+  });
   assert.equal(bytes.length, 4);
 });
 
@@ -307,7 +312,7 @@ await test("a range answered as the whole file is a broken contract", async () =
     return ok(new Uint8Array([1, 2, 3, 4]), 200);
   };
   await assert.rejects(
-    hf.fetchWithRetry({ url: "https://x/g", range: [0, 4], onBytes: ignore, onSlow: ignore }),
+    hf.fetchWithRetry({ url: "https://huggingface.co/x/g", range: [0, 4], onBytes: ignore, onSlow: ignore }),
     /HTTP 200/u,
   );
 });
@@ -588,9 +593,34 @@ await test("a permanent failure (a missing file) reaches the crash screen at onc
     return new Response("gone", { status: 404 });
   };
   const { result } = await drive(
-    hf.fetchWithRetry({ url: "https://x/gone", range: null, onBytes: ignore, onSlow: ignore }),
+    hf.fetchWithRetry({ url: "https://huggingface.co/x/gone", range: null, onBytes: ignore, onSlow: ignore }),
   );
   await assert.rejects(result, /HTTP 404/u);
+  mock.timers.reset();
+  assert.equal(counter.calls, 1);
+});
+
+await test("an exception of a progress observer reaches the crash screen at once, never retried as a network failure", async () => {
+  // Regression: the retry caught every failure of an attempt, so a broken observer of the app's own was retried as a transport failure.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const counter = { calls: 0 };
+  network.impl = async () => {
+    await roundTrip();
+    counter.calls += 1;
+    return ok(new Uint8Array([1, 2, 3]), 200);
+  };
+  const broken = new RangeError("the progress bar broke");
+  const { result } = await drive(
+    hf.fetchWithRetry({
+      url: "https://huggingface.co/x/observer",
+      range: null,
+      onBytes: () => {
+        throw broken;
+      },
+      onSlow: ignore,
+    }),
+  );
+  await assert.rejects(result, (thrown) => thrown === broken);
   mock.timers.reset();
   assert.equal(counter.calls, 1);
 });
@@ -608,7 +638,7 @@ await test("a body cut short is a dropped connection and is retried, never accep
     });
   };
   const { result } = await drive(
-    hf.fetchWithRetry({ url: "https://x/cut", range: null, onBytes: ignore, onSlow: ignore }),
+    hf.fetchWithRetry({ url: "https://huggingface.co/x/cut", range: null, onBytes: ignore, onSlow: ignore }),
   );
   const { bytes } = await result;
   mock.timers.reset();

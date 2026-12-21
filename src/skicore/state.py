@@ -3,7 +3,7 @@
 
 from collections import Counter
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, assert_never
 
 import numpy as np
 
@@ -12,11 +12,13 @@ from skicore.errors import ContractError
 from skicore.geo import F64
 from skicore.kinds import RUN_CLASS_ORDER, LiftType
 from skicore.model import Model
+from skicore.pylons import PylonSolution
 from skicore.terrain import DemWindow
 
 DECIMALS_LL: Final = 6
 DECIMALS_Z: Final = 1
-# Coordinate rows: (lon, lat, z) for lines, (lon, lat, z_ground, z_top) for pylons.
+# Coordinate rows: (lon, lat) for points, (lon, lat, z) for lines, (lon, lat, z_ground, z_top) for pylons.
+_COLS_LONLAT: Final = 2
 _COLS_LINE: Final = 3
 _COLS_PYLON: Final = 4
 
@@ -31,24 +33,31 @@ class StateMeta:
     proposals: list[dict[str, object]]
 
 
-def r(x: float, nd: int) -> float:
+def r(*, x: float, nd: int) -> float:
     """A number for JSON, rounded to the given decimals."""
     return round(float(x), nd)
 
 
 def _rounded(*, a: F64, nd: int) -> list[float]:
     xs: list[float] = a.tolist()
-    return [r(x, nd) for x in xs]
+    return [r(x=x, nd=nd) for x in xs]
 
 
-def ll(a: F64) -> list[list[float]]:
-    """Coordinates for JSON: lon/lat at the dataset precision, heights to a decimetre."""
+def ll(*, a: F64) -> list[list[float]]:
+    """Coordinates for JSON: lon/lat at the dataset precision, heights to a decimetre.
+
+    Args:
+        a: (n, 2) lon, lat; (n, 3) lon, lat, z for lines; or (n, 4) lon, lat, z_ground, z_top for pylons.
+    """
     out = np.round(np.asarray(a, dtype=np.float64), DECIMALS_LL)
     cols: int = out.shape[1]
-    if cols == _COLS_LINE:
-        out[:, 2] = np.round(out[:, 2], DECIMALS_Z)
-    if cols == _COLS_PYLON:
+    if cols == _COLS_LONLAT:
+        pass
+    elif cols in {_COLS_LINE, _COLS_PYLON}:
         out[:, 2:] = np.round(out[:, 2:], DECIMALS_Z)
+    else:
+        msg = f"unreachable: coordinate rows of {cols} columns"
+        raise ValueError(msg)
     rows: list[list[float]] = out.tolist()
     return rows
 
@@ -66,24 +75,34 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
         "source_id": s.source_id,
         "class": info.run_class.value,
         "class_set": s.difficulty is not None,  # published or set by the user; else the terrain's
-        "coords": ll(s.coords),
+        "coords": ll(a=s.coords),
         "along": _rounded(a=m.s, nd=1),
         "grade": _rounded(a=m.grade, nd=2),
         "width": _rounded(a=info.width, nd=1),
-        "sketch": ll(s.sketch),
+        "sketch": ll(a=s.sketch),
         "stats": {
-            "top_z": r(m.z.item(0), 0),
-            "bottom_z": r(m.z.item(-1), 0),
-            "length": r(m.length, 0),
-            "drop": r(m.drop, 0),
-            "mean_grade": r(100.0 * m.drop / m.length, 1),
-            "steep300": r(m.steep300, 1),
-            "cross_slope": r(cross, 1),
-            "width": r(width, 0),
+            "top_z": r(x=m.z.item(0), nd=0),
+            "bottom_z": r(x=m.z.item(-1), nd=0),
+            "length": r(x=m.length, nd=0),
+            "drop": r(x=m.drop, nd=0),
+            "mean_grade": r(x=100.0 * m.drop / m.length, nd=1),
+            "steep300": r(x=m.steep300, nd=1),
+            "cross_slope": r(x=cross, nd=1),
+            "width": r(x=width, nd=0),
         },
         "in_core": info.in_core,
         "one_way": info.one_way,
     }
+
+
+def _pylon_along(*, solution: PylonSolution | None) -> list[float]:
+    """Where along the line each pylon stands; none for a lift without a cable layout."""
+    if solution is None:
+        return []
+    elif isinstance(solution, PylonSolution):
+        return _rounded(a=solution.s, nd=1)
+    else:
+        assert_never(solution)
 
 
 def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
@@ -99,21 +118,21 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
         "capacity_basis": info.capacity.basis.value,  # set (published or edited), carriers or type
         "bottom": x.bottom,
         "top": x.top,
-        "cable": ll(g.cable),
+        "cable": ll(a=g.cable),
         "along": _rounded(a=g.along, nd=1),
         "ground": _rounded(a=g.ground, nd=1),
-        "pylon_along": _rounded(a=g.solution.s, nd=1) if g.solution is not None else [],
-        "pylons": ll(g.pylons) if len(g.pylons) else [],
+        "pylon_along": _pylon_along(solution=g.solution),
+        "pylons": ll(a=g.pylons),  # (0, 4) without a cable layout
         "stats": {
-            "bottom_z": r(g.bottom.item(2), 0),
-            "top_z": r(g.top.item(2), 0),
-            "length": r(g.length, 0),
-            "inclined_length": r(g.inclined_length, 0),
-            "rise": r(g.rise, 0),
-            "inclination": r(100.0 * g.rise / g.length, 1),
+            "bottom_z": r(x=g.bottom.item(2), nd=0),
+            "top_z": r(x=g.top.item(2), nd=0),
+            "length": r(x=g.length, nd=0),
+            "inclined_length": r(x=g.inclined_length, nd=0),
+            "rise": r(x=g.rise, nd=0),
+            "inclination": r(x=100.0 * g.rise / g.length, nd=1),
             "n_pylons": g.n_pylons,
-            "ride_time": r(g.ride_time, 0),
-            "capacity": r(info.capacity.capacity, 0),
+            "ride_time": r(x=g.ride_time, nd=0),
+            "capacity": r(x=info.capacity.capacity, nd=0),
             "cabin": info.capacity.cabin,
         },
         "notes": info.notes,
@@ -124,9 +143,20 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
     }
 
 
+def _z_range(*, model: Model) -> dict[str, float | None]:
+    """The lowest and highest node of the design; none for an empty design."""
+    empty = not model.nodes
+    if empty:
+        return {"z_min": None, "z_max": None}
+    elif not empty:
+        zs = [n.z for n in model.nodes.values()]
+        return {"z_min": r(x=min(zs), nd=0), "z_max": r(x=max(zs), nd=0)}
+    else:
+        assert_never(empty)
+
+
 def summary_json(*, model: Model, d: Derived) -> dict[str, object]:
     """The design's totals for the summary panel."""
-    zs = [n.z for n in model.nodes.values()]
     km: dict[str, float] = {c.value: 0.0 for c in RUN_CLASS_ORDER}
     for sid in model.slopes:
         km[d.slopes[sid].run_class.value] += d.slopes[sid].m.length / 1000.0
@@ -135,17 +165,16 @@ def summary_json(*, model: Model, d: Derived) -> dict[str, object]:
     return {
         "n_slopes": len(model.slopes),
         "n_lifts": len(model.lifts),
-        "n_disconnected": sum(1 for f in flags if f[0] is False),
-        "n_one_way": sum(1 for f in flags if f[1] is True),
-        "z_min": r(min(zs), 0) if zs else None,
-        "z_max": r(max(zs), 0) if zs else None,
-        "km_by_class": {c.value: r(km[c.value], 2) for c in RUN_CLASS_ORDER},
-        "total_drop": r(sum(v.m.drop for v in d.slopes.values()), 0),
-        "total_slope_length": r(sum(v.m.length for v in d.slopes.values()), 0),
-        "greatest_descent": r(max((v.m.drop for v in d.slopes.values()), default=0.0), 0),
+        "n_disconnected": sum(1 for in_core, _ in flags if in_core is False),  # None: no core area to judge by
+        "n_one_way": sum(1 for _, one_way in flags if one_way is True),
+        **_z_range(model=model),
+        "km_by_class": {c.value: r(x=km[c.value], nd=2) for c in RUN_CLASS_ORDER},
+        "total_drop": r(x=sum(v.m.drop for v in d.slopes.values()), nd=0),
+        "total_slope_length": r(x=sum(v.m.length for v in d.slopes.values()), nd=0),
+        "greatest_descent": r(x=max((v.m.drop for v in d.slopes.values()), default=0.0), nd=0),
         "lifts_by_type": {t.value: by_type[t.value] for t in LiftType},
-        "total_lift_length": r(sum(v.geo.length for v in d.lifts.values()), 0),
-        "total_rise": r(sum(v.geo.rise for v in d.lifts.values()), 0),
+        "total_lift_length": r(x=sum(v.geo.length for v in d.lifts.values()), nd=0),
+        "total_rise": r(x=sum(v.geo.rise for v in d.lifts.values()), nd=0),
     }
 
 
@@ -161,9 +190,9 @@ def nodes_json(*, model: Model) -> list[dict[str, object]]:
     return [
         {
             "id": n.id,
-            "lon": r(n.lon, DECIMALS_LL),
-            "lat": r(n.lat, DECIMALS_LL),
-            "z": r(n.z, DECIMALS_Z),
+            "lon": r(x=n.lon, nd=DECIMALS_LL),
+            "lat": r(x=n.lat, nd=DECIMALS_LL),
+            "z": r(x=n.z, nd=DECIMALS_Z),
             "degree": degree[n.id],
             "is_station": n.id in stations,
         }
@@ -178,8 +207,8 @@ def hub_json(*, d: Derived) -> list[dict[str, object]]:
         {
             "a": g.node_ids[a],
             "b": g.node_ids[b],
-            "a_lonlat": ll(g.frame.lonlat_of(xy=g.xy[[a]])),
-            "b_lonlat": ll(g.frame.lonlat_of(xy=g.xy[[b]])),
+            "a_lonlat": ll(a=g.frame.lonlat_of(xy=g.xy[[a]]))[0],  # one [lon, lat] position per end
+            "b_lonlat": ll(a=g.frame.lonlat_of(xy=g.xy[[b]]))[0],
             "both_ways": both,
         }
         for a, b, both in g.hub_links
@@ -190,26 +219,42 @@ def state_json(
     *, model: Model, derived: Derived | None, window: DemWindow | None, meta: StateMeta
 ) -> dict[str, object]:
     """The whole state message; before any terrain is loaded, the design is empty and has no derivation or window."""
-    if derived is None and model.nodes:
-        msg = "a design with objects is shown only once derived"
-        raise ContractError(msg)
     return {
         "version": meta.version,
         "resort_ids": list(model.resort_ids),
         "nodes": nodes_json(model=model),
-        "slopes": []
-        if derived is None
-        else [slope_json(sid=sid, model=model, d=derived) for sid in sorted(model.slopes)],
-        "lifts": [] if derived is None else [lift_json(lid=lid, model=model, d=derived) for lid in sorted(model.lifts)],
-        "hub_links": [] if derived is None else hub_json(d=derived),
+        **_derived_json(model=model, derived=derived),
         "proposals": meta.proposals,
-        "summary": None if derived is None else summary_json(model=model, d=derived),
-        "dem_window": None if window is None else _bounds_json(window=window),
+        "dem_window": _bounds_json(window=window),
         "undo_depth": meta.undo_depth,
         "area_ids": meta.area_ids,  # every loaded area and unassigned cell, which the main thread fetches only once
     }
 
 
-def _bounds_json(*, window: DemWindow) -> dict[str, float]:
-    b = window.bounds()
-    return {"west": b.west, "south": b.south, "east": b.east, "north": b.north}
+def _derived_json(*, model: Model, derived: Derived | None) -> dict[str, object]:
+    """The derived part of the state message; empty before any terrain is loaded."""
+    if derived is None and model.nodes:
+        msg = "a design with objects is shown only once derived"
+        raise ContractError(msg)
+    elif derived is None:
+        return {"slopes": [], "lifts": [], "hub_links": [], "summary": None}
+    elif isinstance(derived, Derived):
+        return {
+            "slopes": [slope_json(sid=sid, model=model, d=derived) for sid in sorted(model.slopes)],
+            "lifts": [lift_json(lid=lid, model=model, d=derived) for lid in sorted(model.lifts)],
+            "hub_links": hub_json(d=derived),
+            "summary": summary_json(model=model, d=derived),
+        }
+    else:
+        assert_never(derived)
+
+
+def _bounds_json(*, window: DemWindow | None) -> dict[str, float] | None:
+    """The loaded DEM window's bounds; none before any terrain is loaded."""
+    if window is None:
+        return None
+    elif isinstance(window, DemWindow):
+        b = window.bounds()
+        return {"west": b.west, "south": b.south, "east": b.east, "north": b.north}
+    else:
+        assert_never(window)

@@ -12,6 +12,7 @@ import numpy as np
 
 from skicore.connect import MIN_NETWORKS, components, connect_networks
 from skicore.derive import DeriveCache
+from skicore.edits import distinct_points, points_z
 from skicore.errors import Refusal
 from skicore.fields import lasso_fits, plan_grid
 from skicore.geo import F64, frame_for
@@ -20,7 +21,7 @@ from skicore.model import Model
 from skicore.progress import Progress
 from skicore.propose import Ctx, Proposal, RouteBatch, build_loop, design_networks, lasso_networks, working_model
 from skicore.rules import Rules
-from skicore.terrain import DemWindow, elevation
+from skicore.terrain import DemWindow
 
 # A polygon needs three distinct vertices; a closing vertex repeats the first, so two vertices can be closed.
 _MIN_POLYGON_VERTICES = 3
@@ -50,13 +51,12 @@ def _context(*, inputs: LassoInputs, empty: RefusalReason) -> Ctx | Refusal:
         budget, or touches no network.
     """
     model, window, rules = inputs.model, inputs.window, inputs.rules
-    ll = np.asarray(inputs.lasso, dtype=np.float64).reshape(-1, 2)
-    ll = ll[np.concatenate([[True], np.any(np.diff(ll, axis=0) != 0, axis=1)])]
+    ll = distinct_points(lonlat=inputs.lasso)
     if len(ll) >= _MIN_CLOSABLE_VERTICES and np.array_equal(ll[0], ll[-1]):
         ll = ll[:-1]
     if len(ll) < _MIN_POLYGON_VERTICES or not model.lifts:
         return Refusal(reason=empty, detail={})
-    if not np.isfinite(elevation(window=window, lon=ll[:, 0], lat=ll[:, 1])).all():
+    if points_z(window=window, lonlat=ll) is None:
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
     frame = frame_for(lonlat=ll)
     lasso_xy = frame.xy_of(lonlat=ll)

@@ -18,7 +18,7 @@ from skicore.api import Session
 from skicore.areas import importable, validate
 from skicore.constants import METRES_PER_DEG
 from skicore.errors import ContractError
-from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str
+from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
 from skicore.loading import lift_stations, same_object_tol, same_objects
 from skicore.model import Source
 
@@ -276,3 +276,19 @@ def test_an_index_row_with_a_fractional_or_boolean_lift_count_is_a_contract_erro
     for bad in (12.5, True):
         with pytest.raises(ContractError, match="nLifts"):
             index_row(value=[*row[:6], bad, row[7]])
+
+
+def test_a_json_object_that_repeats_a_key_is_a_contract_error_not_its_last_value() -> None:
+    """Regression: the parser kept the last value of a repeated key, so a broken file passed as a different one."""
+    assert load_json(text='{"a": 1, "b": {"c": 2}}') == {"a": 1, "b": {"c": 2}}
+    with pytest.raises(ContractError, match=r"repeats the keys \['a'\]"):
+        load_json(text='{"a": 1, "b": 2, "a": 3}')
+    with pytest.raises(ContractError, match=r"repeats the keys \['c'\]"):
+        load_json(text='[{"c": 1, "c": 1}]')
+
+
+def test_json_nested_beyond_the_parser_limit_is_a_contract_error() -> None:
+    """Regression: a deeply nested document raised RecursionError, not a data fault the crash screen names."""
+    depth = 100_000
+    with pytest.raises(ContractError, match="nests deeper than the parser allows"):
+        load_json(text="[" * depth + "]" * depth)

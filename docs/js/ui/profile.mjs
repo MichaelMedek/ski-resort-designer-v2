@@ -2,6 +2,7 @@
 SVG elevation profiles of the right panel: a slope coloured by local steepness, a lift with terrain, cable and pylons.
 Geometry, including the ground under a lift, comes from the worker; nothing is planned.
 */
+import { extremaOf } from "../state.mjs";
 import { itemAt } from "../strict.mjs";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -93,9 +94,10 @@ const rampColour = (t) => {
 export const slopeProfile = (slope) => {
   const d = slope.along;
   const z = slope.coords.map((c) => c[2]);
-  const { svg, x, y } = frame(itemAt(d, -1), Math.min(...z), Math.max(...z));
+  const height = extremaOf(z);
+  const { svg, x, y } = frame(itemAt(d, -1), height.min, height.max);
   const grades = slope.grade.map((grade) => Math.abs(grade));
-  const steepest = Math.max(...grades);
+  const steepest = extremaOf(grades).max;
   for (const [i, g] of grades.entries()) {
     const stroke = rampColour(steepest > 0 ? g / steepest : 0);
     svg.append(
@@ -120,7 +122,8 @@ export const slopeProfile = (slope) => {
 export const liftProfile = (lift) => {
   const cableD = lift.along;
   const zs = [...lift.cable.map((c) => c[2]), ...lift.ground];
-  const { svg, x, y } = frame(itemAt(cableD, -1), Math.min(...zs), Math.max(...zs));
+  const height = extremaOf(zs);
+  const { svg, x, y } = frame(itemAt(cableD, -1), height.min, height.max);
   /**
    * A polyline's points attribute.
    * @param {readonly number[]} ds - the distances

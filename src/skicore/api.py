@@ -8,14 +8,14 @@ or {"needs_window": bbox} with the session unchanged; a ContractError propagates
 import json
 from collections.abc import Callable, Generator
 from dataclasses import dataclass, replace
-from typing import ParamSpec, TypeVar, cast
+from typing import ParamSpec, TypeVar, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
 from skicore import edits, extension, project
 from skicore.areas import AreaData, validate
-from skicore.constants import SNAP_M
+from skicore.constants import SNAP_M, UNASSIGNED_ID_PREFIX
 from skicore.derive import DeriveCache, Derived, derive, new_cache, renamed, with_names
 from skicore.errors import ContractError, NeedsWindowError, Refusal
 from skicore.geo import F64, LocalFrame
@@ -26,7 +26,6 @@ from skicore.jsonvalue import (
     json_num,
     json_nums,
     json_obj,
-    json_opt_str,
     json_rows,
     json_str,
     json_strs,
@@ -152,6 +151,9 @@ class Session:
             ),
         )
 
+    def _edit_ctx(self, *, window: DemWindow) -> edits.EditContext:
+        return edits.EditContext(window=window, rules=self.rules, cache=self.cache)
+
     def _ok(self, **extra: object) -> Response:
         return {"state": self.state(), **extra}
 
@@ -188,7 +190,13 @@ class Session:
         model = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
         self._commit(model=model, undoable=bool(self.model.resort_ids) or bool(self.model.nodes))
         for a in data:
-            self.areas[a.id] = merged_area(old=self.areas[a.id], new=a) if a.id in self.areas else a
+            known = a.id in self.areas
+            if known:
+                self.areas[a.id] = merged_area(old=self.areas[a.id], new=a)
+            elif not known:
+                self.areas[a.id] = a
+            else:
+                assert_never(known)
         return self._ok(excluded=sorted({x for a in data for x in a.excluded}))
 
     def set_dem(self, *, dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
@@ -224,7 +232,7 @@ class Session:
             a=np.asarray(a, dtype=np.float64),
             b=np.asarray(b, dtype=np.float64),
             lift_type=LiftType(lift_type),
-            ctx=edits.EditContext(window=win, rules=self.rules, cache=self.cache),
+            ctx=self._edit_ctx(window=win),
         )
         if isinstance(res, Refusal):
             return self._refused(r=res)
@@ -236,13 +244,13 @@ class Session:
             model=self.model,
             lift_id=lift_id,
             lift_type=LiftType(lift_type),
-            ctx=edits.EditContext(window=self.win(), rules=self.rules, cache=self.cache),
+            ctx=self._edit_ctx(window=self.win()),
         )
         if isinstance(res, Refusal):
             return self._refused(r=res)
         return self._commit_edit(model=res, then=self._ok)
 
-    def edit(self, *, object_id: str, name: str, difficulty: str | None, capacity: float | None) -> Response:
+    def edit(self, *, object_id: str, name: str, difficulty: RunClass | None, capacity: float | None) -> Response:
         """Set an object's name, and a slope's difficulty or a lift's capacity."""
         if not name.strip():
             msg = "an empty name never reaches the planner"
@@ -251,7 +259,7 @@ class Session:
             model=self.model,
             object_id=object_id,
             name=name.strip(),
-            difficulty=None if difficulty is None else RunClass(difficulty),
+            difficulty=difficulty,
             capacity=capacity,
         )
         if isinstance(res, Refusal):
@@ -282,7 +290,7 @@ class Session:
         The other node is a slope end or a lift station; the two become one node, so the dragged objects connect there.
         """
         target = np.asarray(to, dtype=np.float64)
-        near = edits.nearest_node_except(model=self.model, lonlat=target, within=SNAP_M, node_id=node_id)
+        near = edits.nearest_node(model=self.model, lonlat=target, within=SNAP_M, besides=frozenset({node_id}))
         if near is not None:
             target = self.model.nodes[near].lonlat
         res = edits.move_node(
@@ -290,16 +298,14 @@ class Session:
             graph=self.der().graph,
             node_id=node_id,
             to=target,
-            ctx=edits.EditContext(window=self.win(), rules=self.rules, cache=self.cache),
+            ctx=self._edit_ctx(window=self.win()),
         )
         if isinstance(res, Refusal):
             return self._refused(r=res)
         model = res.model
         # Every slope at the dragged node may have detached, which leaves no node to connect at the drop.
         if near is not None and node_id in model.nodes and near in model.nodes:
-            merged = edits.merge_nodes(
-                model=model, node_ids=[near, node_id], window=self.win(), rules=self.rules, cache=self.cache
-            )
+            merged = edits.merge_nodes(model=model, node_ids=[near, node_id], ctx=self._edit_ctx(window=self.win()))
             if isinstance(merged, Refusal):
                 return self._refused(r=merged)  # the drop would stack two nodes that cannot become one
             model = merged
@@ -307,9 +313,7 @@ class Session:
 
     def merge_nodes(self, *, node_ids: list[str]) -> Response:
         """Merge nodes into one."""
-        res = edits.merge_nodes(
-            model=self.model, node_ids=list(node_ids), window=self.win(), rules=self.rules, cache=self.cache
-        )
+        res = edits.merge_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
         if isinstance(res, Refusal):
             return self._refused(r=res)
         return self._commit_edit(model=res, then=self._ok)
@@ -350,11 +354,15 @@ class Session:
         win = self._win_at(lonlat=lasso)
         if isinstance(win, Refusal):
             return self._refused(r=win)
-        tool = extension.connect if connecting else extension.extend
         inputs = extension.LassoInputs(
             model=self.model, lasso=np.asarray(lasso, dtype=np.float64), window=win, rules=self.rules, cache=self.cache
         )
-        res = yield from tool(inputs=inputs, progress=self.progress)
+        if connecting:
+            res = yield from extension.connect(inputs=inputs, progress=self.progress)
+        elif not connecting:
+            res = yield from extension.extend(inputs=inputs, progress=self.progress)
+        else:
+            assert_never(connecting)
         if isinstance(res, Refusal):
             return self._refused(r=res)
         self.proposals, self.accepted = res, {}
@@ -385,11 +393,8 @@ class Session:
             return self._refused(r=res)
         model, mapping = res
         remaining = [p for p in self.proposals if p.id not in proposal_ids]
-        named, derived = self._derive_named(model=model)
-        self.undo_stack.append((self.model, dict(self.areas)))
-        self.model, self.derived = named, derived
+        self._commit(model=model, undoable=True)
         self.proposals, self.accepted = remaining, mapping  # later proposals stay acceptable after their basis
-        self.version += 1
         return self._ok()
 
     def discard_proposals(self, *, proposal_ids: list[str]) -> Response:
@@ -423,8 +428,10 @@ class Session:
             for crit, route in by.items():
                 if route is None:
                     routes[cap.value][crit.value] = None
-                    continue
-                routes[cap.value][crit.value] = _route_json(model=self.model, derived=d, route=route)
+                elif isinstance(route, Route):
+                    routes[cap.value][crit.value] = _route_json(model=self.model, derived=d, route=route)
+                else:
+                    assert_never(route)
         return {"routes": routes}
 
     def undo(self) -> Response:
@@ -433,12 +440,8 @@ class Session:
             return self._refused(r=Refusal(reason=RefusalReason.NOTHING_TO_UNDO, detail={}))
         model, areas = self.undo_stack.pop()
         self.areas = areas  # an undone load forgets its areas, so loading them again imports them
-        self.model, self.derived = (
-            model,
-            derive(model=model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress),
-        )
-        self.proposals, self.accepted = [], {}
-        self.version += 1
+        derived = derive(model=model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
+        self._keep(model=model, derived=derived, undoable=False)
         return self._ok()
 
     def save(self) -> Response:
@@ -456,7 +459,7 @@ class Session:
         """Replace the session by a saved design, re-matched to the loaded data."""
         data = [validate(geojson=a) for a in areas]
         stored = project.parse(text=project_json)
-        if {a.id for a in data if not a.id.startswith("cell:")} != set(stored.resort_ids):
+        if {a.id for a in data if not a.id.startswith(UNASSIGNED_ID_PREFIX)} != set(stored.resort_ids):
             msg = "the project's resorts and the loaded areas differ"
             raise ContractError(msg)
         if dem_meta is None:
@@ -498,19 +501,23 @@ def _route_json(*, model: Model, derived: Derived, route: Route) -> dict[str, ob
             s0, s1 = g.edge_s0.item(e), g.edge_s1.item(e)
             # This sub-edge's stretch from its exact ends: an attachment point lies between vertices.
             at = np.concatenate(([s0], cum[(cum > s0) & (cum < s1)], [s1]))
-            coords += ll(np.column_stack(tuple(np.interp(at, cum, s.coords[:, k]) for k in range(3))))
+            coords += ll(a=np.column_stack(tuple(np.interp(at, cum, s.coords[:, k]) for k in range(3))))
             steps.append({"kind": "slope", "id": s.id})
         elif kind in {EdgeKind.LIFT, EdgeKind.LIFT_DOWN}:
             geo = derived.lifts[g.edge_entity[e]].geo
-            cable = geo.cable if kind == EdgeKind.LIFT else geo.cable[::-1]
-            coords += ll(cable)
+            if kind == EdgeKind.LIFT:
+                coords += ll(a=geo.cable)
+            elif kind == EdgeKind.LIFT_DOWN:
+                coords += ll(a=geo.cable[::-1])
+            else:
+                assert_never(kind)
             steps.append({"kind": kind.value, "id": g.edge_entity[e]})  # a ride down is shown as such
         elif kind == EdgeKind.WALK:
-            leg = ll(walk_leg(graph=g, edge=e))
+            leg = ll(a=walk_leg(graph=g, edge=e))
             coords += leg
             steps.append({"kind": "walk", "id": "", "coords": leg})  # a walk has no object, only its two ends
         else:
-            raise ValueError(kind)
+            assert_never(kind)
     return {
         "coords": coords,
         "steps": steps,
@@ -545,9 +552,9 @@ class Args:
         """A text argument."""
         return json_str(value=self._get(key=key), where=self._where(key=key))
 
-    def opt_text(self, *, key: str) -> str | None:
-        """A text argument or null."""
-        return json_opt_str(value=self._get(key=key), where=self._where(key=key))
+    def opt_run_class(self, *, key: str) -> RunClass | None:
+        """A run class name or null."""
+        return project.json_opt_run_class(value=self._get(key=key), where=self._where(key=key))
 
     def opt_number(self, *, key: str) -> float | None:
         """A number argument or null."""
@@ -619,7 +626,7 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
         s.edit,
         object_id=q.text(key="object_id"),
         name=q.text(key="name"),
-        difficulty=q.opt_text(key="difficulty"),
+        difficulty=q.opt_run_class(key="difficulty"),
         capacity=q.opt_number(key="capacity"),
     ),
     "delete_object": lambda s, q: q.call(s.delete_object, object_id=q.text(key="object_id")),
@@ -711,15 +718,18 @@ def _paths(*, answers_json: str, n: int) -> list[F64 | None]:
                 east=json_num(value=box["east"], where=where),
                 north=json_num(value=box["north"], where=where),
             )
-        if "path" in answer:
-            path = answer["path"]
-            paths.append(
-                None if path is None else np.asarray(json_rows(value=path, where="route_path"), dtype=np.float64)
-            )
-        else:
+        if "path" not in answer:
             msg = f"route_path: an answer holds a path or needs_window, not {sorted(answer)}"
             raise ContractError(msg)
+        paths.append(_opt_path(value=answer["path"]))
     return paths
+
+
+def _opt_path(*, value: Json) -> F64 | None:
+    """One route_path result's path: its rows, or null where no route exists."""
+    if value is None:
+        return None
+    return np.asarray(json_rows(value=value, where="route_path"), dtype=np.float64)
 
 
 def _batches(*, inner: Generator[RouteBatch, list[F64 | None], Response]) -> Generator[Batch, str, Response]:

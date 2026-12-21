@@ -3,7 +3,8 @@
 
 A pylon goes at the worst clearance violation of a span, recursively; midpoint pylons go on spans longer than the
 type allows; and one more clearance pass follows. The search adds pylons only where one may stand; the verdict then
-checks the whole final cable, so a shortfall no pylon can fix rejects the layout instead of hiding in it.
+checks the whole final cable against the exact bilinear terrain, so a shortfall no pylon can fix rejects the layout
+instead of hiding in it or between the profile positions.
 
 Every span is a catenary between attachment heights (stations at their station height, pylons at the type's pylon
 height); one span is checked in one vectorised step, so a layout takes milliseconds.
@@ -11,7 +12,7 @@ height); one span is checked in one vectorised step, so a layout takes milliseco
 
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import assert_never
+from typing import Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -20,6 +21,25 @@ from skicore.catenary import params
 from skicore.constants import LADDER_CLEARANCE_SHARE, LADDER_SPAN_FACTOR, LIFT_PARAMS
 from skicore.geo import F64
 from skicore.kinds import RUNG_ORDER, LiftType, Rung
+
+
+# Halving a bracket this often narrows it below the double-precision spacing of any position on a lift line.
+BISECTION_STEPS: Final = 64
+
+
+@dataclass(frozen=True, eq=False)
+class Ground:
+    """The terrain under a lift line: its height at the profile positions and the exact bilinear surface between them.
+
+    The knots are the profile positions and the line's patch-edge crossings; between two neighbouring knots the line
+    stays inside one bilinear patch, so the height there is the quadratic through both knots and the piece's middle.
+    """
+
+    s: F64  # profile positions, m, from 0 at the bottom station
+    z: F64  # terrain height at each profile position, m
+    knot_s: F64  # every profile position and patch-edge crossing, ascending, m
+    knot_z: F64  # terrain height at each knot, m
+    mid_z: F64  # terrain height in the middle of each piece between neighbouring knots, m
 
 
 @dataclass(frozen=True, eq=False)
@@ -49,6 +69,7 @@ def _limits(*, lift_type: LiftType, rung: Rung) -> tuple[float, float, float]:
 class _Line:
     s: F64  # profile positions, m
     ground: F64  # terrain height at each position, m
+    surface: Ground  # the exact terrain between the positions
     req: F64  # required clearance at each position (ramped near the stations), m
     span_min: float
     span_max: float
@@ -134,12 +155,11 @@ def _heights(*, anchors: list[int], top: F64, ends: tuple[float, float]) -> list
     return [ends[0], *[float(top[i]) for i in anchors[1:-1]], ends[1]]
 
 
-def _line(*, profile_s: F64, profile_z: F64, lift_type: LiftType, rung: Rung) -> _Line:
+def _line(*, ground: Ground, lift_type: LiftType, rung: Rung) -> _Line:
     """The profile of a lift line with the limits of a ladder rung; the clearance ramps up from the stations.
 
     Args:
-        profile_s: Positions along the lift line, m.
-        profile_z: Terrain height at each position, m.
+        ground: The terrain under the lift line.
         lift_type: The lift type whose pylon parameters apply.
         rung: The ladder rung whose limits apply.
 
@@ -148,10 +168,12 @@ def _line(*, profile_s: F64, profile_z: F64, lift_type: LiftType, rung: Rung) ->
     """
     p = LIFT_PARAMS[lift_type]
     span_min, span_max, clearance = _limits(lift_type=lift_type, rung=rung)
-    length = float(profile_s[-1])
-    d_station = np.minimum(profile_s, length - profile_s)
+    length = float(ground.s[-1])
+    d_station = np.minimum(ground.s, length - ground.s)
     req = p.station_height + (clearance - p.station_height) * np.minimum(1.0, d_station / span_min)
-    return _Line(s=profile_s, ground=profile_z, req=req, span_min=span_min, span_max=span_max, sag=p.sag)
+    return _Line(
+        s=ground.s, ground=ground.z, surface=ground, req=req, span_min=span_min, span_max=span_max, sag=p.sag
+    )
 
 
 def _midpoints(*, line: _Line, pylons: set[int]) -> None:
@@ -172,29 +194,114 @@ def _midpoints(*, line: _Line, pylons: set[int]) -> None:
         pylons |= mids
 
 
-def _above_ground(*, line: _Line, at: NDArray[np.int64], a: F64, x_m: F64, z_c: F64) -> bool:
-    """Whether the cable stays above the ground between the profile positions too, not only at them.
+@dataclass(frozen=True, eq=False)
+class _Pieces:
+    """The pieces of the terrain between neighbouring knots, each with the catenary of the span holding it."""
 
-    The ground is linear between profile positions and the cable convex, so on each interval their gap is smallest at
-    an end (judged by the caller) or where the cable slope equals the ground slope, x_m + a asinh(slope).
+    lo: F64  # start of each piece, m
+    length: F64  # length of each piece, m
+    h0: F64  # terrain height at the start, m
+    beta: F64  # linear coefficient of the terrain's quadratic on the piece's own share, m
+    gamma: F64  # quadratic coefficient on the share, m
+    a: F64  # catenary parameter of the span holding the piece
+    x_m: F64  # its vertex position, m
+    z_c: F64  # its vertex height offset, m
+
+    def gap(self, *, x: F64) -> F64:
+        """The cable's height above the terrain at positions x, one per piece, m."""
+        t = (x - self.lo) / self.length
+        cable = self.z_c + self.a * np.cosh((x - self.x_m) / self.a)
+        return np.asarray(cable - (self.h0 + self.beta * t + self.gamma * t * t))
+
+    def gap_slope(self, *, x: F64) -> F64:
+        """The derivative of the gap at positions x, one per piece."""
+        t = (x - self.lo) / self.length
+        return np.asarray(np.sinh((x - self.x_m) / self.a) - (self.beta + 2.0 * self.gamma * t) / self.length)
+
+    def take(self, *, at: NDArray[np.intp]) -> "_Pieces":
+        """The pieces at the given indices, repeated as often as named."""
+        return _Pieces(
+            lo=self.lo[at],
+            length=self.length[at],
+            h0=self.h0[at],
+            beta=self.beta[at],
+            gamma=self.gamma[at],
+            a=self.a[at],
+            x_m=self.x_m[at],
+            z_c=self.z_c[at],
+        )
+
+
+def _pieces(*, surface: Ground, x: F64, a: F64, x_m: F64, z_c: F64) -> _Pieces:
+    """The terrain pieces of a final cable, each with its quadratic and the catenary of its span.
 
     Args:
-        line: The profile of the lift line.
-        at: Profile indices of the stations and pylons, in order.
+        surface: The terrain under the lift line.
+        x: Positions of the stations and pylons, in order, m.
         a: Catenary parameter of each span.
         x_m: Vertex position of each span, m.
         z_c: Vertex height offset of each span, m.
 
     Returns:
-        Whether the cable keeps above the ground on every interval.
+        Every piece of non-zero length.
     """
-    lo, hi = line.s[:-1], line.s[1:]
-    k = np.searchsorted(at, np.arange(lo.size), side="right") - 1  # the span holding each interval
-    slope = np.diff(line.ground) / (hi - lo)
-    x = x_m[k] + a[k] * np.arcsinh(slope)
-    inside = (x > lo) & (x < hi)
-    gap = z_c[k] + a[k] * np.cosh((x - x_m[k]) / a[k]) - (line.ground[:-1] + slope * (x - lo))
-    return bool(np.all(~inside | (gap >= 0.0)))
+    lo, hi = surface.knot_s[:-1], surface.knot_s[1:]
+    keep = hi > lo
+    h0, h1, hm = surface.knot_z[:-1][keep], surface.knot_z[1:][keep], surface.mid_z[keep]
+    gamma = 2.0 * (h0 + h1 - 2.0 * hm)
+    k = np.clip(np.searchsorted(x, 0.5 * (lo[keep] + hi[keep]), side="right") - 1, 0, a.size - 1)
+    return _Pieces(
+        lo=lo[keep],
+        length=(hi - lo)[keep],
+        h0=h0,
+        beta=h1 - h0 - gamma,
+        gamma=gamma,
+        a=a[k],
+        x_m=x_m[k],
+        z_c=z_c[k],
+    )
+
+
+def _above_surface(*, surface: Ground, x: F64, a: F64, x_m: F64, z_c: F64) -> bool:
+    """Whether the cable stays above the exact bilinear terrain everywhere between the stations.
+
+    On a piece the gap is the catenary minus a quadratic, whose second derivative cosh(u) / a - 2 gamma / L^2 changes
+    sign at most where cosh(u) = 2 gamma a / L^2; between those places the gap's slope is monotone, so its smallest
+    value lies at a piece end or at the one root of its slope that bisection finds.
+
+    Args:
+        surface: The terrain under the lift line.
+        x: Positions of the stations and pylons, in order, m.
+        a: Catenary parameter of each span.
+        x_m: Vertex position of each span, m.
+        z_c: Vertex height offset of each span, m.
+
+    Returns:
+        Whether the gap is nowhere negative.
+    """
+    p = _pieces(surface=surface, x=x, a=a, x_m=x_m, z_c=z_c)
+    hi = p.lo + p.length
+    if bool(np.any(p.gap(x=p.lo) < 0.0)) or bool(np.any(p.gap(x=hi) < 0.0)):
+        return False
+    # The cable is lowest where its vertex falls on the piece, the terrain highest at an end or its concave turn.
+    turn = np.where(p.gamma < 0.0, np.clip(-p.beta / np.minimum(2.0 * p.gamma, -np.finfo(np.float64).tiny), 0, 1), 0)
+    terrain_max = np.maximum(np.maximum(p.h0, p.h0 + p.beta + p.gamma), p.h0 + p.beta * turn + p.gamma * turn * turn)
+    lowest_cable = p.z_c + p.a * np.cosh((np.clip(p.x_m, p.lo, hi) - p.x_m) / p.a)
+    open_ = np.flatnonzero(lowest_cable < terrain_max)  # the pieces the cheap bound does not clear
+    if open_.size == 0:
+        return True
+    q = p.take(at=open_)
+    q_hi = q.lo + q.length
+    w = q.a * np.arccosh(np.maximum(2.0 * q.gamma * q.a / (q.length * q.length), 1.0))
+    cuts = np.sort(np.column_stack((q.lo, np.clip(q.x_m - w, q.lo, q_hi), np.clip(q.x_m + w, q.lo, q_hi), q_hi)))
+    r = q.take(at=np.repeat(np.arange(open_.size, dtype=np.intp), 3))
+    lo, up = cuts[:, :-1].ravel(), cuts[:, 1:].ravel()
+    falls = (r.gap_slope(x=lo) < 0.0) & (r.gap_slope(x=up) > 0.0)  # a minimum lies inside
+    for _ in range(BISECTION_STEPS):
+        mid = 0.5 * (lo + up)
+        down = r.gap_slope(x=mid) < 0.0
+        lo, up = np.where(down, mid, lo), np.where(down, up, mid)
+    return bool(np.all(~falls | (r.gap(x=0.5 * (lo + up)) >= 0.0)))
 
 
 def _clears(*, line: _Line, anchors: list[int], z: list[float]) -> bool:
@@ -202,7 +309,7 @@ def _clears(*, line: _Line, anchors: list[int], z: list[float]) -> bool:
 
     Every profile point strictly inside every span counts: where a pylon could stand it needs the required clearance,
     and closer than the minimum span to an anchor (exempt from the line clearance) the cable stays above ground, as it
-    does everywhere between the profile points.
+    does everywhere on the exact terrain between the profile points.
 
     Args:
         line: The profile of the lift line.
@@ -223,17 +330,16 @@ def _clears(*, line: _Line, anchors: list[int], z: list[float]) -> bool:
     si = line.s[inner]
     clearance = z_c[k] + a[k] * np.cosh((si - x_m[k]) / a[k]) - line.ground[inner]
     exempt = (si - x[k] < line.span_min) | (x[k + 1] - si < line.span_min)
-    return bool(np.all(clearance >= np.where(exempt, 0.0, line.req[inner]))) and _above_ground(
-        line=line, at=at, a=a, x_m=x_m, z_c=z_c
+    return bool(np.all(clearance >= np.where(exempt, 0.0, line.req[inner]))) and _above_surface(
+        surface=line.surface, x=x, a=a, x_m=x_m, z_c=z_c
     )
 
 
-def place(*, profile_s: F64, profile_z: F64, lift_type: LiftType, rung: Rung) -> PylonSolution | None:
+def place(*, ground: Ground, lift_type: LiftType, rung: Rung) -> PylonSolution | None:
     """The greedy layout on one rung.
 
     Args:
-        profile_s: Positions along the lift line, m.
-        profile_z: Terrain height at each position, m.
+        ground: The terrain under the lift line.
         lift_type: The lift type whose pylon parameters apply.
         rung: The ladder rung whose limits apply.
 
@@ -242,7 +348,8 @@ def place(*, profile_s: F64, profile_z: F64, lift_type: LiftType, rung: Rung) ->
         than the type allows.
     """
     p = LIFT_PARAMS[lift_type]
-    line = _line(profile_s=profile_s, profile_z=profile_z, lift_type=lift_type, rung=rung)
+    line = _line(ground=ground, lift_type=lift_type, rung=rung)
+    profile_s, profile_z = ground.s, ground.z
     n = len(profile_s)
     top = profile_z + p.pylon_height
     ends = (float(profile_z[0] + p.station_height), float(profile_z[-1] + p.station_height))
@@ -267,19 +374,18 @@ def place(*, profile_s: F64, profile_z: F64, lift_type: LiftType, rung: Rung) ->
     )
 
 
-def place_with_ladder(*, profile_s: F64, profile_z: F64, lift_type: LiftType) -> PylonSolution | None:
+def place_with_ladder(*, ground: Ground, lift_type: LiftType) -> PylonSolution | None:
     """Strict, then reduced clearance, then doubled span; None when no rung has a layout.
 
     Args:
-        profile_s: Positions along the lift line, m.
-        profile_z: Terrain height at each position, m.
+        ground: The terrain under the lift line.
         lift_type: The lift type whose pylon parameters apply.
 
     Returns:
         The layout of the first rung that has one.
     """
     for rung in RUNG_ORDER:
-        sol = place(profile_s=profile_s, profile_z=profile_z, lift_type=lift_type, rung=rung)
+        sol = place(ground=ground, lift_type=lift_type, rung=rung)
         if sol is not None:
             return sol
     return None

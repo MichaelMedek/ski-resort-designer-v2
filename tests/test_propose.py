@@ -2,6 +2,7 @@
 """Automatic extension and resort connection on the fixture resorts (one extension per module, shared)."""
 
 from dataclasses import replace
+from typing import assert_never
 
 import numpy as np
 import pytest
@@ -38,7 +39,6 @@ from skicore.polyline import measure
 from skicore.progress import Recorder
 from skicore.propose import (
     Ctx,
-    Network,
     Proposal,
     System,
     admit,
@@ -51,6 +51,7 @@ from skicore.propose import (
     lift_id,
     network,
     networks_kept,
+    node_of,
     preferred_masks,
     preferred_types,
     quota_ok,
@@ -80,7 +81,7 @@ def lasso_of(*, name: str, shrink: float) -> list[list[float]]:
 @pytest.fixture(scope="module")
 def extended(rules_text: str) -> tuple[Session, J, list[list[float]], Recorder]:
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
-    rec = Recorder()
+    rec = Recorder(events=[])
     s.progress = rec
     lasso = lasso_of(name="hochzeiger", shrink=0.10)
     return s, call(session=s, method="extend", args={"lasso": lasso}, buf=None), lasso, rec
@@ -134,7 +135,7 @@ def test_extension_progress_is_monotonic_and_ends_at_its_total(
 def test_accepting_respects_dependencies_and_is_one_undo_step(
     rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
 ) -> None:
-    _, out, lasso, _ = extended
+    _, _, lasso, _ = extended
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
     out2 = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     props = out2["state"]["proposals"]
@@ -153,7 +154,6 @@ def test_accepting_respects_dependencies_and_is_one_undo_step(
     assert len(s.undo_stack) == depth + 1
     call(session=s, method="undo", args={}, buf=None)
     assert len(s.model.lifts) == before
-    del out
 
 
 def test_every_accepted_system_is_in_the_core(
@@ -331,7 +331,7 @@ def test_the_hops_of_a_joining_chain_count_each_other_in_the_type_mix(
         ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict(n_generated))
         extra = dict.fromkeys(GENERATABLE, 0)
         for g in p.lifts:
-            bottom, top = (p.nodes[n] if n in p.nodes else s.model.nodes[n] for n in (g.bottom, g.top))
+            bottom, top = (node_of(nodes=p.nodes, model=s.model, ref=n) for n in (g.bottom, g.top))
             fit = preferred_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
             admitted = [t for t in fit if quota_ok(ctx=ctx, lift_type=t, fitting=fit, extra=extra)]
             order = [*admitted, *(t for t in fit if t not in admitted)]
@@ -429,7 +429,7 @@ def test_a_snapped_generated_run_carries_the_measures_of_its_final_line(
     xy = ctx.frame.xy_of(lonlat=r.lonlat)
     moved = ctx.frame.lonlat_of(xy=(xy[:1, :] + xy[3:4, :]) / 2.0)[0, :]  # a start a few metres down the line
     start = Node(id="start", lon=moved.item(0), lat=moved.item(1), z=0.0)
-    end = p.nodes[r.end] if r.end in p.nodes else s.model.nodes[r.end]
+    end = node_of(nodes=p.nodes, model=s.model, ref=r.end)
     gen = snapped_run(ctx=ctx, run=r.run, start=start, end=end)
     assert gen is not None
     assert np.array_equal(gen.lonlat[0, :], start.lonlat)
@@ -455,7 +455,7 @@ def test_every_proposed_run_ends_on_its_nodes_with_the_heights_of_its_final_line
     for p in s.proposals:
         for r in p.runs:
             for ref, k in ((r.start, 0), (r.end, -1)):
-                node = p.nodes[ref] if ref in p.nodes else s.model.nodes[ref]
+                node = node_of(nodes=p.nodes, model=s.model, ref=ref)
                 assert np.array_equal(r.lonlat[k, :], node.lonlat), (p.id, ref)
             assert len(r.run.m.z) == len(r.lonlat)
             assert r.run.m.length == pytest.approx(float(np.sum(np.hypot(*np.diff(r.run.m.xy, axis=0).T))))
@@ -470,7 +470,7 @@ def test_a_retyped_system_carries_the_score_of_its_final_type(
     net = network(ctx=ctx, model=working_model(base=s.model, proposals=[]))
     p = s.proposals[0]
     lift = p.lifts[0]
-    ends = [(p.nodes[n] if n in p.nodes else s.model.nodes[n]).lonlat for n in (lift.bottom, lift.top)]
+    ends = [node_of(nodes=p.nodes, model=s.model, ref=n).lonlat for n in (lift.bottom, lift.top)]
     fresh_xy = ctx.frame.xy_of(lonlat=ends[1][None, :])[0, :]
     others = [
         t
@@ -507,7 +507,11 @@ def first_merge_moving_a_kept_node(*, s: Session) -> tuple[Model, str, str]:
             target, other = min(a, ids[j]), max(a, ids[j])
             if d.item(j) <= 0 or all(other in sl.nodes for sl in model.slopes.values() if target in sl.nodes):
                 continue
-            res = edits.merge_nodes(model=model, node_ids=[a, ids[j]], window=s.win(), rules=s.rules, cache=new_cache())
+            res = edits.merge_nodes(
+                model=model,
+                node_ids=[a, ids[j]],
+                ctx=edits.EditContext(window=s.win(), rules=s.rules, cache=new_cache()),
+            )
             if not isinstance(res, Refusal):
                 return res, target, other
     msg = "no merge of two nearby nodes applies"
@@ -577,7 +581,9 @@ def test_a_merge_a_slope_cannot_descend_to_is_refused_and_changes_nothing(hochze
         if not near:
             continue
         pair = [bottom, min(near, key=lambda n: gap(n, bottom))]
-        res = edits.merge_nodes(model=model, node_ids=pair, window=s.win(), rules=s.rules, cache=new_cache())
+        res = edits.merge_nodes(
+            model=model, node_ids=pair, ctx=edits.EditContext(window=s.win(), rules=s.rules, cache=new_cache())
+        )
         if isinstance(res, Refusal) and res.reason == RefusalReason.MERGE_NO_DESCENT:
             group = pair
             break
@@ -621,11 +627,10 @@ def test_extend_admits_nothing_that_joins_two_networks(connected: tuple[Session,
     assert not scc_gate(ctx=ctx, proposals=list(s.proposals))
 
 
-def system_of(*, ctx: Ctx, net: Network, p: Proposal, fitting: tuple[LiftType, ...], value: float) -> System:
+def system_of(*, ctx: Ctx, p: Proposal, fitting: tuple[LiftType, ...], value: float) -> System:
     """A proposal's system as it stood before admission, with the types that fit it and a given score."""
     lift = p.lifts[0]
-    ends = [(p.nodes[n] if n in p.nodes else ctx.model.nodes[n]).lonlat for n in (lift.bottom, lift.top)]
-    del net
+    ends = [node_of(nodes=p.nodes, model=ctx.model, ref=n).lonlat for n in (lift.bottom, lift.top)]
     return System(
         fresh_xy=ctx.frame.xy_of(lonlat=ends[1][None, :])[0, :],
         network_xy=ctx.frame.xy_of(lonlat=ends[0][None, :])[0, :],
@@ -645,19 +650,19 @@ def test_admission_ranks_every_pending_system_by_its_score_under_the_current_quo
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = network(ctx=ctx, model=working_model(base=s.model, proposals=[]))
     a = next(p for p in s.proposals if not p.depends_on)
-    ends = [(a.nodes[n] if n in a.nodes else s.model.nodes[n]).lonlat for n in (a.lifts[0].bottom, a.lifts[0].top)]
+    ends = [node_of(nodes=a.nodes, model=s.model, ref=n).lonlat for n in (a.lifts[0].bottom, a.lifts[0].top)]
     other = next(
         t
         for t in GENERATABLE
         if t != a.lifts[0].geo.lift_type
         and generated_lift(ctx=ctx, bottom_ll=ends[0], top_ll=ends[1], lift_type=t) is not None
     )
-    stale = system_of(ctx=ctx, net=net, p=a, fitting=(other,), value=0.0)  # its own type is no longer admitted
+    stale = system_of(ctx=ctx, p=a, fitting=(other,), value=0.0)  # its own type is no longer admitted
     true = retyped(ctx=ctx, net=net, sys=stale, extra=dict.fromkeys(GENERATABLE, 0), memo={})
     assert true is not None
     assert true.score > 0
     # The same line as its own type, ranked above the stale score but below the true one; one of the two is built.
-    rival = system_of(ctx=ctx, net=net, p=a, fitting=(a.lifts[0].geo.lift_type,), value=true.score / 2)
+    rival = system_of(ctx=ctx, p=a, fitting=(a.lifts[0].geo.lift_type,), value=true.score / 2)
     assert admit(ctx=ctx, net=net, systems=[rival, stale]) == 1
     lift = ctx.proposals[0].lifts[0]
     assert lift.geo.lift_type == other
@@ -668,7 +673,13 @@ def twin_of(*, p: Proposal, pid: str, keep: frozenset[str]) -> Proposal:
     """A proposal on exactly the lines of p under its own id, sharing only the stations of p named in `keep`."""
 
     def m(ref: str) -> str:
-        return f"{pid}:{ref.split(':', 1)[1]}" if ref in p.nodes and ref not in keep else ref
+        own = ref in p.nodes and ref not in keep
+        if own:
+            return f"{pid}:{ref.split(':', 1)[1]}"
+        elif not own:
+            return ref
+        else:
+            assert_never(own)
 
     return Proposal(
         id=pid,
@@ -773,7 +784,7 @@ def test_every_generated_aerial_tram_has_a_line_no_chairlift_or_gondola_may_serv
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     for p in s.proposals:
         for g in p.lifts:
-            ends = [(p.nodes[n] if n in p.nodes else s.model.nodes[n]).lonlat[None, :] for n in (g.bottom, g.top)]
+            ends = [node_of(nodes=p.nodes, model=s.model, ref=n).lonlat[None, :] for n in (g.bottom, g.top)]
             lines = measure_lines(window=ctx.window, frame=ctx.frame, bottom_ll=ends[0], top_ll=ends[1], rules=s.rules)
             assert preferred_masks(lines=lines, rules=s.rules)[g.geo.lift_type].item(0), (p.id, g.geo.lift_type)
 

@@ -14,7 +14,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from functools import cache
-from typing import NotRequired, TypedDict, cast
+from typing import NotRequired, TypedDict, assert_never, cast
 
 import numpy as np
 from calibrate import jittered_sketch
@@ -1347,23 +1347,23 @@ class Anchors:
 
 
 def _named(*, name: str | None) -> str:
-    if name is not None:
-        return name
     if name is None:
         msg = "a place of the design comes from a named object"
         raise SystemExit(msg)
-    msg = "unreachable: a name is a string or None"
-    raise ValueError(msg)
+    elif isinstance(name, str):
+        return name
+    else:
+        assert_never(name)
 
 
 def _sourced(*, sid: str | None) -> str:
-    if sid is not None:
-        return sid
     if sid is None:
         msg = "a place of the design comes from a real object"
         raise SystemExit(msg)
-    msg = "unreachable: a source id is a string or None"
-    raise ValueError(msg)
+    elif isinstance(sid, str):
+        return sid
+    else:
+        assert_never(sid)
 
 
 def _feature(*, s: Session, object_id: str) -> str:
@@ -1769,8 +1769,10 @@ def _run(*, only: str | None, rows: tuple[IndexRow, ...], rules_text: str, rules
         misses += capacity_misses(report=q)
     if only in {None, "naming"}:
         n = out["naming"] = naming_protocol(rows=rows, rules_text=rules_text)
-        misses += ["generated objects named after no place"] if n["unnamed"] else []
-        misses += ["extraction contract"] if n["contract"] else []
+        if n["unnamed"]:
+            misses.append("generated objects named after no place")
+        if n["contract"]:
+            misses.append("extraction contract")
     if only in {None, "learning"}:
         learning = out["learning"] = learning_check(rules_text=rules_text)
         misses += learning["misses"]

@@ -78,6 +78,14 @@ def test_the_lzw_reader_is_bit_exact_against_imagecodecs() -> None:
         assert np.array_equal(mine, d["ref"][k])
 
 
+@pytest.mark.parametrize("excess", [-2, 2])
+def test_a_strip_that_decodes_to_more_or_fewer_bytes_than_its_size_is_rejected(excess: int) -> None:
+    # Regression: an oversized strip used to pass as its prefix; only an exact decoded length is a valid strip.
+    raw = np.load(FIX / "strips.npz")["raw0"].tobytes()
+    with pytest.raises(ContractError):
+        lzw_decode(data=raw, size=2 * DEM_WIDTH + excess)
+
+
 def test_a_header_that_deviates_from_the_documented_facts_is_rejected(tmp_path: Path) -> None:
     data = bytearray((FIX / "dem_header.bin").read_bytes())
     p = tmp_path / "dem.tif"

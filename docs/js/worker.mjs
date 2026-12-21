@@ -6,7 +6,8 @@ A route worker holds no design, only terrain, so every loaded design file renews
 */
 import { loadPyodide } from "../vendor/pyodide/pyodide.mjs";
 import { WITH_BUFFER } from "./protocol.mjs";
-import { fetchWithRetry } from "./hf.mjs";
+import { checkedVendored, fetchWithRetry } from "./hf.mjs";
+import { lookup } from "./planner.mjs";
 import { ASSUMED_DEVICE_GIB, admittedWorkers, createJobGate, runBatch } from "./pool.mjs";
 
 const VENDOR = new URL("../vendor/", import.meta.url);
@@ -183,7 +184,7 @@ const stageOf = (path) => {
 /**
  * The vendor path a runtime request names; any other URL is a broken contract.
  * @param {URL} url - the requested URL
- * @param {Readonly<Record<string, {size: number}>>} files - the vendored files
+ * @param {Readonly<Record<string, {size: number, sha256: string}>>} files - the vendored files
  * @returns {string} the vendor path, or rules.json
  * @throws {Error} when the URL is foreign or not vendored
  */
@@ -203,7 +204,7 @@ const vendorPath = (url, files) => {
 
 /**
  * Route every runtime download through the bounded retry and report bytes per stage. The Response keeps the original content type, above all application/wasm for streaming compilation.
- * @param {Readonly<Record<string, {size: number}>>} files - the vendored files and their sizes
+ * @param {Readonly<Record<string, {size: number, sha256: string}>>} files - the vendored files, their sizes and digests
  */
 const instrumentFetch = (files) => {
   const totals = { runtime: 0, packages: 0, planner: 0 };
@@ -242,13 +243,35 @@ const instrumentFetch = (files) => {
     if (contentType === null) {
       throw new Error(`${url.href} has no content type`);
     }
-    return new Response(bytes, { status: 200, headers: { "content-type": contentType } });
+    return new Response(await pinnedBytes(files, path, bytes), {
+      status: 200,
+      headers: { "content-type": contentType },
+    });
   };
 };
 
 /**
+ * The bytes of a runtime download: a vendored file must match the SHA-256 its manifest pins, which replaces the integrity check Pyodide asks this fetch for; rules.json is the app's own file, not vendored.
+ * @param {Readonly<Record<string, {size: number, sha256: string}>>} files - the vendored files
+ * @param {string} path - the file's vendor path, or rules.json
+ * @param {Uint8Array<ArrayBuffer>} bytes - its bytes
+ * @returns {Promise<Uint8Array<ArrayBuffer>>} the bytes
+ */
+const pinnedBytes = async (files, path, bytes) => {
+  const isRules = path === RULES_PATH;
+  const isVendored = !isRules;
+  if (isRules) {
+    return bytes;
+  } else if (isVendored) {
+    return checkedVendored({ path, bytes, sha256: lookup(files, path, "vendored file").sha256 });
+  } else {
+    throw new Error("unreachable: a runtime file is rules.json or vendored");
+  }
+};
+
+/**
  * The vendored files of VERSIONS.json, with the runtime downloads instrumented.
- * @returns {Promise<Readonly<Record<string, {size: number}>>>} path and size of every vendored file
+ * @returns {Promise<Readonly<Record<string, {size: number, sha256: string}>>>} path, size and digest of every vendored file
  */
 const readManifest = async () => {
   const listing = await fetchWithRetry({
@@ -263,7 +286,7 @@ const readManifest = async () => {
   const parsed = JSON.parse(new TextDecoder().decode(listing.bytes));
   const manifest =
     /**
-     * @type {{files: Readonly<Record<string, {size: number}>>}}
+     * @type {{files: Readonly<Record<string, {size: number, sha256: string}>>}}
      */
     (parsed);
   instrumentFetch(manifest.files);

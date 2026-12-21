@@ -98,10 +98,24 @@ def test_a_loaded_resort_has_real_slopes_and_lifts_with_alpinfans_names(hochzeig
     assert real
     assert all(x["name"] for x in real)
     for x in st_["slopes"]:
-        assert x["coords"][0][2].num >= x["coords"][-1][2].num  # real runs are oriented downhill
+        # A real run never ends clearly above its start: within the height noise it keeps its mapped direction.
+        assert x["coords"][0][2].num >= x["coords"][-1][2].num - hochzeiger.rules.hubs.level_eps_m
         # The profile plots the planner's own distances and grades, never a JS re-measurement.
         assert len(x["along"]) == len(x["coords"])
         assert len(x["grade"]) == len(x["coords"]) - 1
+
+
+def test_every_hub_link_end_is_one_lon_lat_position_inside_the_window(hochzeiger: Session) -> None:
+    # Regression: each end was emitted as [[lon, lat]], one array dimension more than the LineString consumer reads.
+    links = state(s=hochzeiger)["hub_links"]
+    assert links
+    b = hochzeiger.win().bounds()
+    for link in links:
+        for key in ("a_lonlat", "b_lonlat"):
+            end = link[key].floats
+            assert end.shape == (2,)
+            assert b.west <= end[0] <= b.east
+            assert b.south <= end[1] <= b.north
 
 
 def expected_capacity(*, s: Session, lift_type: LiftType, n: float, ride: float) -> tuple[float, CapacityBasis]:
@@ -115,7 +129,8 @@ def expected_capacity(*, s: Session, lift_type: LiftType, n: float, ride: float)
     elif lift_type in {LiftType.SURFACE_LIFT, LiftType.FUNICULAR}:
         return rules.capacity.p50, CapacityBasis.TYPE
     else:
-        raise ValueError(lift_type)
+        msg = f"unreachable: lift type {lift_type} with interval {interval}"
+        raise ValueError(msg)
 
 
 def assert_type_capacity(*, s: Session, lift: J) -> None:
@@ -153,13 +168,18 @@ def test_a_lift_of_each_type_and_a_type_change_keeps_the_name(hochzeiger: Sessio
     assert lift["along"][0].num == 0
     assert abs(lift["along"][-1].num - lift["stats"]["length"].num) <= 1
     assert len(lift["pylon_along"]) == len(lift["pylons"])
-    other = "gondola" if lift_type != "gondola" else "chairlift"
+    other = next(t for t in ("gondola", "chairlift") if t != lift_type)
     out2 = call(session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": other}, buf=None)
     if "state" in out2:
         again = next(x for x in out2["state"]["lifts"] if x["id"].text == lid)
         assert again["name"].text == lift["name"].text
         assert again["type"].text == other
         assert_type_capacity(s=hochzeiger, lift=again)
+    elif "refused" in out2:
+        assert hochzeiger.model.lifts[lid].lift_type == LiftType(lift_type)  # a refused retype changes nothing
+    else:
+        msg = f"unreachable: change_lift_type answered {out2.value}"
+        raise ValueError(msg)
 
 
 def test_refused_actions_leave_the_state_unchanged(hochzeiger: Session) -> None:
@@ -222,11 +242,17 @@ def test_dragging_a_station_rebuilds_its_lift_there_or_is_refused_and_changes_no
         out = call(session=s, method="move_node", args={"node_id": top, "to": to}, buf=None)
         if "state" in out:
             moved += 1
-            assert np.allclose(s.model.nodes[top].lonlat, to)
-            assert np.allclose(s.der().lifts[lift_id].geo.top[:2], to)
-        else:
+            # The top lands where it is dropped or, within the snap distance of another node, merges onto it.
+            landed = s.model.nodes[s.model.lifts[lift_id].top].lonlat
+            off = LocalFrame(lon0=to[0], lat0=to[1]).xy_of(lonlat=landed[None, :])[0]
+            assert float(np.hypot(off[0], off[1])) <= SNAP_M + 1e-6
+            assert np.allclose(s.der().lifts[lift_id].geo.top[:2], landed)
+        elif "refused" in out:
             assert out["refused"]["reason"].text == "no_pylon_solution"
             assert state(s=s).value == before.value
+        else:
+            msg = f"unreachable: move_node answered {out.value}"
+            raise ValueError(msg)
     assert moved
 
 
@@ -249,8 +275,11 @@ def test_fuzzed_valid_drags_never_crash(fresh: "Callable[[], Session]", dx: floa
             frame = LocalFrame(lon0=to[0], lat0=to[1])
             off = frame.xy_of(lonlat=s.model.nodes[node_id].lonlat[None, :])[0]
             assert float(np.hypot(off[0], off[1])) <= SNAP_M + 1e-6
-    else:
+    elif out.keys() & {"refused", "needs_window"}:
         assert state(s=s).value == before.value
+    else:
+        msg = f"unreachable: move_node answered {out.value}"
+        raise ValueError(msg)
 
 
 def test_save_and_load_give_an_identical_state(hochzeiger: Session, rules_text: str) -> None:
@@ -371,6 +400,21 @@ def test_undoing_a_load_forgets_its_areas_so_they_load_again(rules_text: str) ->
     assert len(again["state"]["lifts"]) == len(out["state"]["lifts"])
 
 
+def test_a_chosen_area_whose_features_are_all_loaded_is_recorded_and_adds_no_object_twice(rules_text: str) -> None:
+    """Regression: the main thread dropped a chosen resort whose features another loaded area held; it never loaded."""
+    win = load_window(name="pair")
+    s = loaded_session(rules_text=rules_text, areas=[load_area(name="biberwier")], win=win)
+    first = state(s=s)
+    twin = {**load_area(name="biberwier"), "id": "twin-of-biberwier", "name": "Twin"}
+    out = call(
+        session=s, method="load_areas", args={"areas": [twin], "dem_meta": meta_of(win=win)}, buf=win.values.ravel()
+    )["state"]
+    assert {x.text for x in out["area_ids"]} == {x.text for x in first["area_ids"]} | {"twin-of-biberwier"}
+    assert [x.text for x in out["resort_ids"]] == [*(x.text for x in first["resort_ids"]), "twin-of-biberwier"]
+    for key in ("nodes", "slopes", "lifts"):
+        assert out[key].value == first[key].value, key
+
+
 def test_work_on_a_blank_map_requests_its_terrain_and_a_later_load_keeps_it(rules_text: str) -> None:
     """Regression: before any resort, a lift click crashed on the missing window, and a load then dropped the design."""
     win = load_window(name="hochzeiger")
@@ -441,7 +485,7 @@ def test_real_objects_keep_their_published_difficulty_and_capacity(hochzeiger: S
 def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_them(hochzeiger: Session) -> None:
     st = state(s=hochzeiger)
     slope = next(x for x in st["slopes"] if not x["source_id"].is_null)
-    other = "expert" if slope["class"].text != "expert" else "novice"
+    other = next(c for c in ("expert", "novice") if c != slope["class"].text)
     out = call(
         session=hochzeiger,
         method="edit",
@@ -474,10 +518,11 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
         assert (x.capacity, x.occupancy) == (None, None)
         shown = next(y for y in moved["state"]["lifts"] if y["id"].text == lift["id"].text)
         assert shown["capacity_basis"].text != CapacityBasis.SET.value
-    elif "state" not in moved:
-        assert "refused" in moved
+    elif "refused" in moved:
+        assert hochzeiger.model.lifts[lift["id"].text].capacity == 1234  # a refused move changes nothing
     else:
-        raise ValueError(moved.value)
+        msg = f"unreachable: move_node answered {moved.value}"
+        raise ValueError(msg)
 
 
 def test_a_capacity_that_is_not_positive_is_refused_and_changes_nothing(hochzeiger: Session) -> None:
@@ -628,8 +673,11 @@ def test_no_edit_builds_a_slope_steeper_than_the_expert_cap(fresh: "Callable[[],
             if "state" in out:
                 free = [k for k, x in s.model.slopes.items() if x.difficulty is None]
                 assert all(s.der().slopes[k].m.steep300 <= cap + 1e-9 for k in free)
-            else:
+            elif "refused" in out:
                 assert state(s=s).value == before.value
+            else:
+                msg = f"unreachable: move_node answered {out.value}"
+                raise ValueError(msg)
 
 
 def test_a_sketch_too_long_to_route_is_refused_and_changes_nothing(hochzeiger: Session) -> None:
@@ -637,7 +685,7 @@ def test_a_sketch_too_long_to_route_is_refused_and_changes_nothing(hochzeiger: S
     b = hochzeiger.win().bounds()
     west, east = b.west + 0.2 * (b.east - b.west), b.west + 0.8 * (b.east - b.west)
     lats = np.linspace(b.south + 0.8 * (b.north - b.south), b.south + 0.2 * (b.north - b.south), 60)
-    sketch = [[west if k % 2 == 0 else east, float(lat)] for k, lat in enumerate(lats.tolist())]
+    sketch = [[(west, east)[k % 2], float(lat)] for k, lat in enumerate(lats.tolist())]
     before = state(s=hochzeiger)
     out = call(session=hochzeiger, method="route_slope", args={"sketch": sketch}, buf=None)
     assert out["refused"]["reason"].text == "sketch_too_large"
@@ -677,7 +725,8 @@ def hidden_session(*, rules_text: str) -> Session:
         elif f["properties"]["kind"] != "lift":
             hidden.append(f)
         else:
-            raise ValueError(f)
+            msg = f"unreachable: feature {f}"
+            raise ValueError(msg)
     return loaded_session(
         rules_text=rules_text,
         areas=[cast("dict[str, Json]", {**area, "features": hidden})],
@@ -706,7 +755,8 @@ def test_an_unpublished_capacity_is_estimated_from_the_lifts_published_carriers(
             assert x.occupancy is None
             carriers = s.rules.lifts[x.lift_type].occupancy.p50
         else:
-            raise ValueError(n)
+            msg = f"unreachable: published occupancy {n}"
+            raise ValueError(msg)
         q, basis = expected_capacity(s=s, lift_type=x.lift_type, n=carriers, ride=s.der().lifts[lid].geo.ride_time)
         assert lifts[lid]["stats"]["capacity"].num == round(q)
         assert lifts[lid]["capacity_basis"].text == basis.value
@@ -732,4 +782,5 @@ def test_the_published_occupancy_is_saved_and_a_type_change_drops_it(rules_text:
     elif "refused" in out:
         assert s.model.lifts[lid].occupancy == x.occupancy  # a refused retype changes nothing
     else:
-        raise ValueError(out.value)
+        msg = f"unreachable: change_lift_type answered {out.value}"
+        raise ValueError(msg)

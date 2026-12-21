@@ -6,14 +6,14 @@ clearly otherwise, and ends closer than the learned merge distance become one no
 """
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Literal, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
-from scipy.spatial import cKDTree
+from scipy.spatial import ConvexHull, cKDTree
 
 from skicore.areas import AreaData, RealLift, RealRun, base_id, importable
 from skicore.capacity import published
@@ -29,13 +29,14 @@ from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation
 
 Identity = tuple[str, str, bytes]
+HULL_MIN_POINTS = 3  # up to three points, every point is a candidate end of the farthest pair
 
 
 @dataclass(frozen=True, eq=False)
 class Piece:
     """One real object to import: a run line in its skiing direction, or a lift's two stations bottom first."""
 
-    kind: Kind
+    kind: Literal[Kind.SLOPE, Kind.LIFT]  # a real object is a run or a lift
     source_id: str
     name: str | None
     lonlat: F64  # a run's line, resampled, with its mapped ends exactly; a lift's two stations
@@ -72,11 +73,30 @@ def unique_features(*, areas: list[AreaData]) -> tuple[list[RealRun], list[RealL
     return list(runs.values()), list(lifts.values())
 
 
+def _extreme_points(*, xy: F64) -> NDArray[np.intp]:
+    """The points that hold every farthest pair: the hull vertices, joggled so a straight line has a hull too."""
+    n = xy.shape[0]
+    if n <= HULL_MIN_POINTS:
+        return np.arange(n, dtype=np.intp)
+    elif n > HULL_MIN_POINTS:
+        return np.asarray(ConvexHull(xy, qhull_options="QJ").vertices, dtype=np.intp)
+    else:
+        msg = "unreachable: a point count is a whole number"
+        raise ValueError(msg)
+
+
 def _farthest_pair(*, lonlat: F64) -> tuple[F64, float]:
+    """The farthest pair of points, the first in index order on a tie, and its distance.
+
+    The point farthest from any point is a hull vertex, so each point's farthest distance is searched among them only.
+    """
     xy = frame_for(lonlat=lonlat).xy_of(lonlat=lonlat)
-    d = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])
-    i, j = np.unravel_index(int(np.argmax(d)), d.shape)
-    return np.vstack([lonlat[i], lonlat[j]]), float(d[i, j])
+    hull = xy[_extreme_points(xy=xy)]
+    far = np.amax(np.hypot(xy[:, None, 0] - hull[None, :, 0], xy[:, None, 1] - hull[None, :, 1]), axis=1)
+    best = float(np.amax(far))
+    i = int(np.flatnonzero(far == best)[0])
+    j = int(np.flatnonzero(np.hypot(xy[i, 0] - xy[:, 0], xy[i, 1] - xy[:, 1]) == best)[0])
+    return np.vstack([lonlat[i], lonlat[j]]), best
 
 
 def lift_stations(*, lift: RealLift) -> F64:
@@ -191,6 +211,19 @@ def _joinable(
     )
 
 
+def _close_ends(*, lonlat: F64, radius: float) -> list[tuple[int, int]]:
+    """Every pair of ends at most the radius apart at the pair's own latitude, nearest first, then by index."""
+    frame = frame_for(lonlat=lonlat)
+    near = cKDTree(frame.xy_of(lonlat=lonlat)).query_pairs(
+        r=radius * frame_pad(frame=frame, lonlat=lonlat), output_type="ndarray"
+    )
+    i, j = near[:, 0].astype(np.intp), near[:, 1].astype(np.intp)
+    d = pair_distance(a=lonlat[i], b=lonlat[j])
+    ok = np.flatnonzero(d <= radius)
+    order = ok[np.lexsort((j[ok], i[ok], d[ok]))]
+    return list(zip(i[order].tolist(), j[order].tolist(), strict=True))
+
+
 def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], anchor: NDArray[np.bool_], radius: float) -> NDArray[np.intp]:
     """Ends joined into clusters of at most the radius across, nearest pairs first.
 
@@ -209,16 +242,8 @@ def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], anchor: NDArray[np.boo
     """
     n = lonlat.shape[0]
     root = np.arange(n, dtype=np.intp)
-    frame = frame_for(lonlat=lonlat)
-    near = cKDTree(frame.xy_of(lonlat=lonlat)).query_pairs(
-        r=radius * frame_pad(frame=frame, lonlat=lonlat), output_type="ndarray"
-    )
-    i, j = near[:, 0].astype(np.intp), near[:, 1].astype(np.intp)
-    d = pair_distance(a=lonlat[i], b=lonlat[j])
-    ok = np.flatnonzero(d <= radius)
-    order = ok[np.lexsort((j[ok], i[ok], d[ok]))]
     members: dict[int, list[int]] = {k: [k] for k in range(n)}
-    for a, b in zip(i[order].tolist(), j[order].tolist(), strict=True):
+    for a, b in _close_ends(lonlat=lonlat, radius=radius):
         ra, rb = int(root[a]), int(root[b])
         joined = sorted(set(members[ra]) | set(members[rb]))
         can = ra != rb and _joinable(members=joined, lonlat=lonlat, owner=owner, anchor=anchor, radius=radius)
@@ -488,15 +513,24 @@ def _add_piece(*, b: Builder, p: Piece, start: str, end: str, window: DemWindow)
             difficulty=p.difficulty,
         )
     elif p.kind == Kind.LIFT:
-        if p.lift_type is None:
-            msg = f"lift {p.source_id} has no lift type"
-            raise ContractError(msg)
+        _add_lift(b=b, p=p, source=source, start=start, end=end)
+    else:
+        assert_never(p.kind)
+
+
+def _add_lift(*, b: Builder, p: Piece, source: Source, start: str, end: str) -> None:
+    """Add one new real lift between its stations; a lift piece without a lift type is a broken contract."""
+    lift_type = p.lift_type
+    if lift_type is None:
+        msg = f"lift {p.source_id} has no lift type"
+        raise ContractError(msg)
+    elif isinstance(lift_type, LiftType):
         lid = b.new_lift_id()
         b.lifts[lid] = Lift(
             id=lid,
             name=p.name,
             source=source,
-            lift_type=p.lift_type,
+            lift_type=lift_type,
             origin=LiftOrigin.REAL,
             bottom=start,
             top=end,
@@ -504,7 +538,7 @@ def _add_piece(*, b: Builder, p: Piece, start: str, end: str, window: DemWindow)
             occupancy=p.occupancy,
         )
     else:
-        raise ValueError(p.kind)
+        assert_never(lift_type)
 
 
 @dataclass(frozen=True, eq=False)

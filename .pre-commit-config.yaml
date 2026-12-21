@@ -62,6 +62,13 @@ repos:
         types_or: [python, pyi]
         pass_filenames: false
         exclude: ^\.claude/
+      - id: architecture
+        name: architecture contracts (branch contract, mirrored tables)
+        description: CLAUDE.md core principle 6 and the other repository-wide contracts, asserted over every Python file.
+        entry: .venv/bin/python -m pytest -q tests/test_architecture.py
+        language: system
+        types_or: [python, pyi]
+        pass_filenames: false
       - id: prettier
         name: prettier
         entry: tests/web/node_modules/.bin/prettier --config tests/web/prettier.json --write

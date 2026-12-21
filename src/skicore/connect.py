@@ -14,7 +14,7 @@ import heapq
 from collections.abc import Generator
 from dataclasses import dataclass, replace
 from itertools import combinations, pairwise
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -49,7 +49,9 @@ from skicore.propose import (
     joining_lift,
     lift_conflicts,
     lift_segments,
+    next_proposal_id,
     preferred_masks,
+    proposal_ref,
     rename_system,
     round_tick,
     route_all,
@@ -118,11 +120,17 @@ def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built") -> Proposal:
     Returns:
         The proposal.
     """
-    pid = f"p{len(ctx.proposals) + 1}"
+    pid = next_proposal_id(ctx=ctx)
     systems, shared = built.systems, built.shared
 
     def keep(ref: str) -> str:
-        return f"{pid}:{ref.split(':', 1)[1]}" if ref in shared else ref
+        station = ref in shared
+        if station:
+            return proposal_ref(pid=pid, ref=ref)
+        elif not station:
+            return ref
+        else:
+            assert_never(station)
 
     plan.station_of.update({keep(k): station for k, (station, _) in shared.items()})
     nodes: dict[str, Node] = {keep(k): Node(id=keep(k), lon=v.lon, lat=v.lat, z=v.z) for k, (_, v) in shared.items()}
@@ -554,29 +562,31 @@ def _promising(*, ctx: Ctx, plan: _Plan, edge: int) -> list[tuple[RunClass, NDAr
     return first
 
 
-def _others(
+def _with_others(
     *, ctx: Ctx, plan: _Plan, edge: int, first: list[tuple[RunClass, NDArray[np.intp]]]
 ) -> list[tuple[RunClass, NDArray[np.intp]]]:
-    """Every other class a system's run can be routed as, in order, with its slopeline.
+    """The classes a system's run is routed as: the most promising one, and where it failed every other in order.
 
     Args:
         ctx: The extension context.
         plan: The station graph.
         edge: The system.
-        first: The most promising class.
+        first: The most promising class, already routed.
 
     Returns:
-        The other classes with their slopelines.
+        The classes with their slopelines.
     """
-    tried = {cls for cls, _ in first}
-    out: list[tuple[RunClass, NDArray[np.intp]]] = []
-    for cls in EXTENSION_CLASSES:
-        if cls in tried:
-            continue
-        t = _trace(ctx=ctx, plan=plan, edge=edge, cls=cls)
-        if t is not None:
-            out.append((cls, t))
-    return out
+    passed = any(ctx.routed[c, t.tobytes()] is not None for c, t in first)
+    if passed:
+        return first
+    elif not passed:
+        tried = {cls for cls, _ in first}
+        traced = [
+            (cls, _trace(ctx=ctx, plan=plan, edge=edge, cls=cls)) for cls in EXTENSION_CLASSES if cls not in tried
+        ]
+        return [*first, *((cls, t) for cls, t in traced if t is not None)]
+    else:
+        assert_never(passed)
 
 
 def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> Routing:
@@ -603,25 +613,18 @@ def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> R
     plan.rounds += 1
 
     def first(done: int, total: int) -> None:
-        progress.advance(
-            stage=Stage.CONNECT, done=round_tick(k=k, done=done, total=2 * max(total, 1)), total=ROUND_TICKS
-        )
+        progress.advance(stage=Stage.CONNECT, done=round_tick(k=k, done=done, total=2 * total), total=ROUND_TICKS)
 
     def second(done: int, total: int) -> None:
         progress.advance(
             stage=Stage.CONNECT,
-            done=round_tick(k=k, done=max(total, 1) + done, total=2 * max(total, 1)),
+            done=round_tick(k=k, done=total + done, total=2 * total),
             total=ROUND_TICKS,
         )
 
     yield from route_all(ctx=ctx, traces=[(t, cls) for o in promising.values() for cls, t in o], report=first)
     # The other classes are traced only for the systems whose most promising run failed.
-    options = {
-        k: o
-        if any(ctx.routed[c, t.tobytes()] is not None for c, t in o)
-        else [*o, *_others(ctx=ctx, plan=plan, edge=k, first=o)]
-        for k, o in promising.items()
-    }
+    options = {k: _with_others(ctx=ctx, plan=plan, edge=k, first=o) for k, o in promising.items()}
     rest = [(t, cls) for k, o in options.items() for cls, t in o[len(promising[k]) :]]
     yield from route_all(ctx=ctx, traces=rest, report=second)
     for k, o in options.items():
@@ -706,6 +709,16 @@ class ChainSearch:
             banned=frozenset(),
         )
 
+    def _system(self, *, a: int, b: int) -> int:
+        """The system between two stations, either way round."""
+        upward = (a, b) in self.index
+        if upward:
+            return self.index[a, b]
+        elif not upward:
+            return self.index[b, a]
+        else:
+            assert_never(upward)
+
     def _path(self, *, gone: NDArray[np.bool_], depth: int) -> Chain | None:
         """The cheapest chain of the systems in view at a depth that avoids the systems out of the search.
 
@@ -730,7 +743,7 @@ class ChainSearch:
         path = [int(self.ends.item(k))]
         while pred.item(path[-1]) >= 0:
             path.append(int(pred.item(path[-1])))
-        chain = [self.index[a, b] if (a, b) in self.index else self.index[b, a] for a, b in pairwise(path[::-1])]
+        chain = [self._system(a=a, b=b) for a, b in pairwise(path[::-1])]
         return Chain(systems=chain, depth=depth, cost=float(reach.item(k)), visible=visible)
 
     def cheapest(self, *, banned: set[int]) -> Chain | None:
@@ -761,8 +774,10 @@ class ChainSearch:
             at = self._path(gone=gone, depth=mid)
             if at is None:
                 shallow = mid
-            else:
+            elif isinstance(at, Chain):
                 found, deep = at, mid
+            else:
+                assert_never(at)
         return found
 
     def forbid(self, *, systems: frozenset[int]) -> None:

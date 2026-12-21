@@ -15,6 +15,7 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 
+from skicore.constants import COORD_STEP_M
 from skicore.geo import F64, Arr
 from skicore.junctions import ranks
 from skicore.kinds import RunClass
@@ -275,31 +276,32 @@ def _reach_extremes(*, u: Ints, v: Ints, z: F64) -> tuple[F64, F64]:
     return hi[label], lo[label]
 
 
-def chain_bound(*, u: Ints, v: Ints, z: F64, eps: float, step: float) -> Arr:
-    """The walks to keep so that no chain of them climbs more than eps.
+def chain_bound(*, u: Ints, v: Ints, z: F64, free: Arr, eps: float) -> Arr:
+    """The walks to keep so that no chain of walks through a bounded climbing walk climbs more than eps.
 
-    A walk that rises more than eps is a chain of its own that climbs too far, so it is no candidate; every candidate
-    that does not climb is kept. A climbing candidate u -> v is kept where, along the candidates that climb no more
-    than it does (rises compared at the height step), the highest place v reaches and the lowest place that reaches u
-    lie at most eps apart. A chain of kept walks lies entirely among the candidates its largest climbing walk was
-    tested on, so it climbs at most eps; each walk is decided on the candidates alone, so the result depends on no
-    order.
+    A free walk (a transfer, a gentle walk) is kept as its own rule decided, and every bounded walk that does not
+    climb is kept. A bounded walk that rises more than eps is a chain of its own that climbs too far, so it is no
+    candidate. A climbing candidate u -> v is kept where, along the free walks, the walks that do not climb and the
+    candidates that climb no more than it does (rises compared at the height step), the highest place v reaches and
+    the lowest place that reaches u lie at most eps apart. A chain through a kept climbing walk lies entirely among the
+    walks its largest bounded climbing walk was tested on, so it climbs at most eps; each walk is decided on the
+    candidates alone, so the result depends on no order.
 
     Args:
         u: Walk starts (graph nodes).
         v: Walk ends.
         z: Every graph node's height.
+        free: The walks the bound leaves as they are; every other walk is bounded.
         eps: The height noise, m.
-        step: The height step rises are compared at, m.
 
     Returns:
         Per walk, True where it is kept.
     """
     rise = z[v] - z[u]
-    flat = rise <= 0
+    flat = free | (rise <= 0)
     keep = flat.copy()
-    climbing = (rise > 0) & (rise <= eps)
-    level = np.ceil(rise / step)
+    climbing = ~flat & (rise <= eps)
+    level = np.ceil(rise / COORD_STEP_M)  # rises are compared no finer than the positions resolve
     for lv in np.unique(level[climbing]).tolist():
         context = flat | (climbing & (level <= lv))
         hi, lo = _reach_extremes(u=u[context], v=v[context], z=z)

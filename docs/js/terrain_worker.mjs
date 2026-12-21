@@ -1,7 +1,8 @@
 /*
 Terrain worker: loads DEM windows (one Range request each, decoded off the main thread), keeps exactly the planner's current window, and renders from it the terrarium tiles of the map and the drape of its topo tiles.
 */
-import { cachedBytes, openCache } from "./hf.mjs";
+import { ContractError, cachedBytes, openCache } from "./hf.mjs";
+import { designSummary } from "./state.mjs";
 import {
   HEADER_BYTES,
   cellRange,
@@ -346,6 +347,25 @@ const tileArg = (args) => {
 };
 
 /**
+ * The text argument of a design request.
+ * @param {unknown} args - the arguments
+ * @returns {string} the design file
+ * @throws {TypeError} when it holds no text
+ */
+const textArg = (args) => {
+  const object = argsObject(args);
+  const hasText = "text" in object && typeof object.text === "string";
+  const lacksText = !hasText;
+  if (hasText) {
+    return String(object.text);
+  } else if (lacksText) {
+    throw new TypeError("a design request holds no text");
+  } else {
+    throw new Error("unreachable: a design request holds its text or not");
+  }
+};
+
+/**
  * The arguments of the init request.
  * @param {unknown} args - the arguments
  * @returns {{version: string, dem: string}} the alpinfans data version and the DEM file at its pinned revision
@@ -374,6 +394,8 @@ const OPS = Object.freeze({
     const values = win.values.slice();
     return { result: { meta: win.meta, bounds: win.bounds, values }, transfer: [values.buffer] };
   },
+  // A design file is parsed here, off the main thread, however large it is.
+  design: (args) => ({ result: designSummary(textArg(args)), transfer: [] }),
   // The planner dropped its window (a design without terrain was loaded), so the mesh drops it too.
   drop: () => {
     session.current = null;
@@ -436,6 +458,23 @@ const respond = async (request) => {
 };
 
 /**
+ * The error type of a failed terrain request: a broken data contract, or a failure of the terrain worker itself.
+ * @param {unknown} error - what the request threw
+ * @returns {"contract" | "terrain"} the type
+ */
+const failureType = (error) => {
+  const isContract = error instanceof ContractError;
+  const isOwn = !isContract;
+  if (isContract) {
+    return "contract";
+  } else if (isOwn) {
+    return "terrain";
+  } else {
+    throw new Error("unreachable: an error breaks a contract or not");
+  }
+};
+
+/**
  * Answer one request with {id, result} or {id, error}.
  * @param {TerrainRequest} request - the request
  * @returns {Promise<void>} resolves once the answer or the error is posted
@@ -444,7 +483,7 @@ const answer = async (request) => {
   try {
     await respond(request);
   } catch (error) {
-    postMessage({ id: request.id, error: { type: "terrain", message: messageOf(error), where: request.op } });
+    postMessage({ id: request.id, error: { type: failureType(error), message: messageOf(error), where: request.op } });
   }
 };
 

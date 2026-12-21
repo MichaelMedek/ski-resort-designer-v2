@@ -1,31 +1,41 @@
 # Copyright (c) 2026 Michael Medek
 """The network on small synthetic designs and on real resorts: junctions, walks, components and routes."""
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 from backtest import session_for
-from conftest import ROOT, call, load_area, load_window, meta_of
-from hub_audit import app_load
+from conftest import ROOT, booted_session, call, load_area, load_window, meta_of
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
+from sets import HF_DIR, area_json
 
 from skicore.api import Session
 from skicore.areas import AreaData, RealRun
-from skicore.constants import DEM_CELL_ARCSEC, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, METRES_PER_DEG, WIDTH_BAND
+from skicore.constants import (
+    DEM_CELL_ARCSEC,
+    DEM_TIE_X_ARCSEC,
+    DEM_TIE_Y_ARCSEC,
+    EXTENSION_MARGIN_DEG,
+    METRES_PER_DEG,
+    WIDTH_BAND,
+    WINDOW_MARGIN_DEG,
+)
 from skicore.errors import Refusal
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind, SkiGraph, build_graph, core, scc_labels, skiable_labels
-from skicore.jsonvalue import Json, json_arr, json_obj, json_rows
+from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_rows, json_str, load_json
 from skicore.kinds import LiftOrigin, LiftType, RefusalReason, RunClass, Stage
 from skicore.loading import AreaLoad, end_clusters, import_areas
 from skicore.model import Builder, Lift, Model, Slope, empty_model
 from skicore.route_plan import Criterion, NoRoute, plan
 from skicore.rules import Rules, load_rules
-from skicore.terrain import ARCSEC_PER_DEG, DemWindow, to_cell
+from skicore.terrain import ARCSEC_PER_DEG, Bounds, DemWindow, to_cell
+from skicore.terrain_file import cache_path, read_window
 from skicore.walks import WalkKind, ground_climbs
 from skicore.width import slope_width, terrain_width
 
@@ -471,22 +481,26 @@ def _walk_kinds(*, g: SkiGraph) -> dict[tuple[int, int], WalkKind]:
 
 
 def chain_climb(*, g: SkiGraph, rules: Rules) -> float:
-    """The most a chain of walks over steeper ground climbs, from its start to any node it reaches.
+    """The most any chain of walks through a climbing walk over steeper ground climbs, from its start to its end.
 
-    Transfers and gentle walks are no step of such a chain, so they are left out.
+    Transfers and gentle walks are free of the bound themselves, but a chain through a bounded climbing walk may use
+    them too.
     """
     kind = _walk_kinds(g=g)
     target = rules.runs[RunClass.NOVICE].target
-    steep = [
+    walk = [e for e, k in enumerate(g.edge_kind) if k == EdgeKind.WALK]
+    bounded = [
         e
-        for e, k in enumerate(g.edge_kind)
-        if k == EdgeKind.WALK
-        and kind[int(g.edge_u[e]), int(g.edge_v[e])] != WalkKind.TRANSFER
+        for e in walk
+        if kind[int(g.edge_u[e]), int(g.edge_v[e])] != WalkKind.TRANSFER
         and 100.0 * abs(g.z[g.edge_u[e]] - g.z[g.edge_v[e]]) > target * g.edge_length[e]
+        and g.z[g.edge_v[e]] > g.z[g.edge_u[e]]
     ]
-    mat = csr_array((np.ones(len(steep)), (g.edge_u[steep], g.edge_v[steep])), shape=(g.n_nodes, g.n_nodes))
+    mat = csr_array((np.ones(len(walk)), (g.edge_u[walk], g.edge_v[walk])), shape=(g.n_nodes, g.n_nodes))
     seen = np.isfinite(dijkstra(mat, directed=True))
-    return float(np.amax((g.z[None, :] - g.z[:, None])[seen]))
+    np.fill_diagonal(seen, val=True)
+    climbs = [float(np.amax(g.z[seen[g.edge_v[e]]]) - np.amin(g.z[seen[:, g.edge_u[e]]])) for e in bounded]
+    return max([0.0, *climbs])
 
 
 def test_a_staircase_of_steep_level_walks_never_climbs_more_than_the_noise(rules: Rules) -> None:
@@ -561,7 +575,8 @@ def test_loading_a_distant_resort_leaves_local_walks_unchanged(rules: Rules) -> 
 class _Quiet:
     """A progress sink nobody watches."""
 
-    def advance(self, *, stage: Stage, done: int, total: int) -> None:
+    @staticmethod
+    def advance(*, stage: Stage, done: int, total: int) -> None:
         del stage, done, total
 
 
@@ -672,6 +687,17 @@ def test_no_route_names_its_cause_from_the_components(rules: Rules) -> None:
     assert apart.detail == {"why": NoRoute.SEPARATE.value}
 
 
+def test_an_empty_design_on_a_terrain_window_builds_an_empty_network(rules_text: str) -> None:
+    """Regression: a route worker set its window before any resort was loaded and crashed on the empty network."""
+    s = booted_session(rules_text=rules_text)
+    win = load_window(name="hochzeiger")
+    out = call(session=s, method="set_dem", args={"dem_meta": meta_of(win=win)}, buf=win.values.ravel())
+    assert "state" in out
+    g = s.der().graph
+    assert g.n_nodes == 0
+    assert not g.hub_links
+
+
 def test_a_walk_only_route_shows_its_walk(hochzeiger: Session) -> None:
     """Regression: a walk is a visible leg of a route, with both its ends on the route line, never dropped."""
     g = hochzeiger.der().graph
@@ -730,7 +756,7 @@ def _load_twin(*, session: Session, shift_m: float) -> bool:
 
 
 def test_a_piste_on_a_deleted_one_under_another_id_is_imported(hochzeiger: Session) -> None:
-    """Regression: the deleted piste is still loaded and keeps its deletion, so another feature on its line is imported."""
+    """Regression: the deleted piste stays loaded and keeps its deletion; another feature on its line is imported."""
     assert _load_twin(session=hochzeiger, shift_m=0.0)
 
 
@@ -740,6 +766,94 @@ def test_a_distinct_piste_beside_a_deleted_one_is_imported(hochzeiger: Session) 
 
 
 # --- real resorts, loaded as the app loads them (slow: the cached DEM and the local data build) -------------------
+
+Box = tuple[float, float, float, float]
+
+
+def _segments_meet_box(*, line: F64, box: Box) -> bool:
+    """Whether any segment of a lon/lat line meets the box (Liang-Barsky clipping, vectorised over the segments)."""
+    a, b = line[:-1], line[1:]
+    lo = np.asarray(box[:2])
+    hi = np.asarray(box[2:])
+    d = b - a
+    with np.errstate(divide="ignore", invalid="ignore"):  # an axis-parallel segment has no crossing on that axis
+        t1, t2 = (lo - a) / d, (hi - a) / d
+    inside_axis = (a >= lo) & (a <= hi)
+    enter = np.where(d == 0, np.where(inside_axis, 0.0, np.inf), np.minimum(t1, t2))
+    leave = np.where(d == 0, np.where(inside_axis, 1.0, -np.inf), np.maximum(t1, t2))
+    first = np.maximum(np.amax(enter, axis=1), 0.0)
+    last = np.minimum(np.amin(leave, axis=1), 1.0)
+    return bool(np.any(first <= last))
+
+
+def _lines(*, feature: Json) -> list[F64]:
+    geometry = json_obj(value=json_obj(value=feature, where="feature")["geometry"], where="geometry")
+    kind = json_str(value=geometry["type"], where="geometry type")
+    coords = geometry["coordinates"]
+    if kind == "LineString":
+        return [np.asarray(json_rows(value=coords, where="coordinates"), dtype=np.float64)]
+    elif kind == "MultiLineString":
+        return [
+            np.asarray(json_rows(value=p, where="part"), dtype=np.float64)
+            for p in json_arr(value=coords, where="parts")
+        ]
+    else:
+        msg = f"unreachable: geometry {kind}"
+        raise ValueError(msg)
+
+
+@dataclass(frozen=True)
+class AppLoad:
+    """One resort as the app loads it: its area, the clipped unassigned cells it touches, and the terrain window."""
+
+    areas: list[Json]
+    window: DemWindow
+
+
+def _touched_cells(*, box: Box) -> list[str]:
+    """The unassigned cells whose box touches the given one."""
+    w, s, e, n = box
+    rows = [
+        json_arr(value=r, where="cell")
+        for r in json_arr(value=load_json(text=(HF_DIR / "unassigned.json").read_text()), where="unassigned.json")
+    ]
+    boxes = [(json_str(value=r[0], where="cell id"), json_nums(value=r[1], where="cell box")) for r in rows]
+    return [cell for cell, (cw, cs, ce, cn) in boxes if cw <= e and ce >= w and cs <= n and cn >= s]
+
+
+def _clipped_cell(*, cell_id: str, pad: Box) -> dict[str, Json]:
+    """One unassigned cell with only the features that have a segment inside the padded area box."""
+    cell = json_obj(value=load_json(text=(HF_DIR / "unassigned" / f"{cell_id}.geojson").read_text()), where=cell_id)
+    features = [
+        f
+        for f in json_arr(value=cell["features"], where="features")
+        if any(_segments_meet_box(line=ln, box=pad) for ln in _lines(feature=f))
+    ]
+    return {**cell, "features": features}
+
+
+def app_load(*, area_id: str) -> AppLoad:
+    """The area plus the unassigned cells its box touches, clipped to the area box plus the window margin.
+
+    The window holds that padded box and the kept cell features plus the extension margin.
+
+    Args:
+        area_id: The alpinfans area id.
+
+    Returns:
+        The load.
+    """
+    doc = json_obj(value=area_json(area_id=area_id), where=area_id)
+    w, s, e, n = json_nums(value=doc["bbox"], where="bbox")
+    pad: Box = (w - WINDOW_MARGIN_DEG, s - WINDOW_MARGIN_DEG, e + WINDOW_MARGIN_DEG, n + WINDOW_MARGIN_DEG)
+    cells = [_clipped_cell(cell_id=c, pad=pad) for c in _touched_cells(box=(w, s, e, n))]
+    kept = [ln for c in cells for f in json_arr(value=c["features"], where="features") for ln in _lines(feature=f)]
+    points = np.vstack([np.zeros((0, 2)), *kept])
+    lo = np.minimum(np.asarray(pad[:2]), np.amin(points, axis=0, initial=np.inf) - EXTENSION_MARGIN_DEG)
+    hi = np.maximum(np.asarray(pad[2:]), np.amax(points, axis=0, initial=-np.inf) + EXTENSION_MARGIN_DEG)
+    bounds = Bounds(west=float(lo[0]), south=float(lo[1]), east=float(hi[0]), north=float(hi[1]))
+    return AppLoad(areas=[doc, *cells], window=read_window(path=cache_path(), bounds=bounds))
+
 
 ISCHGL = "af-pin26"
 SOELDEN = "78e5f98d8527df7216b08962f372659abcd4f711"
@@ -782,7 +896,7 @@ def test_samnaun_dorf_walks_from_the_village_run_to_the_ravaisch_valley_run(rule
     s = _resort(area_id=ISCHGL, rules_text=rules_text)
     by = {x.name: x for x in s.model.slopes.values()}
     start = by["80"].nodes[0]
-    end = by["Samnaun Dorf – Talstation Ravaisch"].nodes[0]
+    end = by["Samnaun Dorf \u2013 Talstation Ravaisch"].nodes[0]
     out = call(session=s, method="route_plan", args={"start": start, "end": end}, buf=None)
     steps = [x["kind"].text for x in out["routes"]["intermediate"]["shortest_slope"]["steps"]]
     assert steps[0] == "slope"
@@ -792,9 +906,7 @@ def test_samnaun_dorf_walks_from_the_village_run_to_the_ravaisch_valley_run(rule
 
 @pytest.mark.slow
 def test_the_soelden_glacier_stations_transfer_both_ways(rules_text: str) -> None:
-    """Regression: the Gletscherexpress and Schwarze Schneid I valley stations, 105 m and 13 m apart, cut the glacier
-    network off the core.
-    """
+    """Regression: the Gletscherexpress and Schwarze Schneid I valley stations, 105 m and 13 m apart, split the core."""
     s = _resort(area_id=SOELDEN, rules_text=rules_text)
     g = s.der().graph
     labels = skiable_labels(graph=g)

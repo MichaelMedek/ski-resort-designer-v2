@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
-from skicore.kinds import RUN_CLASS_ORDER, LiftType, RunClass
+from skicore.kinds import LiftType, RunClass
 
 # --- terrain: the published EuroDEM file, used exactly as it is (MEAS) -----------------------------------------
 DEM_URL: Final = "https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif"
@@ -66,17 +66,6 @@ WIDTH_BAND: Final[Mapping[RunClass, WidthBand]] = MappingProxyType(
 )
 assert set(WIDTH_BAND) == set(RunClass)
 
-RUN_COLOUR: Final[Mapping[RunClass, str]] = MappingProxyType(
-    {
-        RunClass.NOVICE: "green",
-        RunClass.EASY: "blue",
-        RunClass.INTERMEDIATE: "red",
-        RunClass.ADVANCED: "black",
-        RunClass.EXPERT: "black",
-    }
-)
-assert tuple(RUN_COLOUR) == RUN_CLASS_ORDER
-
 
 class LiftParams(NamedTuple):
     """Engineering parameters of one lift type."""
@@ -102,7 +91,6 @@ LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
 )
 assert set(LIFT_PARAMS) == set(LiftType)
 MIN_LIFT_LENGTH_SPANS: Final = 3.0  # ENG minimum lift length = 3 s_min for placed and generated lifts
-CLEARANCE_SOFT_CAP: Final = 2.5  # ENG soft cap of the span clearance, in units of h_min
 LADDER_CLEARANCE_SHARE: Final = 0.5  # ENG second ladder rung: 50 % clearance
 LADDER_SPAN_FACTOR: Final = 2.0  # ENG third ladder rung: 2x span
 
@@ -148,6 +136,7 @@ RETRY_BACKOFF_S: Final = 1.5
 
 # --- HF dataset ---------------------------------------------------------------------------------------------------
 HF_AREAS_REPO: Final = "MichaelMedek/alpinfans_ski_areas"
+UNASSIGNED_ID_PREFIX: Final = "cell:"  # the id of a FeatureCollection of features alpinfans assigns to no area
 COORD_DECIMALS: Final = 6  # the dataset's coordinate precision
 # ENG derived: the north-south length of one unit of the last coordinate decimal; the network compares lengths
 # and heights no finer than the positions they come from.

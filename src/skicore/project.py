@@ -8,7 +8,7 @@ line, never by id and never by the geometry an edit gave them.
 
 import json
 from dataclasses import replace
-from typing import Final
+from typing import Final, assert_never
 
 import numpy as np
 
@@ -43,9 +43,9 @@ SLOPE_KEYS = frozenset({"name", "source", "nodes", "coords", "sketch", "difficul
 LIFT_KEYS = frozenset({"name", "source", "type", "bottom", "top", "capacity", "occupancy"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
-COUNTER_KEYS = frozenset({"node", "slope", "lift"})
 # Id prefix of each counted kind: a node id is "n<number>", and so on.
 COUNTER_PREFIX: Final = (("node", "n"), ("slope", "s"), ("lift", "l"))
+COUNTER_KEYS = frozenset(kind for kind, _ in COUNTER_PREFIX)
 # A stored line has at least its two ends; a chain at least its two end nodes.
 _MIN_POINTS: Final = 2
 KINDS: Final = (Kind.SLOPE, Kind.LIFT)  # the kinds a real object has
@@ -63,7 +63,19 @@ def _source_doc(*, source: Source) -> dict[str, object]:
 def _opt_source_doc(*, source: Source | None) -> dict[str, object] | None:
     if source is None:
         return None
-    return _source_doc(source=source)
+    elif isinstance(source, Source):
+        return _source_doc(source=source)
+    else:
+        assert_never(source)
+
+
+def _opt_class_doc(*, difficulty: RunClass | None) -> str | None:
+    if difficulty is None:
+        return None
+    elif isinstance(difficulty, RunClass):
+        return difficulty.value
+    else:
+        assert_never(difficulty)
 
 
 def save(*, model: Model) -> str:
@@ -81,7 +93,7 @@ def save(*, model: Model) -> str:
                 "nodes": list(s.nodes),
                 "coords": _rows(a=s.coords),
                 "sketch": _rows(a=s.sketch),
-                "difficulty": s.difficulty.value if s.difficulty is not None else None,
+                "difficulty": _opt_class_doc(difficulty=s.difficulty),
             }
             for k, s in sorted(model.slopes.items())
         },
@@ -107,27 +119,34 @@ def _at(*, where: str) -> str:
     return f"project file {where}"
 
 
-def _opt_class(*, v: Json, where: str) -> RunClass | None:
-    name = json_opt_str(value=v, where=_at(where=where))
+def json_opt_run_class(*, value: Json, where: str) -> RunClass | None:
+    """A run class name or null, as a project file or a worker message carries it; any other value breaks the contract.
+
+    Args:
+        value: The JSON value.
+        where: The value's place, for errors.
+    """
+    name = json_opt_str(value=value, where=where)
     if name is None:
         return None
-    if name not in {c.value for c in RunClass}:
-        msg = f"{_at(where=where)}: expected a run class or null"
-        raise ContractError(msg)
-    return RunClass(name)
+    elif isinstance(name, str):
+        if name not in {c.value for c in RunClass}:
+            msg = f"{where}: expected a run class or null"
+            raise ContractError(msg)
+        return RunClass(name)
+    else:
+        assert_never(name)
 
 
 def _opt_published(*, v: Json, where: str) -> float | None:
     """A published or set capacity or occupancy: null or a finite positive number."""
-    if v is not None and published_valid(value=json_num(value=v, where=_at(where=where))):
-        return json_num(value=v, where=_at(where=where))
-    elif v is not None:
+    if v is None:
+        return None
+    value = json_num(value=v, where=_at(where=where))
+    if not published_valid(value=value):
         msg = f"{_at(where=where)}: expected a finite positive number or null"
         raise ContractError(msg)
-    elif v is None:
-        return None
-    else:
-        raise ValueError(v)
+    return value
 
 
 def _array(*, v: Json, cols: int, where: str) -> F64:
@@ -150,6 +169,16 @@ def _opt_source(*, v: Json, where: str) -> Source | None:
     if v is None:
         return None
     return _source(v=v, where=where)
+
+
+def _origin(*, source: Source | None) -> LiftOrigin:
+    """A lift with a source is real; every other stored lift was placed (an accepted proposal included)."""
+    if source is None:
+        return LiftOrigin.PLACED
+    elif isinstance(source, Source):
+        return LiftOrigin.REAL
+    else:
+        assert_never(source)
 
 
 def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
@@ -177,7 +206,7 @@ def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
         breaks=tuple(breaks),
         coords=coords,
         sketch=_array(v=s["sketch"], cols=2, where=f"slopes.{sid}.sketch"),
-        difficulty=_opt_class(v=s["difficulty"], where=f"slopes.{sid}.difficulty"),
+        difficulty=json_opt_run_class(value=s["difficulty"], where=_at(where=f"slopes.{sid}.difficulty")),
     )
 
 
@@ -196,7 +225,7 @@ def _lift(*, lid: str, raw: Json, nodes: dict[str, Node]) -> Lift:
         name=json_opt_str(value=x["name"], where=f"{where}.name"),
         source=src,
         lift_type=LiftType(lift_type),
-        origin=LiftOrigin.REAL if src is not None else LiftOrigin.PLACED,
+        origin=_origin(source=src),
         bottom=bottom,
         top=top,
         capacity=_opt_published(v=x["capacity"], where=f"lifts.{lid}.capacity"),
@@ -270,7 +299,8 @@ def _counters(*, v: Json, ids: dict[str, set[str]]) -> dict[str, int]:
     out: dict[str, int] = {}
     for kind, prefix in COUNTER_PREFIX:
         c = json_int(value=counters[kind], where=_at(where=f"counters.{kind}"))
-        if any(not k[1:].isdigit() or int(k[1:]) > c for k in ids[kind] if k.startswith(prefix)):
+        numbers = [k.removeprefix(prefix) for k in ids[kind] if k.startswith(prefix)]
+        if any(not n.isdigit() or int(n) > c for n in numbers):
             msg = f"project file counters.{kind}: below an existing id, or an id without its number"
             raise ContractError(msg)
         out[kind] = c
@@ -305,12 +335,8 @@ def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_ver
     # The live sources come first per kind, in the order of real, then the deleted ones in their stored order.
     live = {kind: {k: next(current[kind]) for k, _ in real[kind]} for kind in KINDS}
     deleted = tuple(Deleted(kind=d.kind, source=next(current[d.kind])) for d in stored.deleted)
-    slopes = {
-        k: replace(s, source=live[Kind.SLOPE][k]) if k in live[Kind.SLOPE] else s for k, s in stored.slopes.items()
-    }
-    lifts_out = {
-        k: replace(x, source=live[Kind.LIFT][k]) if k in live[Kind.LIFT] else x for k, x in stored.lifts.items()
-    }
+    slopes = {**stored.slopes, **{k: replace(stored.slopes[k], source=src) for k, src in live[Kind.SLOPE].items()}}
+    lifts_out = {**stored.lifts, **{k: replace(stored.lifts[k], source=src) for k, src in live[Kind.LIFT].items()}}
     return Model(
         alpinfans_version=alpinfans_version,
         resort_ids=stored.resort_ids,

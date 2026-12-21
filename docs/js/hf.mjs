@@ -24,9 +24,13 @@ const HTTP_TOO_MANY = 429;
 const HTTP_SERVER_ERROR = 500;
 // Area files are sharded by the first characters of their id.
 const SHARD_CHARS = 2;
+// A digest byte as two hex digits.
+const HEX_BASE = 16;
 
 // The platform fetch, captured at import: the planner worker routes Pyodide's own fetch calls through this module.
 const platformFetch = fetch.bind(globalThis);
+// The only origins a download may start at: Hugging Face, and the app's own folder (the vendored runtime and rules.json). Hugging Face redirects large files to its CDN hosts, which the browser follows itself.
+const ALLOWED_ORIGINS = new Set([new URL(HF).origin, new URL(import.meta.url).origin]);
 
 /**
  * A half-open byte range [start, end), or null for the whole file.
@@ -93,15 +97,25 @@ export class ContractError extends Error {
   }
 }
 
-// A failure no retry can change (a missing file, a wrong status): it reaches the crash screen at once.
-const PERMANENT = new WeakSet();
+// The only failures a retry can change, marked where they arise: the network itself failed (a rejected fetch or body read, a transient status, a body cut short, a stall). Every other failure, one a progress or slowness observer throws included, reaches the crash screen at once.
+const TRANSIENT = new WeakSet();
 
 /**
- * Whether a thrown value is a permanent failure.
- * @param {unknown} thrown - the thrown value
- * @returns {boolean} true for a permanent failure
+ * Mark a failure as transient where it arises.
+ * @param {Error} error - the failure
+ * @returns {Error} the same failure
  */
-const isPermanent = (thrown) => typeof thrown === "object" && thrown !== null && PERMANENT.has(thrown);
+const transient = (error) => {
+  TRANSIENT.add(error);
+  return error;
+};
+
+/**
+ * Whether a thrown value is a transient failure.
+ * @param {unknown} thrown - the thrown value
+ * @returns {boolean} true for a transient failure
+ */
+const isTransient = (thrown) => typeof thrown === "object" && thrown !== null && TRANSIENT.has(thrown);
 
 /**
  * The message of a thrown value; fetch, the body reader and this module throw only errors.
@@ -114,6 +128,22 @@ const messageOf = (thrown) => {
     return String(thrown.message);
   }
   throw new TypeError(`a download failed with ${String(thrown)}, which is no error`);
+};
+
+/**
+ * Await one network step, a fetch or a body read: its rejection is a transport failure, so it comes back marked transient.
+ * @template T
+ * @param {string} url - the file
+ * @param {() => Promise<T>} step - the network step
+ * @returns {Promise<T>} its result
+ * @throws {Error} a transient failure when the step rejects
+ */
+const overNetwork = async (url, step) => {
+  try {
+    return await step();
+  } catch (error) {
+    throw transient(new Error(`network failure for ${url}: ${messageOf(error)}`, { cause: error }));
+  }
 };
 
 /**
@@ -149,8 +179,8 @@ const checkStatus = (response, range, url) => {
     return;
   }
   const error = new Error(`HTTP ${String(response.status)} for ${url}`);
-  if (!isTransientStatus(response.status)) {
-    PERMANENT.add(error);
+  if (isTransientStatus(response.status)) {
+    throw transient(error);
   }
   throw error;
 };
@@ -185,17 +215,15 @@ const namesRange = (headers, [start, end]) => {
  * @param {Response} response - the partial response
  * @param {[number, number]} range - the requested half-open range
  * @param {string} url - the file
- * @throws {Error} a permanent failure when the headers are missing or name other bytes
+ * @throws {ContractError} when the headers are missing or name other bytes
  */
 const checkContentRange = (response, range, url) => {
   if (namesRange(response.headers, range)) {
     return;
   }
-  const error = new ContractError(
+  throw new ContractError(
     `${url} answered the range ${String(range[0])}-${String(range[1] - 1)} with Content-Range ${String(response.headers.get("content-range"))}`,
   );
-  PERMANENT.add(error);
-  throw error;
 };
 
 /**
@@ -224,15 +252,15 @@ const expectedLength = (response, range) => {
  */
 
 /**
- * Read the rest of a body, reporting bytes and re-arming the watchdog after every chunk.
+ * Read the rest of a body, reporting bytes and re-arming the watchdog after every chunk; only a failed read is a transport failure.
  * @param {ReadableStreamDefaultReader<Uint8Array>} reader - the body reader
  * @param {Body} body - the chunks so far
- * @param {{onBytes: Download["onBytes"], watchdog: Watchdog}} observers - progress and the watchdog
+ * @param {{url: string, onBytes: Download["onBytes"], watchdog: Watchdog}} observers - the file, progress and the watchdog
  * @returns {Promise<void>} resolves at the end of the body
  */
 const readBody = async (reader, body, observers) => {
   for (;;) {
-    const { done, value } = await reader.read();
+    const { done, value } = await overNetwork(observers.url, async () => reader.read());
     if (done) {
       return;
     }
@@ -267,7 +295,9 @@ const joined = (body) => {
  */
 const download = async ({ url, range, onBytes }, watchdog) => {
   const headers = range === null ? {} : { Range: `bytes=${String(range[0])}-${String(range[1] - 1)}` };
-  const response = await platformFetch(url, { headers, signal: watchdog.controller.signal });
+  const response = await overNetwork(url, async () =>
+    platformFetch(url, { headers, signal: watchdog.controller.signal }),
+  );
   checkStatus(response, range, url);
   if (range !== null) {
     checkContentRange(response, range, url);
@@ -280,10 +310,10 @@ const download = async ({ url, range, onBytes }, watchdog) => {
    * @type {Body}
    */
   const body = { chunks: [], received: 0, total };
-  await readBody(response.body.getReader(), body, { onBytes, watchdog });
+  await readBody(response.body.getReader(), body, { url, onBytes, watchdog });
   // A body cut short is a dropped connection, a transient failure.
   if (isChecked && body.received !== total) {
-    throw new Error(`${url} returned ${String(body.received)} of ${String(total)} bytes`);
+    throw transient(new Error(`${url} returned ${String(body.received)} of ${String(total)} bytes`));
   }
   return { bytes: joined(body), contentType: response.headers.get("content-type") };
 };
@@ -303,8 +333,9 @@ const attempt = async (request) => {
   try {
     return await download(request, watchdog);
   } catch (error) {
-    if (watchdog.isStalled) {
-      throw new Error(`no progress for ${String(WATCHDOG_S)} s: ${request.url}`, { cause: error });
+    // The stall aborts the download, so the transport failure it causes is reported as the stall.
+    if (watchdog.isStalled && isTransient(error)) {
+      throw transient(new Error(`no progress for ${String(WATCHDOG_S)} s: ${request.url}`, { cause: error }));
     }
     throw error;
   } finally {
@@ -317,7 +348,7 @@ const attempt = async (request) => {
  * @param {Download} request - the download
  * @param {number} retry - retries so far
  * @returns {Promise<Downloaded>} the body and its content type
- * @throws {Error} after the last retry, or at once for a permanent failure
+ * @throws {Error} after the last retry, or at once for any failure that is not transient
  */
 const attemptFrom = async (request, retry) => {
   if (retry > 0) {
@@ -326,7 +357,7 @@ const attemptFrom = async (request, retry) => {
   try {
     return await attempt(request);
   } catch (error) {
-    if (isPermanent(error)) {
+    if (!isTransient(error)) {
       throw error;
     }
     if (retry === RETRIES) {
@@ -344,8 +375,40 @@ const attemptFrom = async (request, retry) => {
  * @param {Download} request - the download; `range` is a half-open byte range [start, end) or null
  * @returns {Promise<Downloaded>} the body and its content type
  */
-export const fetchWithRetry = async ({ url, range, onBytes, onSlow }) =>
-  attemptFrom({ url, range, onBytes, onSlow }, 0);
+export const fetchWithRetry = async ({ url, range, onBytes, onSlow }) => {
+  const isAllowed = ALLOWED_ORIGINS.has(new URL(url).origin);
+  const isForeign = !isAllowed;
+  if (isAllowed) {
+    return attemptFrom({ url, range, onBytes, onSlow }, 0);
+  } else if (isForeign) {
+    throw new Error(`a download from ${url} starts outside Hugging Face and the app's own folder`);
+  } else {
+    throw new Error("unreachable: an origin is allowed or not");
+  }
+};
+
+/**
+ * The bytes of a vendored runtime file, checked against the SHA-256 its manifest pins, so a stale or altered file never runs next to the app it does not belong to.
+ * @param {object} file - the file
+ * @param {string} file.path - its path in the vendor folder
+ * @param {Uint8Array<ArrayBuffer>} file.bytes - its bytes
+ * @param {string} file.sha256 - the hex digest the manifest pins
+ * @returns {Promise<Uint8Array<ArrayBuffer>>} the bytes
+ * @throws {ContractError} when the digest differs
+ */
+export const checkedVendored = async ({ path, bytes, sha256 }) => {
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const hex = [...digest].map((byte) => byte.toString(HEX_BASE).padStart(2, "0")).join("");
+  const isPinned = hex === sha256;
+  const isAltered = !isPinned;
+  if (isPinned) {
+    return bytes;
+  } else if (isAltered) {
+    throw new ContractError(`the vendored runtime file ${path} does not match VERSIONS.json`);
+  } else {
+    throw new Error("unreachable: a digest matches or not");
+  }
+};
 
 /**
  * The session's Cache Storage bucket, versioned by the alpinfans data version; every other bucket is deleted.
@@ -382,6 +445,27 @@ export const evictStale = async (cache, pinned) => {
 const cacheKey = (url, range) => (range === null ? url : `${url}?range=${String(range[0])}-${String(range[1])}`);
 
 /**
+ * A cached range holds exactly its bytes; any other length is a broken contract, never refetched. A whole file has no length to check against.
+ * @param {Uint8Array} bytes - the cached bytes
+ * @param {ByteRange} range - the bytes the entry holds
+ * @param {string} key - the cache key
+ * @throws {ContractError} when a range entry holds another number of bytes
+ */
+const checkCachedLength = (bytes, range, key) => {
+  if (range === null) {
+    return;
+  } else if (bytes.length === range[1] - range[0]) {
+    return;
+  } else if (bytes.length !== range[1] - range[0]) {
+    throw new ContractError(
+      `the cached ${key} holds ${String(bytes.length)} bytes, not ${String(range[1] - range[0])}`,
+    );
+  } else {
+    throw new Error("unreachable: a length equals the range or not");
+  }
+};
+
+/**
  * A cached download: the cache answers when it holds the file, otherwise the network fills it.
  * @param {Download & {cache: Cache}} request - the download and the cache bucket
  * @returns {Promise<Uint8Array<ArrayBuffer>>} the bytes
@@ -389,14 +473,18 @@ const cacheKey = (url, range) => (range === null ? url : `${url}?range=${String(
 export const cachedBytes = async ({ cache, url, range, onBytes, onSlow }) => {
   const key = cacheKey(url, range);
   const hit = await cache.match(key);
-  if (hit !== undefined) {
+  if (hit === undefined) {
+    const { bytes } = await fetchWithRetry({ url, range, onBytes, onSlow });
+    await cache.put(key, new Response(bytes, { status: HTTP_OK }));
+    return bytes;
+  } else if (hit instanceof Response) {
     const bytes = new Uint8Array(await hit.arrayBuffer());
+    checkCachedLength(bytes, range, key);
     onBytes(bytes.length, bytes.length);
     return bytes;
+  } else {
+    throw new Error("unreachable: a cache lookup answers a response or nothing");
   }
-  const { bytes } = await fetchWithRetry({ url, range, onBytes, onSlow });
-  await cache.put(key, new Response(bytes, { status: HTTP_OK }));
-  return bytes;
 };
 
 /**
@@ -516,12 +604,24 @@ export const fetchVersion = async ({ pinned, onBytes, onSlow }) => {
 };
 
 /**
- * The URL of an area file.
+ * The URL of an area file; only an id of the search index names one, so no id, such as one a design file lists, can reach another file or dataset.
  * @param {Pinned} pinned - the pinned revisions
+ * @param {ReadonlySet<string>} indexIds - the ids of the search index
  * @param {string} id - the area id
  * @returns {string} its URL
+ * @throws {ContractError} when the id is no id of the search index
  */
-export const areaUrl = (pinned, id) => `${pinned.areas}areas/${id.slice(0, SHARD_CHARS)}/${id}.geojson`;
+export const areaUrl = (pinned, indexIds, id) => {
+  const isIndexed = indexIds.has(id);
+  const isForeign = !isIndexed;
+  if (isIndexed) {
+    return `${pinned.areas}areas/${id.slice(0, SHARD_CHARS)}/${id}.geojson`;
+  } else if (isForeign) {
+    throw new ContractError(`the area id ${JSON.stringify(id)} is no id of the search index`);
+  } else {
+    throw new Error("unreachable: an id is in the search index or not");
+  }
+};
 
 /**
  * The URL of an unassigned-cell file.

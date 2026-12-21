@@ -99,6 +99,17 @@ export default [
           selector: "AssignmentExpression[operator='??=']",
           message: "No `??=` default: access strictly and let a broken invariant throw.",
         },
+        // CLAUDE.md core principle 6: every case is an explicit if or else-if, and the final else is only the unreachable error: `unreachable(subject);` where the type checker narrows the subject to never, else a thrown error.
+        {
+          selector:
+            "IfStatement > BlockStatement.alternate:not([body.length=1]:has(> ThrowStatement), [body.length=1]:has(> ExpressionStatement > CallExpression.expression[callee.type='Identifier'][callee.name='unreachable']))",
+          message:
+            "An else that does work: name the case with else-if; the final else only raises the unreachable error.",
+        },
+        {
+          selector: "IfStatement > :not(BlockStatement, IfStatement).alternate",
+          message: "A bare else: the final else is a block that only raises the unreachable error.",
+        },
       ],
       // Both push towards `?.` and `??`, which the rule above forbids.
       "@typescript-eslint/prefer-nullish-coalescing": "off",
@@ -106,8 +117,14 @@ export default [
       // CLAUDE.md: a closed set is handled with if/else-if and throws in its final else; these rules would delete that else.
       "no-else-return": "off",
       "unicorn/no-useless-else": "off",
-      // CLAUDE.md asks for if/else only where there is real branching and unicorn/prefer-ternary demands simple ternaries; nesting stays forbidden by no-nested-ternary.
-      "no-ternary": "off",
+      // Contradicts CLAUDE.md's closed-sets principle: every case is an explicit branch, and no-ternary forbids the conditional expression.
+      "unicorn/prefer-ternary": "off",
+      // Contradicts CLAUDE.md's closed-sets principle: the explicit last case (`else if (!x)` after `if (x)`) is one the type checker already knows holds.
+      "@typescript-eslint/no-unnecessary-condition": "off",
+      // Contradicts CLAUDE.md's closed-sets principle: the explicit complementary case of a boolean is a negated condition followed by the unreachable else.
+      "unicorn/no-negated-condition": "off",
+      // Contradicts CLAUDE.md's closed-sets principle: the explicit last case (`else if (x !== null)` after `if (x === null)`) compares a subject already narrowed to another type.
+      "sonarjs/different-types-comparison": "off",
       // The insertion order of an object literal is the key order of the JSON it serialises to (project file, worker protocol), which the data contracts fix.
       "sort-keys": "off",
       // The data contracts (HF files, the worker protocol, the project file) fix snake_case keys; identifiers stay camelCase.
@@ -122,7 +139,7 @@ export default [
       "unicorn/no-asterisk-prefix-in-documentation-comments": "off",
       // Contradicts the JSDoc type cast, which is a single-line block by definition.
       "unicorn/single-line-block-comment-style": "off",
-      // Duplicates unicorn/no-negated-condition.
+      // Contradicts CLAUDE.md's closed-sets principle, as unicorn/no-negated-condition does.
       "no-negated-condition": "off",
       // The type checker resolves every identifier against the exact environment of its program and reports unknown ones itself.
       "no-undef": "off",

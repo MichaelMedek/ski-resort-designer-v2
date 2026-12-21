@@ -21,7 +21,7 @@ import {
   bboxOf,
   cellsTouching,
   clipCells,
-  dropCovered,
+  contains,
   featuresBox,
   findObject,
   pad,
@@ -29,7 +29,7 @@ import {
   union,
 } from "./state.mjs";
 import { crash, failureText, installCrashHandlers, isCrashed, requireElement } from "./crash.mjs";
-import { COVERAGE } from "./eurodem.mjs";
+import { COVERAGE, withinCoverage } from "./eurodem.mjs";
 import { READ_ONLY_METHODS } from "./protocol.mjs";
 import { isLiftType, lookup } from "./planner.mjs";
 import { createMap } from "./map.mjs";
@@ -160,6 +160,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {{args: {z: number, x: number, y: number}, result: ImageBitmap}} tile - render a terrain tile
  * @property {{args: {z: number, x: number, y: number}, result: import("./map.mjs").Drape}} drape - the drape of a topo tile on the current window
  * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the window, as the planner does for a design without terrain
+ * @property {{args: {text: string}, result: import("./state.mjs").DesignSummary}} design - parse a design file off the main thread
  */
 
 // Terrain windows: the loaded resorts' bbox plus the initial margin; work beyond it loads the needed bbox plus the growth margin (product rules of the terrain windows).
@@ -282,7 +283,7 @@ const onSlow = () => {
 
 /**
  * The client of the terrain worker.
- * @returns {{init: (version: string, dem: string) => Promise<Record<string, never>>, window: (bbox: Box, within: WindowMeta | null) => Promise<DemWindow>, tile: (z: number, x: number, y: number) => Promise<ImageBitmap>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>}} its operations
+ * @returns {{init: (version: string, dem: string) => Promise<Record<string, never>>, window: (bbox: Box, within: WindowMeta | null) => Promise<DemWindow>, tile: (z: number, x: number, y: number) => Promise<ImageBitmap>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>, design: (text: string) => Promise<import("./state.mjs").DesignSummary>}} its operations
  */
 const createTerrainClient = () => {
   const worker = new Worker(new URL("terrain_worker.mjs", import.meta.url), { type: "module" });
@@ -346,6 +347,7 @@ const createTerrainClient = () => {
     tile: async (z, x, y) => call("tile", { z, x, y }),
     drape: async (z, x, y) => call("drape", { z, x, y }),
     drop: async () => call("drop", {}),
+    design: async (text) => call("design", { text }),
   };
 };
 
@@ -367,7 +369,7 @@ const sameCells = (first, second) =>
  * @returns {Promise<PlannerWindow>} the window for the planner
  */
 const loadWindow = async (bbox, within) => {
-  const win = await terrain.window(bbox, within);
+  const win = await terrain.window(withinCoverage(bbox), within);
   if (loaded.planCells === null || !sameCells(loaded.planCells, win.meta)) {
     present(app.view, "the map").setTerrain(win.bounds);
   }
@@ -723,20 +725,21 @@ const loadAreas = async (row) => {
   const ids = areasToFetch(row, loaded.ids);
   const pinned = present(loaded.pinned, "the pinned revisions");
   const fresh = await fetchAll(
-    ids.map((id) => areaUrl(pinned, id)),
+    ids.map((id) => areaUrl(pinned, indexIds(), id)),
     "data",
   );
-  const kept = dropCovered(fresh, loaded.areas);
-  if (kept.length === 0) {
+  // The chosen resort is always recorded; the planner imports each source feature once, so one whose every feature came
+  // with another loaded area adds no object twice.
+  if (fresh.length === 0) {
     return;
   }
-  const resorts = union([...loaded.areas, ...kept].map((area) => bboxOf(area.bbox)));
+  const resorts = union([...loaded.areas, ...fresh].map((area) => bboxOf(area.bbox)));
   // Every touching cell, loaded before or not: only its features near the new resorts come with them.
   const keys = cellsTouching(
     present(app.unassigned, "the unassigned cells"),
-    kept.map((area) => bboxOf(area.bbox)),
+    fresh.map((area) => bboxOf(area.bbox)),
   );
-  const newBoxes = kept.map((area) => bboxOf(area.bbox));
+  const newBoxes = fresh.map((area) => bboxOf(area.bbox));
   const cells = clipCells(
     await fetchAll(
       keys.map((key) => cellUrl(pinned, key)),
@@ -746,47 +749,60 @@ const loadAreas = async (row) => {
     WINDOW_MARGIN_DEG,
   );
   const win = await loadWindow(loadBox(resorts, cells), loaded.planCells);
-  const result = await app.request("load_areas", { areas: [...kept, ...cells], dem_meta: win.meta }, win.values);
+  const result = await app.request("load_areas", { areas: [...fresh, ...cells], dem_meta: win.meta }, win.values);
   if (result === null) {
     throw new Error("load_areas was refused");
   }
-  loaded.areas.push(...kept);
+  loaded.areas.push(...fresh);
 };
 
 /**
- * Whether a parsed design file lists its resorts.
- * @param {unknown} project - the parsed design file
- * @returns {project is {resort_ids: string[], nodes: Readonly<Record<string, {lon: number, lat: number}>>}} true when it has a resort_ids list
+ * The ids of the search index, the only resorts the app downloads.
+ * @returns {Set<string>} the ids
  */
-const hasResortIds = (project) =>
-  typeof project === "object" && project !== null && "resort_ids" in project && Array.isArray(project.resort_ids);
+const indexIds = () => new Set(present(app.index, "the search index").map((row) => row[0]));
 
 /**
- * Load a design file: its resorts, their cells and the terrain of every node, then the design itself.
+ * Check a design file's summary before anything is downloaded for it: every resort must be one of the search index, and every node must lie inside the terrain coverage, so a file can neither reach another file or dataset nor ask for terrain beyond the DEM.
+ * @param {import("./state.mjs").DesignSummary} summary - the design file's resorts and node positions
+ * @throws {ContractError} when a resort is no resort of the index or a node lies outside the coverage
+ */
+const checkDesign = (summary) => {
+  const ids = indexIds();
+  const foreign = summary.resort_ids.filter((id) => !ids.has(id));
+  const outside = summary.nodes.filter(
+    ([lon, lat]) => !contains(COVERAGE, { west: lon, south: lat, east: lon, north: lat }),
+  );
+  const isSound = foreign.length === 0 && outside.length === 0;
+  const isBroken = !isSound;
+  if (isSound) {
+    return;
+  } else if (isBroken) {
+    throw new ContractError(
+      `the design file names resorts outside the search index ${JSON.stringify(foreign)} or nodes outside the terrain coverage ${JSON.stringify(outside)}`,
+    );
+  } else {
+    throw new Error("unreachable: a design file is sound or not");
+  }
+};
+
+/**
+ * Load a design file: its resorts, their cells and the terrain of every node, then the design itself. The terrain worker parses the file, so a large one never blocks the page.
  * @param {string} text - the design file
- * @throws {Error} when the file has no resort_ids list or the planner refuses it
+ * @throws {Error} when the file breaks the contract or the planner refuses it
  */
 const loadDesign = async (text) => {
-  /**
-   * @type {unknown}
-   */
-  const project = JSON.parse(text);
-  if (!hasResortIds(project)) {
-    throw new Error("the design file has no resort_ids list");
-  }
+  const summary = await terrain.design(text);
+  checkDesign(summary);
   await onLoadCard(async () => {
     const pinned = present(loaded.pinned, "the pinned revisions");
+    const ids = indexIds();
     const areas = await fetchAll(
-      project.resort_ids.map((id) => areaUrl(pinned, id)),
+      summary.resort_ids.map((id) => areaUrl(pinned, ids, id)),
       "data",
     );
     const resortBoxes = areas.map((area) => bboxOf(area.bbox));
-    const nodes = Object.values(project.nodes).map((node) => ({
-      west: node.lon,
-      south: node.lat,
-      east: node.lon,
-      north: node.lat,
-    }));
+    const nodes = summary.nodes.map(([lon, lat]) => ({ west: lon, south: lat, east: lon, north: lat }));
     const boxes = [...resortBoxes, ...nodes];
     /**
      * @type {{meta: PlannerWindow["meta"] | null, values: Float32Array | null}}
@@ -1100,6 +1116,22 @@ const topoDrape = async (z, x, y) => {
 };
 
 /**
+ * The designer runs only as its own page: a static page cannot forbid other sites to frame it, so a framed one stops before it loads anything.
+ * @throws {Error} when the page is shown inside a frame
+ */
+const requireOwnPage = () => {
+  const isOwnPage = window.top === window.self;
+  const isFramed = !isOwnPage;
+  if (isOwnPage) {
+    return;
+  } else if (isFramed) {
+    throw new Error("the designer runs only as its own page, never inside a frame of another page");
+  } else {
+    throw new Error("unreachable: a page is framed or not");
+  }
+};
+
+/**
  * Pin the session's dataset revisions once, then read the data version at them.
  * @returns {Promise<{pinned: Pinned, version: DataVersion}>} the pinned revisions and the data version
  */
@@ -1112,6 +1144,7 @@ const pinVersion = async () => {
  * Boot the planner, the map, the cache and the search data, then wire the input.
  */
 const boot = async () => {
+  requireOwnPage();
   loadCard.start(BOOT_STAGES);
   const [{ pinned, version }, view] = await Promise.all([
     pinVersion(),

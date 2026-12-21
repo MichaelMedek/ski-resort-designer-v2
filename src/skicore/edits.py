@@ -6,7 +6,7 @@ Each returns a new model (or EditResult) or a Refusal that leaves the session un
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, assert_never
 
 import numpy as np
 
@@ -37,10 +37,29 @@ class EditResult:
     detached: tuple[str, ...]  # slopes that could not follow a node move and kept their geometry
 
 
+def points_z(*, window: DemWindow, lonlat: F64) -> F64 | None:
+    """The elevations of user points, or None where the terrain has no value under any of them.
+
+    Args:
+        window: The loaded DEM window.
+        lonlat: (n, 2) lon, lat.
+    """
+    z = elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])
+    known = bool(finite(values=z).all())
+    if known:
+        return z
+    elif not known:
+        return None
+    else:
+        assert_never(known)
+
+
 def point_z(*, window: DemWindow, lonlat: F64) -> float | None:
-    """The elevation of a user point, or None where the terrain has no value there (no-data or beyond coverage)."""
-    z = float(elevation(window=window, lon=lonlat[:1], lat=lonlat[1:2])[0])
-    return z if np.isfinite(z) else None
+    """The elevation of one user point, or None where the terrain has no value there (no-data or beyond coverage)."""
+    z = points_z(window=window, lonlat=lonlat[None, :])
+    if z is None:
+        return None
+    return z.item(0)
 
 
 def snapped_measure(*, window: DemWindow, frame: LocalFrame, xy: F64, rules: Rules) -> LineMeasure | None:
@@ -85,34 +104,45 @@ def _final_run(
     if m is None:
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
     if not admitted(m=m, run_class=run_class, rules=rules):
-        cap = rules.runs[run_class].cap300
-        over = {"best": round(m.steep300, 1), "cap": round(cap, 1), "class": run_class.value}
-        return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail=over if m.steep300 > cap else {})
+        return _not_admitted(m=m, run_class=run_class, rules=rules)
     return np.column_stack([lonlat, elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])])
 
 
-def nearest_node_except(*, model: Model, lonlat: F64, within: float, node_id: str) -> str | None:
-    """The node nearest to a point within the distance, other than the given one; None when there is none."""
-    others = [n for n in model.nodes if n != node_id]
+def _not_admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> Refusal:
+    """The refusal of a line its class does not admit; it names the cap when the line is too steep for it."""
+    cap = rules.runs[run_class].cap300
+    steep = m.steep300 > cap
+    if steep:
+        detail = {"best": round(m.steep300, 1), "cap": round(cap, 1), "class": run_class.value}
+        return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail=detail)
+    elif not steep:
+        return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail={})
+    else:
+        assert_never(steep)
+
+
+def nearest_node(*, model: Model, lonlat: F64, within: float, besides: frozenset[str]) -> str | None:
+    """The node nearest to a point within the distance, other than the given ones; None when there is none.
+
+    Args:
+        model: The design.
+        lonlat: The point, lon and lat.
+        within: The largest distance, m.
+        besides: The nodes never returned (the one being moved).
+    """
+    others = [n for n in sorted(model.nodes) if n not in besides]
     if not others:
         return None
-    frame = frame_for(lonlat=lonlat[None, :])
-    xy = frame.xy_of(lonlat=np.asarray([model.nodes[n].lonlat for n in others]))
+    xy = frame_for(lonlat=lonlat[None, :]).xy_of(lonlat=np.asarray([model.nodes[n].lonlat for n in others]))
     d = np.hypot(xy[:, 0], xy[:, 1])
     k = int(np.argmin(d))
-    return others[k] if d[k] <= within else None
-
-
-def nearest_node(*, model: Model, lonlat: F64, within: float) -> str | None:
-    """The node nearest to a point within the distance; None when there is none."""
-    if not model.nodes:
+    near = d.item(k) <= within
+    if near:
+        return others[k]
+    elif not near:
         return None
-    ids = sorted(model.nodes)
-    pts = np.asarray([model.nodes[n].lonlat for n in ids])
-    frame = frame_for(lonlat=np.vstack([pts, lonlat[None, :]]))
-    d = np.hypot(*(frame.xy_of(lonlat=pts) - frame.xy_of(lonlat=lonlat[None, :])[0]).T)
-    k = int(np.argmin(d))
-    return ids[k] if d[k] <= within else None
+    else:
+        assert_never(near)
 
 
 def segments(*, slope: Slope) -> list[F64]:
@@ -147,20 +177,50 @@ def assemble(*, b: Builder, base: Slope, nodes: list[str], segs: list[F64], keep
     """Write a chain of segments as one slope; keep_id keeps the base slope's id, name and source."""
     coords = np.vstack([segs[0]] + [s[1:] for s in segs[1:]])
     breaks = np.concatenate([[0], np.cumsum([len(s) - 1 for s in segs])]).astype(int)
-    sid = base.id if keep_id else b.new_slope_id()
+    if keep_id:
+        sid, name, source = base.id, base.name, base.source
+    elif not keep_id:
+        sid, name, source = b.new_slope_id(), None, None
+    else:
+        assert_never(keep_id)
     b.slopes[sid] = Slope(
         id=sid,
-        name=base.name if keep_id else None,
-        source=base.source if keep_id else None,
+        name=name,
+        source=source,
         nodes=tuple(nodes),
         breaks=tuple(int(x) for x in breaks),
         coords=coords,
         sketch=base.sketch,
-        # A set or published difficulty holds while the line is a stretch of the base line; new geometry lets the
-        # terrain decide again.
-        difficulty=base.difficulty if _stretch_of(coords=coords, base=base.coords) else None,
+        difficulty=_kept_difficulty(coords=coords, base=base),
     )
     return sid
+
+
+def _kept_difficulty(*, coords: F64, base: Slope) -> RunClass | None:
+    """A set or published difficulty while the line is a stretch of the base line; else the terrain's."""
+    stretch = _stretch_of(coords=coords, base=base.coords)
+    if stretch:
+        return base.difficulty
+    elif not stretch:
+        return None
+    else:
+        assert_never(stretch)
+
+
+def _assemble_pieces(*, b: Builder, base: Slope, pieces: list[tuple[list[str], list[F64]]]) -> None:
+    """Write every non-empty piece of a split chain as a slope; the first keeps the base slope's id, name and source."""
+    for i, (nodes, segs) in enumerate([piece for piece in pieces if piece[1]]):
+        assemble(b=b, base=base, nodes=nodes, segs=segs, keep_id=i == 0)
+
+
+def _node_at(*, b: Builder, node: str | None, lonlat: F64, z: float) -> str:
+    """The snapped node, or a new node at the point when there is none to snap to."""
+    if node is None:
+        return b.new_node(lon=float(lonlat[0]), lat=float(lonlat[1]), z=z)
+    elif isinstance(node, str):
+        return node
+    else:
+        assert_never(node)
 
 
 def _stretch_of(*, coords: F64, base: F64) -> bool:
@@ -174,20 +234,25 @@ def _stretch_of(*, coords: F64, base: F64) -> bool:
 # --- slopes ----------------------------------------------------------------------------------------------------
 
 
+def distinct_points(*, lonlat: F64) -> F64:
+    """The (lon, lat) rows of a drawn line without its consecutive repeats, as a click held still leaves them."""
+    raw: F64 = np.asarray(lonlat, dtype=np.float64).reshape(-1, 2)
+    out: F64 = raw[np.concatenate([[True], np.any(np.diff(raw, axis=0) != 0, axis=1)])]
+    return out
+
+
 def _sketch_points(*, sketch: F64, window: DemWindow) -> F64 | Refusal:
     """The distinct sketch points, each on known terrain."""
-    pts: F64 = np.asarray(sketch, dtype=np.float64).reshape(-1, 2)
-    pts = pts[np.concatenate([[True], np.any(np.diff(pts, axis=0) != 0, axis=1)])]
+    pts = distinct_points(lonlat=sketch)
     if len(pts) < SKETCH_MIN_POINTS:
         return Refusal(reason=RefusalReason.SKETCH_TOO_SHORT, detail={})
-    for p in pts:
-        if point_z(window=window, lonlat=p) is None:
-            return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
-    return np.asarray(pts, dtype=np.float64)
+    if points_z(window=window, lonlat=pts) is None:
+        return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
+    return pts
 
 
 def route_slope(*, model: Model, sketch: F64, window: DemWindow, rules: Rules) -> EditResult | Refusal:
-    """A sketch with any number of points becomes one realistic run; its ends snap to nodes within 30 m."""
+    """A sketch with any number of points becomes one realistic run; its ends snap to nodes within the snap distance."""
     pts = _sketch_points(sketch=sketch, window=window)
     if isinstance(pts, Refusal):
         return pts
@@ -195,7 +260,10 @@ def route_slope(*, model: Model, sketch: F64, window: DemWindow, rules: Rules) -
     xy = orient_sketch(window=window, frame=frame, sketch_xy=frame.xy_of(lonlat=pts))
     if float(cumulative_length(xy=xy)[-1]) <= 0:
         return Refusal(reason=RefusalReason.SKETCH_TOO_SHORT, detail={})
-    ends = [nearest_node(model=model, lonlat=frame.lonlat_of(xy=xy[[i]])[0], within=SNAP_M) for i in (0, -1)]
+    ends = [
+        nearest_node(model=model, lonlat=frame.lonlat_of(xy=xy[[i]])[0], within=SNAP_M, besides=frozenset())
+        for i in (0, -1)
+    ]
     if ends[0] is not None and ends[0] == ends[1]:
         return Refusal(reason=RefusalReason.SKETCH_LOOP, detail={})
     for i, n in ((0, ends[0]), (-1, ends[1])):
@@ -212,10 +280,7 @@ def route_slope(*, model: Model, sketch: F64, window: DemWindow, rules: Rules) -
     if isinstance(coords, Refusal):
         return coords
     b = Builder.of(model=model)
-    chain = [
-        n if n is not None else b.new_node(lon=float(ll[k, 0]), lat=float(ll[k, 1]), z=float(coords[k, 2]))
-        for n, k in ((ends[0], 0), (ends[1], -1))
-    ]
+    chain = [_node_at(b=b, node=n, lonlat=ll[k], z=float(coords[k, 2])) for n, k in ((ends[0], 0), (ends[1], -1))]
     sid = b.new_slope_id()
     b.slopes[sid] = Slope(
         id=sid,
@@ -231,7 +296,7 @@ def route_slope(*, model: Model, sketch: F64, window: DemWindow, rules: Rules) -
 
 
 def route_segment(*, seg: F64, start: F64, end: F64, window: DemWindow, rules: Rules) -> F64 | None:
-    """Re-route one run segment from its previous line, resampled to 6 points with the moved ends replaced."""
+    """Re-route one run segment from its previous line, resampled to the sketch points with the moved ends replaced."""
     frame = frame_for(lonlat=np.vstack([seg[:, :2], start[None, :], end[None, :]]))
     sk = resample_n(xy=frame.xy_of(lonlat=seg[:, :2]), n=RESAMPLE_SKETCH_POINTS)
     sk[0] = frame.xy_of(lonlat=start[None, :])[0]
@@ -244,7 +309,9 @@ def route_segment(*, seg: F64, start: F64, end: F64, window: DemWindow, rules: R
     ll = frame.lonlat_of(xy=res.xy)
     ll[0], ll[-1] = start, end
     coords = _final_run(window=window, frame=frame, lonlat=ll, run_class=res.routed_as, rules=rules)
-    return None if isinstance(coords, Refusal) else coords
+    if isinstance(coords, Refusal):
+        return None
+    return coords
 
 
 # --- lifts -----------------------------------------------------------------------------------------------------
@@ -260,7 +327,7 @@ class EditContext:
 
 
 def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditContext) -> EditResult | Refusal:
-    """Two clicks in either order; a click within 30 m of a node reuses it; the lower station is the bottom.
+    """Two clicks in either order; a click within the snap distance of a node reuses it; the lower one is the bottom.
 
     Args:
         model: The design.
@@ -270,30 +337,20 @@ def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditCo
         ctx: The terrain window and rules the lift is built on.
     """
     window, rules = ctx.window, ctx.rules
-    for p in (a, b):
-        if point_z(window=window, lonlat=p) is None:
-            return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
-    na, nb = (nearest_node(model=model, lonlat=p, within=SNAP_M) for p in (a, b))
+    clicks = np.vstack((a, b))
+    z = points_z(window=window, lonlat=clicks)
+    if z is None:
+        return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
+    na, nb = (nearest_node(model=model, lonlat=p, within=SNAP_M, besides=frozenset()) for p in clicks)
     if na is not None and na == nb:
         return Refusal(reason=RefusalReason.SAME_STATION, detail={})
-    pa = model.nodes[na].lonlat if na is not None else a
-    pb = model.nodes[nb].lonlat if nb is not None else b
+    pa, pb = (_station_point(model=model, node=n, click=p) for n, p in ((na, a), (nb, b)))
     geo = build(line=LiftLine(a=pa, b=pb, lift_type=lift_type, origin=LiftOrigin.PLACED), window=window, rules=rules)
     if isinstance(geo, Refusal):
         return geo
     bld = Builder.of(model=model)
-    refs = []
-    for n, p in ((na, pa), (nb, pb)):
-        if n is not None:
-            refs.append(n)
-        else:
-            refs.append(
-                bld.new_node(
-                    lon=float(p[0]), lat=float(p[1]), z=float(elevation(window=window, lon=p[:1], lat=p[1:2])[0])
-                )
-            )
-    za, zb = bld.nodes[refs[0]].z, bld.nodes[refs[1]].z
-    bottom, top = (refs[0], refs[1]) if za <= zb else (refs[1], refs[0])
+    refs = [_node_at(b=bld, node=n, lonlat=p, z=z.item(i)) for i, (n, p) in enumerate(((na, pa), (nb, pb)))]
+    bottom, top = _upright(nodes=bld.nodes, a=refs[0], b=refs[1])
     lid = bld.new_lift_id()
     bld.lifts[lid] = Lift(
         id=lid,
@@ -307,6 +364,32 @@ def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditCo
         occupancy=None,
     )
     return EditResult(model=bld.done(), new_id=lid, detached=())
+
+
+def _station_point(*, model: Model, node: str | None, click: F64) -> F64:
+    """Where a station stands: at the node a click snapped to, else at the click."""
+    if node is None:
+        return click
+    elif isinstance(node, str):
+        return model.nodes[node].lonlat
+    else:
+        assert_never(node)
+
+
+def _upright(*, nodes: Mapping[str, Node], a: str, b: str) -> tuple[str, str]:
+    """Two stations as (bottom, top): the lower one is the bottom, and equal heights keep their order."""
+    if nodes[a].z <= nodes[b].z:
+        return a, b
+    elif nodes[a].z > nodes[b].z:
+        return b, a
+    else:
+        msg = f"unreachable: station heights {nodes[a].z} and {nodes[b].z} do not compare"
+        raise ValueError(msg)
+
+
+def _reestimated(*, lift: Lift, lift_type: LiftType, bottom: str, top: str) -> Lift:
+    """A lift with new geometry or type, whose published or set capacity and occupancy no longer hold."""
+    return replace(lift, lift_type=lift_type, bottom=bottom, top=top, capacity=None, occupancy=None)
 
 
 def _rebuild_ok(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, had_solution: bool) -> Refusal | None:
@@ -340,17 +423,7 @@ def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: Ed
     window, rules, cache = ctx.window, ctx.rules, ctx.cache
     old = model.lifts[lift_id]
     had = lift_geometry(lift=old, model=model, window=window, rules=rules, cache=cache).solution is not None
-    new = Lift(
-        id=old.id,
-        name=old.name,
-        source=old.source,
-        lift_type=lift_type,
-        origin=old.origin,
-        bottom=old.bottom,
-        top=old.top,
-        capacity=None,  # a new type is estimated anew
-        occupancy=None,
-    )
+    new = _reestimated(lift=old, lift_type=lift_type, bottom=old.bottom, top=old.top)
     refused = _rebuild_ok(lift=new, model=model, window=window, rules=rules, had_solution=had)
     if refused is not None:
         return refused
@@ -367,47 +440,56 @@ def edit(
     A set value holds until an edit changes the geometry. A capacity is a finite positive number of persons per hour.
     """
     b = Builder.of(model=model)
+    _known_object(model=model, object_id=object_id)
     if object_id in b.slopes:
         if capacity is not None:
             msg = "a slope has no capacity to set"
             raise ContractError(msg)
         s = b.slopes[object_id]
-        b.slopes[object_id] = Slope(
-            id=s.id,
-            name=name,
-            source=s.source,
-            nodes=s.nodes,
-            breaks=s.breaks,
-            coords=s.coords,
-            sketch=s.sketch,
-            difficulty=difficulty if difficulty is not None else s.difficulty,
-        )
+        if difficulty is None:
+            b.slopes[object_id] = replace(s, name=name)
+        elif isinstance(difficulty, RunClass):
+            b.slopes[object_id] = replace(s, name=name, difficulty=difficulty)
+        else:
+            assert_never(difficulty)
     elif object_id in b.lifts:
         if difficulty is not None:
             msg = "a lift has no difficulty to set"
             raise ContractError(msg)
         x = b.lifts[object_id]
-        if capacity is not None and not published_valid(value=capacity):
-            return Refusal(reason=RefusalReason.INVALID_CAPACITY, detail={"capacity": capacity})
-        elif capacity is not None:
-            b.lifts[object_id] = replace(x, name=name, capacity=capacity)
-        elif capacity is None:
+        if capacity is None:
             b.lifts[object_id] = replace(x, name=name)
+        elif published_valid(value=capacity):
+            b.lifts[object_id] = replace(x, name=name, capacity=capacity)
+        elif not published_valid(value=capacity):
+            return Refusal(reason=RefusalReason.INVALID_CAPACITY, detail={"capacity": capacity})
         else:
-            raise ValueError(capacity)
+            msg = f"unreachable: capacity {capacity}"
+            raise ValueError(msg)
     else:
+        msg = f"unreachable: {object_id} is a known object"
+        raise ValueError(msg)
+    return b.done()
+
+
+def _known_object(*, model: Model, object_id: str) -> None:
+    """An object id from the main thread names a slope or a lift; any other is a broken contract."""
+    if object_id not in model.slopes and object_id not in model.lifts:
         msg = f"unknown object {object_id}"
         raise ContractError(msg)
-    return b.done()
 
 
 def delete_object(*, model: Model, object_id: str) -> Model:
     """Delete a slope or a lift."""
     b = Builder.of(model=model)
+    _known_object(model=model, object_id=object_id)
     if object_id in b.slopes:
         b.remove_slope(slope_id=object_id)
-    else:
+    elif object_id in b.lifts:
         b.remove_lift(lift_id=object_id)
+    else:
+        msg = f"unreachable: {object_id} is a known object"
+        raise ValueError(msg)
     return b.done()
 
 
@@ -426,16 +508,21 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, r
     detached = False
     for i, seg in enumerate(segs):
         a, z = nodes[i], nodes[i + 1]
-        new: F64 | None = seg
-        if moved in {a, z}:
+        touched = moved in {a, z}
+        new: F64 | None
+        if touched:
             new = route_segment(seg=seg, start=b.nodes[a].lonlat, end=b.nodes[z].lonlat, window=window, rules=rules)
+        elif not touched:
+            new = seg
+        else:
+            assert_never(touched)
         if new is not None:
             pieces[-1][0].append(z)
             pieces[-1][1].append(new)
             continue
         detached = True
-        a2 = b.new_node(lon=float(seg[0, 0]), lat=float(seg[0, 1]), z=float(seg[0, 2])) if a == moved else a
-        z2 = b.new_node(lon=float(seg[-1, 0]), lat=float(seg[-1, 1]), z=float(seg[-1, 2])) if z == moved else z
+        a2 = _left_end(b=b, node=a, moved=moved, at=seg[0])
+        z2 = _left_end(b=b, node=z, moved=moved, at=seg[-1])
         if a2 != a:
             pieces.append(([a2], []))
         pieces[-1][0].append(z2)
@@ -443,12 +530,19 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, r
         if z2 != z:
             pieces.append(([z], []))
     del b.slopes[slope.id]
-    first = True
-    for piece_nodes, piece_segs in pieces:
-        if piece_segs:
-            assemble(b=b, base=slope, nodes=piece_nodes, segs=piece_segs, keep_id=first)
-            first = False
+    _assemble_pieces(b=b, base=slope, pieces=pieces)
     return detached
+
+
+def _left_end(*, b: Builder, node: str, moved: str, at: F64) -> str:
+    """The end of a segment that could not follow the move: a new node where the moved one was, else unchanged."""
+    if node == moved:
+        return b.new_node(lon=float(at[0]), lat=float(at[1]), z=float(at[2]))
+    elif node != moved:
+        return node
+    else:
+        msg = f"unreachable: node {node}"
+        raise ValueError(msg)
 
 
 def _hub_linked_ends(*, model: Model, graph: SkiGraph, node_id: str) -> list[tuple[str, int]]:
@@ -469,7 +563,7 @@ def move_node(*, model: Model, graph: SkiGraph, node_id: str, to: F64, ctx: Edit
 
     Args:
         model: The design.
-        graph: The derived graph, whose hub links tell which slope ends follow the node.
+        graph: The derived graph, whose walks within the link distance tell which slope ends follow the node.
         node_id: The node to move.
         to: Its new place, lon and lat.
         ctx: The terrain window, rules and derive cache the edit plans on.
@@ -485,18 +579,8 @@ def move_node(*, model: Model, graph: SkiGraph, node_id: str, to: F64, ctx: Edit
         if node_id not in {lift.bottom, lift.top}:
             continue
         had = lift_geometry(lift=lift, model=model, window=window, rules=rules, cache=cache).solution is not None
-        flip = moved_model.nodes[lift.bottom].z > moved_model.nodes[lift.top].z
-        rebuilt = Lift(
-            id=lift.id,
-            name=lift.name,
-            source=lift.source,
-            lift_type=lift.lift_type,
-            origin=lift.origin,
-            bottom=lift.top if flip else lift.bottom,
-            top=lift.bottom if flip else lift.top,
-            capacity=None,  # a rebuilt lift is estimated anew
-            occupancy=None,
-        )
+        bottom, top = _upright(nodes=moved_model.nodes, a=lift.bottom, b=lift.top)
+        rebuilt = _reestimated(lift=lift, lift_type=lift.lift_type, bottom=bottom, top=top)
         b.lifts[rebuilt.id] = rebuilt
         refused = _rebuild_ok(lift=rebuilt, model=moved_model, window=window, rules=rules, had_solution=had)
         if refused is not None:
@@ -526,16 +610,21 @@ def _follow_hub_links(
         if node_id in s.nodes:
             continue  # its other end already follows the node: a chain never joins a node to itself
         segs = segments(slope=s)
-        seg = segs[0] if end == 0 else segs[-1]
-        start = b.nodes[node_id].lonlat if end == 0 else b.nodes[s.nodes[-2]].lonlat
-        stop = b.nodes[s.nodes[1]].lonlat if end == 0 else b.nodes[node_id].lonlat
+        if end == 0:
+            seg, start, stop = segs[0], b.nodes[node_id].lonlat, b.nodes[s.nodes[1]].lonlat
+        elif end == -1:
+            seg, start, stop = segs[-1], b.nodes[s.nodes[-2]].lonlat, b.nodes[node_id].lonlat
+        else:
+            msg = f"unreachable: slope end {end}"
+            raise ValueError(msg)
         new = route_segment(seg=seg, start=start, end=stop, window=window, rules=rules)
         if new is None:
             detached.append(sid)
             continue
         chain = list(s.nodes)
         chain[end] = node_id
-        new_segs = [new, *segs[1:]] if end == 0 else [*segs[:-1], new]
+        new_segs = list(segs)
+        new_segs[end] = new
         assemble(b=b, base=s, nodes=chain, segs=new_segs, keep_id=True)
     return detached
 
@@ -581,7 +670,7 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, window: DemWindow
     for s in list(b.slopes.values()):
         if not group & set(s.nodes):
             continue
-        chain = [target if n in group else n for n in s.nodes]
+        chain = [_merged(node=n, group=group, target=target) for n in s.nodes]
         nodes, segs = [chain[0]], []
         for i, seg in enumerate(segments(slope=s)):
             a, z = chain[i], chain[i + 1]
@@ -599,6 +688,22 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, window: DemWindow
     return None
 
 
+def _merged(*, node: str, group: set[str], target: str) -> str:
+    """The node a chain or station passes after a merge: the target for every merged node."""
+    if node in group:
+        return target
+    elif node not in group:
+        return node
+    else:
+        msg = f"unreachable: node {node}"
+        raise ValueError(msg)
+
+
+def _merge_target(*, group: set[str]) -> str:
+    """The node a merge keeps: the smallest id."""
+    return min(group)
+
+
 def _merge_lifts(
     *, b: Builder, group: set[str], had: dict[str, bool], window: DemWindow, rules: Rules
 ) -> Model | Refusal:
@@ -606,26 +711,17 @@ def _merge_lifts(
 
     All are moved first, so each rebuild sees the merged model; had tells which lifts had a pylon layout before.
     """
-    target = min(group)  # the merged node keeps the smallest id
+    target = _merge_target(group=group)
     moved: list[tuple[Lift, bool]] = []
     for lift in list(b.lifts.values()):
         if lift.bottom not in group and lift.top not in group:
             continue
-        lo = target if lift.bottom in group else lift.bottom
-        hi = target if lift.top in group else lift.top
-        if b.nodes[lo].z > b.nodes[hi].z:
-            lo, hi = hi, lo
-        new = Lift(
-            id=lift.id,
-            name=lift.name,
-            source=lift.source,
-            lift_type=lift.lift_type,
-            origin=lift.origin,
-            bottom=lo,
-            top=hi,
-            capacity=None,
-            occupancy=None,
+        bottom, top = _upright(
+            nodes=b.nodes,
+            a=_merged(node=lift.bottom, group=group, target=target),
+            b=_merged(node=lift.top, group=group, target=target),
         )
+        new = _reestimated(lift=lift, lift_type=lift.lift_type, bottom=bottom, top=top)
         b.lifts[lift.id] = new
         moved.append((new, had[lift.id]))
     merged = b.done()
@@ -636,13 +732,12 @@ def _merge_lifts(
     return merged
 
 
-def merge_nodes(
-    *, model: Model, node_ids: list[str], window: DemWindow, rules: Rules, cache: DeriveCache
-) -> Model | Refusal:
+def merge_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Model | Refusal:
     """Merge into one node at the component-wise median, every slope at it re-routed like a node move.
 
     Refused above the span limit, where a path would close, or where a slope cannot descend to the merged node.
     """
+    window, rules, cache = ctx.window, ctx.rules, ctx.cache
     refused = _merge_refusal(model=model, node_ids=node_ids)
     if refused is not None:
         return refused
@@ -650,8 +745,8 @@ def merge_nodes(
     z = point_z(window=window, lonlat=med)
     if z is None:
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
-    target = min(node_ids)  # the merged node keeps the smallest id
     group = set(node_ids)
+    target = _merge_target(group=group)
     had = {
         x.id: lift_geometry(lift=x, model=model, window=window, rules=rules, cache=cache).solution is not None
         for x in model.lifts.values()
@@ -697,7 +792,7 @@ def delete_nodes(*, model: Model, node_ids: list[str]) -> Model | Refusal:
             assemble(b=b, base=s, nodes=nodes[1:], segs=segs[1:], keep_id=True)
         elif k == len(nodes) - 1:
             assemble(b=b, base=s, nodes=nodes[:-1], segs=segs[:-1], keep_id=True)
-        else:
+        elif 0 < k < len(nodes) - 1:
             fused = np.vstack([segs[k - 1], segs[k][1:]])
             assemble(
                 b=b,
@@ -706,6 +801,9 @@ def delete_nodes(*, model: Model, node_ids: list[str]) -> Model | Refusal:
                 segs=[*segs[: k - 1], fused, *segs[k + 1 :]],
                 keep_id=True,
             )
+        else:
+            msg = f"unreachable: chain index {k}"
+            raise ValueError(msg)
     return b.done()
 
 
@@ -716,16 +814,15 @@ def cut_connection(*, model: Model, a: str, b_node: str) -> Model | Refusal:
             if {s.nodes[i], s.nodes[i + 1]} == {a, b_node}:
                 segs = segments(slope=s)
                 bld = Builder.of(model=model)
-                del bld.slopes[s.id]
-                before, after = (list(s.nodes[: i + 1]), segs[:i]), (list(s.nodes[i + 1 :]), segs[i + 1 :])
-                first = True
-                for nodes, ss in (before, after):
-                    if ss:
-                        assemble(b=bld, base=s, nodes=nodes, segs=ss, keep_id=first)
-                        first = False
-                if s.source_id is not None and first:
-                    bld.slopes[s.id] = s
+                pieces = [(list(s.nodes[: i + 1]), segs[:i]), (list(s.nodes[i + 1 :]), segs[i + 1 :])]
+                remains = any(ss for _, ss in pieces)
+                if remains:
+                    del bld.slopes[s.id]
+                    _assemble_pieces(b=bld, base=s, pieces=pieces)
+                elif not remains:  # its sole segment: the slope goes, and a real one is remembered as deleted
                     bld.remove_slope(slope_id=s.id)
+                else:
+                    assert_never(remains)
                 return bld.done()
     return Refusal(reason=RefusalReason.NOT_ADJACENT, detail={})
 

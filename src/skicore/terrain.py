@@ -204,6 +204,33 @@ def elevation(*, window: DemWindow, lon: F64, lat: F64) -> F64:
     return out
 
 
+def patch_edges(*, a: F64, b: F64) -> tuple[NDArray[np.intp], F64]:
+    """Where straight lines (lon, lat) cross an edge of a bilinear patch, strictly between their ends.
+
+    The patches are the squares between neighbouring cell centres; between two neighbouring crossings a line stays
+    inside one patch, where the bilinear height along it is a quadratic.
+
+    Args:
+        a: (n, 2) lon/lat of the first ends.
+        b: (n, 2) lon/lat of the second ends.
+
+    Returns:
+        The line of each crossing and its share along that line from a to b, grouped by axis, not sorted.
+    """
+    ca, ra = to_cell(lon=a[:, 0], lat=a[:, 1])
+    cb, rb = to_cell(lon=b[:, 0], lat=b[:, 1])
+    lines: list[NDArray[np.intp]] = []
+    shares: list[F64] = []
+    for x0, x1 in ((ca - 0.5, cb - 0.5), (ra - 0.5, rb - 0.5)):
+        first = np.asarray(np.floor(np.minimum(x0, x1)), dtype=np.intp) + 1
+        count = np.maximum(np.asarray(np.ceil(np.maximum(x0, x1)), dtype=np.intp) - first, 0)
+        line = np.repeat(np.arange(x0.size, dtype=np.intp), count)
+        k = first[line] + np.arange(line.size, dtype=np.intp) - np.repeat(np.cumsum(count) - count, count)
+        lines.append(line)
+        shares.append(np.asarray((k - x0[line]) / (x1 - x0)[line], dtype=np.float64))
+    return np.concatenate(lines), np.concatenate(shares)
+
+
 @dataclass(frozen=True, eq=False)
 class TerrainGrid:
     """A regular local grid: cell centres x0 + j*step, y0 + i*step; z, gradient, steepness and fall bearing."""

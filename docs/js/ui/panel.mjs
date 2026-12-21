@@ -4,6 +4,7 @@ import {
   capacityBasis,
   canAccept,
   colourOf,
+  extremaOf,
   findObject,
   fmtDuration,
   fmtKm,
@@ -14,6 +15,7 @@ import {
   nodeById,
   noteSentence,
   objectWarnings,
+  routeLegs,
 } from "../state.mjs";
 import { itemAt, present } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
@@ -305,7 +307,8 @@ const actions = (app, obj, busy) =>
 const slopeView = (app, slope, busy) => {
   const colour = colourOf(slope.class);
   const { stats } = slope;
-  const widths = `${Math.round(Math.min(...slope.width))}–${Math.round(Math.max(...slope.width))} m`;
+  const width = extremaOf(slope.width);
+  const widths = `${Math.round(width.min)}–${Math.round(width.max)} m`;
   const badge = h("span", { class: `badge ${colour}` }, `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]}`);
   return [
     header("⛷️ Slope", badge, app),
@@ -481,24 +484,13 @@ const STEP_NAME = Object.freeze({
 });
 
 /**
- * The steps of a route by name; a slope ridden across several of its sections is one step for the skier, a lift ridden downhill is marked, so an up and a down ride never merge, and a walk connection is a step of its own.
+ * The legs of a route by name, one per object ridden in a row (kind and id, never the name), a lift ridden downhill marked as such.
  * @param {App} app - the app
  * @param {Route} route - the route
  * @returns {string[]} the names of its slopes, lifts and walks
  */
-const stepNames = (app, route) => {
-  /**
-   * @type {string[]}
-   */
-  const names = [];
-  for (const step of route.steps) {
-    const name = lookup(STEP_NAME, step.kind, "route step kind")(app, step);
-    if (names.at(-1) !== name) {
-      names.push(name);
-    }
-  }
-  return names;
-};
+const stepNames = (app, route) =>
+  routeLegs(route.steps).map((step) => lookup(STEP_NAME, step.kind, "route step kind")(app, step));
 
 /**
  * The route planner.

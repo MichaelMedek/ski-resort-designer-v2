@@ -12,7 +12,7 @@ Design ski resorts on real Alpine terrain with an interactive 3D map.
 
 1. **Search** a resort in 🔍 and click it, or press **Enter**. Its lifts and slopes load onto the 3D terrain.
 2. Click **⛷️ Slope**, then **click two or more points** along your preferred line. **Double-click** the last one. The slope appears with its difficulty colour.
-3. Click a **lift button** (🎿 💺 🚡 🚠 🚞), click the **bottom station**, then the **top station**. The lift appears with pylons and cable, or as a straight track for a funicular.
+3. Click a **lift button** (🎿 💺 🚡 🚠 🚞), then click its two stations in either order. The lift appears with pylons and cable, or as a straight track for a funicular.
 4. **Click** any slope or lift to see its statistics in the right panel.
 
 ---
@@ -21,7 +21,7 @@ Design ski resorts on real Alpine terrain with an interactive 3D map.
 
 ![Loading screen](images/01-loading.png)
 
-The first visit downloads the planner (Python with numpy and scipy, about 30 MB, cached afterwards) and the terrain window of your resort.
+The first visit downloads the planner (Python with numpy and scipy, about 30 MB, cached afterwards); each resort you choose then loads its data and its terrain window.
 The loading card shows each step with a progress bar driven by real progress: runtime → numpy/scipy → planner ready while the app starts, and resort data → nearby lifts and runs → terrain by the bytes actually downloaded (each file holds an equal share of its step, and a file the server sends compressed fills its share once it is complete), then the planner's own steps, while a resort or a design loads; the bar only ever moves forward.
 
 - A cold start takes about 10 seconds; a cached start takes a few seconds.
@@ -50,7 +50,7 @@ The look is light floating panels over a full-screen map, pill-shaped buttons an
 | **Slopes** | Coloured ribbons: 🟢 green, 🔵 blue, 🔴 red, ⚫ black | Ribbon width is the slope's real computed width |
 | **Lifts** | Purple 3D cable with pylons and station markers | The cable hangs in a true catenary between pylons |
 | **Nodes** | White circles; purple for lift stations | Junctions where slopes and lifts meet |
-| **Walk connections** | Thin lines: green where level (walkable both ways), blue where downhill only | Short walking or skating links between stations and slopes over level ground, never across a ridge or a hollow, however narrow, and never climbing on the way; they never lead uphill, and walking on from one link to the next never climbs either |
+| **Walk connections** | Thin lines: green where walkable both ways, blue where downhill only | Walking or skating links between stations and slopes: short ones over level ground, longer ones only where the ground is as gentle as the easiest slopes, like a village street, and between two stations of one station complex like its stairs; never across a ridge or a hollow, however narrow, never steeply uphill, and walking on from one link to the next never climbs a slope either |
 | **Proposals** | Dashed lines | Auto-extension suggestions you can accept |
 | **Selected object** | Highlighted outline | The object shown in the right panel |
 
@@ -62,7 +62,7 @@ The look is light floating panels over a full-screen map, pill-shaped buttons an
 
 Type a resort name into 🔍 at the top of the sidebar and choose a match: **click** it, or press **Enter** for the highlighted one.
 
-- The map flies to the resort and loads its real lifts and slopes and the nearby lifts and slopes that alpinfans assigns to no ski area, from alpinfans; another resort, even a bordering one, loads only when you search and choose it too: every operating lift except children's lifts (rope tows and moving carpets) and railways, and every operating, confirmed downhill piste graded novice, easy, intermediate, advanced or expert that alpinfans lists for the area.
+- The map flies to the resort and loads exactly that resort from alpinfans: every operating lift except children's lifts (rope tows and moving carpets) and railways, and every operating, confirmed downhill piste graded novice, easy, intermediate, advanced or expert that alpinfans lists for it, plus the nearby lifts and slopes that alpinfans assigns to no ski area. Another resort, even a bordering or overlapping one, loads only when you search and choose it too. A lift or slope that two chosen resorts share is loaded once.
 - Search again to add more resorts; you can load as many as you like and connect them yourself with slopes and lifts, or let 🤝 Connect join them.
 - The terrain window is loaded around them. When you work beyond its edge, a larger window is fetched automatically. Beyond the terrain window, and wherever the terrain data has a gap inside it, the base map lies flat as a plain map, so you can still pan and draw a lasso there; terrain is drawn only where the data holds heights, and the narrow strip where the terrain would drop to the flat map shows nothing, so no invented wall appears.
 - Everything loaded is fully editable: real objects behave exactly like the ones you draw.
@@ -104,6 +104,7 @@ You do not pick a colour while drawing. The planner tries every difficulty and k
 If no difficulty can produce a slope near your sketch, no slope is created and the right panel names the least steep 300 m section the planner found, for example "the least steep 300 m section found is 30.4 %, cap 20.0 %".
 A sketch too long to route in the browser is refused, and the panel asks for a shorter one.
 No slope is ever built steeper over 300 m than the expert limit, because such a slope is no safe piste: an edit that would leave one (for example a drag of a steep mapped run) is refused, and the right panel names its steepness and the limit.
+A mapped run keeps its mapped line and difficulty however steep it is, until an edit changes its line.
 
 | Colour | Meaning |
 |---|---|
@@ -112,7 +113,7 @@ No slope is ever built steeper over 300 m than the expert limit, because such a 
 | 🔴 Red | Intermediate |
 | ⚫ Black | Advanced and expert |
 
-The class boundaries are learned from 5,861 real Alpine runs and are consistent with the Austrian, German and Swiss piste norms (see [ALGORITHM.md](ALGORITHM.md)).
+The class boundaries are learned from the runs of the real Alpine learning resorts and are consistent with the Austrian, German and Swiss piste norms (see [ALGORITHM.md](ALGORITHM.md)).
 To get a harder slope, sketch it down steeper ground; to get an easier one, sketch a traverse across the slope.
 
 ### Step 3: Width follows the terrain
@@ -141,6 +142,7 @@ Click any slope to open the right panel:
 | **Drop** | Vertical descent |
 | **Average gradient** | Drop ÷ length |
 | **Steepest section** | Steepest 300 m window, which sets the difficulty |
+| **Difficulty** | As mapped or edited, or from the terrain |
 | **Cross-slope** | Typical sideways tilt the piste must be graded against |
 | **Width** | Computed width, as wide as the terrain allows up to the widest its difficulty allows |
 
@@ -148,7 +150,7 @@ Below the metrics, a **profile** shows elevation along the slope, coloured by lo
 
 **⚠️ Warnings** appear on the object itself, never as pop-ups:
 
-- Where two slopes cross, skiers can switch from one to the other there, both ways; slopes lie on the ground. Lifts cross above slopes and other lifts without a connection.
+- Where two slopes cross, skiers can switch from one to the other there, both ways; slopes lie on the ground. A slope that ends or starts beside another slope joins it there. Lifts cross above slopes and other lifts without a connection.
 - **Disconnected from the core area:** you cannot reach this slope from a resort network (any connected network with at least 5 lifts, so every loaded resort has its own), or cannot get back from it.
 - **One-way trip:** after skiing it, no combination of slopes and lifts brings you back to ski it again.
 
@@ -163,8 +165,10 @@ The connectivity warnings stay silent until the resort has a core network of at 
 ### Names
 
 Real slopes and lifts keep their alpinfans names.
-Every slope and lift you draw or accept gets a generated name: its number, then a terrain word that fits its difficulty or lift type, the compass direction it faces and its kind, for example **1 (Gams Nord Sesselbahn)** or **4 (Adler Süd Abfahrt)**. Short and long lifts and big descents get a size word, such as **Kleine** or **Große**.
-The same object always gets the same name, and you can change it with ✏️ Edit at any time.
+Every slope and lift you draw or accept, and every real one the map leaves unnamed, is named after the real place nearest to it, the way real resorts write most names: a lift after the place nearest its top station, a slope after the place nearest its start, for example **Col de Valvacin** or **Nockalm**.
+The places come from the names of the loaded slopes and lifts (a lift named "Nockalmbahn" puts the place Nockalm at its top station) and from the resort names of the search, so even on a blank map the nearest resort names what you build.
+When the design already has a slope (or a lift) of that name, the new one is numbered, for example **Nockalm 1**.
+An object keeps the name it got when it was created, through drags, type changes, saving and loading, and you can change it with ✏️ Edit at any time.
 
 ---
 
@@ -241,6 +245,7 @@ Each pair of resorts joined is one proposal, so a lasso over three resorts gives
 - **stay strictly inside your lasso:** every station, slope and lift line.
 
 Only the resorts with a station or slope end inside the lasso are joined; a part of a resort beyond the lasso is left as it is. If the lasso holds stations or slope ends of fewer than two resorts, the panel says so; if no such chain fits inside it, the panel asks you to draw it wider; a lasso too large to plan in the browser is refused, and the panel asks for a smaller one.
+A lasso with a point where the terrain data holds no height is refused, and the panel says so.
 
 ---
 
@@ -255,7 +260,8 @@ Only the resorts with a station or slope end inside the lasso are joined; a part
 ![Extension proposals](images/11-extend-proposals.png)
 
 Proposals appear as **dashed** slopes and lifts, best first, and the planner proposes every valid system it finds in the area. Browse them with **◀ ▶** in the right panel.
-If nothing in the area passes the checks below, the panel says **No valid extension in this area**; the terrain may already be served, or be too flat or too steep.
+If nothing in the area passes the checks below, or the lasso touches no resort, the panel says **No valid extension in this area**; the terrain may already be served, or be too flat or too steep.
+A lasso too large to plan in the browser is refused at once, and the panel asks for a smaller one; a lasso with a point where the terrain data holds no height is refused too, and the panel says so.
 
 - **✅ Accept** turns the current proposal into normal, editable slopes and lifts.
 - **✅ Accept all** takes every proposal.
@@ -285,14 +291,14 @@ Click **🔗 Node editor** to show every node.
 
 ### Drag a node
 
-Drag any station or junction with the left mouse button (the right button still rotates the map); a drag released outside the map, or interrupted when the window loses focus, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one.
-A lift whose station is merely linked by a walk connection stays where it is.
+Drag any station or junction with the left mouse button (the right button still rotates the map); a drag released outside the map, or interrupted when the window loses focus, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a short walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one.
+A lift whose station is merely linked by a walk connection stays where it is, and so does a slope linked only by a longer walk.
 A slope that can no longer run downhill to the new position stays exactly as it was and detaches from the node, so you can reconnect it, for example with a lift. Dragging never crashes the app.
 Drop a node within 30 m of another node, such as a slope end or a lift station, and it snaps onto it: the two become one node, so what you dragged connects there.
 
 ### Merge nodes into one
 
-Click several nodes to select them, then **🔗 Merge**. They collapse to their median position and everything attached is reconnected: every lift there is rebuilt, and every slope there is re-routed to the new position exactly like a dragged one. If a slope cannot run downhill to the new position, the panel refuses the merge and nothing changes. Nodes more than 500 m apart cannot be merged. Two nodes of the same path with other nodes between them cannot be merged, since that would turn the path into a loop.
+Click several nodes to select them, then **🔗 Merge**. They collapse to their median position and everything attached is reconnected: every lift there is rebuilt, and every slope there is re-routed to the new position exactly like a dragged one. If a slope cannot run downhill to the new position, the panel refuses the merge and nothing changes. Nodes more than 500 m apart cannot be merged. Two nodes of the same path with other nodes between them cannot be merged, since that would turn the path into a loop. A lift's two stations cannot be merged into one node.
 
 ### Delete a node
 
@@ -310,7 +316,7 @@ Select **two neighbouring nodes** and click **✂️ Cut**. The segment between 
 
 ### Add a node on a slope
 
-Click anywhere on a slope to drop a new node there, for example to branch a new slope or a lift off it later.
+Click anywhere on a slope to drop a new node there, for example to branch a new slope or a lift off it later. A new node needs more than 30 m along the slope to every existing node on it; closer, the panel says so.
 
 ---
 
@@ -324,11 +330,12 @@ Click anywhere on a slope to drop a new node there, for example to branch a new 
 
 | Criterion | Picks the route with |
 |---|---|
-| **Fewest lifts** | the fewest lift rides |
-| **Shortest slope** | the least distance skied, and among equally short routes the gentlest descent |
+| **Fewest lifts** | the fewest lift rides, and among those the least distance skied and walked |
+| **Shortest slope** | the least distance skied and walked, never by riding a lift down where it could ski instead, and among equally short routes the gentlest descent |
 
 The difficulty selector means "use only slopes up to this colour". So "shortest, max red" really is the shortest route over green, blue and red slopes.
 Browse routes with **◀ ▶**; the map shows the selected route in 3D. The steps list every slope, lift and walk connection in order; a gondola, aerial tram or funicular ridden downhill shows as **(down)** and counts as a lift ride, separately from a ride up the same lift, and a walk between stations and slopes shows as **🚶 Walk** and is drawn on the route as a straight leg from where you set off to where you arrive, so a route that is only a walk still shows its whole way.
+When no difficulty has a route, the panel says why: the two nodes lie in networks that nothing joins, or the end can only be reached the other way, for example uphill where no lift goes.
 
 ---
 
@@ -359,7 +366,7 @@ The active mode is highlighted; clicking it again leaves the mode. The build mod
 
 | Control | Action |
 |---|---|
-| 💾 **Save** | Download your design as a JSON file (the resorts it builds on, full 3D geometry, slope sketches, lift types, and for every real slope and lift, kept or deleted, the line it was loaded with) |
+| 💾 **Save** | Download your design as a JSON file (the resorts it builds on, full 3D geometry, slope sketches, lift types, every name and set difficulty or capacity, a real lift's published persons per carrier, and for every real slope and lift, kept or deleted, the line it was loaded with) |
 | 📂 **Load** | Open a saved design; the resorts it was built on are reloaded and real objects, kept and deleted, are matched one to one by the whole line they were loaded with, so a close parallel slope or lift never takes another one's place and an edited slope or lift keeps its own identity even after the data was rebuilt |
 
 There is no autosave and no shareable link: save your design before you close the page.

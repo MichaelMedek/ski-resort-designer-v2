@@ -3,14 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob: https://*.tile.opentopomap.org; connect-src 'self' https://huggingface.co https://*.hf.co https://*.tile.opentopomap.org; object-src 'none'; base-uri 'none'; form-action 'none'"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.tile.opentopomap.org; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
     />
     <title>Ski Resort Designer</title>
     <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css" />
     <link rel="stylesheet" href="app.css" />
-    <script src="vendor/deck.gl/dist.min.js"></script>
+    <script src="vendor/deck.gl/dist.min.js" integrity="sha256-l27/RdP/hBYANias5ncjnomYJD6QChT4+u5kpcQ+uVE="></script>
     <script type="module" src="js/main.mjs"></script>
   </head>
   <body data-done="0">

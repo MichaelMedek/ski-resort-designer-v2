@@ -57,19 +57,21 @@ def _square() -> ChainSearch:
     )
 
 
-def _found(search: ChainSearch, *, banned: set[int]) -> tuple[list[int], frozenset[int]] | None:
+def _found(*, search: ChainSearch, banned: set[int]) -> tuple[list[int], frozenset[int]] | None:
     found = search.next(banned=banned)
-    return None if found is None else (found[0].systems, found[1])
+    if found is None:
+        return None
+    return found[0].systems, found[1]
 
 
 def test_two_conflicting_systems_exclude_only_the_chains_that_hold_both() -> None:
     """Regression: a lift in conflict with an earlier lift of its chain took itself out of every later chain."""
     search = _square()
-    assert _found(search, banned=set()) == ([0, 1], frozenset())
+    assert _found(search=search, banned=set()) == ([0, 1], frozenset())
     # The old search banned B for its conflict with A, which left no chain at all.
     assert search.cheapest(banned={1}) is None
     search.forbid(systems=frozenset({0, 1}))
-    assert _found(search, banned=set()) == ([2, 3, 1], frozenset({0}))
+    assert _found(search=search, banned=set()) == ([2, 3, 1], frozenset({0}))
 
 
 def test_a_chain_search_ends_when_every_chain_holds_a_forbidden_combination() -> None:
@@ -93,7 +95,7 @@ def test_a_branch_whose_strongest_systems_join_nothing_stays_in_the_search() -> 
     So after a failed lift left the strongest systems without a chain, no weaker one was ever tried.
     """
     search = _search(systems=[_A, _W, _X, _B, _C, _A2], xy=_XY, z=_Z, tram_only=frozenset())
-    assert _found(search, banned=set()) == ([0, 3], frozenset())
+    assert _found(search=search, banned=set()) == ([0, 3], frozenset())
     found = search.next(banned={3})  # B fails: A2 and X stay the strongest, and they join nothing
     assert found is not None
     assert (found[0].systems, found[0].depth) == ([1, 4], 1)

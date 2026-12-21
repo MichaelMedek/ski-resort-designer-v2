@@ -8,6 +8,7 @@ surface lifts and funiculars no carrier attribute predicts the capacity, so they
 
 import math
 from dataclasses import dataclass
+from typing import assert_never
 
 import numpy as np
 
@@ -80,8 +81,7 @@ def published(*, value: float, where: str) -> float | None:
         The value, or None when unpublished.
 
     Raises:
-        ContractError: A negative value.
-        ValueError: A value that is no number.
+        ContractError: A negative value or one that is no number.
     """
     if value > 0:
         return value
@@ -90,8 +90,12 @@ def published(*, value: float, where: str) -> float | None:
     elif value < 0:
         msg = f"{where}: a published value of {value} is negative"
         raise ContractError(msg)
+    elif math.isnan(value):
+        msg = f"{where}: a published value is no number"
+        raise ContractError(msg)
     else:
-        raise ValueError(value)
+        msg = f"unreachable: {where}: a published value of {value}"
+        raise ValueError(msg)
 
 
 def carriers(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> float:
@@ -104,16 +108,13 @@ def carriers(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> f
 
     Returns:
         Persons per chair, cabin or carrier.
-
-    Raises:
-        ValueError: Unreachable: the cases above are exhaustive.
     """
-    if occupancy is not None:
-        return occupancy
-    elif occupancy is None:
+    if occupancy is None:
         return rules.lifts[lift_type].occupancy.p50
+    elif isinstance(occupancy, float):
+        return occupancy
     else:
-        raise ValueError(occupancy)
+        assert_never(occupancy)
 
 
 def _tram_capacity(*, capacity: float | None, occupancy: float | None, ride: float, rules: Rules) -> LiftCapacity:
@@ -142,7 +143,8 @@ def _tram_capacity(*, capacity: float | None, occupancy: float | None, ride: flo
         rate = cycle_capacity(n=np.asarray([n]), cycle=np.asarray([cycle]))
         return LiftCapacity(capacity=rate.item(0), cabin=round(n), basis=CapacityBasis.CARRIERS)
     else:
-        raise ValueError(capacity)
+        msg = f"unreachable: capacity {capacity}, occupancy {occupancy}"
+        raise ValueError(msg)
 
 
 def _estimate(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> LiftCapacity:
@@ -172,7 +174,8 @@ def _estimate(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> 
     elif model == Carrier.MEDIAN:
         return LiftCapacity(capacity=rules.lifts[lift_type].capacity.p50, cabin=None, basis=CapacityBasis.TYPE)
     else:
-        raise ValueError(model)
+        msg = f"unreachable: carrier model {model} of lift type {lift_type}"
+        raise ValueError(msg)
 
 
 def lift_capacity(
@@ -189,9 +192,6 @@ def lift_capacity(
 
     Returns:
         The capacity with its tram cabin and basis.
-
-    Raises:
-        ValueError: Unreachable: the cases above are exhaustive.
     """
     model = CARRIER[lift_type]
     if model == Carrier.CYCLE:
@@ -201,4 +201,4 @@ def lift_capacity(
     elif capacity is None:
         return _estimate(lift_type=lift_type, occupancy=occupancy, rules=rules)
     else:
-        raise ValueError(capacity)
+        assert_never(capacity)

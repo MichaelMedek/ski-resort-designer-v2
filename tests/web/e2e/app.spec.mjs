@@ -16,6 +16,7 @@ import {
   summaryText,
 } from "./helpers.mjs";
 import { expect, test } from "@playwright/test";
+import { LIFT_NAME } from "../../../docs/js/planner.mjs";
 import { readFileSync } from "node:fs";
 
 /**
@@ -302,13 +303,15 @@ test("a lift of each type, a type change, an edit of name and capacity, and dele
   const [lastLon, lastLat] = itemAt(run.coords, -1);
   const bottom = await project(page, firstLon, firstLat);
   const top = await project(page, lastLon, lastLat);
-  for (const button of ["Surface lift", "Chairlift", "Gondola", "Aerial tram"]) {
+  for (const [type, button] of Object.entries(LIFT_NAME)) {
     await act(page, async () => page.getByRole("button", { name: button }).click());
-    const before = (await appState(page)).lifts.length;
+    const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
     await act(page, async () => clickAt(page, top));
     await act(page, async () => clickAt(page, bottom));
-    const after = await appState(page);
-    expect(after.lifts.length === before + 1 || (await page.locator(".refusal").count()) > 0).toBe(true);
+    // Every type is feasible on this line, so a refusal here is a failure, never an accepted outcome.
+    await expect(page.locator(".refusal")).toHaveCount(0);
+    const added = (await appState(page)).lifts.filter((lift) => !before.has(lift.id));
+    expect(added.map((lift) => lift.type)).toEqual([type]);
     await act(page, async () => page.getByRole("button", { name: button }).click());
   }
   // Select a lift near its bottom station, where the cable is close to the ground.

@@ -4,6 +4,7 @@ No DOM access, so node --test covers them directly.
 */
 import { CLASS_COLOUR, COLOUR_HEX, LIFT_NAME, LIFT_PLURAL, LIFT_TYPES, lookup } from "./planner.mjs";
 import { COVERAGE } from "./eurodem.mjs";
+import { ContractError } from "./hf.mjs";
 import { itemAt } from "./strict.mjs";
 
 /**
@@ -153,6 +154,11 @@ const NODE_NOT_DELETABLE = Object.freeze({
   "sole segment": "This is the only segment of its path: delete the path itself.",
 });
 
+const NO_ROUTE = Object.freeze({
+  separate: "No route connects these two nodes: they lie in networks no slope, lift or walk joins.",
+  direction: "No route leads there: the end is reached only the other way, for example uphill where no lift goes.",
+});
+
 /**
  * A number of a refusal's detail.
  * @param {import("./protocol.mjs").Refusal["detail"]} detail - the detail
@@ -201,7 +207,7 @@ export const REFUSALS = Object.freeze({
   not_adjacent: () => "Cut needs two neighbouring nodes joined by one segment.",
   insert_too_close: (detail) =>
     `Too close to an existing node: ${fmtM(numberOf(detail, "distance"))}, at least ${fmtM(numberOf(detail, "limit"))} needed.`,
-  no_route: () => "No route connects these two nodes.",
+  no_route: (detail) => lookup(NO_ROUTE, String(detail["why"]), "no_route reason"),
   same_node: () => "The start and the end of a route are the same node.",
   too_steep: (detail) =>
     `This slope would be ${numberOf(detail, "steep").toFixed(1)} % steep over 300 m, beyond the expert limit of ${numberOf(detail, "cap").toFixed(1)} %; that is no safe piste, so it is not built.`,
@@ -561,16 +567,35 @@ export const pad = (box, margin) => ({
 });
 
 /**
- * The smallest box holding every given box.
+ * The least and greatest of the values in one streaming pass: a spread argument list would tie a valid input's size to the engine's argument limit.
+ * @param {Iterable<number>} values - the values, at least one
+ * @returns {{min: number, max: number}} their extrema
+ * @throws {Error} when there is no value
+ */
+export const extremaOf = (values) => {
+  const extrema = { min: Infinity, max: -Infinity, count: 0 };
+  for (const value of values) {
+    extrema.min = Math.min(extrema.min, value);
+    extrema.max = Math.max(extrema.max, value);
+    extrema.count += 1;
+  }
+  if (extrema.count === 0) {
+    throw new Error("the extrema of no values are undefined");
+  }
+  return { min: extrema.min, max: extrema.max };
+};
+
+/**
+ * The smallest box holding every given box, at least one; each box spans west to east and south to north.
  * @param {readonly import("./protocol.mjs").Box[]} boxes - the boxes
  * @returns {import("./protocol.mjs").Box} their union
+ * @throws {Error} when there is no box
  */
-export const union = (boxes) => ({
-  west: Math.min(...boxes.map((box) => box.west)),
-  south: Math.min(...boxes.map((box) => box.south)),
-  east: Math.max(...boxes.map((box) => box.east)),
-  north: Math.max(...boxes.map((box) => box.north)),
-});
+export const union = (boxes) => {
+  const lon = extremaOf(boxes.flatMap((box) => [box.west, box.east]));
+  const lat = extremaOf(boxes.flatMap((box) => [box.south, box.north]));
+  return { west: lon.min, south: lat.min, east: lon.max, north: lat.max };
+};
 
 /**
  * A name folded for matching: decomposed, without diacritics, lower case.
@@ -585,7 +610,7 @@ const fold = (text) =>
 
 /**
  * Index rows whose name contains the text (case- and accent-insensitive) and whose bbox lies inside the terrain.
- * Areas with neither a lift nor a downhill kilometre (nordic-only or empty alpinfans entries) give nothing to design with, so the search lists only areas with lifts or downhill slopes; they still load as neighbours.
+ * Areas with neither a lift nor a downhill kilometre (nordic-only or empty alpinfans entries) give nothing to design with, so the search lists only areas with lifts or downhill slopes.
  * @param {readonly IndexRow[]} index - the search index
  * @param {string} text - the search text
  * @param {number} limit - the maximum number of matches
@@ -612,81 +637,6 @@ export const searchIndex = (index, text, limit) => {
  * @returns {string[]} the area ids to fetch
  */
 export const areasToFetch = (chosen, loadedIds) => (loadedIds.has(chosen[0]) ? [] : [chosen[0]]);
-
-/**
- * The identity of a feature: alpinfans ids are not unique, so it is the kind, the base id (without the #k suffix) and the geometry.
- * @param {AreaFeature} feature - the feature
- * @returns {string} its key
- */
-const featureKey = (feature) => {
-  const [base] = feature.properties.id.split("#", 1);
-  return JSON.stringify([feature.properties.kind, base, feature.geometry]);
-};
-
-/**
- * The feature keys of an area.
- * @param {Area} area - the area
- * @returns {Set<string>} its keys
- */
-const featureKeys = (area) => new Set(area.features.map((feature) => featureKey(feature)));
-
-/**
- * Count each key of a set once more, or once less.
- * @param {Map<string, number>} counts - how many areas hold each key
- * @param {ReadonlySet<string>} keys - one area's keys
- * @param {number} step - 1 to add the area, -1 to remove it
- */
-const countKeys = (counts, keys, step) => {
-  for (const key of keys) {
-    const count = counts.get(key);
-    counts.set(key, count === undefined ? step : count + step);
-  }
-};
-
-/**
- * The count of a key counted before; a missing one is a broken invariant.
- * @param {ReadonlyMap<string, number>} counts - how many areas hold each key
- * @param {string} key - the key
- * @returns {number} its count
- * @throws {Error} when the key was never counted
- */
-const countOf = (counts, key) => {
-  const count = counts.get(key);
-  if (count === undefined) {
-    throw new Error(`the feature key ${key} was never counted`);
-  }
-  return count;
-};
-
-/**
- * Drop every new area with features that all come with another kept area (an umbrella or a duplicate).
- * New areas are visited in index order, largest first, so an umbrella goes before the areas it is made of.
- * Each area's keys are computed once; an area is covered when every one of its keys is held by at least one other area as well.
- * @param {readonly Area[]} newAreas - the fetched areas
- * @param {readonly Area[]} loadedAreas - the areas loaded before
- * @returns {Area[]} the areas to load
- */
-export const dropCovered = (newAreas, loadedAreas) => {
-  /**
-   * @type {Map<string, number>}
-   */
-  const counts = new Map();
-  for (const area of loadedAreas) {
-    countKeys(counts, featureKeys(area), 1);
-  }
-  const own = newAreas.map((area) => featureKeys(area));
-  for (const keys of own) {
-    countKeys(counts, keys, 1);
-  }
-  return newAreas.filter((_area, index) => {
-    const keys = itemAt(own, index);
-    const isCovered = keys.size > 0 && [...keys].every((key) => countOf(counts, key) > 1);
-    if (isCovered) {
-      countKeys(counts, keys, -1);
-    }
-    return !isCovered;
-  });
-};
 
 /**
  * A feature's lines: one for a line, one per part for a lift drawn as several parts.
@@ -777,9 +727,9 @@ export const featuresBox = (collections) => {
   if (points.length === 0) {
     return null;
   }
-  const lons = points.map((point) => point[0]);
-  const lats = points.map((point) => point[1]);
-  return { west: Math.min(...lons), south: Math.min(...lats), east: Math.max(...lons), north: Math.max(...lats) };
+  const lon = extremaOf(points.map((point) => point[0]));
+  const lat = extremaOf(points.map((point) => point[1]));
+  return { west: lon.min, south: lat.min, east: lon.max, north: lat.max };
 };
 
 /**
@@ -791,3 +741,91 @@ export const featuresBox = (collections) => {
  */
 export const cellsTouching = (unassigned, boxes) =>
   unassigned.filter(([, cellBox]) => boxes.some((box) => touches(box, bboxOf(cellBox)))).map(([key]) => key);
+
+/**
+ * What the app needs of a design file before the planner reads it: its resort ids and the position of every node, to fetch its areas and terrain.
+ * @typedef {object} DesignSummary
+ * @property {string[]} resort_ids - the resorts it was designed on
+ * @property {LonLat[]} nodes - the position of every node
+ */
+
+/**
+ * Whether a parsed value is a JSON object.
+ * @param {unknown} value - the parsed value
+ * @returns {value is Readonly<Record<string, unknown>>} true for an object
+ */
+const isJsonObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * The position of one node of a design file.
+ * @param {unknown} node - the parsed node
+ * @param {string} id - its id
+ * @returns {LonLat} its longitude and latitude
+ * @throws {ContractError} when the node has no finite lon and lat
+ */
+const nodePosition = (node, id) => {
+  const isPlaced =
+    isJsonObject(node) &&
+    typeof node["lon"] === "number" &&
+    typeof node["lat"] === "number" &&
+    Number.isFinite(node["lon"]) &&
+    Number.isFinite(node["lat"]);
+  const isUnplaced = !isPlaced;
+  if (isPlaced) {
+    return [Number(node["lon"]), Number(node["lat"])];
+  } else if (isUnplaced) {
+    throw new ContractError(`the design file's node ${id} has no finite lon and lat`);
+  } else {
+    throw new Error("unreachable: a node is placed or not");
+  }
+};
+
+/**
+ * The resort ids and node positions of a design file, read off the main thread; the planner checks the whole file again when it loads it.
+ * @param {string} text - the design file
+ * @returns {DesignSummary} its summary
+ * @throws {ContractError} when the file is no JSON object with a resort_ids list of strings and a nodes object of placed nodes
+ */
+export const designSummary = (text) => {
+  /**
+   * @type {unknown}
+   */
+  const project = JSON.parse(text);
+  const hasShape =
+    isJsonObject(project) &&
+    Array.isArray(project["resort_ids"]) &&
+    project["resort_ids"].every((id) => typeof id === "string") &&
+    isJsonObject(project["nodes"]);
+  const lacksShape = !hasShape;
+  if (hasShape) {
+    return {
+      resort_ids: /** @type {string[]} */ (project["resort_ids"]),
+      nodes: Object.entries(/** @type {Readonly<Record<string, unknown>>} */ (project["nodes"])).map(([id, node]) =>
+        nodePosition(node, id),
+      ),
+    };
+  } else if (lacksShape) {
+    throw new ContractError("the design file is no object with a resort_ids list of strings and a nodes object");
+  } else {
+    throw new Error("unreachable: a design file has its shape or not");
+  }
+};
+
+/**
+ * The legs of a route for the skier: consecutive steps on one object (a slope ridden across several of its sections, adjacent walks) are one leg. Steps are the same object only when their kind and id agree, never by display name: names are not unique, and a lift ridden down is another leg than its ride up.
+ * @param {readonly import("./protocol.mjs").RouteStep[]} steps - the steps of the route
+ * @returns {import("./protocol.mjs").RouteStep[]} the first step of each leg
+ */
+export const routeLegs = (steps) =>
+  steps.filter((step, index) => {
+    const isFirst = index === 0;
+    const hasPrevious = !isFirst;
+    if (isFirst) {
+      return true;
+    } else if (hasPrevious) {
+      const previous = itemAt(steps, index - 1);
+      return previous.kind !== step.kind || previous.id !== step.id;
+    } else {
+      throw new Error("unreachable: a step is the first or has a previous one");
+    }
+  });

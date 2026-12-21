@@ -83,21 +83,61 @@ export const toCell = (lon, lat) => [
 ];
 
 /**
- * Half-open cell range of the cell centres bilinear sampling inside the bbox needs.
+ * Half-open cell range of the cell centres bilinear sampling inside the bbox needs. A box that is not finite or reaches beyond the coverage is a broken invariant, never clamped to the whole file.
  * @param {import("./protocol.mjs").Box} bbox - the box to cover
  * @returns {CellRange} the cell range
- * @throws {Error} when the box lies outside the coverage
+ * @throws {Error} when the box is not finite or not inside the coverage
  */
 export const cellRange = (bbox) => {
+  const isInside = isInsideCoverage(bbox);
+  const isOutside = !isInside;
+  if (isInside) {
+    return insideRange(bbox);
+  } else if (isOutside) {
+    throw new Error(`DEM window ${JSON.stringify(bbox)} is no finite box inside the coverage`);
+  } else {
+    throw new Error("unreachable: a box lies inside the coverage or not");
+  }
+};
+
+/**
+ * Whether a box is finite, ordered and inside the coverage, the only boxes the file holds cells for.
+ * @param {import("./protocol.mjs").Box} bbox - the box
+ * @returns {boolean} true for such a box
+ */
+const isInsideCoverage = (bbox) =>
+  [bbox.west, bbox.south, bbox.east, bbox.north].every((edge) => Number.isFinite(edge)) &&
+  bbox.west <= bbox.east &&
+  bbox.south <= bbox.north &&
+  bbox.west >= COVERAGE.west &&
+  bbox.east <= COVERAGE.east &&
+  bbox.south >= COVERAGE.south &&
+  bbox.north <= COVERAGE.north;
+
+/**
+ * The part of a box the DEM holds cells for: no terrain exists beyond the coverage, so a window that would reach past it ends at its edge.
+ * @param {import("./protocol.mjs").Box} bbox - the box
+ * @returns {import("./protocol.mjs").Box} the box within the coverage, which cellRange refuses when it is empty or not finite
+ */
+export const withinCoverage = (bbox) => ({
+  west: Math.max(bbox.west, COVERAGE.west),
+  south: Math.max(bbox.south, COVERAGE.south),
+  east: Math.min(bbox.east, COVERAGE.east),
+  north: Math.min(bbox.north, COVERAGE.north),
+});
+
+/**
+ * The cell range of a box inside the coverage; only the support cell beyond the grid's edge, which bilinear sampling at the edge would read, is left out.
+ * @param {import("./protocol.mjs").Box} bbox - a finite box inside the coverage
+ * @returns {CellRange} the cell range
+ */
+const insideRange = (bbox) => {
   const [c0, r0] = toCell(bbox.west, bbox.north);
   const [c1, r1] = toCell(bbox.east, bbox.south);
   const row0 = Math.max(0, Math.floor(r0 - CELL_CENTRE));
   const col0 = Math.max(0, Math.floor(c0 - CELL_CENTRE));
   const row1 = Math.min(DEM.height, Math.floor(r1 - CELL_CENTRE) + BILINEAR_SPAN);
   const col1 = Math.min(DEM.width, Math.floor(c1 - CELL_CENTRE) + BILINEAR_SPAN);
-  if (row0 >= row1 || col0 >= col1) {
-    throw new Error(`DEM window ${JSON.stringify(bbox)} lies outside the coverage`);
-  }
   return { row0, row1, col0, col1 };
 };
 
@@ -525,7 +565,7 @@ const decodeCode = (lzw, code) => {
  * @param {Uint8Array} data - the compressed strip
  * @param {number} size - the expected number of bytes
  * @returns {Uint8Array} exactly `size` bytes
- * @throws {Error} on a short strip, an invalid code or a table overflow without clear
+ * @throws {Error} on a strip that decodes to more or fewer than `size` bytes, an invalid code or a table overflow without clear
  */
 export const lzwDecode = (data, size) => {
   /**
@@ -552,7 +592,7 @@ export const lzwDecode = (data, size) => {
       decodeCode(lzw, code);
     }
   }
-  if (lzw.written < size) {
+  if (lzw.written !== size) {
     throw new Error(`LZW strip decodes to ${String(lzw.written)} bytes, expected ${String(size)}`);
   }
   return lzw.out.subarray(0, size);
