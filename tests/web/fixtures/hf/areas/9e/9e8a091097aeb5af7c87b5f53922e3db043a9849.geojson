@@ -31,7 +31,6 @@
                 "ref": "F",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -40,7 +39,8 @@
                 "sections": 1,
                 "length": 1005,
                 "ele_min": 2034,
-                "ele_max": 2316
+                "ele_max": 2316,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -73,7 +73,6 @@
                 "ref": "A",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 6,
@@ -82,7 +81,8 @@
                 "sections": 1,
                 "length": 896,
                 "ele_min": 2298,
-                "ele_max": 2581
+                "ele_max": 2581,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -111,7 +111,6 @@
                 "ref": "E 4",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 6,
@@ -120,7 +119,8 @@
                 "sections": 1,
                 "length": 1493,
                 "ele_min": 2296,
-                "ele_max": 2585
+                "ele_max": 2585,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -145,7 +145,6 @@
                 "ref": "178",
                 "type": "cable_car",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 8,
@@ -154,7 +153,8 @@
                 "sections": 1,
                 "length": 320,
                 "ele_min": 2582,
-                "ele_max": 2645
+                "ele_max": 2645,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -191,7 +191,6 @@
                 "ref": "",
                 "type": "cable_car",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 580,
                 "duration": 600,
                 "occupancy": 121,
@@ -200,7 +199,8 @@
                 "sections": 1,
                 "length": 3954,
                 "ele_min": 996,
-                "ele_max": 2932
+                "ele_max": 2932,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -225,7 +225,6 @@
                 "ref": "",
                 "type": "cable_car",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -234,7 +233,8 @@
                 "sections": 1,
                 "length": 921,
                 "ele_min": 2581,
-                "ele_max": 2925
+                "ele_max": 2925,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -263,7 +263,6 @@
                 "ref": "",
                 "type": "cable_car",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 480,
                 "occupancy": 100,
@@ -272,7 +271,8 @@
                 "sections": 1,
                 "length": 3153,
                 "ele_min": 1222,
-                "ele_max": 2931
+                "ele_max": 2931,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -301,7 +301,6 @@
                 "ref": "C",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -310,7 +309,8 @@
                 "sections": 1,
                 "length": 1205,
                 "ele_min": 2312,
-                "ele_max": 2650
+                "ele_max": 2650,
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -433,10 +433,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -515,10 +515,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -549,10 +549,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -583,10 +583,10 @@
                 "use": "connection",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 0
+                "oneway": 0,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -645,10 +645,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1039,10 +1039,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1081,10 +1081,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1155,10 +1155,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1225,10 +1225,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1255,10 +1255,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1285,10 +1285,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 0
+                "oneway": 0,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1379,10 +1379,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1493,10 +1493,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1523,10 +1523,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1617,10 +1617,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1663,10 +1663,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1721,10 +1721,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1779,10 +1779,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1809,10 +1809,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1843,10 +1843,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1877,10 +1877,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -1979,10 +1979,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -2113,10 +2113,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         },
         {
@@ -2239,11 +2239,1434 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "9e8a091097aeb5af7c87b5f53922e3db043a9849"
             }
         }
+    ],
+    "places": [
+        [
+            "Hochplattig",
+            "peak",
+            10.988373,
+            47.353134,
+            2707.8
+        ],
+        [
+            "Zugspitze",
+            "peak",
+            10.986297,
+            47.421215,
+            2912.5
+        ],
+        [
+            "Ehrwald",
+            "locality",
+            10.920505,
+            47.398653,
+            995.2
+        ],
+        [
+            "Schneefernerkopf",
+            "peak",
+            10.969959,
+            47.409597,
+            2848.9
+        ],
+        [
+            "Sonnenspitze (Kreuzgipfel)",
+            "peak",
+            10.921911,
+            47.368248,
+            2359.4
+        ],
+        [
+            "Südliche Wetterspitze",
+            "peak",
+            10.970351,
+            47.400796,
+            2705.3
+        ],
+        [
+            "Brandjoch",
+            "peak",
+            10.909333,
+            47.505485,
+            1937.9
+        ],
+        [
+            "Am Brand",
+            "saddle",
+            11.008976,
+            47.389607,
+            2114.1
+        ],
+        [
+            "Gatterl",
+            "saddle",
+            11.016521,
+            47.396354,
+            2021.3
+        ],
+        [
+            "Kaltwassersattel",
+            "saddle",
+            11.021361,
+            47.390126,
+            2158.2
+        ],
+        [
+            "Kothbachsattel (Wannigjöchl)",
+            "saddle",
+            11.025519,
+            47.388733,
+            2205.5
+        ],
+        [
+            "Mitterjöchl",
+            "saddle",
+            11.047481,
+            47.386817,
+            2088.7
+        ],
+        [
+            "Grünsteinscharte (Seeben-Törl)",
+            "saddle",
+            10.939521,
+            47.350971,
+            2271.5
+        ],
+        [
+            "Hinterer Tajakopf",
+            "peak",
+            10.948604,
+            47.360273,
+            2364.8
+        ],
+        [
+            "Hinteres Tajatörl",
+            "saddle",
+            10.949214,
+            47.355447,
+            2257.4
+        ],
+        [
+            "Drachenkopf",
+            "peak",
+            10.926536,
+            47.357709,
+            2250.7
+        ],
+        [
+            "Mittlere Plattspitze",
+            "peak",
+            10.990347,
+            47.395805,
+            2633.8
+        ],
+        [
+            "Hoher Kamm",
+            "peak",
+            11.029522,
+            47.393627,
+            2353.9
+        ],
+        [
+            "Kleiner Wanner",
+            "peak",
+            11.039708,
+            47.396339,
+            2517.6
+        ],
+        [
+            "Zugspitzeck",
+            "peak",
+            10.972345,
+            47.417569,
+            2761.5
+        ],
+        [
+            "Windloch",
+            "locality",
+            10.9701,
+            47.413155,
+            2698.9
+        ],
+        [
+            "Sonnenspitze (Südgipfel)",
+            "peak",
+            10.921961,
+            47.367495,
+            2375.8
+        ],
+        [
+            "Große Riffelwandspitze",
+            "peak",
+            10.99248,
+            47.428274,
+            2557.5
+        ],
+        [
+            "Kleine Riffelwandspitze",
+            "peak",
+            10.996723,
+            47.429316,
+            2496.5
+        ],
+        [
+            "Östliche Plattspitze",
+            "peak",
+            10.992683,
+            47.396457,
+            2639.7
+        ],
+        [
+            "Karkopf",
+            "peak",
+            11.027183,
+            47.355291,
+            2412.5
+        ],
+        [
+            "Hohe Wand / Hochwand",
+            "peak",
+            11.015451,
+            47.358525,
+            2683.3
+        ],
+        [
+            "Vorderes Tajatörl",
+            "saddle",
+            10.946449,
+            47.362336,
+            2275.7
+        ],
+        [
+            "Oberleiten",
+            "peak",
+            10.953836,
+            47.442603,
+            1596.9
+        ],
+        [
+            "Hohes Egg",
+            "peak",
+            10.969883,
+            47.434465,
+            1619.8
+        ],
+        [
+            "Pöllerköpfe",
+            "peak",
+            10.941577,
+            47.453546,
+            1583.4
+        ],
+        [
+            "Östliche Marienbergspitze",
+            "peak",
+            10.915959,
+            47.350486,
+            2503.6
+        ],
+        [
+            "Rotschrofen",
+            "peak",
+            10.906858,
+            47.352662,
+            2065.8
+        ],
+        [
+            "Wamperter Schrofen",
+            "peak",
+            10.914247,
+            47.354559,
+            2461.6
+        ],
+        [
+            "Schachtkopf",
+            "peak",
+            10.899576,
+            47.363385,
+            1608.9
+        ],
+        [
+            "Sonnspitzl",
+            "peak",
+            10.971025,
+            47.419632,
+            2463.5
+        ],
+        [
+            "Kaiserkopf",
+            "peak",
+            10.976084,
+            47.423086,
+            2421.9
+        ],
+        [
+            "Wetterwandeck",
+            "peak",
+            10.977185,
+            47.398105,
+            2646.5
+        ],
+        [
+            "Igelsscharte",
+            "saddle",
+            10.969864,
+            47.363501,
+            2081.3
+        ],
+        [
+            "Breitenkopfhütte",
+            "hut",
+            10.98118,
+            47.361031,
+            2031.4
+        ],
+        [
+            "Niedere Munde",
+            "saddle",
+            11.046188,
+            47.354585,
+            2056.2
+        ],
+        [
+            "Isensattel",
+            "saddle",
+            10.984939,
+            47.378828,
+            1630.4
+        ],
+        [
+            "Arlesberg",
+            "peak",
+            10.929933,
+            47.474192,
+            988.1
+        ],
+        [
+            "Hochschober",
+            "peak",
+            10.900055,
+            47.4725,
+            1455.3
+        ],
+        [
+            "Hinterer Drachenkopf",
+            "peak",
+            10.922066,
+            47.352332,
+            2319.5
+        ],
+        [
+            "Rauher Kopf",
+            "peak",
+            10.926006,
+            47.375887,
+            1877.7
+        ],
+        [
+            "Östliche Griesspitze",
+            "peak",
+            10.95513,
+            47.352472,
+            2691.9
+        ],
+        [
+            "Westliche Mitterspitz",
+            "peak",
+            10.968087,
+            47.353929,
+            2636.4
+        ],
+        [
+            "Östliche Mitterspitz",
+            "peak",
+            10.972035,
+            47.354119,
+            2665.8
+        ],
+        [
+            "Hochwanner",
+            "peak",
+            11.05536,
+            47.395956,
+            2713.4
+        ],
+        [
+            "Kanonenrohr",
+            "locality",
+            10.961164,
+            47.402114,
+            1994.4
+        ],
+        [
+            "Feldernjöchl",
+            "saddle",
+            11.014693,
+            47.392906,
+            2041.8
+        ],
+        [
+            "Breitenkopf",
+            "peak",
+            10.98736,
+            47.361633,
+            2422.4
+        ],
+        [
+            "Auf den Thörlen",
+            "peak",
+            10.944456,
+            47.449481,
+            1539.1
+        ],
+        [
+            "Ponöfen",
+            "locality",
+            10.929768,
+            47.427746,
+            1137
+        ],
+        [
+            "Schöberle",
+            "peak",
+            10.901814,
+            47.458648,
+            1426.6
+        ],
+        [
+            "Stinker",
+            "peak",
+            10.893652,
+            47.45612,
+            1596.5
+        ],
+        [
+            "Rauher Kopf",
+            "peak",
+            10.893737,
+            47.448678,
+            1798.9
+        ],
+        [
+            "Vorderer Igelskopf",
+            "peak",
+            10.97011,
+            47.365939,
+            2187.4
+        ],
+        [
+            "Issentalköpfl",
+            "peak",
+            10.984212,
+            47.387411,
+            1912.4
+        ],
+        [
+            "Seebenwände",
+            "locality",
+            10.945245,
+            47.376123,
+            1400.1
+        ],
+        [
+            "Alplscharte",
+            "saddle",
+            11.002357,
+            47.354402,
+            2297.3
+        ],
+        [
+            "Hohe Wand / Hochwand (Nebengipfel)",
+            "peak",
+            11.013105,
+            47.357403,
+            2686
+        ],
+        [
+            "Westlicher Gatterlkopf",
+            "peak",
+            10.998047,
+            47.394803,
+            2436.3
+        ],
+        [
+            "Östlicher Gatterlkopf",
+            "peak",
+            11.005427,
+            47.394151,
+            2423.1
+        ],
+        [
+            "Schneefernerscharte",
+            "saddle",
+            10.970039,
+            47.41389,
+            2664.7
+        ],
+        [
+            "Haberlehnkopf",
+            "peak",
+            11.027311,
+            47.387505,
+            2238.2
+        ],
+        [
+            "Westliche Marienbergspitze",
+            "peak",
+            10.913699,
+            47.352064,
+            2485.1
+        ],
+        [
+            "Westliche Plattspitze",
+            "peak",
+            10.988153,
+            47.395697,
+            2630.1
+        ],
+        [
+            "Hochfeldernalm",
+            "locality",
+            10.996027,
+            47.384099,
+            1742.4
+        ],
+        [
+            "Feldernalm",
+            "locality",
+            10.998133,
+            47.377257,
+            1518.6
+        ],
+        [
+            "Nördliche Wetterspitze",
+            "peak",
+            10.969649,
+            47.403954,
+            2679.2
+        ],
+        [
+            "Marienbergscharte",
+            "saddle",
+            10.914901,
+            47.351225,
+            2456.4
+        ],
+        [
+            "Schartenkopf",
+            "peak",
+            10.914472,
+            47.359345,
+            2274.7
+        ],
+        [
+            "Biberwierer Scharte",
+            "saddle",
+            10.919684,
+            47.362397,
+            2005.7
+        ],
+        [
+            "Langenau",
+            "locality",
+            10.893197,
+            47.482354,
+            893.4
+        ],
+        [
+            "Kellerboden",
+            "locality",
+            10.935978,
+            47.479298,
+            837.3
+        ],
+        [
+            "Stallbichl",
+            "locality",
+            10.916591,
+            47.475588,
+            1099.9
+        ],
+        [
+            "Lische",
+            "locality",
+            10.930853,
+            47.393185,
+            1044.1
+        ],
+        [
+            "Holzereck",
+            "peak",
+            10.961538,
+            47.405099,
+            2330.8
+        ],
+        [
+            "Schmitte",
+            "locality",
+            10.903969,
+            47.383462,
+            969.3
+        ],
+        [
+            "Irmerscharte",
+            "saddle",
+            10.987108,
+            47.422087,
+            2813
+        ],
+        [
+            "Hinterer Igelskopf",
+            "peak",
+            10.969764,
+            47.364891,
+            2161.4
+        ],
+        [
+            "Hochwannigkopf",
+            "peak",
+            11.018972,
+            47.386732,
+            2211
+        ],
+        [
+            "Fensterl",
+            "saddle",
+            11.001264,
+            47.394497,
+            2390.5
+        ],
+        [
+            "Östliche Wetterspitze",
+            "peak",
+            10.971565,
+            47.399679,
+            2665.3
+        ],
+        [
+            "Tummebichl",
+            "peak",
+            10.901354,
+            47.394376,
+            982.1
+        ],
+        [
+            "Vorderer Tajakopf",
+            "peak",
+            10.948366,
+            47.365174,
+            2414.8
+        ],
+        [
+            "Brendlkar",
+            "locality",
+            10.959658,
+            47.360475,
+            2012.8
+        ],
+        [
+            "Bei der Buche",
+            "locality",
+            10.927975,
+            47.479591,
+            908.7
+        ],
+        [
+            "Seebensee",
+            "lake",
+            10.93545,
+            47.369594,
+            1659.1
+        ],
+        [
+            "Frillensee",
+            "lake",
+            10.98542,
+            47.454162,
+            978.8
+        ],
+        [
+            "Tillfussalm",
+            "hut",
+            11.040014,
+            47.371492,
+            1380.7
+        ],
+        [
+            "Gaistalalm",
+            "hut",
+            11.049286,
+            47.369639,
+            1361.4
+        ],
+        [
+            "Coburger Hütte",
+            "hut",
+            10.933512,
+            47.359922,
+            1910.8
+        ],
+        [
+            "Seeben Alm",
+            "hut",
+            10.942708,
+            47.373364,
+            1579
+        ],
+        [
+            "Igelsee",
+            "lake",
+            10.973241,
+            47.375355,
+            1538.1
+        ],
+        [
+            "Obermoos",
+            "locality",
+            10.931318,
+            47.42833,
+            1146.1
+        ],
+        [
+            "Gamskarsee",
+            "lake",
+            10.939802,
+            47.414805,
+            1268.2
+        ],
+        [
+            "Rettensee",
+            "lake",
+            10.90351,
+            47.402755,
+            963.5
+        ],
+        [
+            "Hölzli",
+            "locality",
+            10.923649,
+            47.396273,
+            1007.3
+        ],
+        [
+            "Lähngraben Umgebung",
+            "locality",
+            10.922147,
+            47.402715,
+            990.8
+        ],
+        [
+            "Wiener-Neustädter-Hütte",
+            "hut",
+            10.970272,
+            47.423284,
+            2206.5
+        ],
+        [
+            "Steinernes Hüttl",
+            "hut",
+            11.038251,
+            47.386273,
+            1912
+        ],
+        [
+            "Jubiläumsgrat",
+            "ridge",
+            11.00909,
+            47.418487,
+            2594.1
+        ],
+        [
+            "Ehrwalder Almsee",
+            "lake",
+            10.964349,
+            47.383155,
+            1457.8
+        ],
+        [
+            "Drachensee",
+            "lake",
+            10.934616,
+            47.359277,
+            1881.7
+        ],
+        [
+            "Brendlsee",
+            "lake",
+            10.958269,
+            47.365687,
+            1908.4
+        ],
+        [
+            "Münchner Haus",
+            "hut",
+            10.98489,
+            47.421102,
+            2913.7
+        ],
+        [
+            "Gasthof Ehrwalder Alm",
+            "hut",
+            10.968288,
+            47.384979,
+            1496.5
+        ],
+        [
+            "Riffelwandkamm",
+            "ridge",
+            10.99248,
+            47.428274,
+            2557.5
+        ],
+        [
+            "Gaistal",
+            "valley",
+            11.044991,
+            47.36781,
+            1340.4
+        ],
+        [
+            "Schoßkopfgrat",
+            "ridge",
+            10.966834,
+            47.352122,
+            2561.7
+        ],
+        [
+            "Ehrwalder Köpfe",
+            "ridge",
+            10.956694,
+            47.42055,
+            1807.8
+        ],
+        [
+            "Neidernachtal",
+            "valley",
+            10.908226,
+            47.485239,
+            874.5
+        ],
+        [
+            "Grainau",
+            "locality",
+            11.02595,
+            47.475321,
+            749.2
+        ],
+        [
+            "Osterfelderkopf",
+            "peak",
+            11.049831,
+            47.438533,
+            2041.6
+        ],
+        [
+            "Hupfleitenjoch",
+            "saddle",
+            11.050373,
+            47.443152,
+            1748.8
+        ],
+        [
+            "Alpspitze",
+            "peak",
+            11.047812,
+            47.429497,
+            2601.1
+        ],
+        [
+            "Predigtstuhl",
+            "peak",
+            11.033919,
+            47.506479,
+            1808
+        ],
+        [
+            "Ochsenhütte",
+            "locality",
+            10.97572,
+            47.484333,
+            801.1
+        ],
+        [
+            "Rauhenstein",
+            "peak",
+            10.986405,
+            47.497195,
+            1682.6
+        ],
+        [
+            "Hoher Ziegspitz",
+            "peak",
+            11.003274,
+            47.501428,
+            1849.1
+        ],
+        [
+            "Vorderer Ziegspitz",
+            "peak",
+            11.010742,
+            47.506328,
+            1799.8
+        ],
+        [
+            "Rauheck",
+            "peak",
+            10.982221,
+            47.494819,
+            1610.3
+        ],
+        [
+            "Griesen",
+            "locality",
+            10.942194,
+            47.477578,
+            819.8
+        ],
+        [
+            "Hoher Brand",
+            "peak",
+            10.910999,
+            47.500732,
+            1744.2
+        ],
+        [
+            "Grießkarscharte",
+            "saddle",
+            11.042274,
+            47.426833,
+            2459.5
+        ],
+        [
+            "Rinderscharte",
+            "saddle",
+            11.048697,
+            47.437094,
+            2100
+        ],
+        [
+            "Vordermoos",
+            "locality",
+            10.975827,
+            47.47454,
+            999
+        ],
+        [
+            "Höllentaleingangshütte",
+            "hut",
+            11.044488,
+            47.448389,
+            1015.2
+        ],
+        [
+            "Schwarzenkopf",
+            "peak",
+            11.048422,
+            47.444678,
+            1794.6
+        ],
+        [
+            "Hammersbach",
+            "locality",
+            11.045611,
+            47.465246,
+            769
+        ],
+        [
+            "Kramer",
+            "locality",
+            11.051329,
+            47.502414,
+            1457.9
+        ],
+        [
+            "Gelbes Gewänd",
+            "locality",
+            11.026419,
+            47.500332,
+            1354.5
+        ],
+        [
+            "Knorrhütte",
+            "hut",
+            11.012732,
+            47.41001,
+            2050.9
+        ],
+        [
+            "Zugspitzplatt",
+            "locality",
+            10.990307,
+            47.406086,
+            2326.8
+        ],
+        [
+            "Großer Waxenstein",
+            "peak",
+            11.023294,
+            47.446204,
+            2230.2
+        ],
+        [
+            "Kleiner Waxenstein",
+            "peak",
+            11.030117,
+            47.446679,
+            2081.1
+        ],
+        [
+            "Hinterer Waxenstein",
+            "peak",
+            11.017474,
+            47.443937,
+            2191.1
+        ],
+        [
+            "Nördliche Riffelspitze",
+            "peak",
+            11.005791,
+            47.438804,
+            2199.5
+        ],
+        [
+            "Südliche Riffelspitze",
+            "peak",
+            11.003785,
+            47.437218,
+            2207.5
+        ],
+        [
+            "Mittlere Höllentalspitze",
+            "peak",
+            11.019827,
+            47.420691,
+            2713.9
+        ],
+        [
+            "Innere Höllentalspitze",
+            "peak",
+            11.010572,
+            47.418494,
+            2695.4
+        ],
+        [
+            "Brunntalkopf",
+            "peak",
+            11.016792,
+            47.410827,
+            2208.7
+        ],
+        [
+            "Äußere Höllentalspitze",
+            "peak",
+            11.027893,
+            47.42094,
+            2684.5
+        ],
+        [
+            "Vollkarspitze",
+            "peak",
+            11.034696,
+            47.421723,
+            2540.7
+        ],
+        [
+            "Blassenspitze",
+            "peak",
+            11.054585,
+            47.421953,
+            2354.9
+        ],
+        [
+            "Obergrainau",
+            "locality",
+            11.025384,
+            47.471951,
+            747
+        ],
+        [
+            "Untergrainau",
+            "locality",
+            11.023311,
+            47.477736,
+            747.3
+        ],
+        [
+            "Zunderköpfel",
+            "peak",
+            11.008975,
+            47.497477,
+            1646.1
+        ],
+        [
+            "Jakelberger Köpfel",
+            "peak",
+            11.002285,
+            47.492602,
+            1385.9
+        ],
+        [
+            "Roßböden",
+            "locality",
+            11.010718,
+            47.493329,
+            1421.2
+        ],
+        [
+            "Schwarzwandl",
+            "locality",
+            10.973812,
+            47.446007,
+            1210.4
+        ],
+        [
+            "Zirmerskopf",
+            "peak",
+            10.978427,
+            47.472017,
+            1095
+        ],
+        [
+            "Blaue Wand",
+            "locality",
+            10.954386,
+            47.456832,
+            1292.6
+        ],
+        [
+            "Gschwandeck",
+            "locality",
+            10.977306,
+            47.477697,
+            1062.8
+        ],
+        [
+            "Roßkopf",
+            "locality",
+            10.981234,
+            47.465072,
+            1036
+        ],
+        [
+            "Schwarze Wand",
+            "locality",
+            10.961437,
+            47.451626,
+            1251.3
+        ],
+        [
+            "Hoher Seeberg",
+            "locality",
+            10.948302,
+            47.468882,
+            1323.6
+        ],
+        [
+            "Manndl",
+            "peak",
+            11.034102,
+            47.449634,
+            1860.5
+        ],
+        [
+            "Bärenfalle",
+            "locality",
+            11.011018,
+            47.447851,
+            1618
+        ],
+        [
+            "Bärenheimatkopf",
+            "peak",
+            11.010518,
+            47.449283,
+            1603.3
+        ],
+        [
+            "Schönangerspitze",
+            "peak",
+            11.011646,
+            47.442138,
+            2191.8
+        ],
+        [
+            "Henneck",
+            "locality",
+            11.054114,
+            47.452074,
+            1447.5
+        ],
+        [
+            "Schmölz",
+            "locality",
+            11.049348,
+            47.478098,
+            735.3
+        ],
+        [
+            "Eibsee",
+            "locality",
+            10.989955,
+            47.456737,
+            981.6
+        ],
+        [
+            "Ofenberg",
+            "peak",
+            10.95802,
+            47.485135,
+            1171.3
+        ],
+        [
+            "Mittagsscharte",
+            "saddle",
+            11.028054,
+            47.445965,
+            2033.1
+        ],
+        [
+            "Zwölferkopf",
+            "peak",
+            11.02611,
+            47.446499,
+            2190.5
+        ],
+        [
+            "Bergl",
+            "peak",
+            11.005222,
+            47.423895,
+            2263.3
+        ],
+        [
+            "Blassenkopf",
+            "peak",
+            11.049513,
+            47.420969,
+            2492.6
+        ],
+        [
+            "Großer Kirchturm",
+            "peak",
+            11.030609,
+            47.416524,
+            2385.2
+        ],
+        [
+            "Hochblassen",
+            "peak",
+            11.04444,
+            47.422396,
+            2656.7
+        ],
+        [
+            "Sunkenberg",
+            "locality",
+            10.934875,
+            47.497314,
+            1290.9
+        ],
+        [
+            "Höllentorkopf",
+            "peak",
+            11.047341,
+            47.438113,
+            2112
+        ],
+        [
+            "Riffelköpfe",
+            "peak",
+            11.000134,
+            47.429652,
+            2370.5
+        ],
+        [
+            "Grießberg",
+            "locality",
+            10.980334,
+            47.492898,
+            1455.2
+        ],
+        [
+            "Schneefernereck",
+            "locality",
+            10.994237,
+            47.416303,
+            2489.9
+        ],
+        [
+            "Sunkenkopf",
+            "peak",
+            10.930962,
+            47.503918,
+            1737.8
+        ],
+        [
+            "Friedergries",
+            "locality",
+            10.949802,
+            47.489535,
+            908.3
+        ],
+        [
+            "Höllentalanger",
+            "locality",
+            11.018121,
+            47.435463,
+            1439
+        ],
+        [
+            "Kleiner Kirchturm",
+            "peak",
+            11.030834,
+            47.414342,
+            2327
+        ],
+        [
+            "Riffelscharte",
+            "saddle",
+            11.000792,
+            47.435669,
+            2128.6
+        ],
+        [
+            "Scheibeneck",
+            "locality",
+            11.021756,
+            47.479261,
+            792.4
+        ],
+        [
+            "Gschwandeck",
+            "locality",
+            10.985476,
+            47.474701,
+            994.4
+        ],
+        [
+            "Brett",
+            "locality",
+            11.009346,
+            47.432866,
+            1710.5
+        ],
+        [
+            "Riffelkar",
+            "locality",
+            11.003587,
+            47.433687,
+            2004
+        ],
+        [
+            "Schönanger",
+            "locality",
+            11.010322,
+            47.438603,
+            1943.4
+        ],
+        [
+            "Schöneckspitze",
+            "peak",
+            11.015314,
+            47.443215,
+            2184
+        ],
+        [
+            "Riffeltorkopf",
+            "peak",
+            10.99854,
+            47.43423,
+            2209.9
+        ],
+        [
+            "Seehäuser",
+            "locality",
+            10.998052,
+            47.457476,
+            976.6
+        ],
+        [
+            "Blassengrat",
+            "ridge",
+            11.053219,
+            47.42172,
+            2365.5
+        ],
+        [
+            "Rosensee",
+            "lake",
+            11.022187,
+            47.474303,
+            746.6
+        ],
+        [
+            "Reintalangerhütte",
+            "hut",
+            11.035719,
+            47.405352,
+            1368.7
+        ],
+        [
+            "Alpspitz-Ostgrat",
+            "ridge",
+            11.05358,
+            47.427517,
+            2347.3
+        ],
+        [
+            "Waxensteinhütte",
+            "hut",
+            11.027455,
+            47.454341,
+            1372.7
+        ],
+        [
+            "Höllentalangerhütte",
+            "hut",
+            11.025063,
+            47.438027,
+            1381.8
+        ],
+        [
+            "Riffelköpfe",
+            "ridge",
+            11.002662,
+            47.431173,
+            2239.8
+        ],
+        [
+            "Waxensteinkamm",
+            "ridge",
+            11.017474,
+            47.443937,
+            2191.1
+        ],
+        [
+            "Brunntal",
+            "valley",
+            10.99977,
+            47.406826,
+            2121.5
+        ],
+        [
+            "Weißes Tal",
+            "valley",
+            11.004575,
+            47.416798,
+            2334.7
+        ],
+        [
+            "Brunntalgrat",
+            "ridge",
+            11.015983,
+            47.415123,
+            2502.8
+        ]
     ]
 }

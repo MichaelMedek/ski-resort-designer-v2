@@ -10,7 +10,5 @@ def classify(*, steep300: float, rules: Rules) -> RunClass:
 
     Every run it labels is built within the expert cap, the steepest class cap, so expert is its last class.
     """
-    for cls, bound in zip(RUN_CLASS_ORDER, rules.classify300, strict=False):
-        if steep300 < bound:
-            return cls
-    return RunClass.EXPERT
+    below = (cls for cls, bound in zip(RUN_CLASS_ORDER, rules.classify300, strict=False) if steep300 < bound)
+    return next(below, RunClass.EXPERT)

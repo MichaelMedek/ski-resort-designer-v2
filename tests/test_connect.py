@@ -5,25 +5,85 @@ A lasso around a named top station of each resort makes them one network a skier
 and riding lifts up, never down. A missing data build or DEM fails the test; it is never skipped.
 """
 
+from itertools import permutations
+from typing import assert_never
+
 import numpy as np
 import pytest
-from backtest import CONNECT_CASES, call, connect_case, session_for, window_for
+from backtest import CONNECT_CASES, CONNECT_ROUNDS_MAX, call, connect_case, connect_session, session_for, tops_and_lasso
 from scipy.spatial import cKDTree
-from sets import area_json, index
-from test_propose import hand_ctx, lasso_of, pair_session
+from sets import area_json, area_window, index
+from test_graph import rejoined_slopes
+from test_propose import hand_ctx, lasso_of, lifts_without_own_way_down, pair_session
 
 from skicore.api import Session
-from skicore.connect import ChainSearch, SystemEdges, components, stations
+from skicore.connect import ChainSearch, SystemEdges, all_system_edges, components, stations
+from skicore.constants import VALID_CONNECT_SEEDS
 from skicore.fields import PLAN_VALUES, STEPS, lasso_fits
 from skicore.geo import frame_for
+from skicore.glide import can_glide
 from skicore.jsonvalue import json_obj, json_str
-from skicore.kinds import GENERATABLE, RefusalReason
+from skicore.kinds import GENERATABLE, Outcome, RefusalReason
+from skicore.polyline import mean_deviation, points_to_polyline
+from skicore.propose import horizon
+from skicore.route_plan import plan
 
 
 @pytest.mark.timeout(1800)
 def test_a_lasso_between_two_top_stations_joins_every_pair_by_slopes(rules_text: str) -> None:
+    """Owner rule: the must-join pairs join by lifts with their own slopes, never by the two-way lifts ridden down."""
     for case in CONNECT_CASES:
-        assert connect_case(rules_text=rules_text, case=case)["joined"], case
+        pair = connect_case(rules_text=rules_text, case=case, seed=None)
+        assert pair["joined"], case
+        assert not pair["ridden_down"], case
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(5400)
+def test_every_pair_joins_within_bounded_route_rounds_on_every_jittered_lasso(rules_text: str) -> None:
+    """Regression: a 13 m shift of the Ischgl-Scuol lasso took its connect from 6 route rounds to 99.
+
+    Every run not routed yet ranked as the best a run can be, so on a plateau of joins of equally many lifts the search
+    routed alternative after alternative as each routed run turned out worse; now an unrouted run ranks as the worst.
+    """
+    for case in CONNECT_CASES:
+        for seed in range(VALID_CONNECT_SEEDS):
+            pair = connect_case(rules_text=rules_text, case=case, seed=seed)
+            assert pair["joined"], (case, seed)
+            assert not pair["ridden_down"], (case, seed)
+            assert pair["rounds"] <= CONNECT_ROUNDS_MAX, (case, seed, pair["rounds"])
+
+
+@pytest.mark.timeout(900)
+def test_the_arlberg_kappl_join_has_one_run_per_line_and_every_lift_its_own_way_down(rules_text: str) -> None:
+    """Regression: runs of the join shared their line or braided, crossing up to every bend, and the way down zigzagged.
+
+    Now no run trails a longer one from its start to within the merge distance of its end, every proposed lift is skied
+    from its top to its bottom, and no such way leaves a slope to rejoin it farther down.
+    """
+    case = CONNECT_CASES[1]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
+    assert "state" in out
+    assert not lifts_without_own_way_down(s=s)
+    gap, merge = s.rules.calibration.ext_run_gap_m, s.rules.hubs.merge_m
+    for p in s.proposals:
+        for short, long in permutations(p.runs, 2):
+            if short.start == long.start and long.run.m.length > short.run.m.length:
+                end_gap = points_to_polyline(points_xy=short.run.xy[-1:], line_xy=long.run.xy)[0].item(0)
+                assert mean_deviation(line_xy=short.run.xy, ref_xy=long.run.xy) > gap or end_gap > merge
+    before = set(s.model.lifts)
+    call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
+    d = s.der()
+    classes = {sid: info.run_class for sid, info in d.slopes.items()}
+    for lid in set(s.model.lifts) - before:
+        lift = s.model.lifts[lid]
+        res = plan(graph=d.graph, classes=classes, start=lift.top, end=lift.bottom)
+        assert res.kind == Outcome.DONE
+        for by in res.value.values():
+            for route in by.values():
+                assert route is None or not rejoined_slopes(graph=d.graph, edges=route.edges), lift.name
 
 
 def _search(
@@ -39,7 +99,9 @@ def _search(
             low=low,
             high=high,
             rise=zz[high] - zz[low],
+            liftable=np.ones(len(systems), dtype=np.bool_),
             preferred=np.asarray([k not in tram_only for k in range(len(systems))]),
+            rarity=np.zeros(len(systems)),
         ),
         xy=np.asarray(xy, dtype=np.float64),
         z=zz,
@@ -58,10 +120,13 @@ def _square() -> ChainSearch:
 
 
 def _found(*, search: ChainSearch, banned: set[int]) -> tuple[list[int], frozenset[int]] | None:
-    found = search.next(banned=banned)
+    found = search.next(banned=banned, liftless=set())
     if found is None:
         return None
-    return found[0].systems, found[1]
+    elif isinstance(found, tuple):
+        return found[0].systems, found[1]
+    else:
+        assert_never(found)
 
 
 def test_two_conflicting_systems_exclude_only_the_chains_that_hold_both() -> None:
@@ -69,16 +134,114 @@ def test_two_conflicting_systems_exclude_only_the_chains_that_hold_both() -> Non
     search = _square()
     assert _found(search=search, banned=set()) == ([0, 1], frozenset())
     # The old search banned B for its conflict with A, which left no chain at all.
-    assert search.cheapest(banned={1}) is None
+    assert search.cheapest(banned={1}, liftless=set()) is None
     search.forbid(systems=frozenset({0, 1}))
-    assert _found(search=search, banned=set()) == ([2, 3, 1], frozenset({0}))
+    assert _found(search=search, banned=set()) == ([1, 2, 3], frozenset({0}))
+
+
+def test_a_lift_excluded_for_a_conflict_keeps_its_run_in_the_search() -> None:
+    """Regression: a lift excluded for its conflict with another lift of its chain lost its run down as well.
+
+    Start 0 (300 m) skis A's run to 1 (0 m), B rides to 2, B's run back, C to 3, D's run home. A and B conflict, so A's
+    lift is out but not its run; the old search banned it with its run and rode D, C and B: three lifts where two join.
+    """
+    search = _search(
+        systems=[(1, 0), (1, 2), (1, 3), (0, 3)],
+        xy=[(0.0, 0.0), (0.0, 1000.0), (0.0, 2000.0), (1000.0, 1000.0)],
+        z=[300.0, 0.0, 600.0, 400.0],
+        tram_only=frozenset(),
+    )
+    search.forbid(systems=frozenset({0, 1}))
+    found = search.next(banned=set(), liftless=set())
+    assert found is not None
+    assert (found[0].systems, found[1]) == ([1, 2], frozenset({0}))
+    assert 0 in found[0].slopes
+
+
+def test_a_pair_no_lift_may_serve_still_offers_its_run_down(rules_text: str) -> None:
+    """Regression: only station pairs a generated lift could serve offered a run down.
+
+    So slope eligibility hung on the lift type and climb checks of a reverse lift no join would ride.
+    """
+    s = pair_session(rules_text=rules_text)
+    ctx = hand_ctx(s=s, lasso=lasso_of(name="pair", shrink=0.15), n_generated=dict.fromkeys(GENERATABLE, 0))
+    st = stations(ctx=ctx, model=s.model, nets=components(ctx=ctx, model=s.model))
+    edges = all_system_edges(ctx=ctx, st=st, r=horizon(rules=ctx.rules), gliding=True)
+    tree = cKDTree(st.xy)
+    pairs = tree.query_pairs(r=horizon(rules=ctx.rules), output_type="ndarray")
+    dz = np.abs(st.z[pairs[:, 0]] - st.z[pairs[:, 1]])
+    flat = np.hypot(*(st.xy[pairs[:, 0]] - st.xy[pairs[:, 1]]).T)
+    # Every descending pair a gliding run could join is a candidate, whether a lift may serve it or not.
+    gliding = int(np.count_nonzero((dz > 0) & can_glide(drop=dz, horizontal=flat, rules=ctx.rules)))
+    assert abs(edges.low.size - gliding) <= 0.01 * gliding
+    assert bool(np.any(~edges.liftable))
+    assert bool(np.all(st.z[edges.high] > st.z[edges.low]))
+    assert not bool(np.any(edges.preferred & ~edges.liftable))
+
+
+def test_the_lines_whose_run_cannot_glide_serve_only_the_two_way_lifts_and_are_measured_once_they_are_needed(
+    rules_text: str,
+) -> None:
+    """Regression: the pairs failing the glide bound were dropped before the two-way graph was built from the rest.
+
+    A line only a gondola ridden down could serve never reached the last resort: the pairs whose run cannot glide are
+    exactly those the systems leave out, kept apart for the two-way lifts, and some of them a two-way lift may serve.
+    """
+    s = pair_session(rules_text=rules_text)
+    ctx = hand_ctx(s=s, lasso=lasso_of(name="pair", shrink=0.15), n_generated=dict.fromkeys(GENERATABLE, 0))
+    st = stations(ctx=ctx, model=s.model, nets=components(ctx=ctx, model=s.model))
+    r = horizon(rules=ctx.rules)
+    systems = all_system_edges(ctx=ctx, st=st, r=r, gliding=True)
+    drifts = all_system_edges(ctx=ctx, st=st, r=r, gliding=False)
+    tree = cKDTree(st.xy)
+    pairs = tree.query_pairs(r=r, output_type="ndarray")
+    descending = int(np.count_nonzero(st.z[pairs[:, 0]] != st.z[pairs[:, 1]]))
+    assert systems.low.size + drifts.low.size == descending
+    kept = set(zip(systems.low.tolist(), systems.high.tolist(), strict=True))
+    assert not kept & set(zip(drifts.low.tolist(), drifts.high.tolist(), strict=True))
+    assert bool(np.any(drifts.liftable))
+
+
+def test_the_run_of_a_pair_no_lift_may_serve_joins_only_where_lifts_leave_no_join() -> None:
+    """The slope-only runs come last: a join of lifts with their own runs is taken while one exists.
+
+    However many lifts it rides; only without one does a run no lift may serve join, as the run skied back down.
+    """
+    systems = [(0, 1), (1, 2), (2, 3), (0, 3)]
+    z = np.asarray([0.0, 300.0, 600.0, 900.0])
+    xy = np.asarray([(0.0, 0.0), (0.0, 1000.0), (0.0, 2000.0), (0.0, 3000.0)], dtype=np.float64)
+
+    def search(*, liftable: list[bool]) -> ChainSearch:
+        return ChainSearch.of(
+            edges=SystemEdges(
+                low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
+                high=np.asarray([hi for _, hi in systems], dtype=np.intp),
+                rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
+                liftable=np.asarray(liftable, dtype=np.bool_),
+                preferred=np.asarray(liftable, dtype=np.bool_),
+                rarity=np.zeros(len(systems)),
+            ),
+            xy=xy,
+            z=z,
+            between=(np.asarray([0], dtype=np.intp), np.asarray([3], dtype=np.intp)),
+        )
+
+    no_lift = {3}
+    found = search(liftable=[True, True, True, False]).next(banned=set(), liftless=no_lift)
+    assert found is not None
+    assert (found[0].systems, found[0].slopes) == ([0, 1, 2], [])
+    found = search(liftable=[True, True, True, False]).next(banned={2}, liftless=no_lift)
+    assert found is None
+    alone = search(liftable=[False, True, True, True]).next(banned=set(), liftless={0})
+    assert alone is not None
+    assert alone[0].systems == [3]
 
 
 def test_a_chain_search_ends_when_every_chain_holds_a_forbidden_combination() -> None:
     search = _square()
     search.forbid(systems=frozenset({0, 1}))
     search.forbid(systems=frozenset({1, 3}))
-    assert search.next(banned=set()) is None
+    assert search.next(banned=set(), liftless=set()) is None
 
 
 # Stations: 0 the start, 3 the end. A 0-1 hides its weaker sibling W 0-2 (same bottom and sector, lower top), and X
@@ -96,7 +259,7 @@ def test_a_branch_whose_strongest_systems_join_nothing_stays_in_the_search() -> 
     """
     search = _search(systems=[_A, _W, _X, _B, _C, _A2], xy=_XY, z=_Z, tram_only=frozenset())
     assert _found(search=search, banned=set()) == ([0, 3], frozenset())
-    found = search.next(banned={3})  # B fails: A2 and X stay the strongest, and they join nothing
+    found = search.next(banned={3}, liftless=set())  # B fails: A2 and X stay the strongest, and they join nothing
     assert found is not None
     assert (found[0].systems, found[0].depth) == ([1, 4], 1)
 
@@ -109,11 +272,11 @@ def test_excluding_a_conflicting_strong_system_brings_its_weaker_sibling_into_vi
     """
     search = _search(systems=[_A, _W, _X, _B, _C], xy=_XY, z=_Z, tram_only=frozenset())
     search.forbid(systems=frozenset({0, 3}))
-    found = search.next(banned=set())
+    found = search.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[0].depth, found[1]) == ([1, 4], 0, frozenset({0}))
     disconnected = _search(systems=[_A, _W, _X, _C], xy=_XY, z=_Z, tram_only=frozenset())
-    found = disconnected.next(banned=set())
+    found = disconnected.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[0].depth) == ([1, 3], 1)
 
@@ -127,15 +290,15 @@ def test_a_line_only_a_tram_may_serve_comes_into_view_after_those_a_chairlift_or
     systems = [(0, 1), (0, 2), (3, 1), (1, 4), (2, 4)]
     xy = [(0.0, 0.0), (0.0, 1000.0), (5.0, 800.0), (5.0, -200.0), (0.0, 3000.0)]
     z = [0.0, 1000.0, 800.0, -100.0, 2000.0]
-    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned=set())
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned=set(), liftless=set())
     assert found is not None
     assert found[0].systems == [1, 4]
     assert not found[0].visible.item(0)
-    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset()).next(banned=set())
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset()).next(banned=set(), liftless=set())
     assert found is not None
     assert found[0].visible.item(0)
     # With G gone a tram serves after all: only the tram line still joins the stations.
-    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned={1})
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned={1}, liftless=set())
     assert found is not None
     assert found[0].systems == [0, 3]
 
@@ -175,7 +338,7 @@ def _arlberg_kappl(*, rules_text: str) -> tuple[Session, tuple[float, float, flo
         max(r.bbox[2] for r in rows),
         max(r.bbox[3] for r in rows),
     )
-    win = window_for((box,))
+    win = area_window(boxes=(box,))
     s = session_for(rules_text=rules_text, areas=[area_json(area_id=r.id) for r in rows], win=win)
     b = win.bounds()
     return s, (b.west, b.south, b.east, b.north)
@@ -187,16 +350,13 @@ def _refusal(*, s: Session, method: str, lasso: list[list[float]]) -> str:
 
 
 @pytest.mark.timeout(600)
-def _square_beyond_one_array(*, s: Session) -> list[list[float]]:
-    """A square around both named tops whose skiing graph fits but whose candidate lift lines fill several arrays."""
-    side = 0.7 * np.sqrt(PLAN_VALUES / len(STEPS)) * s.rules.calibration.grid_plan_m
-    tops = [
-        s.model.nodes[x.top].lonlat for x in s.model.lifts.values() if x.name in {e[1] for e in CONNECT_CASES[1].ends}
-    ]
-    centre = frame_for(lonlat=np.asarray(tops, dtype=np.float64))
-    corners = centre.lonlat_of(xy=np.asarray([[-side, -side], [side, -side], [side, side], [-side, side]]) / 2.0)
-    square: list[list[float]] = corners.tolist()
-    assert lasso_fits(lasso_xy=centre.xy_of(lonlat=corners), rules=s.rules)
+def _square_beyond_one_array(*, s: Session, bounds: tuple[float, float, float, float]) -> list[list[float]]:
+    """A box inside the terrain whose skiing graph fits but whose candidate lift lines fill several arrays."""
+    w, so, e, n = bounds
+    inset = 0.1 * min(e - w, n - so)
+    square = [[w + inset, so + inset], [e - inset, so + inset], [e - inset, n - inset], [w + inset, n - inset]]
+    corners = np.asarray(square, dtype=np.float64)
+    assert lasso_fits(lasso_xy=frame_for(lonlat=corners).xy_of(lonlat=corners), rules=s.rules)
     ctx = hand_ctx(s=s, lasso=square, n_generated=dict.fromkeys(GENERATABLE, 0))
     st = stations(ctx=ctx, model=s.model, nets=components(ctx=ctx, model=s.model))
     longest = max(s.rules.lifts[t].extreme.length[1] for t in GENERATABLE)
@@ -214,14 +374,68 @@ def test_only_a_planning_grid_beyond_the_memory_budget_is_refused(rules_text: st
     """
     s, (w, so, e, n) = _arlberg_kappl(rules_text=rules_text)
     before = s.state()
-    inset = 0.1 * min(e - w, n - so)
-    huge = [[w + inset, so + inset], [e - inset, so + inset], [e - inset, n - inset], [w + inset, n - inset]]
+    # A square over the terrain whose planning grid holds more cells per side than the whole budget's square root.
+    side = 1.5 * np.sqrt(PLAN_VALUES / len(STEPS)) * s.rules.calibration.grid_plan_m
+    centre = frame_for(lonlat=np.asarray([[w, so], [e, n]], dtype=np.float64))
+    corners = centre.lonlat_of(xy=np.asarray([[-side, -side], [side, -side], [side, side], [-side, side]]) / 2.0)
+    huge: list[list[float]] = corners.tolist()
     frame = frame_for(lonlat=np.asarray(huge, dtype=np.float64))
     assert not lasso_fits(lasso_xy=frame.xy_of(lonlat=np.asarray(huge, dtype=np.float64)), rules=s.rules)
     for method in ("connect", "extend"):
         assert _refusal(s=s, method=method, lasso=huge) == RefusalReason.LASSO_TOO_LARGE
         assert s.state() == before
-    square = _square_beyond_one_array(s=s)
+    square = _square_beyond_one_array(s=s, bounds=(w, so, e, n))
     out = call(s=s, method="connect", args={"lasso": square}, buf=None)
     assert "state" in out, out
     assert s.proposals
+
+
+def test_a_run_skied_alone_joins_where_no_lift_with_its_own_run_could() -> None:
+    """Owner finding: a crawling valley gondola where a lift to a higher top and slopes down are the expert design.
+
+    A sits at 500 m, a peak S at 1000 m, B at 0 m; the lifts A-S and B-A fail on their own, only their runs remain.
+    A system-only chain has no way from A to B, but the lift B-S with the runs S-A and A-B joins them both ways.
+    """
+    systems = [(0, 1), (2, 1), (2, 0)]
+    z = np.asarray([500.0, 1000.0, 0.0])
+    search = ChainSearch.of(
+        edges=SystemEdges(
+            low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
+            high=np.asarray([hi for _, hi in systems], dtype=np.intp),
+            rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
+            liftable=np.ones(len(systems), dtype=np.bool_),
+            preferred=np.ones(len(systems), dtype=np.bool_),
+            rarity=np.zeros(len(systems)),
+        ),
+        xy=np.asarray([(0.0, 0.0), (0.0, 1000.0), (1000.0, 0.0)], dtype=np.float64),
+        z=z,
+        between=(np.asarray([0], dtype=np.intp), np.asarray([2], dtype=np.intp)),
+    )
+    found = search.next(banned=set(), liftless={0, 2})
+    assert found is not None
+    assert (found[0].systems, found[0].slopes) == ([1], [0, 2])
+    assert search.next(banned={0}, liftless={0, 2}) is None  # without the run S-A no skier gets back to A
+
+
+def test_a_more_common_lift_decides_between_joins_of_equally_many_lifts() -> None:
+    """The rarity of a line, not its vertical, breaks the tie between joins of as many lifts."""
+    systems = [(0, 1), (0, 2), (1, 3), (2, 3)]
+    z = np.asarray([0.0, 500.0, 450.0, 1000.0])
+    xy = np.asarray([(0.0, 0.0), (0.0, 1500.0), (1500.0, 0.0), (1000.0, 2500.0)], dtype=np.float64)
+    for rarity, want in (([5.0, 1.0, 5.0, 1.0], [1, 3]), ([1.0, 5.0, 1.0, 5.0], [0, 2])):
+        search = ChainSearch.of(
+            edges=SystemEdges(
+                low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
+                high=np.asarray([hi for _, hi in systems], dtype=np.intp),
+                rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
+                liftable=np.ones(len(systems), dtype=np.bool_),
+                preferred=np.ones(len(systems), dtype=np.bool_),
+                rarity=np.asarray(rarity),
+            ),
+            xy=xy,
+            z=z,
+            between=(np.asarray([0], dtype=np.intp), np.asarray([3], dtype=np.intp)),
+        )
+        found = search.next(banned=set(), liftless=set())
+        assert found is not None
+        assert found[0].systems == want

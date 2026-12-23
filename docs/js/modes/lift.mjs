@@ -16,17 +16,13 @@ export const liftMode = {
       void app.act(() => {
         app.sketch = [lngLatOf(event)];
       });
-      return;
+    } else if (first !== undefined) {
+      app.sketch = [];
+      void app.act(async () => {
+        await app.request("place_lift", { a: first, b: lngLatOf(event), type: app.liftType }, null);
+      });
+    } else {
+      throw new Error("unreachable: the lift has its first station or not");
     }
-    app.sketch = [];
-    void app.act(async () => {
-      await app.request("place_lift", { a: first, b: lngLatOf(event), type: app.liftType }, null);
-    });
-  },
-  /**
-   * The second click of a double-click already placed the lift.
-   */
-  dblclick: () => {
-    // The second click of a double-click already placed the lift.
   },
 };

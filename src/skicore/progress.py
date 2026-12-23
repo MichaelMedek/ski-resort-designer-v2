@@ -3,8 +3,9 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol, override
+from typing import Protocol, assert_never, override
 
+from skicore.constants import PERCENT
 from skicore.errors import ContractError
 from skicore.kinds import Stage
 
@@ -23,9 +24,14 @@ class Progress(Protocol):
 
 
 def _check(*, stage: Stage, done: int, total: int) -> None:
-    if total <= 0 or done < 0 or done > total:
+    broken = total <= 0 or done < 0 or done > total
+    if broken:
         msg = f"progress {done}/{total} at stage {stage}"
         raise ContractError(msg)
+    elif not broken:
+        return
+    else:
+        assert_never(broken)
 
 
 @dataclass
@@ -37,7 +43,7 @@ class CallbackProgress(Progress):
     @override
     def advance(self, *, stage: Stage, done: int, total: int) -> None:
         _check(stage=stage, done=done, total=total)
-        self.post(stage.value, 100.0 * done / total)
+        self.post(stage.value, PERCENT * done / total)
 
 
 @dataclass
@@ -50,7 +56,11 @@ class Recorder(Progress):
     def advance(self, *, stage: Stage, done: int, total: int) -> None:
         _check(stage=stage, done=done, total=total)
         last = [e for e in self.events if e[0] == stage]
-        if last and last[-1][1] > done and last[-1][2] == total:
+        back = bool(last) and last[-1][1] > done and last[-1][2] == total
+        if back:
             msg = f"progress went back at stage {stage}"
             raise ContractError(msg)
-        self.events.append((stage, done, total))
+        elif not back:
+            self.events.append((stage, done, total))
+        else:
+            assert_never(back)

@@ -1,5 +1,5 @@
 // The route pool's scheduling against simulated route workers whose messages arrive late and in every order: each job is routed once and answered once, a withdrawal never duplicates a job, and the memory budget admits fewer route workers for larger terrain windows.
-import { admittedWorkers, createJobGate, runBatch } from "../../../docs/js/pool.mjs";
+import { JOBS_AHEAD, admittedPool, createJobGate, runBatch } from "../../../docs/js/pool.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -31,8 +31,17 @@ const seeded = (seed) => {
  * @param {SimEvent} second - the other
  * @returns {boolean} true when the first comes first
  */
-const isBefore = (first, second) =>
-  first.time === second.time ? first.order < second.order : first.time < second.time;
+const isBefore = (first, second) => {
+  const isTie = first.time === second.time;
+  const isApart = !isTie;
+  if (isTie) {
+    return first.order < second.order;
+  } else if (isApart) {
+    return first.time < second.time;
+  } else {
+    throw new Error("unreachable: two times tie or not");
+  }
+};
 
 /**
  * A discrete event loop of simulated time: messages and job ends are events at their times, in order.
@@ -52,13 +61,25 @@ const eventLoop = () => {
     now: () => clock.now,
     run: () => {
       for (;;) {
-        const [first] = events.toSorted((one, other) => (isBefore(one, other) ? -1 : 1));
+        const [first] = events.toSorted((one, other) => {
+          const before = isBefore(one, other);
+          if (before) {
+            return -1;
+          } else if (!before) {
+            return 1;
+          } else {
+            throw new Error("unreachable: one event comes first or not");
+          }
+        });
         if (first === undefined) {
           return;
+        } else if (first !== undefined) {
+          events.splice(events.indexOf(first), 1);
+          clock.now = first.time;
+          first.task();
+        } else {
+          throw new Error("unreachable: an event is pending or not");
         }
-        events.splice(events.indexOf(first), 1);
-        clock.now = first.time;
-        first.task();
       }
     },
   };
@@ -108,26 +129,32 @@ const simulatedLane = ({ loop, random, runs, readyAt, withdrawals }) => {
   const start = () => {
     const next = queue[state.head];
     if (next === undefined || state.isRunning) {
-      return;
+      // Nothing waits, or the worker is busy: the end of its run starts the next job.
+    } else if (!state.isRunning) {
+      state.head += 1;
+      const isWithdrawn = gate.start(next.id);
+      if (isWithdrawn) {
+        withdrawals.confirmed += 1;
+        deliver("outbound", () => {
+          next.onReply({ kind: "withdrawn" });
+        });
+        start();
+      } else if (!isWithdrawn) {
+        state.isRunning = true;
+        runs.push(next.job);
+        loop.later(1 + random() * 4, () => {
+          state.isRunning = false;
+          deliver("outbound", () => {
+            next.onReply({ kind: "result", result: { path: next.job } });
+          });
+          start();
+        });
+      } else {
+        throw new Error("unreachable: a job is withdrawn or not");
+      }
+    } else {
+      throw new Error("unreachable: a job waits for an idle worker or not");
     }
-    state.head += 1;
-    if (gate.start(next.id)) {
-      withdrawals.confirmed += 1;
-      deliver("outbound", () => {
-        next.onReply({ kind: "withdrawn" });
-      });
-      start();
-      return;
-    }
-    state.isRunning = true;
-    runs.push(next.job);
-    loop.later(1 + random() * 4, () => {
-      state.isRunning = false;
-      deliver("outbound", () => {
-        next.onReply({ kind: "result", result: { path: next.job } });
-      });
-      start();
-    });
   };
   return {
     isReady: () => state.isReady,
@@ -152,6 +179,22 @@ const simulatedLane = ({ loop, random, runs, readyAt, withdrawals }) => {
   };
 };
 
+/**
+ * When a simulated route worker has booted: the first at once, every other after a random time.
+ * @param {number} k - its number
+ * @param {() => number} random - the random numbers
+ * @returns {number} the time
+ */
+const bootTime = (k, random) => {
+  if (k === 0) {
+    return 0;
+  } else if (k !== 0) {
+    return random() * 10;
+  } else {
+    throw new Error("unreachable: a worker is the first or not");
+  }
+};
+
 await test("every route job is routed once and answered once, in job order, however late withdrawals and results arrive", async () => {
   const withdrawals = { confirmed: 0, late: 0 };
   for (let seed = 1; seed <= SEEDS; seed += 1) {
@@ -160,7 +203,7 @@ await test("every route job is routed once and answered once, in job order, howe
     /** @type {number[]} */
     const runs = [];
     const lanes = Array.from({ length: seed % 5 }, (_, k) =>
-      simulatedLane({ loop, random, runs, readyAt: k === 0 ? 0 : random() * 10, withdrawals }),
+      simulatedLane({ loop, random, runs, readyAt: bootTime(k, random), withdrawals }),
     );
     const jobs = Array.from({ length: 1 + Math.floor(random() * 40) }, (_, job) => JSON.stringify({ job }));
     /** @type {number[]} */
@@ -237,15 +280,87 @@ await test("a route worker withdraws a job only before it starts, and keeps no w
 
 await test("the memory budget admits one route worker per further core and fewer as the terrain window grows", () => {
   const gib = 2 ** 30;
-  assert.equal(admittedWorkers({ cores: 8, memoryGib: 8, windowBytes: 0 }), 7);
-  assert.equal(admittedWorkers({ cores: 16, memoryGib: 8, windowBytes: 0 }), 13);
+  assert.equal(admittedPool({ cores: 8, memoryGib: 8, heaps: [], windowBytes: 0 }).added, 6);
+  assert.equal(admittedPool({ cores: 4, memoryGib: 8, heaps: [], windowBytes: 0 }).added, 3);
   // A 0.2 GiB window costs each route worker four copies more than its runtime.
-  assert.equal(admittedWorkers({ cores: 16, memoryGib: 8, windowBytes: 0.2 * gib }), 3);
-  assert.equal(admittedWorkers({ cores: 16, memoryGib: 4, windowBytes: gib }), 0);
-  assert.equal(admittedWorkers({ cores: 1, memoryGib: 64, windowBytes: 0 }), 0);
-  const sizes = [0, 1e7, 1e8, 3e8, 1e9].map((windowBytes) => admittedWorkers({ cores: 32, memoryGib: 8, windowBytes }));
+  assert.equal(admittedPool({ cores: 16, memoryGib: 8, heaps: [], windowBytes: 0.2 * gib }).added, 2);
+  assert.equal(admittedPool({ cores: 16, memoryGib: 4, heaps: [], windowBytes: gib }).added, 0);
+  assert.equal(admittedPool({ cores: 1, memoryGib: 64, heaps: [], windowBytes: 0 }).added, 0);
+  const sizes = [0, 1e7, 1e8, 3e8, 1e9].map(
+    (windowBytes) => admittedPool({ cores: 32, memoryGib: 8, heaps: [], windowBytes }).added,
+  );
   assert.ok(
     sizes.every((size, k) => k === 0 || size <= Number(sizes[k - 1])),
     sizes.join(", "),
   );
+});
+
+await test("a short batch gives every idle route worker one job before any queue fills", () => {
+  /** @type {number[][]} */
+  const sent = [[], [], []];
+  /** @type {Lane[]} */
+  const lanes = sent.map((jobs) => ({
+    isReady: () => true,
+    send: (argsJson) => {
+      jobs.push(jobOf(argsJson));
+      return jobs.length;
+    },
+    withdraw: () => {
+      throw new Error("no withdrawal while jobs were never handed out");
+    },
+  }));
+  // Regression: the first route worker took JOBS_AHEAD jobs and left the others idle.
+  void runBatch({
+    jobs: [0, 1, 2].map((job) => JSON.stringify({ job })),
+    tick: () => {
+      // The simulated workers never answer.
+    },
+    lanes,
+    route: () => {
+      throw new Error("the planner routes nothing while every worker is idle");
+    },
+    schedule: () => {
+      // The planner never gets its turn here.
+    },
+  });
+  assert.deepEqual(sent, [[0], [1], [2]]);
+  const many = [[], []].map(() => /** @type {number[]} */ ([]));
+  void runBatch({
+    jobs: Array.from({ length: 2 * JOBS_AHEAD + 1 }, (_, job) => JSON.stringify({ job })),
+    tick: () => {
+      // The simulated workers never answer.
+    },
+    lanes: many.map((jobs) => ({
+      isReady: () => true,
+      send: (argsJson) => {
+        jobs.push(jobOf(argsJson));
+        return jobs.length;
+      },
+      withdraw: () => {
+        throw new Error("no withdrawal while jobs were never handed out");
+      },
+    })),
+    route: () => "{}",
+    schedule: () => {
+      // The planner never gets its turn here.
+    },
+  });
+  assert.deepEqual(
+    many.map((jobs) => jobs.length),
+    [JOBS_AHEAD, JOBS_AHEAD],
+  );
+});
+
+await test("a fresh design with less terrain gets back the route workers a larger window retired, while surviving heaps keep their size", () => {
+  const gib = 2 ** 30;
+  // A large window retires route workers: each running heap now holds it.
+  const large = admittedPool({ cores: 8, memoryGib: 8, heaps: [0, 0, 0, 0, 0, 0], windowBytes: 0.2 * gib });
+  assert.deepEqual(large, { kept: 2, added: 0 });
+  // Regression: a smaller design never got them back. Its new route workers cost the small window, the survivors their peak.
+  const heaps = [0.2 * gib, 0.2 * gib];
+  const small = admittedPool({ cores: 8, memoryGib: 8, heaps, windowBytes: 0.01 * gib });
+  assert.deepEqual(small, { kept: 2, added: 1 });
+  assert.deepEqual(admittedPool({ cores: 8, memoryGib: 8, heaps: [], windowBytes: 0 }), { kept: 0, added: 6 });
+  assert.deepEqual(admittedPool({ cores: 3, memoryGib: 64, heaps: [0, 0], windowBytes: 0 }), { kept: 2, added: 0 });
+  assert.deepEqual(admittedPool({ cores: 1, memoryGib: 64, heaps: [], windowBytes: 0 }), { kept: 0, added: 0 });
 });

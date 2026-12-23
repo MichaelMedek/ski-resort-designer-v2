@@ -3,7 +3,6 @@ Cut the committed EuroDEM decoder fixture from the cached alps_dem.tif (run by h
 It writes the file's header bytes, the raw LZW strips of a few rows that cross a no-data edge, and the same strips re-wrapped as a standalone TIFF so geotiff.js can decode them independently of our reader.
 */
 import { DEM, HEADER_BYTES, readHeader, stripSpan } from "../../docs/js/eurodem.mjs";
-import { bboxOf, cellsTouching } from "../../docs/js/state.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
 import { DEM_FILE } from "./e2e/routes.mjs";
@@ -12,7 +11,6 @@ import process from "node:process";
 /**
  * @typedef {[number, number, number, number]} Box west, south, east, north
  * @typedef {[string, string, string, number, number, Box, number, number]} IndexRow one row of index.json
- * @typedef {[string, Box]} CellRow one row of unassigned.json
  * @typedef {{ tag: number, type: number, count: number, value: number | null }} IfdEntry one TIFF directory entry
  */
 
@@ -36,8 +34,11 @@ const at = (values, index) => {
   const value = values[index];
   if (value === undefined) {
     throw new Error(`no element ${String(index)}`);
+  } else if (value !== undefined) {
+    return value;
+  } else {
+    throw new Error("unreachable: an element exists or not");
   }
-  return value;
 };
 
 /**
@@ -60,8 +61,11 @@ const read = async (start, end) => {
   const { bytesRead } = await dem.read(buffer, 0, buffer.length, start);
   if (bytesRead !== buffer.length) {
     throw new Error(`read ${String(bytesRead)} of the ${String(buffer.length)} bytes at ${String(start)}`);
+  } else if (bytesRead === buffer.length) {
+    return buffer;
+  } else {
+    throw new Error("unreachable: every byte is read or not");
   }
-  return buffer;
 };
 const head = await read(0, HEADER_BYTES);
 const header =
@@ -135,6 +139,23 @@ const TABLES = new Map([
 ]);
 
 /**
+ * The position of a strip table, which an entry without a value must be.
+ * @param {number} tag - the entry's tag
+ * @returns {number} the table's position
+ * @throws {Error} when the tag is no strip table
+ */
+const tablePosition = (tag) => {
+  const position = TABLES.get(tag);
+  if (position === undefined) {
+    throw new Error(`tag ${String(tag)} has no value`);
+  } else if (position !== undefined) {
+    return position;
+  } else {
+    throw new Error("unreachable: a tag is a strip table or not");
+  }
+};
+
+/**
  * The value an entry stores: its own, or for a strip table the table's position.
  * @param {IfdEntry} entry - the directory entry
  * @returns {number} the stored value
@@ -143,12 +164,11 @@ const TABLES = new Map([
 const entryValue = ({ tag, value }) => {
   if (value !== null) {
     return value;
+  } else if (value === null) {
+    return tablePosition(tag);
+  } else {
+    throw new Error("unreachable: an entry has a value or not");
   }
-  const position = TABLES.get(tag);
-  if (position === undefined) {
-    throw new Error(`tag ${String(tag)} has no value`);
-  }
-  return position;
 };
 const tiff = new Uint8Array(dataAt + strips.length);
 const view = new DataView(tiff.buffer);
@@ -162,10 +182,14 @@ for (const [index, entry] of tags.entries()) {
   view.setUint16(entryAt, tag, true);
   view.setUint16(entryAt + TYPE_AT, type, true);
   view.setUint32(entryAt + COUNT_AT, count, true);
-  if (type === SHORT) {
+  const isShort = type === SHORT;
+  const isLong = !isShort;
+  if (isShort) {
     view.setUint16(entryAt + VALUE_AT, entryValue(entry), true);
-  } else {
+  } else if (isLong) {
     view.setUint32(entryAt + VALUE_AT, entryValue(entry), true);
+  } else {
+    throw new Error("unreachable: an entry value is short or long");
   }
 }
 for (let row = ROWS.row0; row < ROWS.row1; row += 1) {
@@ -180,7 +204,7 @@ process.stdout.write(
 );
 
 /*
-HF dataset fixture: two pairs of neighbouring resorts from the local data build, with the unassigned cells their bounding boxes touch, laid out exactly like the published dataset.
+HF dataset fixture: two pairs of neighbouring resorts from the local data build, laid out exactly like the published dataset; the app loads only a resort's own area file.
 */
 const HF_SOURCE = new URL("../../data/hf/", import.meta.url);
 const HF_OUT = new URL("fixtures/hf/", import.meta.url);
@@ -223,29 +247,19 @@ const fixtureRows = () => {
   const found = /** @type {IndexRow[]} */ (readJson("index.json")).filter((row) => AREAS.has(row[0]));
   if (found.length !== AREAS.size) {
     throw new Error(`index.json holds ${String(found.length)} of the ${String(AREAS.size)} fixture areas`);
+  } else if (found.length === AREAS.size) {
+    return found;
+  } else {
+    throw new Error("unreachable: the index holds every fixture area or not");
   }
-  return found;
 };
 
 const rows = fixtureRows();
-const cellList = /** @type {CellRow[]} */ (readJson("unassigned.json"));
-// The app's own selection, so the fixture holds exactly the cells the app requests.
-const touched = new Set(
-  cellsTouching(
-    cellList,
-    rows.map((row) => bboxOf(row[5])),
-  ),
-);
-const cells = cellList.filter(([key]) => touched.has(key));
 const version = /** @type {Record<string, unknown>} */ (readJson("version.json"));
 put("version.json", pretty({ ...version, n_areas: rows.length }));
 put("index.json", pretty(rows));
-put("unassigned.json", pretty(cells));
 for (const id of AREAS) {
   const relative = `areas/${id.slice(0, AREA_SHARD_LENGTH)}/${id}.geojson`;
   put(relative, pretty(readJson(relative)));
 }
-for (const [key] of cells) {
-  put(`unassigned/${key}.geojson`, pretty(readJson(`unassigned/${key}.geojson`)));
-}
-process.stdout.write(`HF fixture: ${String(rows.length)} areas, ${String(cells.length)} unassigned cells\n`);
+process.stdout.write(`HF fixture: ${String(rows.length)} areas\n`);

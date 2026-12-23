@@ -35,7 +35,6 @@
                 "ref": "",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -44,7 +43,8 @@
                 "sections": 1,
                 "length": 1338,
                 "ele_min": 973,
-                "ele_max": 1266
+                "ele_max": 1266,
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -69,7 +69,6 @@
                 "ref": "",
                 "type": "drag_lift",
                 "status": "operating",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -78,7 +77,8 @@
                 "sections": 1,
                 "length": 172,
                 "ele_min": 980,
-                "ele_max": 1011
+                "ele_max": 1011,
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -111,7 +111,6 @@
                 "ref": "",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -120,7 +119,8 @@
                 "sections": 1,
                 "length": 927,
                 "ele_min": 1109,
-                "ele_max": 1315
+                "ele_max": 1315,
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -149,7 +149,6 @@
                 "ref": "",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -158,7 +157,8 @@
                 "sections": 1,
                 "length": 1220,
                 "ele_min": 981,
-                "ele_max": 1275
+                "ele_max": 1275,
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -253,10 +253,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -291,10 +291,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -377,10 +377,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -447,10 +447,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -485,10 +485,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -543,10 +543,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -609,10 +609,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         },
         {
@@ -683,11 +683,1133 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "25ee088e6dc7293a78ff6d3cbeef6526c5495df3"
             }
         }
+    ],
+    "places": [
+        [
+            "Wertacher Hörnle",
+            "peak",
+            10.386322,
+            47.549587,
+            1683.7
+        ],
+        [
+            "Steinpasssattel",
+            "saddle",
+            10.391941,
+            47.52519,
+            1558.3
+        ],
+        [
+            "Gigglstein",
+            "peak",
+            10.3365,
+            47.561215,
+            1452.1
+        ],
+        [
+            "Jochschrofen",
+            "peak",
+            10.39406,
+            47.523732,
+            1603.1
+        ],
+        [
+            "Wertacher Hörnle Südgipfel",
+            "peak",
+            10.390104,
+            47.546308,
+            1674.3
+        ],
+        [
+            "Herzlesstein",
+            "peak",
+            10.339062,
+            47.561926,
+            1435.4
+        ],
+        [
+            "Steinpasssattel",
+            "saddle",
+            10.392939,
+            47.524784,
+            1541
+        ],
+        [
+            "Wertacher Hörnle Mittelgipfel",
+            "peak",
+            10.388479,
+            47.548175,
+            1675.7
+        ],
+        [
+            "Übelhorn",
+            "peak",
+            10.320033,
+            47.554952,
+            1709.2
+        ],
+        [
+            "Burgberg",
+            "locality",
+            10.28625,
+            47.538675,
+            751.8
+        ],
+        [
+            "Humbach",
+            "locality",
+            10.282095,
+            47.588191,
+            730.1
+        ],
+        [
+            "Gindels",
+            "locality",
+            10.286556,
+            47.597931,
+            731.7
+        ],
+        [
+            "Petersthal",
+            "locality",
+            10.386538,
+            47.634879,
+            879.2
+        ],
+        [
+            "Kranzegg",
+            "locality",
+            10.322729,
+            47.58457,
+            856.1
+        ],
+        [
+            "Häusern",
+            "locality",
+            10.287582,
+            47.621275,
+            701
+        ],
+        [
+            "Altach",
+            "locality",
+            10.28925,
+            47.566944,
+            748.1
+        ],
+        [
+            "Wagneritz",
+            "locality",
+            10.292971,
+            47.560226,
+            759.3
+        ],
+        [
+            "Winkel",
+            "locality",
+            10.297462,
+            47.529156,
+            764.9
+        ],
+        [
+            "Rettenberg",
+            "locality",
+            10.291429,
+            47.575538,
+            809.2
+        ],
+        [
+            "Spieser",
+            "peak",
+            10.383615,
+            47.526528,
+            1633.3
+        ],
+        [
+            "Tiefenbacher Eck",
+            "peak",
+            10.356201,
+            47.527356,
+            1516.7
+        ],
+        [
+            "Burgberger Hörnle",
+            "peak",
+            10.301787,
+            47.54692,
+            1473.1
+        ],
+        [
+            "Brackenberg",
+            "locality",
+            10.321325,
+            47.610311,
+            1011.4
+        ],
+        [
+            "Ried",
+            "locality",
+            10.368842,
+            47.6269,
+            894.7
+        ],
+        [
+            "Köllen",
+            "locality",
+            10.389637,
+            47.623795,
+            968.2
+        ],
+        [
+            "Falkenstein",
+            "peak",
+            10.293038,
+            47.591343,
+            1094.2
+        ],
+        [
+            "Siechenkopf",
+            "peak",
+            10.307979,
+            47.550911,
+            1547.2
+        ],
+        [
+            "Rosskopf",
+            "peak",
+            10.36987,
+            47.53326,
+            1590.1
+        ],
+        [
+            "Schwanden",
+            "locality",
+            10.389351,
+            47.621935,
+            990.5
+        ],
+        [
+            "Buchenberg",
+            "locality",
+            10.354684,
+            47.596255,
+            1047.9
+        ],
+        [
+            "Vorderburg",
+            "locality",
+            10.334171,
+            47.609968,
+            860.3
+        ],
+        [
+            "Blässleskopf",
+            "peak",
+            10.35115,
+            47.533,
+            1340.3
+        ],
+        [
+            "Wolfsbichel",
+            "peak",
+            10.340758,
+            47.539933,
+            1079.9
+        ],
+        [
+            "Geißrücken",
+            "peak",
+            10.38471,
+            47.564663,
+            1216.4
+        ],
+        [
+            "Hohler Stein",
+            "locality",
+            10.317288,
+            47.619242,
+            735.6
+        ],
+        [
+            "Bildstöckle",
+            "locality",
+            10.340974,
+            47.525506,
+            1311.3
+        ],
+        [
+            "Hirschberg",
+            "peak",
+            10.38964,
+            47.52736,
+            1635
+        ],
+        [
+            "Brosis-Ellegg",
+            "locality",
+            10.365467,
+            47.602642,
+            1077.1
+        ],
+        [
+            "Gereute",
+            "locality",
+            10.389629,
+            47.613704,
+            1092.8
+        ],
+        [
+            "Moosrauft",
+            "locality",
+            10.321795,
+            47.526333,
+            1158.5
+        ],
+        [
+            "Gerats",
+            "locality",
+            10.35997,
+            47.620363,
+            856.3
+        ],
+        [
+            "Rieder",
+            "locality",
+            10.355622,
+            47.621062,
+            826.3
+        ],
+        [
+            "Keller",
+            "locality",
+            10.354288,
+            47.605744,
+            867.4
+        ],
+        [
+            "Emmereis",
+            "locality",
+            10.322947,
+            47.600677,
+            873.6
+        ],
+        [
+            "Engelpolz",
+            "locality",
+            10.319748,
+            47.59647,
+            855.9
+        ],
+        [
+            "Großdorf",
+            "locality",
+            10.336059,
+            47.614027,
+            871.6
+        ],
+        [
+            "Hochwarte",
+            "peak",
+            10.31724,
+            47.55347,
+            1691.9
+        ],
+        [
+            "Hinterholz",
+            "locality",
+            10.371763,
+            47.616905,
+            925.2
+        ],
+        [
+            "Mittelholz",
+            "locality",
+            10.37622,
+            47.618233,
+            942.4
+        ],
+        [
+            "Vorderholz",
+            "locality",
+            10.37929,
+            47.619378,
+            946.6
+        ],
+        [
+            "Holz",
+            "locality",
+            10.375272,
+            47.619359,
+            931.8
+        ],
+        [
+            "Kalchenbach",
+            "locality",
+            10.303172,
+            47.583223,
+            850.4
+        ],
+        [
+            "Sterklis",
+            "locality",
+            10.307661,
+            47.589509,
+            873.5
+        ],
+        [
+            "Bommen",
+            "locality",
+            10.310382,
+            47.593486,
+            895.2
+        ],
+        [
+            "Hinterberg",
+            "locality",
+            10.303166,
+            47.594683,
+            1004
+        ],
+        [
+            "Vorderberg",
+            "locality",
+            10.297439,
+            47.586643,
+            985.3
+        ],
+        [
+            "Acker",
+            "locality",
+            10.357891,
+            47.610851,
+            871.9
+        ],
+        [
+            "Morgen",
+            "locality",
+            10.363842,
+            47.613869,
+            889.5
+        ],
+        [
+            "Batzers",
+            "locality",
+            10.368728,
+            47.612074,
+            969.8
+        ],
+        [
+            "Bitterlis",
+            "locality",
+            10.372128,
+            47.609522,
+            1051.4
+        ],
+        [
+            "Binzeler",
+            "locality",
+            10.37731,
+            47.610282,
+            1075.1
+        ],
+        [
+            "Reichen",
+            "locality",
+            10.340033,
+            47.592301,
+            863.8
+        ],
+        [
+            "Bechtris",
+            "locality",
+            10.314386,
+            47.621466,
+            755
+        ],
+        [
+            "Wolfis",
+            "locality",
+            10.302627,
+            47.6183,
+            731
+        ],
+        [
+            "Rottach",
+            "locality",
+            10.29568,
+            47.607416,
+            746.8
+        ],
+        [
+            "Bichel",
+            "locality",
+            10.291936,
+            47.568657,
+            777.6
+        ],
+        [
+            "Burgkranzegg",
+            "locality",
+            10.393513,
+            47.630659,
+            941.8
+        ],
+        [
+            "Greifenmühle",
+            "locality",
+            10.355509,
+            47.627564,
+            810.5
+        ],
+        [
+            "Wengen",
+            "locality",
+            10.36115,
+            47.629017,
+            844
+        ],
+        [
+            "Raichen",
+            "locality",
+            10.356237,
+            47.635639,
+            871.1
+        ],
+        [
+            "Schmieden",
+            "locality",
+            10.336403,
+            47.632332,
+            850.7
+        ],
+        [
+            "Mitbühl",
+            "locality",
+            10.376119,
+            47.627681,
+            897.6
+        ],
+        [
+            "Kühbach",
+            "locality",
+            10.312749,
+            47.625996,
+            728.3
+        ],
+        [
+            "Lanzenberg",
+            "locality",
+            10.334653,
+            47.633225,
+            830.3
+        ],
+        [
+            "Rappolz",
+            "locality",
+            10.326244,
+            47.634676,
+            743.3
+        ],
+        [
+            "Riedis",
+            "locality",
+            10.344496,
+            47.62872,
+            854.5
+        ],
+        [
+            "Ruchis",
+            "locality",
+            10.320104,
+            47.625917,
+            765.1
+        ],
+        [
+            "Schmieden",
+            "locality",
+            10.33238,
+            47.629466,
+            839.4
+        ],
+        [
+            "Widdum",
+            "locality",
+            10.297646,
+            47.630094,
+            709.5
+        ],
+        [
+            "Wolfarts",
+            "locality",
+            10.3243,
+            47.631061,
+            752.3
+        ],
+        [
+            "Untere Bichler Alpe",
+            "locality",
+            10.380442,
+            47.579745,
+            1069.3
+        ],
+        [
+            "Alpe Vordere Kölle",
+            "locality",
+            10.355316,
+            47.571037,
+            1175.3
+        ],
+        [
+            "Alpe Schnitzlertal",
+            "locality",
+            10.394007,
+            47.55561,
+            1380.6
+        ],
+        [
+            "Alpe Hintere Kölle",
+            "locality",
+            10.355175,
+            47.564802,
+            1171.6
+        ],
+        [
+            "Alpe Metzeberg",
+            "locality",
+            10.36392,
+            47.581201,
+            1074.9
+        ],
+        [
+            "Grüntenhaus",
+            "hut",
+            10.312797,
+            47.551172,
+            1534.5
+        ],
+        [
+            "Obere Kammeregg Alpe",
+            "locality",
+            10.320831,
+            47.563811,
+            1304.1
+        ],
+        [
+            "Alpe Burgerschläg",
+            "locality",
+            10.354098,
+            47.575979,
+            1176
+        ],
+        [
+            "Neumayr-Hütte",
+            "hut",
+            10.339758,
+            47.576925,
+            1199.5
+        ],
+        [
+            "Bergwaldhaus Dreiangelhütte",
+            "hut",
+            10.352861,
+            47.550381,
+            989.5
+        ],
+        [
+            "Alpe Dreiangelhütte",
+            "locality",
+            10.352523,
+            47.550337,
+            988.4
+        ],
+        [
+            "Birkach",
+            "locality",
+            10.296895,
+            47.623554,
+            721.7
+        ],
+        [
+            "Wolfen",
+            "locality",
+            10.285074,
+            47.613716,
+            719.6
+        ],
+        [
+            "Alpe Zeiger",
+            "locality",
+            10.385168,
+            47.579782,
+            1109.4
+        ],
+        [
+            "Uttenbühl",
+            "locality",
+            10.36102,
+            47.623582,
+            858.2
+        ],
+        [
+            "Adelharz",
+            "locality",
+            10.348163,
+            47.585777,
+            1031
+        ],
+        [
+            "Hiemersberg",
+            "locality",
+            10.362296,
+            47.584479,
+            1037.5
+        ],
+        [
+            "Kapf",
+            "peak",
+            10.31718,
+            47.52906,
+            1143.9
+        ],
+        [
+            "Boaleskopf",
+            "peak",
+            10.36545,
+            47.5293,
+            1567.2
+        ],
+        [
+            "Rottachberg",
+            "peak",
+            10.315689,
+            47.610075,
+            1061.4
+        ],
+        [
+            "Breitensteiner Berg",
+            "peak",
+            10.34263,
+            47.57285,
+            1313.9
+        ],
+        [
+            "Humbacher Berg",
+            "locality",
+            10.29055,
+            47.59108,
+            930.1
+        ],
+        [
+            "Kreuzbichel",
+            "peak",
+            10.38712,
+            47.52349,
+            1504.3
+        ],
+        [
+            "Weinberg",
+            "peak",
+            10.289031,
+            47.546453,
+            902.6
+        ],
+        [
+            "Am Schliefigen Bach",
+            "locality",
+            10.387187,
+            47.594096,
+            986.3
+        ],
+        [
+            "Im Brenten",
+            "locality",
+            10.388904,
+            47.543265,
+            1549.4
+        ],
+        [
+            "Heisenlochalpe",
+            "locality",
+            10.383432,
+            47.537022,
+            1495
+        ],
+        [
+            "Hühnermoos",
+            "locality",
+            10.372145,
+            47.531575,
+            1568.8
+        ],
+        [
+            "Schlierberg",
+            "locality",
+            10.371544,
+            47.529126,
+            1456.3
+        ],
+        [
+            "Sohlalpe",
+            "locality",
+            10.366759,
+            47.525286,
+            1440.5
+        ],
+        [
+            "Kehr",
+            "locality",
+            10.334873,
+            47.583995,
+            1002.2
+        ],
+        [
+            "Grubäcker",
+            "locality",
+            10.293202,
+            47.526562,
+            754.5
+        ],
+        [
+            "Leilach",
+            "locality",
+            10.286765,
+            47.528155,
+            748.3
+        ],
+        [
+            "Unter der Sanna",
+            "locality",
+            10.311141,
+            47.529445,
+            920.4
+        ],
+        [
+            "Mangelsberg",
+            "locality",
+            10.305562,
+            47.539238,
+            1079.8
+        ],
+        [
+            "Plattenschwand",
+            "locality",
+            10.30612,
+            47.548595,
+            1446.3
+        ],
+        [
+            "Ausschachten",
+            "locality",
+            10.328017,
+            47.54215,
+            1045.6
+        ],
+        [
+            "Hühnermoos",
+            "locality",
+            10.334229,
+            47.552136,
+            1304.2
+        ],
+        [
+            "Im Weiher",
+            "locality",
+            10.344883,
+            47.559362,
+            1201.3
+        ],
+        [
+            "Nebelgschwend",
+            "locality",
+            10.37545,
+            47.587309,
+            1021.7
+        ],
+        [
+            "Muggenberg",
+            "locality",
+            10.347576,
+            47.589711,
+            979.7
+        ],
+        [
+            "Schrotthalden",
+            "locality",
+            10.338607,
+            47.589118,
+            947.9
+        ],
+        [
+            "In der Weiche",
+            "locality",
+            10.365193,
+            47.584067,
+            1034.2
+        ],
+        [
+            "Krain",
+            "locality",
+            10.348306,
+            47.583937,
+            1065.4
+        ],
+        [
+            "Kammeregg",
+            "locality",
+            10.315282,
+            47.563337,
+            1236.2
+        ],
+        [
+            "Rossberg",
+            "locality",
+            10.30509,
+            47.565784,
+            955.2
+        ],
+        [
+            "Kühberg",
+            "locality",
+            10.296593,
+            47.556169,
+            826.2
+        ],
+        [
+            "Seegartenmoos",
+            "locality",
+            10.282474,
+            47.562584,
+            733.2
+        ],
+        [
+            "Im Berg",
+            "locality",
+            10.301442,
+            47.572646,
+            812.7
+        ],
+        [
+            "Im Grund",
+            "locality",
+            10.283117,
+            47.573225,
+            828.9
+        ],
+        [
+            "Stockack",
+            "locality",
+            10.289726,
+            47.580043,
+            925.8
+        ],
+        [
+            "Viehweid",
+            "locality",
+            10.29994,
+            47.581404,
+            861.9
+        ],
+        [
+            "Krainmoos",
+            "locality",
+            10.316677,
+            47.592909,
+            854
+        ],
+        [
+            "Ochsenberg",
+            "locality",
+            10.292644,
+            47.597048,
+            858.1
+        ],
+        [
+            "Hof",
+            "locality",
+            10.295649,
+            47.597916,
+            940.9
+        ],
+        [
+            "Tannen",
+            "locality",
+            10.31009,
+            47.602126,
+            1048.6
+        ],
+        [
+            "Auf der Wies",
+            "locality",
+            10.338113,
+            47.60612,
+            837.8
+        ],
+        [
+            "Hagwiesen",
+            "locality",
+            10.345731,
+            47.611863,
+            835.2
+        ],
+        [
+            "Altenäcker",
+            "locality",
+            10.33939,
+            47.61877,
+            873.9
+        ],
+        [
+            "Bicheläcker",
+            "locality",
+            10.320797,
+            47.624215,
+            787.6
+        ],
+        [
+            "Esch",
+            "locality",
+            10.351825,
+            47.602806,
+            875
+        ],
+        [
+            "Osterried",
+            "locality",
+            10.356717,
+            47.614741,
+            859.4
+        ],
+        [
+            "Emmereiser Moos",
+            "locality",
+            10.337716,
+            47.601034,
+            836.4
+        ],
+        [
+            "Gartlandwiesen",
+            "locality",
+            10.324777,
+            47.59691,
+            839
+        ],
+        [
+            "Vogelherd",
+            "locality",
+            10.289488,
+            47.610085,
+            734
+        ],
+        [
+            "Alpe Weiherle",
+            "locality",
+            10.301029,
+            47.538253,
+            917.2
+        ],
+        [
+            "Alpe Kammeregg",
+            "hut",
+            10.31066,
+            47.565718,
+            1128.6
+        ],
+        [
+            "Hörnlesee",
+            "lake",
+            10.391588,
+            47.548147,
+            1604.4
+        ],
+        [
+            "Bruck",
+            "locality",
+            10.285496,
+            47.621449,
+            698.6
+        ],
+        [
+            "Südgrat",
+            "ridge",
+            10.301923,
+            47.545967,
+            1391
+        ],
+        [
+            "Aurikelgrat",
+            "ridge",
+            10.301159,
+            47.545436,
+            1353.1
+        ],
+        [
+            "Stuhlwandgrat",
+            "ridge",
+            10.311101,
+            47.546607,
+            1509.9
+        ],
+        [
+            "Alpe Stockach",
+            "hut",
+            10.291624,
+            47.581772,
+            944.5
+        ],
+        [
+            "Rossberg",
+            "ridge",
+            10.33357,
+            47.554703,
+            1371.2
+        ],
+        [
+            "Vor der Kölle",
+            "valley",
+            10.355816,
+            47.566747,
+            1131.6
+        ],
+        [
+            "Hörnleseekar",
+            "valley",
+            10.392981,
+            47.547701,
+            1606.2
+        ],
+        [
+            "Kessel",
+            "valley",
+            10.389665,
+            47.551948,
+            1502.9
+        ],
+        [
+            "Wertacher Hörnle",
+            "ridge",
+            10.387601,
+            47.548368,
+            1666.8
+        ],
+        [
+            "Grünten",
+            "ridge",
+            10.329096,
+            47.558888,
+            1501.2
+        ],
+        [
+            "Wustbachtal",
+            "valley",
+            10.300114,
+            47.541074,
+            986.3
+        ]
     ]
 }

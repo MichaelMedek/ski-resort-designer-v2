@@ -39,7 +39,7 @@ test("the pinned revisions, an area file and a DEM range load through the deploy
     const [[firstId]] =
       /** @type {[[string]]} */
       (parsed);
-    const area = await get(hf.areaUrl(pinned, firstId), null);
+    const area = await get(hf.areaUrl(pinned, new Set([firstId]), firstId), null);
     const dem = await get(pinned.dem, [0, 8]);
     return { version: version.alpinfans_version, area: area.length, dem: [...dem.slice(0, 4)] };
   }, "./js/hf.mjs");

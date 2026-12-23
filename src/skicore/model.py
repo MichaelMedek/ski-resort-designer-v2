@@ -1,20 +1,24 @@
 # Copyright (c) 2026 Michael Medek
 """The immutable design model: nodes, slopes and lifts with the user's own facts only; everything else is derived."""
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, TypeVar
+from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
 from skicore.errors import ContractError
-from skicore.geo import F64
+from skicore.geo import F64, frame_for
 from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass
+from skicore.polyline import points_to_polyline
 
 K = TypeVar("K")
 V = TypeVar("V")
 SLOPE_MIN_NODES: Final = 2  # a slope runs between at least two chain nodes
+# The id of each counted kind: its prefix and its number, a node id "n<number>" and so on.
+ID_PREFIX: Final[Mapping[Kind, str]] = MappingProxyType({Kind.NODE: "n", Kind.SLOPE: "s", Kind.LIFT: "l"})
+assert len(set(ID_PREFIX.values())) == len(ID_PREFIX)  # one prefix names one kind, so an id tells its kind
 
 
 @dataclass(frozen=True)
@@ -62,23 +66,52 @@ class Slope:
         if len(self.nodes) < SLOPE_MIN_NODES or len(self.nodes) != len(self.breaks):
             msg = f"slope {self.id}: chain of {len(self.nodes)} nodes and {len(self.breaks)} breaks"
             raise ContractError(msg)
-        if (
+        elif (
             self.breaks[0] != 0
             or self.breaks[-1] != len(self.coords) - 1
             or list(self.breaks) != sorted(set(self.breaks))
         ):
             msg = f"slope {self.id}: breaks {self.breaks} do not cover {len(self.coords)} vertices"
             raise ContractError(msg)
-        if any(a == b for a, b in zip(self.nodes[:-1], self.nodes[1:], strict=True)):
+        elif loop := any(a == b for a, b in zip(self.nodes[:-1], self.nodes[1:], strict=True)):
             msg = f"slope {self.id}: a segment joins a node to itself"
             raise ContractError(msg)
+        elif not loop:
+            return
+        else:
+            assert_never(loop)
 
     @property
     def source_id(self) -> str | None:
         """The alpinfans id of a real slope; None for a drawn or proposed one."""
         if self.source is None:
             return None
-        return self.source.id
+        elif isinstance(self.source, Source):
+            return self.source.id
+        else:
+            assert_never(self.source)
+
+    def on_mapped_line(self, *, tol: float) -> bool:
+        """Whether the slope is real and runs along the mapped line it was imported with, in order.
+
+        Every vertex between its two ends lies within the same-object tolerance of the mapped line, in order along it:
+        the import resamples the line by up to half a routing step and clusters its ends onto shared nodes, so the ends
+        may lie farther off. Only such a slope is skied and built as mapped; an edit that re-routes a real slope's line
+        keeps its source but not this.
+
+        Args:
+            tol: The same-object tolerance, m.
+        """
+        if self.source is None:
+            return False
+        elif isinstance(self.source, Source):
+            frame = frame_for(lonlat=self.source.line)
+            gap, arc = points_to_polyline(
+                points_xy=frame.xy_of(lonlat=self.coords[1:-1, :2]), line_xy=frame.xy_of(lonlat=self.source.line)
+            )
+            return bool(np.all(gap <= tol) and np.all(np.diff(arc) >= 0))
+        else:
+            assert_never(self.source)
 
     def run_class(self, *, terrain: RunClass) -> RunClass:
         """The slope's class: its published or user-set difficulty where there is one, otherwise the terrain's.
@@ -91,7 +124,10 @@ class Slope:
         """
         if self.difficulty is not None:
             return self.difficulty
-        return terrain
+        elif self.difficulty is None:
+            return terrain
+        else:
+            assert_never(self.difficulty)
 
 
 @dataclass(frozen=True)
@@ -105,18 +141,30 @@ class Lift:
     name: str | None
     source: Source | None  # None: placed or proposed, not real
     lift_type: LiftType
-    origin: LiftOrigin  # REAL for imported lifts, PLACED for every lift the user placed or accepted
     bottom: str
     top: str
     capacity: float | None  # published or set by the user, pph; None: estimated from its carriers
     occupancy: float | None  # published persons per carrier; None: the type's median
 
     @property
+    def origin(self) -> LiftOrigin:
+        """REAL for an imported lift, which has a source; PLACED for every lift the user placed or accepted."""
+        if self.source is None:
+            return LiftOrigin.PLACED
+        elif isinstance(self.source, Source):
+            return LiftOrigin.REAL
+        else:
+            assert_never(self.source)
+
+    @property
     def source_id(self) -> str | None:
         """The alpinfans id of a real lift; None for a placed or proposed one."""
         if self.source is None:
             return None
-        return self.source.id
+        elif isinstance(self.source, Source):
+            return self.source.id
+        else:
+            assert_never(self.source)
 
 
 @dataclass(frozen=True, eq=False)
@@ -137,7 +185,46 @@ class Model:
     slopes: Mapping[str, Slope]
     lifts: Mapping[str, Lift]
     deleted: tuple[Deleted, ...]
-    counters: Mapping[str, int]  # "node", "slope", "lift": the last number handed out
+    counters: Mapping[str, int]  # per kind of ID_PREFIX: the last number handed out
+
+    def lonlats(self, *, ids: Iterable[str]) -> F64:
+        """The (n, 2) lon/lat of the given nodes in their order, read without a per-node array."""
+        out: F64 = np.asarray([(self.nodes[n].lon, self.nodes[n].lat) for n in ids], dtype=np.float64)
+        return out.reshape(-1, 2)
+
+
+def id_number(*, object_id: str) -> int:
+    """The number of an object id, its counter when it was handed out: "l10" is 10, so l2 comes before l10.
+
+    Raises:
+        ContractError: The id lacks a prefix of ID_PREFIX or its ASCII number.
+    """
+    prefix = object_id[:1]
+    number = object_id[1:]
+    valid = prefix in ID_PREFIX.values() and number.isascii() and number.isdigit()
+    if not valid:
+        msg = f"object id {object_id!r}: no prefix and number"
+        raise ContractError(msg)
+    elif valid:
+        return int(number)
+    else:
+        assert_never(valid)
+
+
+def stretch_of(*, coords: F64, base: F64) -> bool:
+    """Whether a line is an unchanged stretch of consecutive vertices of another.
+
+    Args:
+        coords: The line, one row per vertex.
+        base: The line it may be a stretch of, with the same columns.
+
+    Returns:
+        Whether some run of consecutive rows of base equals coords exactly.
+    """
+    starts = np.flatnonzero(np.all(base == coords[0], axis=1))
+    return any(
+        k + len(coords) <= len(base) and np.array_equal(base[k : k + len(coords)], coords) for k in starts.tolist()
+    )
 
 
 def frozen_map(*, d: dict[K, V]) -> Mapping[K, V]:
@@ -157,7 +244,7 @@ def empty_model(*, alpinfans_version: str) -> Model:
         slopes=frozen_map(d={}),
         lifts=frozen_map(d={}),
         deleted=(),
-        counters=frozen_map(d={"node": 0, "slope": 0, "lift": 0}),
+        counters=frozen_map(d={kind.value: 0 for kind in ID_PREFIX}),
     )
 
 
@@ -171,7 +258,7 @@ class Builder:
     slopes: dict[str, Slope]
     lifts: dict[str, Lift]
     deleted: list[Deleted]
-    counters: dict[str, int] = field(default_factory=dict)
+    counters: dict[str, int]
 
     @classmethod
     def of(cls, *, model: Model) -> "Builder":
@@ -186,23 +273,23 @@ class Builder:
             counters=dict(model.counters),
         )
 
-    def _next(self, *, kind: str, prefix: str) -> str:
-        self.counters[kind] += 1
-        return f"{prefix}{self.counters[kind]}"
+    def _next(self, *, kind: Kind) -> str:
+        self.counters[kind.value] += 1
+        return f"{ID_PREFIX[kind]}{self.counters[kind.value]}"
 
     def new_node(self, *, lon: float, lat: float, z: float) -> str:
         """Add a node under a fresh id and return that id."""
-        nid = self._next(kind="node", prefix="n")
+        nid = self._next(kind=Kind.NODE)
         self.nodes[nid] = Node(id=nid, lon=lon, lat=lat, z=z)
         return nid
 
     def new_slope_id(self) -> str:
         """A fresh slope id."""
-        return self._next(kind="slope", prefix="s")
+        return self._next(kind=Kind.SLOPE)
 
     def new_lift_id(self) -> str:
         """A fresh lift id."""
-        return self._next(kind="lift", prefix="l")
+        return self._next(kind=Kind.LIFT)
 
     def remove_slope(self, *, slope_id: str) -> None:
         """Remove a slope; a real one is remembered as deleted, so it stays deleted after a reload."""
@@ -225,13 +312,17 @@ class Builder:
         if missing:
             msg = f"model references unknown nodes {sorted(missing)[:5]}"
             raise ContractError(msg)
-        nodes = {k: v for k, v in self.nodes.items() if k in used}  # an unreferenced node is no node
-        return Model(
-            alpinfans_version=self.alpinfans_version,
-            resort_ids=tuple(self.resort_ids),
-            nodes=frozen_map(d=nodes),
-            slopes=frozen_map(d=self.slopes),
-            lifts=frozen_map(d=self.lifts),
-            deleted=tuple(self.deleted),
-            counters=frozen_map(d=self.counters),
-        )
+        elif not missing:
+            nodes = {k: v for k, v in self.nodes.items() if k in used}  # an unreferenced node is no node
+            return Model(
+                alpinfans_version=self.alpinfans_version,
+                resort_ids=tuple(self.resort_ids),
+                nodes=frozen_map(d=nodes),
+                slopes=frozen_map(d=self.slopes),
+                lifts=frozen_map(d=self.lifts),
+                deleted=tuple(self.deleted),
+                counters=frozen_map(d=self.counters),
+            )
+        else:
+            msg = "unreachable: the model references unknown nodes or none"
+            raise ValueError(msg)

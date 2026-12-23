@@ -32,10 +32,10 @@ This is a zero-tolerance gate: the owner must never have to hand-catch a fallbac
 
    **Single path: UI (product rules):**
    - A new button, option, setting, toggle, selector, keyboard shortcut or gesture that duplicates an existing way to do something.
-   - Any difficulty selector, width input or capacity input (difficulty, width and capacity are always derived; the lift type is the only design choice, and ✏️ Rename is the only other edit of an object's properties).
+   - A second way to set an object's properties: the lift type is chosen when a lift is placed or changed, and ✏️ Edit is the one edit of its name, a slope's difficulty and a lift's capacity; any other property input (a width input, a difficulty or capacity control outside ✏️ Edit) is a violation. A published or user-set difficulty or capacity, and a real lift's published occupancy, are the stored exceptions, each holding until an edit changes the object's geometry or a lift's type; every other value is derived.
    - A Cancel button, autosave, URL state, GPX export, scenic tours, roads, or a progress indicator not driven by real progress (downloaded bytes, completed extension stages).
    - Debug panels, metrics, scores, held-out or ghost layers, backtest traces, or any trace of how the app was built.
-   - Rectangle or circle areas (the lasso is the only extension area), a maximum proposal count, or capacity used as a gate instead of an estimate and tie-breaker.
+   - Rectangle or circle areas (the lasso is the only extension area), a maximum proposal count, or capacity used as a gate.
    - A warning shown as a toast or pop-up instead of on the object, or an action offered while it is invalid instead of disabled.
 
    **Single path: data:**
@@ -47,13 +47,16 @@ This is a zero-tolerance gate: the owner must never have to hand-catch a fallbac
    - Planning math in JavaScript; JS only reads, renders and forwards to the worker.
    - The same algorithm, mapping table (for example the alpinfans → planner lift-type map) or formula implemented twice anywhere in shipped code.
    - An algorithmic numeric literal in `src/` or `docs/` that is not read from `rules.json` or the single constants module.
-   - A constant without a provenance tag (ENG, LRN, W, MEAS, CHOICE) in `documentation/ALGORITHM.md`, a CHOICE value presented as final, or a value learned or tuned on the validation set.
+   - A constant without a provenance tag (ENG, LRN, W, MEAS, CHOICE) in `documentation/ALGORITHM.md`, any planning value tagged CHOICE, hand-set or not reproduced by a learning or derivation step (CHOICE tags only architecture values and the learning and validation protocol), or a value learned or tuned on the validation set.
    - A hub link that can point uphill beyond the learned elevation noise.
+   - A learned commonness percentile used as a gate or threshold; it only ranks candidates and never rejects one.
+   - A capacity that does not come from the published value or the learned carrier model of the lift's type: no network flow, no skier-flow or bottleneck analysis and no capacity derived from runs or the network.
    - A second worker method, entrypoint or code path that does what an existing one already does.
 
    **Drift and structure:**
-   - Two fields assigned from the same condition, a stored derived quantity (difficulty, width, capacity, pylons, core membership), a hand-maintained list mirroring an enum.
-   - A bare `Enum` instead of `StrEnum`, `isinstance` dispatch on model classes instead of `.kind`, a closed-set `if`/`elif` without an `else: raise ValueError`.
+   - Two fields assigned from the same condition, a stored derived quantity (width, pylons, core membership, and difficulty and capacity where none is published or set by ✏️ Edit), a hand-maintained list mirroring an enum.
+   - A bare `Enum` instead of `StrEnum`, `isinstance` dispatch on model classes instead of `.kind`.
+   - A branch whose cases are not all spelled out (both sides of a boolean included), or an `else` that is anything but the unreachable error (Python `assert_never(subject)` or `raise ValueError(msg)` with an `unreachable: …` message, JS `throw unreachable(subject);` or `throw new Error("unreachable: …");`); any conditional expression (`a if c else b`, `c ? a : b`); any `for`/`while`/`try` … `else`.
    - Internal callables with default arguments, or calls without complete explicit keyword arguments.
    - Python loops over grid cells, edges or samples in `src/` where numpy/scipy vectorisation applies.
    - The same multi-line block in 2+ places.

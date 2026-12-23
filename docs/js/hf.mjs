@@ -1,8 +1,9 @@
 /*
-Hugging Face client: dataset files, DEM ranges, Cache Storage and the bounded retry of transient failures.
+Hugging Face client: dataset files, DEM ranges and the bounded retry of transient failures; nothing is stored beyond the session.
 No DOM access: the main thread, the terrain worker and the planner worker (runtime files) all import it.
 */
-import { itemAt } from "./strict.mjs";
+import { COVERAGE } from "./eurodem.mjs";
+import { itemAt, unreachable } from "./strict.mjs";
 
 // The only retry policy for external downloads (CHOICE architecture values, kept here and nowhere else in JS).
 export const RETRIES = 3;
@@ -16,7 +17,6 @@ export const DEM_REPO = "MichaelMedek/alps_eurodem";
 const DEM_FILE = "alps_dem.tif";
 // A commit sha (40 hex digits), the immutable name of one revision.
 const COMMIT_SHA = /^[\da-f]{40}$/u;
-const CACHE_PREFIX = "hf-";
 const MS_PER_S = 1000;
 const HTTP_OK = 200;
 const HTTP_PARTIAL = 206;
@@ -120,14 +120,16 @@ const isTransient = (thrown) => typeof thrown === "object" && thrown !== null &&
 /**
  * The message of a thrown value; fetch, the body reader and this module throw only errors.
  * @param {unknown} thrown - the thrown value
- * @returns {string} its message
- * @throws {TypeError} when the value carries no message
  */
 const messageOf = (thrown) => {
-  if (typeof thrown === "object" && thrown !== null && "message" in thrown) {
+  const hasMessage = typeof thrown === "object" && thrown !== null && "message" in thrown;
+  if (hasMessage) {
     return String(thrown.message);
+  } else if (!hasMessage) {
+    throw new TypeError(`a download failed with ${String(thrown)}, which is no error`);
+  } else {
+    throw new Error("unreachable: a thrown value carries a message or not");
   }
-  throw new TypeError(`a download failed with ${String(thrown)}, which is no error`);
 };
 
 /**
@@ -136,7 +138,6 @@ const messageOf = (thrown) => {
  * @param {string} url - the file
  * @param {() => Promise<T>} step - the network step
  * @returns {Promise<T>} its result
- * @throws {Error} a transient failure when the step rejects
  */
 const overNetwork = async (url, step) => {
   try {
@@ -167,26 +168,66 @@ const arm = (watchdog) => {
 };
 
 /**
+ * The status a complete answer has: 200 for a whole file, 206 for a range.
+ * @param {ByteRange} range - the requested range
+ */
+const expectedStatus = (range) => {
+  const isWhole = range === null;
+  const isPart = !isWhole;
+  if (isWhole) {
+    return HTTP_OK;
+  } else if (isPart) {
+    return HTTP_PARTIAL;
+  } else {
+    throw new Error("unreachable: a download is a whole file or a range");
+  }
+};
+
+/**
  * Fail unless the response has the expected status.
  * @param {Response} response - the response
  * @param {ByteRange} range - the requested range
  * @param {string} url - the file
- * @throws {Error} a transient or a permanent failure for an unexpected status
  */
 const checkStatus = (response, range, url) => {
-  const expected = range === null ? HTTP_OK : HTTP_PARTIAL;
-  if (response.status === expected) {
-    return;
+  if (response.status === expectedStatus(range)) {
+    // The answer is complete.
+  } else if (isTransientStatus(response.status)) {
+    throw transient(new Error(`HTTP ${String(response.status)} for ${url}`));
+  } else if (!isTransientStatus(response.status)) {
+    throw new Error(`HTTP ${String(response.status)} for ${url}`);
+  } else {
+    throw new Error("unreachable: a status is the expected, a transient or a permanent one");
   }
-  const error = new Error(`HTTP ${String(response.status)} for ${url}`);
-  if (isTransientStatus(response.status)) {
-    throw transient(error);
-  }
-  throw error;
 };
 
 // The Content-Range header of a partial response: bytes <first>-<last>/<size>, the size * when unknown.
 const CONTENT_RANGE = /^bytes (?<first>\d+)-(?<last>\d+)\/(?<size>\d+|\*)$/u;
+
+/**
+ * Whether a Content-Range header and the Content-Length header name exactly the requested bytes, of a file that holds them all.
+ * @param {Headers} headers - the response headers
+ * @param {string} header - the Content-Range header
+ * @param {[number, number]} range - the requested half-open range
+ * @returns {boolean} true when they name exactly these bytes
+ */
+const headerNamesRange = (headers, header, [start, end]) => {
+  const match = CONTENT_RANGE.exec(header);
+  if (match === null || match.groups === undefined) {
+    return false;
+  } else if (match.groups !== undefined) {
+    const { first, last, size } = match.groups;
+    const length = headers.get("content-length");
+    return (
+      Number(first) === start &&
+      Number(last) === end - 1 &&
+      (size === "*" || Number(size) >= end) &&
+      (length === null || Number(length) === end - start)
+    );
+  } else {
+    throw new Error("unreachable: a Content-Range header matches its form or not");
+  }
+};
 
 /**
  * Whether the Content-Range and Content-Length headers of a partial response name exactly the requested bytes, of a file that holds them all: every range the app requests lies inside the file.
@@ -194,36 +235,34 @@ const CONTENT_RANGE = /^bytes (?<first>\d+)-(?<last>\d+)\/(?<size>\d+|\*)$/u;
  * @param {[number, number]} range - the requested half-open range
  * @returns {boolean} true when they name exactly these bytes
  */
-const namesRange = (headers, [start, end]) => {
+const namesRange = (headers, range) => {
   const header = headers.get("content-range");
-  const match = header === null ? null : CONTENT_RANGE.exec(header);
-  if (match === null || match.groups === undefined) {
+  if (header === null) {
     return false;
+  } else if (header !== null) {
+    return headerNamesRange(headers, header, range);
+  } else {
+    throw unreachable(header);
   }
-  const { groups } = match;
-  const length = headers.get("content-length");
-  return (
-    Number(groups["first"]) === start &&
-    Number(groups["last"]) === end - 1 &&
-    (groups["size"] === "*" || Number(groups["size"]) >= end) &&
-    (length === null || Number(length) === end - start)
-  );
 };
 
 /**
- * Fail unless a partial response names exactly the requested bytes. A server that answers other bytes breaks the contract, which no retry changes, so nothing of it is cached or decoded.
+ * Fail unless a partial response names exactly the requested bytes. A server that answers other bytes breaks the contract, which no retry changes, so nothing of it is decoded.
  * @param {Response} response - the partial response
  * @param {[number, number]} range - the requested half-open range
  * @param {string} url - the file
- * @throws {ContractError} when the headers are missing or name other bytes
  */
 const checkContentRange = (response, range, url) => {
-  if (namesRange(response.headers, range)) {
-    return;
+  const isNamed = namesRange(response.headers, range);
+  if (isNamed) {
+    // The headers name exactly the requested bytes.
+  } else if (!isNamed) {
+    throw new ContractError(
+      `${url} answered the range ${String(range[0])}-${String(range[1] - 1)} with Content-Range ${String(response.headers.get("content-range"))}`,
+    );
+  } else {
+    throw new Error("unreachable: the headers name the requested bytes or not");
   }
-  throw new ContractError(
-    `${url} answered the range ${String(range[0])}-${String(range[1] - 1)} with Content-Range ${String(response.headers.get("content-range"))}`,
-  );
 };
 
 /**
@@ -236,11 +275,20 @@ const checkContentRange = (response, range, url) => {
 const expectedLength = (response, range) => {
   if (range !== null) {
     return { total: range[1] - range[0], isChecked: true };
+  } else if (range === null) {
+    const length = response.headers.get("content-length");
+    const isUnknown = length === null || response.headers.has("content-encoding");
+    const isKnown = !isUnknown;
+    if (isUnknown) {
+      return { total: 0, isChecked: false };
+    } else if (isKnown) {
+      return { total: Number(length), isChecked: true };
+    } else {
+      throw new Error("unreachable: a body length is known or not");
+    }
+  } else {
+    throw unreachable(range);
   }
-  const length = response.headers.get("content-length");
-  return length === null || response.headers.has("content-encoding")
-    ? { total: 0, isChecked: false }
-    : { total: Number(length), isChecked: true };
 };
 
 /**
@@ -263,11 +311,14 @@ const readBody = async (reader, body, observers) => {
     const { done, value } = await overNetwork(observers.url, async () => reader.read());
     if (done) {
       return;
+    } else if (!done) {
+      body.chunks.push(value);
+      body.received += value.length;
+      observers.onBytes(body.received, body.total);
+      arm(observers.watchdog);
+    } else {
+      throw new Error("unreachable: a body read ends the body or carries a chunk");
     }
-    body.chunks.push(value);
-    body.received += value.length;
-    observers.onBytes(body.received, body.total);
-    arm(observers.watchdog);
   }
 };
 
@@ -287,16 +338,33 @@ const joined = (body) => {
 };
 
 /**
+ * The request headers of a download: a Range header for a range, none for a whole file.
+ * @param {ByteRange} range - the requested range
+ * @returns {Record<string, string>} the headers
+ */
+const rangeHeaders = (range) => {
+  const isWhole = range === null;
+  const isPart = !isWhole;
+  if (isWhole) {
+    return {};
+  } else if (isPart) {
+    return { Range: `bytes=${String(range[0])}-${String(range[1] - 1)}` };
+  } else {
+    throw new Error("unreachable: a download is a whole file or a range");
+  }
+};
+
+/**
  * Fetch and stream one body under a watchdog.
  * @param {Download} request - the download
  * @param {Watchdog} watchdog - the attempt's watchdog
  * @returns {Promise<Downloaded>} the body and its content type
- * @throws {Error} on an unexpected status, a missing body or a body cut short
  */
 const download = async ({ url, range, onBytes }, watchdog) => {
-  const headers = range === null ? {} : { Range: `bytes=${String(range[0])}-${String(range[1] - 1)}` };
+  const headers = rangeHeaders(range);
   const response = await overNetwork(url, async () =>
-    platformFetch(url, { headers, signal: watchdog.controller.signal }),
+    // The app stores nothing persistently, so no controlled download is kept in the browser's HTTP cache either.
+    platformFetch(url, { headers, signal: watchdog.controller.signal, cache: "no-store" }),
   );
   checkStatus(response, range, url);
   if (range !== null) {
@@ -305,24 +373,29 @@ const download = async ({ url, range, onBytes }, watchdog) => {
   const { total, isChecked } = expectedLength(response, range);
   if (response.body === null) {
     throw new Error(`${url} returned no body`);
+  } else if (response.body !== null) {
+    /**
+     * @type {Body}
+     */
+    const body = { chunks: [], received: 0, total };
+    await readBody(response.body.getReader(), body, { url, onBytes, watchdog });
+    // A body cut short is a dropped connection, a transient failure.
+    if (isChecked && body.received !== total) {
+      throw transient(new Error(`${url} returned ${String(body.received)} of ${String(total)} bytes`));
+    } else if (!isChecked || body.received === total) {
+      return { bytes: joined(body), contentType: response.headers.get("content-type") };
+    } else {
+      throw new Error("unreachable: a body is cut short or not");
+    }
+  } else {
+    throw unreachable(response.body);
   }
-  /**
-   * @type {Body}
-   */
-  const body = { chunks: [], received: 0, total };
-  await readBody(response.body.getReader(), body, { url, onBytes, watchdog });
-  // A body cut short is a dropped connection, a transient failure.
-  if (isChecked && body.received !== total) {
-    throw transient(new Error(`${url} returned ${String(body.received)} of ${String(total)} bytes`));
-  }
-  return { bytes: joined(body), contentType: response.headers.get("content-type") };
 };
 
 /**
  * One attempt: stream the body, report bytes, abort when no byte arrives for WATCHDOG_S seconds.
  * @param {Download} request - the download
  * @returns {Promise<Downloaded>} the body and its content type
- * @throws {Error} when the attempt fails or stalls
  */
 const attempt = async (request) => {
   /**
@@ -334,10 +407,14 @@ const attempt = async (request) => {
     return await download(request, watchdog);
   } catch (error) {
     // The stall aborts the download, so the transport failure it causes is reported as the stall.
-    if (watchdog.isStalled && isTransient(error)) {
+    const isStall = watchdog.isStalled && isTransient(error);
+    if (isStall) {
       throw transient(new Error(`no progress for ${String(WATCHDOG_S)} s: ${request.url}`, { cause: error }));
+    } else if (!isStall) {
+      throw error;
+    } else {
+      throw new Error("unreachable: a failure is the stall or not", { cause: error });
     }
-    throw error;
   } finally {
     clearTimeout(watchdog.timer);
   }
@@ -348,7 +425,6 @@ const attempt = async (request) => {
  * @param {Download} request - the download
  * @param {number} retry - retries so far
  * @returns {Promise<Downloaded>} the body and its content type
- * @throws {Error} after the last retry, or at once for any failure that is not transient
  */
 const attemptFrom = async (request, retry) => {
   if (retry > 0) {
@@ -359,14 +435,16 @@ const attemptFrom = async (request, retry) => {
   } catch (error) {
     if (!isTransient(error)) {
       throw error;
-    }
-    if (retry === RETRIES) {
+    } else if (retry === RETRIES) {
       throw new Error(`download failed after ${String(RETRIES)} retries: ${request.url}: ${messageOf(error)}`, {
         cause: error,
       });
+    } else if (retry !== RETRIES) {
+      return attemptFrom(request, retry + 1);
+    } else {
+      throw new Error("unreachable: a transient failure is the last retry or not", { cause: error });
     }
   }
-  return attemptFrom(request, retry + 1);
 };
 
 /**
@@ -378,8 +456,19 @@ const attemptFrom = async (request, retry) => {
 export const fetchWithRetry = async ({ url, range, onBytes, onSlow }) => {
   const isAllowed = ALLOWED_ORIGINS.has(new URL(url).origin);
   const isForeign = !isAllowed;
+  // A retry reads the body again from its first byte; the bytes reported are the most any attempt received, so its progress never goes back.
+  const most = { received: 0 };
+  /**
+   * Report the most bytes any attempt received so far.
+   * @param {number} received - the bytes this attempt received
+   * @param {number} total - the expected bytes, 0 when unknown
+   */
+  const onMost = (received, total) => {
+    most.received = Math.max(most.received, received);
+    onBytes(most.received, total);
+  };
   if (isAllowed) {
-    return attemptFrom({ url, range, onBytes, onSlow }, 0);
+    return attemptFrom({ url, range, onBytes: onMost, onSlow }, 0);
   } else if (isForeign) {
     throw new Error(`a download from ${url} starts outside Hugging Face and the app's own folder`);
   } else {
@@ -394,7 +483,6 @@ export const fetchWithRetry = async ({ url, range, onBytes, onSlow }) => {
  * @param {Uint8Array<ArrayBuffer>} file.bytes - its bytes
  * @param {string} file.sha256 - the hex digest the manifest pins
  * @returns {Promise<Uint8Array<ArrayBuffer>>} the bytes
- * @throws {ContractError} when the digest differs
  */
 export const checkedVendored = async ({ path, bytes, sha256 }) => {
   const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
@@ -411,89 +499,22 @@ export const checkedVendored = async ({ path, bytes, sha256 }) => {
 };
 
 /**
- * The session's Cache Storage bucket, versioned by the alpinfans data version; every other bucket is deleted.
- * @param {string} version - the alpinfans data version
- * @returns {Promise<Cache>} the bucket
- */
-export const openCache = async (version) => {
-  const name = CACHE_PREFIX + version;
-  const stale = (await caches.keys()).filter((key) => key.startsWith(CACHE_PREFIX) && key !== name);
-  await Promise.all(stale.map(async (key) => caches.delete(key)));
-  return caches.open(name);
-};
-
-/**
- * Delete every cached file the session's pinned commits do not name: a dataset published again under the same
- * alpinfans version reuses the bucket, so its earlier commits' files would otherwise stay in it for good.
- * @param {Cache} cache - the session's bucket
- * @param {Pinned} pinned - the session's pinned revisions
- * @returns {Promise<void>} resolves once the stale entries are gone
- */
-export const evictStale = async (cache, pinned) => {
-  const stale = (await cache.keys()).filter(
-    (request) => !request.url.startsWith(pinned.areas) && !request.url.startsWith(pinned.dem),
-  );
-  await Promise.all(stale.map(async (request) => cache.delete(request)));
-};
-
-/**
- * Cache Storage rejects partial responses, so a range is stored as a synthetic 200 response under a key URL.
- * @param {string} url - the file
- * @param {ByteRange} range - the bytes
- * @returns {string} the cache key
- */
-const cacheKey = (url, range) => (range === null ? url : `${url}?range=${String(range[0])}-${String(range[1])}`);
-
-/**
- * A cached range holds exactly its bytes; any other length is a broken contract, never refetched. A whole file has no length to check against.
- * @param {Uint8Array} bytes - the cached bytes
- * @param {ByteRange} range - the bytes the entry holds
- * @param {string} key - the cache key
- * @throws {ContractError} when a range entry holds another number of bytes
- */
-const checkCachedLength = (bytes, range, key) => {
-  if (range === null) {
-    return;
-  } else if (bytes.length === range[1] - range[0]) {
-    return;
-  } else if (bytes.length !== range[1] - range[0]) {
-    throw new ContractError(
-      `the cached ${key} holds ${String(bytes.length)} bytes, not ${String(range[1] - range[0])}`,
-    );
-  } else {
-    throw new Error("unreachable: a length equals the range or not");
-  }
-};
-
-/**
- * A cached download: the cache answers when it holds the file, otherwise the network fills it.
- * @param {Download & {cache: Cache}} request - the download and the cache bucket
+ * The bytes of a download; nothing is kept beyond the session's memory, so every session downloads afresh.
+ * @param {Download} request - the download
  * @returns {Promise<Uint8Array<ArrayBuffer>>} the bytes
  */
-export const cachedBytes = async ({ cache, url, range, onBytes, onSlow }) => {
-  const key = cacheKey(url, range);
-  const hit = await cache.match(key);
-  if (hit === undefined) {
-    const { bytes } = await fetchWithRetry({ url, range, onBytes, onSlow });
-    await cache.put(key, new Response(bytes, { status: HTTP_OK }));
-    return bytes;
-  } else if (hit instanceof Response) {
-    const bytes = new Uint8Array(await hit.arrayBuffer());
-    checkCachedLength(bytes, range, key);
-    onBytes(bytes.length, bytes.length);
-    return bytes;
-  } else {
-    throw new Error("unreachable: a cache lookup answers a response or nothing");
-  }
+export const downloadBytes = async ({ url, range, onBytes, onSlow }) => {
+  const { bytes } = await fetchWithRetry({ url, range, onBytes, onSlow });
+  return bytes;
 };
 
 /**
- * A cached JSON file, parsed; its shape is checked where it is used.
- * @param {Omit<Download, "range"> & {cache: Cache}} request - the file and the cache bucket
+ * A downloaded JSON file, parsed; its shape is checked where it is used.
+ * @param {Omit<Download, "range">} request - the file
  * @returns {Promise<unknown>} the parsed JSON
  */
-export const cachedJson = async ({ cache, url, onBytes, onSlow }) => {
-  const bytes = await cachedBytes({ cache, url, range: null, onBytes, onSlow });
+export const downloadJson = async ({ url, onBytes, onSlow }) => {
+  const bytes = await downloadBytes({ url, range: null, onBytes, onSlow });
   /**
    * @type {unknown}
    */
@@ -502,51 +523,40 @@ export const cachedJson = async ({ cache, url, onBytes, onSlow }) => {
 };
 
 /**
- * The data version with its documented types.
- * @param {object} version - the parsed version.json, holding every key
- * @returns {DataVersion} the data version
- * @throws {Error} when a key has the wrong type
+ * Whether a parsed value is a JSON object.
+ * @param {unknown} value - the parsed value
+ * @returns {value is Record<string, unknown>} true for an object
  */
-const typedVersion = (version) => {
-  if (
-    "alpinfans_version" in version &&
-    typeof version.alpinfans_version === "string" &&
-    "built_utc" in version &&
-    typeof version.built_utc === "string" &&
-    "n_areas" in version &&
-    typeof version.n_areas === "number"
-  ) {
-    return { alpinfans_version: version.alpinfans_version, built_utc: version.built_utc, n_areas: version.n_areas };
-  }
-  throw new Error("version.json holds a key of the wrong type");
-};
+export const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
- * Check the documented keys of version.json.
- * @param {string} text - the file's text
+ * Check the documented keys and types of version.json.
+ * @param {unknown} version - the parsed file
  * @returns {DataVersion} the data version
- * @throws {Error} when a key is missing or has the wrong type
  */
-const parseVersion = (text) => {
-  /**
-   * @type {unknown}
-   */
-  const version = JSON.parse(text);
-  if (typeof version !== "object" || version === null) {
+const parseVersion = (version) => {
+  if (!isRecord(version)) {
     throw new Error("version.json is not an object");
-  }
-  for (const key of ["alpinfans_version", "built_utc", "n_areas"]) {
-    if (!Object.hasOwn(version, key)) {
-      throw new Error(`version.json lacks ${key}`);
+  } else if (isRecord(version)) {
+    const missing = ["alpinfans_version", "built_utc", "n_areas"].find((key) => !Object.hasOwn(version, key));
+    const { alpinfans_version: alpinfansVersion, built_utc: builtUtc, n_areas: nAreas } = version;
+    if (missing !== undefined) {
+      throw new Error(`version.json lacks ${missing}`);
+    } else if (typeof alpinfansVersion !== "string" || typeof builtUtc !== "string" || typeof nAreas !== "number") {
+      throw new TypeError("version.json holds a key of the wrong type");
+    } else if (typeof nAreas === "number") {
+      return { alpinfans_version: alpinfansVersion, built_utc: builtUtc, n_areas: nAreas };
+    } else {
+      throw new Error("unreachable: version.json holds its documented types or not");
     }
+  } else {
+    throw new Error("unreachable: version.json is an object or not");
   }
-  return typedVersion(version);
 };
 
 /**
  * The API address of the current commit of a dataset's main branch; only the sha is expanded, so the answer stays tiny.
  * @param {string} repo - the dataset
- * @returns {string} its revision URL
  */
 export const revisionUrl = (repo) => `${HF}api/datasets/${repo}/revision/main?expand%5B%5D=sha`;
 
@@ -563,24 +573,16 @@ export const resolveUrl = (repo, sha) => `${HF}datasets/${repo}/resolve/${sha}/`
  * @param {string} repo - the dataset
  * @param {Pick<Download, "onBytes" | "onSlow">} observers - progress and the watchdog message
  * @returns {Promise<string>} the commit sha
- * @throws {Error} when the answer names no commit sha
  */
 const fetchSha = async (repo, { onBytes, onSlow }) => {
-  const { bytes } = await fetchWithRetry({ url: revisionUrl(repo), range: null, onBytes, onSlow });
-  /**
-   * @type {unknown}
-   */
-  const revision = JSON.parse(new TextDecoder().decode(bytes));
-  if (
-    typeof revision === "object" &&
-    revision !== null &&
-    "sha" in revision &&
-    typeof revision.sha === "string" &&
-    COMMIT_SHA.test(revision.sha)
-  ) {
-    return revision.sha;
+  const revision = await downloadJson({ url: revisionUrl(repo), onBytes, onSlow });
+  if (!isRecord(revision) || typeof revision["sha"] !== "string" || !COMMIT_SHA.test(revision["sha"])) {
+    throw new Error(`the revision of ${repo} names no commit sha`);
+  } else if (typeof revision["sha"] === "string") {
+    return revision["sha"];
+  } else {
+    throw new Error("unreachable: a revision names a commit sha or not");
   }
-  throw new Error(`the revision of ${repo} names no commit sha`);
 };
 
 /**
@@ -594,22 +596,18 @@ export const pinRevisions = async (observers) => {
 };
 
 /**
- * The data version of the pinned dataset; version.json is never cached: it decides which cache bucket is valid.
+ * The data version of the pinned dataset.
  * @param {Pick<Download, "onBytes" | "onSlow"> & {pinned: Pinned}} request - the pinned revisions, progress and the watchdog message
  * @returns {Promise<DataVersion>} the data version
  */
-export const fetchVersion = async ({ pinned, onBytes, onSlow }) => {
-  const { bytes } = await fetchWithRetry({ url: `${pinned.areas}version.json`, range: null, onBytes, onSlow });
-  return parseVersion(new TextDecoder().decode(bytes));
-};
+export const fetchVersion = async ({ pinned, onBytes, onSlow }) =>
+  parseVersion(await downloadJson({ url: `${pinned.areas}version.json`, onBytes, onSlow }));
 
 /**
  * The URL of an area file; only an id of the search index names one, so no id, such as one a design file lists, can reach another file or dataset.
  * @param {Pinned} pinned - the pinned revisions
  * @param {ReadonlySet<string>} indexIds - the ids of the search index
  * @param {string} id - the area id
- * @returns {string} its URL
- * @throws {ContractError} when the id is no id of the search index
  */
 export const areaUrl = (pinned, indexIds, id) => {
   const isIndexed = indexIds.has(id);
@@ -623,53 +621,42 @@ export const areaUrl = (pinned, indexIds, id) => {
   }
 };
 
-/**
- * The URL of an unassigned-cell file.
- * @param {Pinned} pinned - the pinned revisions
- * @param {string} key - the cell key
- * @returns {string} its URL
- */
-export const cellUrl = (pinned, key) => `${pinned.areas}unassigned/${key}.geojson`;
-
 // --- the dataset contract -------------------------------------------------------------------------------------------
-// Every downloaded index, cell list and area file is checked whole, before any filter or clip can drop a part of it: a
+// Every downloaded index and area file is checked whole, before any filter or clip can drop a part of it: a
 // broken record must crash, never disappear. The planner checks every feature it receives again on import.
 
 /**
  * @typedef {import("./state.mjs").IndexRow} IndexRow
- * @typedef {import("./state.mjs").CellRow} CellRow
  * @typedef {import("./state.mjs").Area} Area
  */
 
-const AREA_KEYS = ["type", "id", "name", "bbox", "features"];
+const AREA_KEYS = ["type", "id", "name", "bbox", "features", "places"];
+// The kinds of named terrain point of an area's place layer, and the size of its rows [name, kind, lon, lat, ele].
+const PLACE_KINDS = new Set(["peak", "saddle", "col", "ridge", "valley", "hut", "lake", "locality"]);
+const PLACE_ROW_SIZE = 5;
+const PLACE_NUMBERS = 3;
 const FEATURE_KEYS = ["type", "geometry", "properties"];
 const GEOMETRY_KEYS = ["type", "coordinates"];
-// The text and number attributes of each feature kind besides its kind, as the planner defines them, and whether a lift may be mapped as several parts.
+// The text and number attributes of each feature kind besides its kind, as the planner defines them, the numbers the planner reads, which are never null, and whether a lift may be mapped as several parts. Every other number is null where the source omits it, and a feature carries every other attribute the source publishes.
 export const FEATURE_SCHEMA = Object.freeze({
   lift: {
     texts: ["id", "name", "ref", "type", "status", "area"],
     numbers: ["capacity", "duration", "occupancy", "bubble", "heating", "sections", "length", "ele_min", "ele_max"],
+    published: ["capacity", "duration", "occupancy", "length"],
     isMulti: true,
   },
   run: {
     texts: ["id", "name", "ref", "diff", "use", "groom", "status", "conv", "area"],
     numbers: ["lit", "oneway"],
+    published: [],
     isMulti: false,
   },
 });
-// [w, s, e, n], [lon, lat] and the least parts of a line or a MultiLineString, an index row and a cell-list row.
+// [w, s, e, n], [lon, lat], the least parts of a line or a MultiLineString, and an index row.
 const BBOX_SIZE = 4;
 const POSITION_SIZE = 2;
 const MIN_PARTS = 2;
 const INDEX_ROW_SIZE = 8;
-const CELL_ROW_SIZE = 2;
-
-/**
- * Whether a parsed value is a JSON object.
- * @param {unknown} value - the parsed value
- * @returns {value is Record<string, unknown>} true for an object
- */
-const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Whether a parsed value is a finite number.
@@ -684,7 +671,17 @@ const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
  * @param {string} right - the other
  * @returns {number} negative, zero or positive
  */
-const byCodeUnits = (left, right) => (left < right ? -1 : Number(left > right));
+const byCodeUnits = (left, right) => {
+  if (left < right) {
+    return -1;
+  } else if (left > right) {
+    return 1;
+  } else if (left === right) {
+    return 0;
+  } else {
+    throw new Error("unreachable: two strings are ordered or equal");
+  }
+};
 
 /**
  * An object holding exactly the given keys.
@@ -692,43 +689,78 @@ const byCodeUnits = (left, right) => (left < right ? -1 : Number(left > right));
  * @param {readonly string[]} keys - the keys it holds, no more and no fewer
  * @param {string} where - the location named in the error
  * @returns {Record<string, unknown>} the object
- * @throws {ContractError} when the value is no object or holds other keys
  */
 const exactKeys = (value, keys, where) => {
   if (!isRecord(value)) {
     throw new ContractError(`${where} is no object`);
+  } else if (isRecord(value)) {
+    const own = Object.keys(value).toSorted(byCodeUnits);
+    const want = keys.toSorted(byCodeUnits);
+    if (own.join(",") !== want.join(",")) {
+      throw new ContractError(`${where} holds the keys [${own.join(", ")}] instead of [${want.join(", ")}]`);
+    } else if (own.join(",") === want.join(",")) {
+      return value;
+    } else {
+      throw new Error("unreachable: an object holds exactly the keys or not");
+    }
+  } else {
+    throw new Error("unreachable: a value is an object or not");
   }
-  const own = Object.keys(value).toSorted(byCodeUnits);
-  const want = keys.toSorted(byCodeUnits);
-  if (own.join(",") !== want.join(",")) {
-    throw new ContractError(`${where} holds the keys [${own.join(", ")}] instead of [${want.join(", ")}]`);
-  }
-  return value;
 };
+
+/**
+ * An object holding at least the given keys; a source may publish more.
+ * @param {Record<string, unknown>} value - the object
+ * @param {readonly string[]} keys - the keys it must hold
+ * @param {string} where - the location named in the error
+ */
+const requireKeys = (value, keys, where) => {
+  const missing = keys.filter((key) => !Object.hasOwn(value, key));
+  if (missing.length > 0) {
+    throw new ContractError(`${where} lacks the keys [${missing.join(", ")}]`);
+  } else if (missing.length === 0) {
+    // Every required key is there.
+  } else {
+    throw new Error("unreachable: some key is missing or none is");
+  }
+};
+
+/**
+ * Whether a number attribute holds what its kind allows: a finite number, or null where the source omits one the planner never reads.
+ * @param {unknown} value - the attribute
+ * @param {boolean} isPublished - whether the planner reads it
+ * @returns {boolean} true when it is allowed
+ */
+const isAllowedNumber = (value, isPublished) => isNumber(value) || (value === null && !isPublished);
 
 /**
  * An array.
  * @param {unknown} value - the parsed value
  * @param {string} where - the location named in the error
  * @returns {unknown[]} the array
- * @throws {ContractError} when the value is no array
  */
 const arrayOf = (value, where) => {
   if (!Array.isArray(value)) {
     throw new ContractError(`${where} is no array`);
+  } else if (Array.isArray(value)) {
+    return value;
+  } else {
+    throw new Error("unreachable: a value is an array or not");
   }
-  return value;
 };
 
 /**
  * Check a string.
  * @param {unknown} value - the parsed value
  * @param {string} where - the location named in the error
- * @throws {ContractError} when the value is no string
  */
 const checkString = (value, where) => {
   if (typeof value !== "string") {
     throw new ContractError(`${where} is no string`);
+  } else if (typeof value === "string") {
+    // The value is a string.
+  } else {
+    throw unreachable(value);
   }
 };
 
@@ -738,30 +770,34 @@ const checkString = (value, where) => {
  * @param {number} size - its length
  * @param {string} where - the location named in the error
  * @returns {number[]} the numbers
- * @throws {ContractError} when the value is no such array
  */
 const numbersOf = (value, size, where) => {
   const items = arrayOf(value, where);
   const numbers = items.filter((item) => isNumber(item));
   if (items.length !== size || numbers.length !== size) {
     throw new ContractError(`${where} is no array of ${String(size)} finite numbers`);
+  } else if (items.length === size && numbers.length === size) {
+    return numbers;
+  } else {
+    throw new Error("unreachable: a value is an array of finite numbers of the size or not");
   }
-  return numbers;
 };
 
 /**
  * Check a bounding box [w, s, e, n] with west <= east and south <= north.
  * @param {unknown} value - the parsed value
  * @param {string} where - the location named in the error
- * @throws {ContractError} when it is no such box
  */
 const checkBbox = (value, where) => {
   const [west, south, east, north] = numbersOf(value, BBOX_SIZE, where);
   if (west === undefined || south === undefined || east === undefined || north === undefined) {
     throw new ContractError(`${where} is no box`);
-  }
-  if (west > east || south > north) {
+  } else if (west > east || south > north) {
     throw new ContractError(`${where} needs west <= east and south <= north`);
+  } else if (west <= east && south <= north) {
+    // The box is ordered.
+  } else {
+    throw new Error("unreachable: a box is ordered or not");
   }
 };
 
@@ -769,15 +805,17 @@ const checkBbox = (value, where) => {
  * Check a line of at least two [lon, lat] positions.
  * @param {unknown} value - the parsed coordinates
  * @param {string} where - the location named in the error
- * @throws {ContractError} when it is no such line
  */
 const checkLine = (value, where) => {
   const positions = arrayOf(value, where);
   if (positions.length < MIN_PARTS) {
     throw new ContractError(`${where} needs at least two positions`);
-  }
-  for (const position of positions) {
-    numbersOf(position, POSITION_SIZE, `${where} position`);
+  } else if (positions.length >= MIN_PARTS) {
+    for (const position of positions) {
+      numbersOf(position, POSITION_SIZE, `${where} position`);
+    }
+  } else {
+    throw new Error("unreachable: a line holds two positions or fewer");
   }
 };
 
@@ -786,7 +824,6 @@ const checkLine = (value, where) => {
  * @param {unknown} value - the parsed geometry
  * @param {boolean} isMulti - whether several parts are allowed
  * @param {string} where - the location named in the error
- * @throws {ContractError} when the geometry breaks the contract
  */
 const checkGeometry = (value, isMulti, where) => {
   const geometry = exactKeys(value, GEOMETRY_KEYS, `${where}.geometry`);
@@ -796,12 +833,39 @@ const checkGeometry = (value, isMulti, where) => {
     const parts = arrayOf(geometry["coordinates"], where);
     if (parts.length < MIN_PARTS) {
       throw new ContractError(`${where}: a MultiLineString holds at least two parts`);
-    }
-    for (const part of parts) {
-      checkLine(part, where);
+    } else if (parts.length >= MIN_PARTS) {
+      for (const part of parts) {
+        checkLine(part, where);
+      }
+    } else {
+      throw new Error("unreachable: a MultiLineString holds two parts or fewer");
     }
   } else {
     throw new ContractError(`${where}: geometry ${String(geometry["type"])} is not allowed here`);
+  }
+};
+
+/**
+ * Check the properties of a feature of one kind: at least its schema's keys, its texts strings, the numbers the planner reads finite and every other number finite or null.
+ * @param {Record<string, unknown>} properties - the feature's properties
+ * @param {keyof typeof FEATURE_SCHEMA} kind - the feature's kind
+ * @param {string} where - the location named in the error
+ */
+const checkProperties = (properties, kind, where) => {
+  const schema = FEATURE_SCHEMA[kind];
+  /** @type {readonly string[]} */
+  const published = schema.published;
+  requireKeys(properties, ["kind", ...schema.texts, ...schema.numbers], `${where}.properties`);
+  for (const key of schema.texts) {
+    checkString(properties[key], `${where}.properties.${key}`);
+  }
+  const notNumber = schema.numbers.find((key) => !isAllowedNumber(properties[key], published.includes(key)));
+  if (notNumber !== undefined) {
+    throw new ContractError(`${where}.properties.${notNumber} is no finite number`);
+  } else if (notNumber === undefined) {
+    // Every number is finite.
+  } else {
+    throw unreachable(notNumber);
   }
 };
 
@@ -810,40 +874,70 @@ const checkGeometry = (value, isMulti, where) => {
  * @param {unknown} value - the parsed feature
  * @param {string} where - the location named in the error
  * @returns {string} its identity: kind, id and geometry, since alpinfans ids are not unique
- * @throws {ContractError} when the feature breaks the contract
  */
 const checkFeature = (value, where) => {
   const feature = exactKeys(value, FEATURE_KEYS, where);
+  const properties = feature["properties"];
   if (feature["type"] !== "Feature") {
     throw new ContractError(`${where} is no Feature`);
-  }
-  const properties = feature["properties"];
-  if (!isRecord(properties)) {
+  } else if (!isRecord(properties)) {
     throw new ContractError(`${where}.properties is no object`);
+  } else if (properties["kind"] !== "lift" && properties["kind"] !== "run") {
+    throw new ContractError(`${where} has the unknown kind ${String(properties["kind"])}`);
+  } else if (properties["kind"] === "lift" || properties["kind"] === "run") {
+    checkProperties(properties, properties["kind"], where);
+    checkGeometry(feature["geometry"], FEATURE_SCHEMA[properties["kind"]].isMulti, where);
+    return JSON.stringify([properties["kind"], properties["id"], feature["geometry"]]);
+  } else {
+    throw new Error("unreachable: a feature is a lift, a run or broken");
   }
-  const { kind } = properties;
-  if (kind !== "lift" && kind !== "run") {
-    throw new ContractError(`${where} has the unknown kind ${String(kind)}`);
-  }
-  const schema = FEATURE_SCHEMA[kind];
-  exactKeys(properties, ["kind", ...schema.texts, ...schema.numbers], `${where}.properties`);
-  for (const key of schema.texts) {
-    checkString(properties[key], `${where}.properties.${key}`);
-  }
-  for (const key of schema.numbers) {
-    if (!isNumber(properties[key])) {
-      throw new ContractError(`${where}.properties.${key} is no finite number`);
-    }
-  }
-  checkGeometry(feature["geometry"], schema.isMulti, where);
-  return JSON.stringify([kind, properties["id"], feature["geometry"]]);
 };
 
 /**
- * An area or unassigned-cell file, checked whole.
+ * Check every feature of an area file, each one once.
+ * @param {unknown} value - the parsed features
+ * @param {string} where - the area named in the error
+ */
+const checkFeatures = (value, where) => {
+  const seen = new Set();
+  for (const [position, feature] of arrayOf(value, `${where}.features`).entries()) {
+    const key = checkFeature(feature, `${where}.features[${String(position)}]`);
+    if (seen.has(key)) {
+      throw new ContractError(`${where}.features[${String(position)}] is a duplicate`);
+    } else if (!seen.has(key)) {
+      seen.add(key);
+    } else {
+      throw new Error("unreachable: a feature repeats one before it or not");
+    }
+  }
+};
+
+/**
+ * Check every row of an area's place layer: a named point of a known kind with finite lon, lat and elevation.
+ * @param {unknown} value - the parsed place layer
+ * @param {string} where - the area named in the error
+ */
+const checkPlaces = (value, where) => {
+  for (const [position, row] of arrayOf(value, `${where}.places`).entries()) {
+    const at = `${where}.places[${String(position)}]`;
+    const fields = arrayOf(row, at);
+    const [name, kind, ...numbers] = fields;
+    if (typeof name !== "string" || fields.length !== PLACE_ROW_SIZE || name.trim() === "") {
+      throw new ContractError(`${at} is no row [name, kind, lon, lat, ele] with a name`);
+    } else if (!PLACE_KINDS.has(String(kind))) {
+      throw new ContractError(`${at} has the unknown place kind ${String(kind)}`);
+    } else if (PLACE_KINDS.has(String(kind))) {
+      numbersOf(numbers, PLACE_NUMBERS, `${at} lon, lat and ele`);
+    } else {
+      throw new Error("unreachable: a place row is broken, of an unknown kind or valid");
+    }
+  }
+};
+
+/**
+ * An area file, checked whole.
  * @param {unknown} data - the parsed file
  * @returns {Area} the area
- * @throws {ContractError} when the file breaks the contract
  */
 export const parseArea = (data) => {
   const area = exactKeys(data, AREA_KEYS, "an area file");
@@ -851,54 +945,75 @@ export const parseArea = (data) => {
   const where = `area ${String(area["id"])}`;
   if (area["type"] !== "FeatureCollection") {
     throw new ContractError(`${where} is no FeatureCollection`);
+  } else if (area["type"] === "FeatureCollection") {
+    checkString(area["name"], `${where}.name`);
+    checkBbox(area["bbox"], `${where}.bbox`);
+    checkFeatures(area["features"], where);
+    checkPlaces(area["places"], where);
+    // Every key and value is checked above.
+    return (
+      /**
+       * @type {Area}
+       */
+      (data)
+    );
+  } else {
+    throw new Error("unreachable: an area file is a FeatureCollection or not");
   }
-  checkString(area["name"], `${where}.name`);
-  checkBbox(area["bbox"], `${where}.bbox`);
-  const seen = new Set();
-  for (const [position, feature] of arrayOf(area["features"], `${where}.features`).entries()) {
-    const key = checkFeature(feature, `${where}.features[${String(position)}]`);
-    if (seen.has(key)) {
-      throw new ContractError(`${where}.features[${String(position)}] is a duplicate`);
-    }
-    seen.add(key);
+};
+
+/**
+ * Check that an index row is an area to design in: the data build lists only areas with a lift or a downhill kilometre that lie inside the terrain coverage.
+ * @param {number} lifts - its lift count
+ * @param {number} km - its downhill kilometres
+ * @param {[number, number, number, number]} bbox - its west, south, east and north
+ * @param {string} where - the location named in the error
+ */
+const checkDesignable = (lifts, km, [west, south, east, north], where) => {
+  const isInside = west >= COVERAGE.west && south >= COVERAGE.south && east <= COVERAGE.east && north <= COVERAGE.north;
+  if (lifts <= 0 && km <= 0) {
+    throw new ContractError(`${where} offers neither a lift nor a downhill kilometre`);
+  } else if (!isInside) {
+    throw new ContractError(`${where} lies outside the terrain coverage`);
+  } else if (isInside) {
+    // A designable area inside the terrain.
+  } else {
+    throw new Error("unreachable: an index row lies inside the coverage or not");
   }
-  // Every key and value is checked above.
-  return (
-    /**
-     * @type {Area}
-     */
-    (data)
-  );
 };
 
 /**
  * Check one row of the search index: [id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km].
  * @param {unknown} value - the parsed row
  * @param {string} where - the location named in the error
- * @returns {number} its downhill kilometres
- * @throws {ContractError} when the row breaks the contract
  */
 const checkIndexRow = (value, where) => {
   const row = arrayOf(value, where);
   if (row.length !== INDEX_ROW_SIZE) {
     throw new ContractError(`${where} has ${String(row.length)} fields, not ${String(INDEX_ROW_SIZE)}`);
+  } else if (row.length === INDEX_ROW_SIZE) {
+    const [id, name, cc, lng, lat, bbox, lifts, km] = row;
+    for (const text of [id, name, cc]) {
+      checkString(text, where);
+    }
+    if (!isNumber(lng) || !isNumber(lat) || !isNumber(lifts) || !isNumber(km)) {
+      throw new ContractError(`${where} holds a field that is no finite number`);
+    } else if (isNumber(km)) {
+      checkBbox(bbox, `${where} bbox`);
+      checkDesignable(lifts, km, /** @type {[number, number, number, number]} */ (bbox), where);
+      return km;
+    } else {
+      throw new Error("unreachable: an index row holds finite numbers or not");
+    }
+  } else {
+    throw new Error("unreachable: an index row holds its fields or not");
   }
-  const [id, name, cc, lng, lat, bbox, lifts, km] = row;
-  for (const text of [id, name, cc]) {
-    checkString(text, where);
-  }
-  if (!isNumber(lng) || !isNumber(lat) || !isNumber(lifts) || !isNumber(km)) {
-    throw new ContractError(`${where} holds a field that is no finite number`);
-  }
-  checkBbox(bbox, `${where} bbox`);
-  return km;
 };
 
 /**
  * The search index, checked whole: every row, and the order by downhill kilometres, largest first.
  * @param {unknown} data - the parsed index.json
  * @returns {IndexRow[]} the rows
- * @throws {ContractError} when the index breaks the contract
  */
 export const parseIndex = (data) => {
   const rows = arrayOf(data, "index.json");
@@ -906,38 +1021,15 @@ export const parseIndex = (data) => {
   const unsorted = km.slice(1).findIndex((value, position) => value > itemAt(km, position));
   if (unsorted !== -1) {
     throw new ContractError(`index.json row ${String(unsorted + 1)} breaks the order by downhill_km`);
+  } else if (unsorted === -1) {
+    // Every row is checked above.
+    return (
+      /**
+       * @type {IndexRow[]}
+       */
+      (rows)
+    );
+  } else {
+    throw new Error("unreachable: the index is ordered or not");
   }
-  // Every row is checked above.
-  return (
-    /**
-     * @type {IndexRow[]}
-     */
-    (rows)
-  );
-};
-
-/**
- * The unassigned-cell list, checked whole: rows [cell, [w, s, e, n]].
- * @param {unknown} data - the parsed unassigned.json
- * @returns {CellRow[]} the rows
- * @throws {ContractError} when the list breaks the contract
- */
-export const parseCells = (data) => {
-  const rows = arrayOf(data, "unassigned.json");
-  for (const [position, value] of rows.entries()) {
-    const where = `unassigned.json row ${String(position)}`;
-    const row = arrayOf(value, where);
-    if (row.length !== CELL_ROW_SIZE) {
-      throw new ContractError(`${where} has ${String(row.length)} fields, not ${String(CELL_ROW_SIZE)}`);
-    }
-    checkString(row[0], where);
-    checkBbox(row[1], `${where} bbox`);
-  }
-  // Every row is checked above.
-  return (
-    /**
-     * @type {CellRow[]}
-     */
-    (rows)
-  );
 };

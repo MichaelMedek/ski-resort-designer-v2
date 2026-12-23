@@ -1,18 +1,19 @@
 # Copyright (c) 2026 Michael Medek
 """The network on small synthetic designs and on real resorts: junctions, walks, components and routes."""
 
+import itertools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
 import pytest
 from backtest import session_for
-from conftest import ROOT, booted_session, call, load_area, load_window, meta_of
+from conftest import ROOT, booted_session, call, load_area, load_window, meta_of, spare_resort_ids
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
-from sets import HF_DIR, area_json
+from sets import area_json
 
 from skicore.api import Session
 from skicore.areas import AreaData, RealRun
@@ -20,21 +21,21 @@ from skicore.constants import (
     DEM_CELL_ARCSEC,
     DEM_TIE_X_ARCSEC,
     DEM_TIE_Y_ARCSEC,
-    EXTENSION_MARGIN_DEG,
     METRES_PER_DEG,
+    PERCENT,
     WIDTH_BAND,
     WINDOW_MARGIN_DEG,
 )
-from skicore.errors import Refusal
+from skicore.cores import core_groups
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind, SkiGraph, build_graph, core, scc_labels, skiable_labels
-from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_rows, json_str, load_json
-from skicore.kinds import LiftOrigin, LiftType, RefusalReason, RunClass, Stage
+from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_rows
+from skicore.kinds import LiftType, Outcome, RefusalReason, RunClass, Stage
 from skicore.loading import AreaLoad, end_clusters, import_areas
 from skicore.model import Builder, Lift, Model, Slope, empty_model
 from skicore.route_plan import Criterion, NoRoute, plan
 from skicore.rules import Rules, load_rules
-from skicore.terrain import ARCSEC_PER_DEG, Bounds, DemWindow, to_cell
+from skicore.terrain import ARCSEC_PER_DEG, Bounds, DemRect, DemWindow, to_cell
 from skicore.terrain_file import cache_path, read_window
 from skicore.walks import WalkKind, ground_climbs
 from skicore.width import slope_width, terrain_width
@@ -60,7 +61,7 @@ def terrain(*, height: "Callable[[F64, F64], F64]") -> DemWindow:
     lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (rows + 0.5)) / ARCSEC_PER_DEG
     x, y = FRAME.to_xy(lon=lon[None, :], lat=lat[:, None])
     values = height(np.broadcast_to(x, (rows.size, cols.size)), np.broadcast_to(y, (rows.size, cols.size)))
-    return DemWindow(values=np.asarray(values, dtype=np.float32), row0=row0, col0=col0)
+    return DemWindow(rects=(DemRect(values=np.asarray(values, dtype=np.float32), row0=row0, col0=col0),))
 
 
 def flat_height(x: F64, y: F64) -> F64:
@@ -97,7 +98,7 @@ def cells(*, height: "Callable[[NDArray[np.int64], NDArray[np.int64]], F64]") ->
     cols, rows = np.arange(int(c0), int(c1) + 1), np.arange(int(r0), int(r1) + 1)
     values = height(cols[None, :] + 0 * rows[:, None], rows[:, None] + 0 * cols[None, :])
     cm, rm = to_cell(lon=np.asarray(FRAME.lon0), lat=np.asarray(FRAME.lat0))
-    window = DemWindow(values=np.asarray(values, dtype=np.float32), row0=int(r0), col0=int(c0))
+    window = DemWindow(rects=(DemRect(values=np.asarray(values, dtype=np.float32), row0=int(r0), col0=int(c0)),))
     return window, int(cm), int(rm)
 
 
@@ -144,7 +145,6 @@ def net(
             name=None,
             source=None,
             lift_type=kind,
-            origin=LiftOrigin.PLACED,
             bottom=ids[a],
             top=ids[c],
             capacity=None,
@@ -212,9 +212,25 @@ def test_a_gondola_ridden_down_joins_strongly_but_not_for_a_skier(rules: Rules) 
     assert skiable_labels(graph=g)[g.index(node_id=ids["bot"])] == skiable_labels(graph=g)[g.index(node_id=ids["top"])]
 
 
-def test_no_flags_below_the_core_lift_threshold(rules: Rules) -> None:
+def test_one_lift_with_its_own_run_is_a_core_area(rules: Rules) -> None:
+    """A core area is a circuit only a lift closes: one lift and its way back are a resort, a run alone is none."""
     m, _ = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", LiftType.CHAIRLIFT)])
-    assert not core(graph=build_graph(model=m, window=FLAT, rules=rules), model=m).exists
+    assert core(graph=build_graph(model=m, window=FLAT, rules=rules), model=m).exists
+    run_only, _ = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[])
+    assert not core(graph=build_graph(model=run_only, window=FLAT, rules=rules), model=run_only).exists
+
+
+def test_a_core_is_named_by_its_lift_of_the_lowest_number_not_the_first_id_in_text_order(rules: Rules) -> None:
+    """Regression: "l10" sorts before "l2" as text, so adding a tenth lift renamed the core anchored by l2."""
+    m, _ = net(
+        nodes={**LOOP, "far": (20_000.0, 0.0, 1000.0), "far_top": (20_000.0, 1500.0, 1500.0)},
+        slopes=[("top", "bot")],
+        lifts=[("far", "far_top", LiftType.CHAIRLIFT), *[("bot", "top", LiftType.CHAIRLIFT)] * 9],
+    )
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    groups = core_groups(model=m, graph=g, core=core(graph=g, model=m), lift_length=dict.fromkeys(m.lifts, 1000.0))
+    assert [x.id for x in groups] == ["core-l2"]
+    assert "l10" in groups[0].lifts
 
 
 def test_a_node_beside_a_run_interior_is_a_stop_of_that_run(rules: Rules) -> None:
@@ -416,10 +432,15 @@ def test_the_climb_on_the_way_is_exact_on_the_bilinear_ground(rules: Rules) -> N
 
 
 def test_unknown_terrain_on_the_way_gives_no_walk(rules: Rules) -> None:
+    """Two level ends within the link distance with a strip of unknown terrain between them get no walk either way.
+
+    The strip is wider than one post spacing of the terrain grid, so it always holds a column of posts without a
+    height and the line between the ends crosses truly unknown terrain, whatever the learned link distance.
+    """
     half = 0.45 * rules.hubs.link_m
 
     def hole(x: F64, y: F64) -> F64:
-        return np.asarray(np.where(np.abs(x) < 0.3 * half, np.nan, 1000.0) + 0.0 * y)
+        return np.asarray(np.where(np.abs(x) < 0.5 * half, np.nan, 1000.0) + 0.0 * y)
 
     m, ids = ends(places={"w": (-half, 0.0, 1000.0), "e": (half, 0.0, 1000.0)}, ground=flat_at)
     got = walks(g=build_graph(model=m, window=terrain(height=hole), rules=rules))
@@ -433,10 +454,10 @@ def test_a_steep_step_between_two_close_ends_is_no_cliff_within_the_noise(rules:
     """
     d, eps, cap = 5.0, rules.hubs.level_eps_m, rules.runs[RunClass.EXPERT].cap100
     step = 0.9 * eps
-    assert 100.0 * step > cap * d
+    assert PERCENT * step > cap * d
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0 + step), "b": (d, 0.0, 1000.0)}, ground=flat_at)
     assert (ids["a"], ids["b"]) in walks(g=build_graph(model=m, window=FLAT, rules=rules))
-    cliff = eps + 2.0 * cap * d / 100.0
+    cliff = eps + 2.0 * cap * d / PERCENT
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0 + cliff), "b": (d, 0.0, 1000.0)}, ground=flat_at)
     assert (ids["a"], ids["b"]) not in walks(g=build_graph(model=m, window=FLAT, rules=rules))
 
@@ -447,15 +468,21 @@ def stations(*, places: dict[str, tuple[float, float, float]]) -> tuple[Model, d
     return net(nodes={**places, **tops}, slopes=[], lifts=[(k, f"{k}_top", LiftType.CHAIRLIFT) for k in places])
 
 
+def _ramp(*, rise: float) -> "Callable[[F64, F64], F64]":
+    """Terrain rising by rise over the 105 m between two stations, bound per call instead of by a default."""
+
+    def rising(x: F64, y: F64) -> F64:
+        return np.asarray(1000.0 + rise * x / 105.0 + 0.0 * y)
+
+    return rising
+
+
 def test_two_stations_of_a_station_complex_transfer_both_ways_up_to_the_transfer_height(rules: Rules) -> None:
     """Regression (the Soelden glacier): two valley stations 105 m apart and 13 m apart in height were one-way."""
     for rise, both in ((0.9 * rules.hubs.transfer_dz_m, True), (2.0 * rules.hubs.transfer_dz_m, False)):
         m, ids = stations(places={"a": (0.0, 0.0, 1000.0), "b": (105.0, 0.0, 1000.0 + rise)})
 
-        def slope(x: F64, y: F64, rise: float = rise) -> F64:
-            return np.asarray(1000.0 + rise * x / 105.0 + 0.0 * y)
-
-        g = build_graph(model=m, window=terrain(height=slope), rules=rules)
+        g = build_graph(model=m, window=terrain(height=_ramp(rise=rise)), rules=rules)
         got = walks(g=g)
         assert (ids["b"], ids["a"]) in got
         assert ((ids["a"], ids["b"]) in got) == both
@@ -465,10 +492,10 @@ def test_two_stations_of_a_station_complex_transfer_both_ways_up_to_the_transfer
 def test_a_gentle_village_walk_beyond_the_link_distance_joins_and_a_steep_one_does_not(rules: Rules) -> None:
     hubs, target = rules.hubs, rules.runs[RunClass.NOVICE].target
     far = 0.5 * (hubs.link_m + hubs.walk_m)
-    gentle = min(0.5 * target * far / 100.0, 0.9 * hubs.level_eps_m)
+    gentle = min(0.5 * target * far / PERCENT, 0.9 * hubs.level_eps_m)
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0), "b": (far, 0.0, 1000.0 - gentle)}, ground=flat_at)
     assert {(ids["a"], ids["b"]), (ids["b"], ids["a"])} <= walks(g=build_graph(model=m, window=FLAT, rules=rules))
-    steep = 2.0 * target * far / 100.0
+    steep = 2.0 * target * far / PERCENT
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0 + steep), "b": (far, 0.0, 1000.0)}, ground=flat_at)
     assert not {(ids["a"], ids["b"]), (ids["b"], ids["a"])} & walks(g=build_graph(model=m, window=FLAT, rules=rules))
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0), "b": (1.01 * hubs.walk_m, 0.0, 1000.0)}, ground=flat_at)
@@ -493,7 +520,7 @@ def chain_climb(*, g: SkiGraph, rules: Rules) -> float:
         e
         for e in walk
         if kind[int(g.edge_u[e]), int(g.edge_v[e])] != WalkKind.TRANSFER
-        and 100.0 * abs(g.z[g.edge_u[e]] - g.z[g.edge_v[e]]) > target * g.edge_length[e]
+        and PERCENT * abs(g.z[g.edge_u[e]] - g.z[g.edge_v[e]]) > target * g.edge_length[e]
         and g.z[g.edge_v[e]] > g.z[g.edge_u[e]]
     ]
     mat = csr_array((np.ones(len(walk)), (g.edge_u[walk], g.edge_v[walk])), shape=(g.n_nodes, g.n_nodes))
@@ -507,7 +534,7 @@ def test_a_staircase_of_steep_level_walks_never_climbs_more_than_the_noise(rules
     """Regression: each step is level within the noise, but the whole staircase would climb far beyond it."""
     eps = rules.hubs.level_eps_m
     step = 0.3 * rules.hubs.link_m
-    assert 100.0 * 0.7 * eps > rules.runs[RunClass.NOVICE].target * step  # every step is steep
+    assert PERCENT * 0.7 * eps > rules.runs[RunClass.NOVICE].target * step  # every step is steep
     m, ids = ends(places={f"k{i}": (step * i, 0.0, 1000.0 + 0.7 * eps * i) for i in range(6)}, ground=flat_at)
     g = build_graph(model=m, window=FLAT, rules=rules)
     assert chain_climb(g=g, rules=rules) <= eps
@@ -546,12 +573,12 @@ def test_walks_depend_on_the_geometry_alone_not_on_the_order_of_the_nodes(rules:
     m1, _ = ends(places=places, ground=flat_at)
     m2, _ = ends(places=dict(reversed(list(places.items()))), ground=flat_at)
 
-    def by_place(m: Model) -> set[tuple[tuple[float, ...], tuple[float, ...]]]:
+    def by_place(*, m: Model) -> set[tuple[tuple[float, ...], tuple[float, ...]]]:
         g = build_graph(model=m, window=FLAT, rules=rules)
         at = {n: tuple(g.lonlat[k].round(9)) for k, n in enumerate(g.node_ids)}
         return {(at[a], at[b]) for a, b in walks(g=g)}
 
-    assert by_place(m1) == by_place(m2)
+    assert by_place(m=m1) == by_place(m=m2)
 
 
 def test_loading_a_distant_resort_leaves_local_walks_unchanged(rules: Rules) -> None:
@@ -560,7 +587,7 @@ def test_loading_a_distant_resort_leaves_local_walks_unchanged(rules: Rules) -> 
     alone, _ = ends(places=places, ground=flat_at)
     both, _ = ends(places={**places, "f": (0.0, -222_640.0, 1500.0)}, ground=flat_at)
 
-    def near(m: Model) -> set[tuple[tuple[float, ...], tuple[float, ...]]]:
+    def near(*, m: Model) -> set[tuple[tuple[float, ...], tuple[float, ...]]]:
         g = build_graph(model=m, window=FLAT, rules=rules)
         return {
             (tuple(m.nodes[a].lonlat.round(9)), tuple(m.nodes[b].lonlat.round(9)))
@@ -568,8 +595,8 @@ def test_loading_a_distant_resort_leaves_local_walks_unchanged(rules: Rules) -> 
             if a in m.nodes and b in m.nodes and abs(m.nodes[a].lat - FRAME.lat0) < 1.0
         }
 
-    assert near(alone)
-    assert near(alone) == near(both)
+    assert near(m=alone)
+    assert near(m=alone) == near(m=both)
 
 
 class _Quiet:
@@ -603,6 +630,7 @@ def test_a_run_keeps_its_mapped_direction_unless_its_ends_say_clearly_otherwise(
             for k, xy in mapped.items()
         ),
         excluded=(),
+        places=(),
     )
     m = import_areas(
         model=empty_model(alpinfans_version="t"),
@@ -616,25 +644,32 @@ def test_a_run_keeps_its_mapped_direction_unless_its_ends_say_clearly_otherwise(
     assert m.nodes[by["uphill"].nodes[0]].z > m.nodes[by["uphill"].nodes[-1]].z  # turned downhill
 
 
-def test_end_clusters_are_bounded_across_and_hold_one_station_at_most(rules: Rules) -> None:
-    """Regression: ends each within the merge distance of the next chained into one node of any size."""
+def test_end_clusters_are_bounded_across_and_share_stations_of_different_lifts(rules: Rules) -> None:
+    """Regression: near ends chained into one node of any size, and two lifts' stations 1 m apart stayed two nodes.
+
+    Owner rule: lifts ending close together share one station.
+    """
     r = rules.hubs.merge_m
     xy = np.asarray([[0.0, 0.0], [0.6 * r, 0.0], [1.2 * r, 0.0], [5 * r, 0.0], [5 * r + 1.0, 0.0]])
-    root = end_clusters(
-        lonlat=FRAME.lonlat_of(xy=xy),
-        owner=np.asarray([0, 1, 2, 3, 4], dtype=np.intp),
-        anchor=np.asarray([False, False, False, True, True]),
-        radius=r,
-    )
-    assert root.tolist() == [0, 0, 2, 3, 4]
+    root = end_clusters(lonlat=FRAME.lonlat_of(xy=xy), owner=np.asarray([0, 1, 2, 3, 4], dtype=np.intp), radius=r)
+    assert root.tolist() == [0, 0, 2, 3, 3]
+
+
+def test_end_clusters_never_join_both_ends_of_one_object_nor_two_existing_nodes(rules: Rules) -> None:
+    """A lift whose two stations lie within the merge distance keeps two nodes; two existing nodes never merge."""
+    r = rules.hubs.merge_m
+    xy = np.asarray([[0.0, 0.0], [0.5 * r, 0.0], [9 * r, 0.0], [9 * r + 1.0, 0.0]])
+    root = end_clusters(lonlat=FRAME.lonlat_of(xy=xy), owner=np.asarray([7, 7, -1, -1], dtype=np.intp), radius=r)
+    assert root.tolist() == [0, 1, 2, 3]
 
 
 def test_the_shortest_slope_route_skis_rather_than_riding_a_gondola_down(rules: Rules) -> None:
     """Regression: the least-skiing route rode the gondola down, 0 m skied, instead of skiing the run beside it."""
     m, ids = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", LiftType.GONDOLA)])
     g = build_graph(model=m, window=FLAT, rules=rules)
-    out = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["top"], end=ids["bot"])
-    assert isinstance(out, dict)
+    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["top"], end=ids["bot"])
+    assert res.kind == Outcome.DONE
+    out = res.value
     route = out[RunClass.EASY][Criterion.SHORTEST_SLOPE]
     assert route is not None
     assert [g.edge_kind[e] for e in route.edges] == [EdgeKind.SLOPE]
@@ -659,8 +694,9 @@ def test_the_shortest_slope_route_takes_the_least_distance_before_the_gentlest(r
         lifts=[("low", "high", LiftType.CHAIRLIFT)],
     )
     g = build_graph(model=m, window=FLAT, rules=rules)
-    out = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["s"], end=ids["e"])
-    assert isinstance(out, dict)
+    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["s"], end=ids["e"])
+    assert res.kind == Outcome.DONE
+    out = res.value
     route = out[RunClass.EASY][Criterion.SHORTEST_SLOPE]
     assert route is not None
     assert route.slope_length == pytest.approx(1000.0, rel=1e-3)
@@ -668,6 +704,60 @@ def test_the_shortest_slope_route_takes_the_least_distance_before_the_gentlest(r
     fewest = out[RunClass.EASY][Criterion.FEWEST_LIFTS]
     assert fewest is not None
     assert fewest.n_lifts == 0
+
+
+def bent(*, model: Model, paths: dict[str, list[tuple[float, float]]]) -> Model:
+    """The design with each named slope laid along its local (x, y) polyline on the ramp, densified every 25 m."""
+    b = Builder.of(model=model)
+    for sid, path in paths.items():
+        xy = np.asarray(path, dtype=np.float64)
+        arc = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))))
+        at = np.linspace(0.0, arc[-1], int(arc[-1] // 25.0) + 2)
+        pts = np.column_stack((np.interp(at, arc, xy[:, 0]), np.interp(at, arc, xy[:, 1])))
+        ll = FRAME.lonlat_of(xy=pts)
+        x = b.slopes[sid]
+        ll[0], ll[-1] = b.nodes[x.nodes[0]].lonlat, b.nodes[x.nodes[1]].lonlat
+        b.slopes[sid] = Slope(
+            id=x.id,
+            name=x.name,
+            source=x.source,
+            nodes=x.nodes,
+            breaks=(0, at.size - 1),
+            coords=np.column_stack([ll, 1000.0 + RAMP_RISE * pts[:, 1]]),
+            sketch=ll,
+            difficulty=x.difficulty,
+        )
+    return b.done()
+
+
+def test_a_route_that_may_not_zigzag_takes_the_least_way_that_stays_on_its_slopes(rules: Rules) -> None:
+    """Regression: the detour off a bulging slope was replaced by the bulge after the search, 2497 m long.
+
+    The least route left the bulge for a crossing run and rejoined it below; a run beside it reaches the end in 2236 m
+    without any detour, so that run is the least route that stays on its slopes.
+    """
+    m, ids = net(
+        nodes={
+            "top": on_ramp(x=0.0, y=0.0),
+            "bot": on_ramp(x=0.0, y=-2000.0),
+            "t_top": on_ramp(x=200.0, y=-300.0),
+            "t_bot": on_ramp(x=200.0, y=-1700.0),
+        },
+        slopes=[("top", "bot"), ("t_top", "t_bot"), ("top", "bot")],
+        lifts=[],
+    )
+    bulge = [(0.0, 0.0), (0.0, -400.0), (600.0, -1000.0), (0.0, -1600.0), (0.0, -2000.0)]
+    beside = [(0.0, 0.0), (-500.0, -1000.0), (0.0, -2000.0)]
+    model = bent(model=m, paths={"s1": bulge, "s3": beside})
+    g = build_graph(model=model, window=RAMP, rules=rules)
+    assert sum(1 for n in g.node_ids if n.startswith("x")) == 2  # the straight run crosses the bulge twice
+    res = plan(graph=g, classes=dict.fromkeys(model.slopes, RunClass.EASY), start=ids["top"], end=ids["bot"])
+    assert res.kind == Outcome.DONE
+    for c in Criterion:
+        route = res.value[RunClass.EASY][c]
+        assert route is not None
+        assert {g.edge_entity[e] for e in route.edges} == {"s3"}, c
+        assert route.slope_length == pytest.approx(2236.0, rel=1e-3)
 
 
 def test_no_route_names_its_cause_from_the_components(rules: Rules) -> None:
@@ -679,11 +769,11 @@ def test_no_route_names_its_cause_from_the_components(rules: Rules) -> None:
     g = build_graph(model=m, window=FLAT, rules=rules)
     classes = dict.fromkeys(m.slopes, RunClass.EASY)
     up = plan(graph=g, classes=classes, start=ids["bot"], end=ids["top"])
-    assert isinstance(up, Refusal)
+    assert up.kind == Outcome.REFUSED
     assert up.reason == RefusalReason.NO_ROUTE
     assert up.detail == {"why": NoRoute.DIRECTION.value}
     apart = plan(graph=g, classes=classes, start=ids["bot"], end=ids["far"])
-    assert isinstance(apart, Refusal)
+    assert apart.kind == Outcome.REFUSED
     assert apart.detail == {"why": NoRoute.SEPARATE.value}
 
 
@@ -691,7 +781,7 @@ def test_an_empty_design_on_a_terrain_window_builds_an_empty_network(rules_text:
     """Regression: a route worker set its window before any resort was loaded and crashed on the empty network."""
     s = booted_session(rules_text=rules_text)
     win = load_window(name="hochzeiger")
-    out = call(session=s, method="set_dem", args={"dem_meta": meta_of(win=win)}, buf=win.values.ravel())
+    out = call(session=s, method="set_dem", args={"dem_meta": meta_of(win=win)}, buf=win.buffer())
     assert "state" in out
     g = s.der().graph
     assert g.n_nodes == 0
@@ -716,13 +806,16 @@ def test_a_walk_only_route_shows_its_walk(hochzeiger: Session) -> None:
     given(cross=cast("SearchStrategy[list[float]]", st.lists(st.floats(-150.0, 150.0), min_size=1, max_size=50))),
 )
 def test_a_width_never_exceeds_its_terrain_limit_or_its_class_maximum(cross: list[float]) -> None:
-    """Regression: the class minimum never raises a width above what the cut limit allows."""
+    """Regression: a width is the terrain-feasible width or the class maximum, whichever is smaller."""
     c = np.asarray(cross, dtype=np.float64)
+    c_ok = 12.0
     for band in WIDTH_BAND.values():
-        w = slope_width(cross_slope=c, band=band)
-        assert np.all(w <= terrain_width(cross_slope=c))
+        w = slope_width(cross_slope=c, band=band, c_ok=c_ok)
+        limit = terrain_width(cross_slope=c, band=band, c_ok=c_ok)
+        assert np.all(w <= limit)
         assert np.all(w <= band.w_max)
-        assert np.all((w == band.w_max) | (w == terrain_width(cross_slope=c)))
+        assert np.all((w == band.w_max) | (w == limit))
+        assert np.all(w[np.abs(c) <= c_ok] == band.w_max)  # full width up to the class's median cross-slope
 
 
 def _load_twin(*, session: Session, shift_m: float) -> bool:
@@ -748,8 +841,12 @@ def _load_twin(*, session: Session, shift_m: float) -> bool:
     out = call(
         session=session,
         method="load_areas",
-        args={"areas": [{**area, "id": "other", "name": "Other", "features": [twin]}], "dem_meta": meta_of(win=win)},
-        buf=win.values.ravel(),
+        # An extra loaded resort of the search index, as a search loads only resorts.
+        args={
+            "areas": [{**area, "id": spare_resort_ids()[0], "name": "Other", "features": [twin]}],
+            "dem_meta": meta_of(win=win),
+        },
+        buf=win.buffer(),
     )
     assert "state" in out
     return any(x.source_id == "rebuilt" for x in session.model.slopes.values())
@@ -767,75 +864,17 @@ def test_a_distinct_piste_beside_a_deleted_one_is_imported(hochzeiger: Session) 
 
 # --- real resorts, loaded as the app loads them (slow: the cached DEM and the local data build) -------------------
 
-Box = tuple[float, float, float, float]
-
-
-def _segments_meet_box(*, line: F64, box: Box) -> bool:
-    """Whether any segment of a lon/lat line meets the box (Liang-Barsky clipping, vectorised over the segments)."""
-    a, b = line[:-1], line[1:]
-    lo = np.asarray(box[:2])
-    hi = np.asarray(box[2:])
-    d = b - a
-    with np.errstate(divide="ignore", invalid="ignore"):  # an axis-parallel segment has no crossing on that axis
-        t1, t2 = (lo - a) / d, (hi - a) / d
-    inside_axis = (a >= lo) & (a <= hi)
-    enter = np.where(d == 0, np.where(inside_axis, 0.0, np.inf), np.minimum(t1, t2))
-    leave = np.where(d == 0, np.where(inside_axis, 1.0, -np.inf), np.maximum(t1, t2))
-    first = np.maximum(np.amax(enter, axis=1), 0.0)
-    last = np.minimum(np.amin(leave, axis=1), 1.0)
-    return bool(np.any(first <= last))
-
-
-def _lines(*, feature: Json) -> list[F64]:
-    geometry = json_obj(value=json_obj(value=feature, where="feature")["geometry"], where="geometry")
-    kind = json_str(value=geometry["type"], where="geometry type")
-    coords = geometry["coordinates"]
-    if kind == "LineString":
-        return [np.asarray(json_rows(value=coords, where="coordinates"), dtype=np.float64)]
-    elif kind == "MultiLineString":
-        return [
-            np.asarray(json_rows(value=p, where="part"), dtype=np.float64)
-            for p in json_arr(value=coords, where="parts")
-        ]
-    else:
-        msg = f"unreachable: geometry {kind}"
-        raise ValueError(msg)
-
 
 @dataclass(frozen=True)
 class AppLoad:
-    """One resort as the app loads it: its area, the clipped unassigned cells it touches, and the terrain window."""
+    """One resort as the app loads it: its own area alone, and the terrain window of its box plus the window margin."""
 
     areas: list[Json]
     window: DemWindow
 
 
-def _touched_cells(*, box: Box) -> list[str]:
-    """The unassigned cells whose box touches the given one."""
-    w, s, e, n = box
-    rows = [
-        json_arr(value=r, where="cell")
-        for r in json_arr(value=load_json(text=(HF_DIR / "unassigned.json").read_text()), where="unassigned.json")
-    ]
-    boxes = [(json_str(value=r[0], where="cell id"), json_nums(value=r[1], where="cell box")) for r in rows]
-    return [cell for cell, (cw, cs, ce, cn) in boxes if cw <= e and ce >= w and cs <= n and cn >= s]
-
-
-def _clipped_cell(*, cell_id: str, pad: Box) -> dict[str, Json]:
-    """One unassigned cell with only the features that have a segment inside the padded area box."""
-    cell = json_obj(value=load_json(text=(HF_DIR / "unassigned" / f"{cell_id}.geojson").read_text()), where=cell_id)
-    features = [
-        f
-        for f in json_arr(value=cell["features"], where="features")
-        if any(_segments_meet_box(line=ln, box=pad) for ln in _lines(feature=f))
-    ]
-    return {**cell, "features": features}
-
-
 def app_load(*, area_id: str) -> AppLoad:
-    """The area plus the unassigned cells its box touches, clipped to the area box plus the window margin.
-
-    The window holds that padded box and the kept cell features plus the extension margin.
+    """The area as a search loads it: only the features alpinfans assigns it, on its box plus the window margin.
 
     Args:
         area_id: The alpinfans area id.
@@ -845,14 +884,9 @@ def app_load(*, area_id: str) -> AppLoad:
     """
     doc = json_obj(value=area_json(area_id=area_id), where=area_id)
     w, s, e, n = json_nums(value=doc["bbox"], where="bbox")
-    pad: Box = (w - WINDOW_MARGIN_DEG, s - WINDOW_MARGIN_DEG, e + WINDOW_MARGIN_DEG, n + WINDOW_MARGIN_DEG)
-    cells = [_clipped_cell(cell_id=c, pad=pad) for c in _touched_cells(box=(w, s, e, n))]
-    kept = [ln for c in cells for f in json_arr(value=c["features"], where="features") for ln in _lines(feature=f)]
-    points = np.vstack([np.zeros((0, 2)), *kept])
-    lo = np.minimum(np.asarray(pad[:2]), np.amin(points, axis=0, initial=np.inf) - EXTENSION_MARGIN_DEG)
-    hi = np.maximum(np.asarray(pad[2:]), np.amax(points, axis=0, initial=-np.inf) + EXTENSION_MARGIN_DEG)
-    bounds = Bounds(west=float(lo[0]), south=float(lo[1]), east=float(hi[0]), north=float(hi[1]))
-    return AppLoad(areas=[doc, *cells], window=read_window(path=cache_path(), bounds=bounds))
+    m = WINDOW_MARGIN_DEG
+    bounds = Bounds(west=w - m, south=s - m, east=e + m, north=n + m)
+    return AppLoad(areas=[doc], window=read_window(path=cache_path(), bounds=bounds))
 
 
 ISCHGL = "af-pin26"
@@ -869,6 +903,56 @@ def _resort(*, area_id: str, rules_text: str) -> Session:
 def _station(*, s: Session, lift: str, end: str) -> str:
     x = next(x for x in s.model.lifts.values() if x.name == lift)
     return {"bottom": x.bottom, "top": x.top}[end]
+
+
+def rejoined_slopes(*, graph: SkiGraph, edges: tuple[int, ...]) -> list[str]:
+    """The slopes a route leaves and comes back to farther down, the zigzag of a skier between two slopes."""
+    stretches: list[list[object]] = []  # [entity, is a slope, from, to] per run of edges on one object
+    for e in edges:
+        entity = graph.edge_entity[e]
+        if stretches and stretches[-1][0] == entity:
+            stretches[-1][3] = graph.edge_s1.item(e)
+        elif not stretches or stretches[-1][0] != entity:
+            stretches.append(
+                [entity, graph.edge_kind[e] == EdgeKind.SLOPE, graph.edge_s0.item(e), graph.edge_s1.item(e)]
+            )
+        else:
+            msg = "unreachable: an edge continues the last stretch or not"
+            raise ValueError(msg)
+    return [
+        str(b[0])
+        for i, a in enumerate(stretches)
+        for b in stretches[i + 1 :]
+        if a[1] and b[0] == a[0] and cast("float", b[2]) >= cast("float", a[3])
+    ]
+
+
+@pytest.mark.slow
+def test_no_planned_route_leaves_a_slope_to_rejoin_it_farther_down(rules_text: str) -> None:
+    """Regression: a route zigzagged between two slopes that cross or touch, leaving one and rejoining it farther down.
+
+    481 of 1222 Ischgl routes from lift tops to lift bottoms did so to save a few metres; such a detour is skied on the
+    slope itself.
+    """
+    s = _resort(area_id=ISCHGL, rules_text=rules_text)
+    d = s.der()
+    classes = {sid: info.run_class for sid, info in d.slopes.items()}
+    lifts = list(s.model.lifts.values())
+    routes = 0
+    for a, b in itertools.islice(itertools.product(lifts, lifts), 0, None, 7):
+        res = plan(graph=d.graph, classes=classes, start=a.top, end=b.bottom)
+        if a.top != b.bottom and res.kind == Outcome.DONE:
+            for by in res.value.values():
+                for route in by.values():
+                    if route is not None:
+                        routes += 1
+                        assert not rejoined_slopes(graph=d.graph, edges=route.edges), (a.name, b.name)
+        elif a.top == b.bottom or res.kind == Outcome.REFUSED:
+            continue
+        else:
+            msg = "unreachable: a pair is the same station, refused or planned"
+            raise ValueError(msg)
+    assert routes > 1000
 
 
 @pytest.mark.slow

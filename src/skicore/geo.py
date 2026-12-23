@@ -2,12 +2,13 @@
 """Local metric frame, bearings and polygon tests (vectorised)."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import TypeAliasType
 
 import numpy as np
 from numpy.typing import NDArray
 
-from skicore.constants import METRES_PER_DEG
+from skicore.constants import METRES_PER_DEG, PLAN_ARRAY_BYTES
 from skicore.kinds import COMPASS_ORDER
 
 # `TypeAliasType` instead of a plain assignment: under mypy's no-Any gate a bare `NDArray[...]` value is an expression
@@ -18,6 +19,20 @@ Arr = TypeAliasType("Arr", NDArray[np.bool_])
 # Floor of a squared length or a length (m², m): a zero-length segment or direction projects onto its one point
 # instead of dividing by zero.
 _TINY: float = 1e-12
+# The longest stretch float rounding leaves where two lines only touch at one point, m: a point, not a stretch.
+_POINT_M: float = 1e-6
+
+
+def lon_scale(*, lat: F64) -> F64:
+    """Metres per degree of longitude at each latitude: the east scale of the equirectangular frame there.
+
+    Args:
+        lat: Latitudes in degrees.
+
+    Returns:
+        The metres per degree of longitude.
+    """
+    return np.asarray(METRES_PER_DEG * np.cos(np.radians(lat)), dtype=np.float64)
 
 
 @dataclass(frozen=True)
@@ -27,10 +42,10 @@ class LocalFrame:
     lon0: float
     lat0: float
 
-    @property
+    @cached_property
     def kx(self) -> float:
         """Metres per degree of longitude at the frame's latitude."""
-        return METRES_PER_DEG * float(np.cos(np.radians(self.lat0)))
+        return float(lon_scale(lat=np.asarray(self.lat0)))
 
     def to_xy(self, *, lon: F64, lat: F64) -> tuple[F64, F64]:
         """Project longitudes and latitudes into the frame.
@@ -65,8 +80,8 @@ class LocalFrame:
         Returns:
             The points as (x, y) rows in metres.
         """
-        x, y = self.to_xy(lon=lonlat[:, 0], lat=lonlat[:, 1])
-        return np.column_stack((x, y))
+        # Both columns at once: the same arithmetic per coordinate as to_xy, without stacking two columns.
+        return np.asarray((lonlat[:, :2] - (self.lon0, self.lat0)) * (self.kx, METRES_PER_DEG), dtype=np.float64)
 
     def lonlat_of(self, *, xy: F64) -> F64:
         """Unproject an (n, 2) frame array to degrees.
@@ -77,8 +92,7 @@ class LocalFrame:
         Returns:
             The points as (lon, lat) rows in degrees.
         """
-        lon, lat = self.to_lonlat(x=xy[:, 0], y=xy[:, 1])
-        return np.column_stack((lon, lat))
+        return np.asarray((self.lon0, self.lat0) + xy[:, :2] / (self.kx, METRES_PER_DEG), dtype=np.float64)
 
 
 def frame_for(*, lonlat: F64) -> LocalFrame:
@@ -95,18 +109,18 @@ def frame_for(*, lonlat: F64) -> LocalFrame:
     return LocalFrame(lon0=float((lo.item(0) + hi.item(0)) / 2), lat0=float((lo.item(1) + hi.item(1)) / 2))
 
 
-def bearing_deg(*, dx: F64 | float, dy: F64 | float) -> F64:
-    """Compass bearing of a direction, 0 = north, clockwise.
+def row_blocks(*, rows: int, values_per_row: int) -> "list[slice[int, int, None]]":
+    """Blocks of rows whose float64 arrays of values_per_row values per row stay within the planning array bound.
 
     Args:
-        dx: East components.
-        dy: North components.
+        rows: The number of rows.
+        values_per_row: The float64 values one row holds across the arrays a block builds at once, at least 1.
 
     Returns:
-        The bearings in degrees in [0, 360).
+        The row slices, in order, covering every row once.
     """
-    bearing: F64 = np.mod(np.degrees(np.arctan2(dx, dy)), 360.0)
-    return np.asarray(bearing)
+    step = max(1, PLAN_ARRAY_BYTES // (np.dtype(np.float64).itemsize * values_per_row))
+    return [slice(k, min(k + step, rows)) for k in range(0, rows, step)]
 
 
 def pair_distance(*, a: F64, b: F64) -> F64:
@@ -121,7 +135,7 @@ def pair_distance(*, a: F64, b: F64) -> F64:
     Returns:
         The distances, m.
     """
-    kx = METRES_PER_DEG * np.cos(np.radians(0.5 * (a[:, 1] + b[:, 1])))
+    kx = lon_scale(lat=0.5 * (a[:, 1] + b[:, 1]))
     return np.asarray(np.hypot((a[:, 0] - b[:, 0]) * kx, (a[:, 1] - b[:, 1]) * METRES_PER_DEG))
 
 
@@ -183,6 +197,31 @@ def segments_cross_many(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
     return np.asarray((d1 * d2 < 0) & (d3 * d4 < 0))
 
 
+def crossing_pairs(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """Every pair of a segment a and a segment b that cross properly, in row-major order, in bounded blocks.
+
+    The exact orientation test of segments_cross_many over blocks of the segments a, each block's arrays within the
+    planning array bound, so two long lines never build one (m, n) matrix at once.
+
+    Args:
+        a0: Start points of the segments a, (m, 2).
+        a1: End points of the segments a, (m, 2).
+        b0: Start points of the segments b, (n, 2).
+        b1: End points of the segments b, (n, 2).
+
+    Returns:
+        The indices into a and into b of the crossing pairs.
+    """
+    # Each pair holds the four orientations and their two products at once: six values per segment b.
+    blocks = row_blocks(rows=a0.shape[0], values_per_row=6 * max(b0.shape[0], 1))
+    found = [np.nonzero(segments_cross_many(a0=a0[rows], a1=a1[rows], b0=b0, b1=b1)) for rows in blocks]
+    i = np.concatenate(
+        [np.zeros(0, dtype=np.intp), *(f[0] + rows.start for f, rows in zip(found, blocks, strict=True))]
+    )
+    j = np.concatenate([np.zeros(0, dtype=np.intp), *(f[1] for f in found)])
+    return i.astype(np.intp), j.astype(np.intp)
+
+
 def _on_segments(*, points: F64, s0: F64, s1: F64) -> Arr:
     """Whether each point lies on each closed segment, exactly: collinear and inside the segment's bounding box.
 
@@ -234,11 +273,11 @@ def polyline_inside_polygon(*, line_xy: F64, polygon_xy: F64) -> bool:
         Whether the polyline lies strictly inside.
     """
     edges0, edges1 = polygon_xy, np.roll(polygon_xy, -1, axis=0)
-    if _on_segments(points=line_xy, s0=edges0, s1=edges1).any():
-        return False
-    if not points_in_polygon(points_xy=line_xy[:1], polygon_xy=polygon_xy).item(0):
-        return False
-    return not bool(segments_meet_many(a0=line_xy[:-1], a1=line_xy[1:], b0=edges0, b1=edges1).any())
+    return (
+        not _on_segments(points=line_xy, s0=edges0, s1=edges1).any()
+        and bool(points_in_polygon(points_xy=line_xy[:1], polygon_xy=polygon_xy).item(0))
+        and not bool(segments_meet_many(a0=line_xy[:-1], a1=line_xy[1:], b0=edges0, b1=edges1).any())
+    )
 
 
 def segment_inside_polygon(*, a: F64, b: F64, polygon_xy: F64) -> bool:
@@ -271,11 +310,10 @@ def polygon_mask(*, polygon_xy: F64, x: F64, y: F64) -> Arr:
     ax, ay = polygon_xy[:, 0], polygon_xy[:, 1]
     bx, by = np.roll(ax, -1), np.roll(ay, -1)
     mask = np.zeros((len(y), len(x)), dtype=bool)
-    for r in range(len(y)):
+    straddles: Arr = (ay[None, :] > y[:, None]) != (by[None, :] > y[:, None])  # per row, the edges it crosses
+    for r in np.flatnonzero(straddles.any(axis=1)):
         yr = y[r : r + 1]
-        straddle: Arr = (ay > yr) != (by > yr)
-        if not straddle.any():
-            continue
+        straddle: Arr = straddles[r]
         xc = np.sort(ax[straddle] + (yr - ay[straddle]) * (bx[straddle] - ax[straddle]) / (by[straddle] - ay[straddle]))
         parity: NDArray[np.intp] = np.searchsorted(xc, x, side="right") % 2
         row: Arr = parity == 1
@@ -303,8 +341,47 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
     return d, t, np.sqrt(len2)
 
 
-def segment_distances(*, a0: F64, a1: F64, b0: F64, b1: F64) -> F64:
-    """The smallest distance between segment a and each segment b (n, 2): zero where they cross.
+def _foot_interval(*, u0: F64, du: F64) -> tuple[F64, F64]:
+    """The parameters along p, in [0, 1], whose foot u0 + t du on q lies inside q."""
+    flat = np.abs(du) < _TINY  # p is perpendicular to q: its foot never moves
+    safe = np.where(flat, 1.0, du)
+    ta, tb = -u0 / safe, (1.0 - u0) / safe
+    lo = np.where(flat, np.where((u0 >= 0) & (u0 <= 1), 0.0, 1.0), np.clip(np.minimum(ta, tb), 0.0, 1.0))
+    hi = np.where(flat, 1.0, np.clip(np.maximum(ta, tb), 0.0, 1.0))
+    return lo, np.maximum(hi, lo)
+
+
+def _mean_abs_linear(*, f0: F64, df: F64, lo: F64, hi: F64) -> F64:
+    """The mean of |f0 + df t| over t in [lo, hi], exact: one trapezoid, or two triangles where it changes sign."""
+    a, b = f0 + df * lo, f0 + df * hi
+    ga, gb = np.abs(a), np.abs(b)
+    mean = np.where(a * b >= 0, 0.5 * (ga + gb), (ga * ga + gb * gb) / np.maximum(2.0 * (ga + gb), _TINY))
+    return np.asarray(mean, dtype=np.float64)
+
+
+def _stretch_on(*, p0: F64, p1: F64, q0: F64, q1: F64) -> tuple[F64, F64]:
+    """The part of each segment p whose perpendicular foot falls inside segment q, with its distance to q.
+
+    The distance to q's line is linear along p, so its integral over the part is exact for straight segments.
+
+    Returns:
+        The (n,) stretch lengths and distance integrals.
+    """
+    dp, dq, off = p1 - p0, q1 - q0, p0 - q0
+    lq2 = np.maximum(np.sum(dq * dq, axis=-1), _TINY)
+    lo, hi = _foot_interval(u0=np.sum(off * dq, axis=-1) / lq2, du=np.sum(dp * dq, axis=-1) / lq2)
+    lq = np.sqrt(lq2)
+    f0 = (dq[..., 0] * off[..., 1] - dq[..., 1] * off[..., 0]) / lq
+    df = (dq[..., 0] * dp[..., 1] - dq[..., 1] * dp[..., 0]) / lq
+    length = (hi - lo) * np.hypot(dp[..., 0], dp[..., 1])
+    return length, _mean_abs_linear(f0=f0, df=df, lo=lo, hi=hi) * length
+
+
+def common_stretch_separation(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[F64, Arr]:
+    """The mean separation of segment a and each segment b (n, 2) over their common stretch, and their direction.
+
+    The common stretch is where each segment's perpendicular foot falls inside the other; the separation is the mean
+    distance over it, infinite where empty. No angle enters: a steep crossing has a short stretch far from it.
 
     Args:
         a0: Start of segment a (x, y).
@@ -313,48 +390,15 @@ def segment_distances(*, a0: F64, a1: F64, b0: F64, b1: F64) -> F64:
         b1: End points of the segments b, (n, 2).
 
     Returns:
-        The (n,) distances.
+        The (n,) separations and whether each b runs the same way as a.
     """
-    d = np.minimum.reduce(
-        (
-            project_onto_segments(points_xy=np.broadcast_to(a0, b0.shape), a=b0, b=b1)[0],
-            project_onto_segments(points_xy=np.broadcast_to(a1, b0.shape), a=b0, b=b1)[0],
-            project_onto_segments(points_xy=b0, a=np.broadcast_to(a0, b0.shape), b=np.broadcast_to(a1, b0.shape))[0],
-            project_onto_segments(points_xy=b1, a=np.broadcast_to(a0, b0.shape), b=np.broadcast_to(a1, b0.shape))[0],
-        )
-    )
-    cross = segments_cross_many(a0=a0[None, :], a1=a1[None, :], b0=b0, b1=b1)[0, :]
-    distances: F64 = np.where(cross, 0.0, d)
-    return np.asarray(distances)
-
-
-def side_by_side_opposite(*, a0: F64, a1: F64, b0: F64, b1: F64, max_angle_deg: float) -> Arr:
-    """Whether each segment b (n, 2) runs against a within `max_angle_deg` of antiparallel and overlaps it.
-
-    Overlap is measured along a's direction, so a true result means the two run side by side in opposite directions.
-
-    Args:
-        a0: Start of segment a (x, y).
-        a1: End of segment a (x, y).
-        b0: Start points of the segments b, (n, 2).
-        b1: End points of the segments b, (n, 2).
-        max_angle_deg: Largest deviation from antiparallel in degrees.
-
-    Returns:
-        The (n,) booleans.
-    """
-    da = a1 - a0
-    db = b1 - b0
-    na = float(np.hypot(da.item(0), da.item(1)))
-    nb = np.hypot(db[:, 0], db[:, 1])
-    cos = (db @ da) / np.maximum(na * nb, _TINY)
-    u = da / max(na, _TINY)
-    s0, s1 = (b0 - a0) @ u, (b1 - a0) @ u
-    far: F64 = np.minimum(np.maximum(s0, s1), na)
-    near: F64 = np.maximum(np.minimum(s0, s1), 0.0)
-    overlap = far - near > 0
-    antiparallel: Arr = cos <= -float(np.cos(np.radians(max_angle_deg)))
-    return np.asarray(antiparallel & overlap)
+    a0n, a1n = np.broadcast_to(a0, b0.shape), np.broadcast_to(a1, b0.shape)
+    len_a, int_a = _stretch_on(p0=a0n, p1=a1n, q0=b0, q1=b1)
+    len_b, int_b = _stretch_on(p0=b0, p1=b1, q0=a0n, q1=a1n)
+    both = (len_a > _POINT_M) & (len_b > _POINT_M)  # lines that only touch at a shared end share no stretch
+    sep = np.where(both, (int_a + int_b) / np.maximum(len_a + len_b, _TINY), np.inf)
+    same: Arr = (b1 - b0) @ (a1 - a0) > 0
+    return np.asarray(sep, dtype=np.float64), np.asarray(same)
 
 
 def compass_sector(*, bearing: F64) -> NDArray[np.intp]:

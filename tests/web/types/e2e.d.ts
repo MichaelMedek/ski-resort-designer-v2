@@ -20,6 +20,7 @@ interface PlannerNode {
   id: string;
   lon: number;
   lat: number;
+  z: number;
   is_station: boolean;
   degree: number;
 }
@@ -30,6 +31,8 @@ interface PlannerNode {
 interface PlannerSlope {
   id: string;
   name: string;
+  class: string;
+  class_set: boolean;
   coords: PlannerCoord[];
   stats: { length: number };
 }
@@ -67,6 +70,46 @@ interface PlannerState {
   slopes: PlannerSlope[];
   lifts: PlannerLift[];
   proposals: PlannerProposal[];
+  dem_window: { rects: PlannerRect[] } | null;
+  summary: PlannerSummary | null;
+}
+
+/**
+ * The counts and lengths of some slopes and lifts in the resort summary.
+ */
+interface PlannerCounts {
+  n_slopes: number;
+  n_lifts: number;
+  total_slope_length: number;
+  total_lift_length: number;
+}
+
+/**
+ * One connected resort of the summary: its own counts and those of the unconnected objects nearest it.
+ */
+interface PlannerCore {
+  id: string;
+  name: string;
+  figures: PlannerCounts;
+  loose: PlannerCounts;
+}
+
+/**
+ * The resort summary: the whole design and every connected resort, the largest first.
+ */
+interface PlannerSummary {
+  whole: PlannerCounts;
+  cores: PlannerCore[];
+}
+
+/**
+ * A rectangle of the terrain mosaic in DEM cells.
+ */
+interface PlannerRect {
+  row0: number;
+  col0: number;
+  rows: number;
+  cols: number;
 }
 
 /**
@@ -85,6 +128,7 @@ interface PlannerRoute {
   steps: PlannerRouteStep[];
   n_lifts: number;
   slope_length: number;
+  criteria: string[];
 }
 
 /**
@@ -99,6 +143,8 @@ interface HarnessApp {
   busy: boolean;
   drawing: boolean;
   selectedId: string | null;
+  selectedNodes: Set<string>;
+  mode: string | null;
   state: PlannerState;
   routes: PlannerRoutes | null;
   proposalTool: "connect" | "extend";

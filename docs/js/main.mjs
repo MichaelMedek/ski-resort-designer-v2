@@ -1,41 +1,19 @@
-// Boot, wiring and every user action. Each action is exactly one planner request (plus terrain growth when the worker asks for it); the main thread keeps only a read-only copy of the last state for rendering.
-import { BOOT_STAGES, LASSO_STAGES, LOAD_STAGES, TERRAIN_STAGES, createProgress, stageBytes } from "./loading.mjs";
-import {
-  ContractError,
-  areaUrl,
-  cachedJson,
-  cellUrl,
-  evictStale,
-  fetchVersion,
-  openCache,
-  parseArea,
-  parseCells,
-  parseIndex,
-  pinRevisions,
-} from "./hf.mjs";
+// Boot, wiring and every user action. Each action is exactly one planner request (a load or an edge click loads its terrain first); the main thread keeps only a read-only copy of the last state for rendering.
+import "./trusted.mjs";
+import { BOOT_STAGES, GROW_STAGES, LASSO_STAGES, LOAD_STAGES, createProgress, stageBytes } from "./loading.mjs";
+import { ContractError, areaUrl, downloadJson, fetchVersion, parseArea, parseIndex, pinRevisions } from "./hf.mjs";
 import { LASSO_MODES, connectMode, extendMode } from "./modes/extend.mjs";
-import { ROUTE_CAPS, ROUTE_CRITERIA, newDraft, panelContent } from "./ui/panel.mjs";
-import { WorkerError, createRpc } from "./rpc.mjs";
-import {
-  areasToFetch,
-  bboxOf,
-  cellsTouching,
-  clipCells,
-  contains,
-  featuresBox,
-  findObject,
-  pad,
-  refusalSentence,
-  union,
-} from "./state.mjs";
+import { ROUTE_CAPS, newDraft, panelContent, shownRoute } from "./ui/panel.mjs";
+import { WorkerError, createClient, createRpc } from "./rpc.mjs";
+import { areasToFetch, bboxOf, contains, findObject, lineBoxes, pad, refusalSentence, union } from "./state.mjs";
 import { crash, failureText, installCrashHandlers, isCrashed, requireElement } from "./crash.mjs";
-import { COVERAGE, withinCoverage } from "./eurodem.mjs";
+import { COVERAGE, GROWTH_MARGIN_DEG, RESORT_MARGIN_DEG } from "./eurodem.mjs";
 import { READ_ONLY_METHODS } from "./protocol.mjs";
-import { isLiftType, lookup } from "./planner.mjs";
+import { ROUTE_CRITERIA, isLiftType } from "./planner.mjs";
 import { createMap } from "./map.mjs";
 import { createOverlay } from "./layers.mjs";
 import { createSidebar } from "./ui/sidebar.mjs";
-import { itemAt, present } from "./strict.mjs";
+import { itemAt, present, unreachable } from "./strict.mjs";
 import { liftMode } from "./modes/lift.mjs";
 import { nodesMode } from "./modes/nodes.mjs";
 import { routeMode } from "./modes/route.mjs";
@@ -52,14 +30,15 @@ import { slopeMode } from "./modes/slope.mjs";
  * @typedef {import("./protocol.mjs").Route} Route
  * @typedef {import("./planner.mjs").LiftType} LiftType
  * @typedef {import("./state.mjs").IndexRow} IndexRow
- * @typedef {import("./state.mjs").CellRow} CellRow
  * @typedef {import("./state.mjs").Area} Area
+ * @typedef {Pick<Area, "id" | "bbox">} LoadedArea
  * @typedef {import("./rpc.mjs").Arguments} Arguments
  * @typedef {import("./rpc.mjs").PlannerWindow} PlannerWindow
  * @typedef {import("./hf.mjs").DataVersion} DataVersion
  * @typedef {import("./hf.mjs").Pinned} Pinned
- * @typedef {import("./eurodem.mjs").DemWindow} DemWindow
  * @typedef {import("./eurodem.mjs").WindowMeta} WindowMeta
+ * @typedef {import("./eurodem.mjs").Side} Side
+ * @typedef {import("./eurodem.mjs").TerrainEdge} TerrainEdge
  * @typedef {import("./map.mjs").MapView} MapView
  * @typedef {import("./layers.mjs").Overlay} Overlay
  * @typedef {import("../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} MapMouseEvent
@@ -97,7 +76,6 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(row: IndexRow) => void} loadResort - load the chosen resort
  * @property {(file: File) => void} loadProject - load a design file
  * @property {() => void} undo - undo the last change
- * @property {() => void} resetView - fly to the loaded resorts
  * @property {() => void} save - download the design file
  * @property {() => void} close - close the object panel
  * @property {() => void} startEdit - open the edit of the selected object
@@ -127,7 +105,6 @@ import { slopeMode } from "./modes/slope.mjs";
  * @typedef {object} App
  * @property {DataVersion | null} version - the data version, set at boot
  * @property {IndexRow[] | null} index - the search index, set at boot
- * @property {CellRow[] | null} unassigned - the unassigned cells, set at boot
  * @property {State | null} state - the last planner state, set at boot
  * @property {boolean} busy - whether an action is in flight
  * @property {boolean} drawing - whether the map is still drawing the result of the last action, while map input waits for it
@@ -153,21 +130,23 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(id: string) => string} nameOf - the name of a slope or lift
  */
 /**
+ * The loaded terrain as the terrain worker answers it: the disjoint rectangles, their values concatenated in the same order, and the bounds of the whole.
+ * @typedef {object} LoadedMosaic
+ * @property {WindowMeta[]} rects - the rectangles
+ * @property {Float32Array} values - their values
+ * @property {Box} bounds - the bounds of their bounding rectangle
+ */
+/**
  * A request of the terrain worker and its answer.
  * @typedef {object} TerrainOps
- * @property {{args: {version: string, dem: string}, result: Record<string, never>}} init - open the cache bucket and pin the DEM file
- * @property {{args: {bbox: Box, within: WindowMeta | null}, result: DemWindow}} window - load a DEM window that samples the box and holds the given cells
+ * @property {{args: {dem: string}, result: Record<string, never>}} init - pin the DEM file
+ * @property {{args: {boxes: Box[], keep: boolean}, result: LoadedMosaic}} mosaic - load the mosaic that samples every box, and holds the loaded terrain too when keep is true
+ * @property {{args: {rect: WindowMeta, side: Side}, result: LoadedMosaic}} edge - load the next natural range beyond an edge of the loaded terrain
  * @property {{args: {z: number, x: number, y: number}, result: ImageBitmap}} tile - render a terrain tile
  * @property {{args: {z: number, x: number, y: number}, result: import("./map.mjs").Drape}} drape - the drape of a topo tile on the current window
- * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the window, as the planner does for a design without terrain
- * @property {{args: {text: string}, result: import("./state.mjs").DesignSummary}} design - parse a design file off the main thread
+ * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the terrain, as the planner does for a design without terrain
  */
 
-// Terrain windows: the loaded resorts' bbox plus the initial margin; work beyond it loads the needed bbox plus the growth margin (product rules of the terrain windows).
-const WINDOW_MARGIN_DEG = 0.05;
-const GROWTH_MARGIN_DEG = 0.025;
-// The id of an unassigned-cell file is cell:<cell key>.
-const CELL_PREFIX = "cell:";
 const MAP_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);
 /**
  * One map input of a mode.
@@ -203,10 +182,10 @@ installCrashHandlers();
 const loadCard = createProgress(requireElement(document, "#loading", HTMLElement));
 const workCard = createProgress(requireElement(document, "#work", HTMLElement));
 /**
- * The bar that shows the running operation's progress, and the number of completed actions.
- * @type {{active: ReturnType<typeof createProgress> | null, done: number}}
+ * The bar that shows the running operation's progress, the number of completed actions and of namings after an accept.
+ * @type {{active: ReturnType<typeof createProgress> | null, done: number, named: number}}
  */
-const progress = { active: loadCard, done: 0 };
+const progress = { active: loadCard, done: 0, named: 0 };
 
 /**
  * @type {App}
@@ -214,7 +193,6 @@ const progress = { active: loadCard, done: 0 };
 const app = {
   version: null,
   index: null,
-  unassigned: null,
   state: null,
   busy: false,
   drawing: false,
@@ -240,10 +218,10 @@ const app = {
   nameOf,
 };
 /**
- * The loaded areas, derived from the planner's area_ids in setState; the cells of the planner's terrain window, authoritative over its edge bounds; the session's pinned dataset revisions and Cache Storage bucket; the URL of the last download.
- * @type {{areas: Area[], ids: Set<string>, planCells: WindowMeta | null, pinned: Pinned | null, cache: Cache | null, lastDownload: string | null}}
+ * The loaded areas, derived from the planner's area_ids in setState, each by its id and box alone, the only fields read here, so the page never keeps the features the planner holds; the rectangles of the planner's terrain mosaic, none while it holds no terrain; the session's pinned dataset revisions; the URL of the last download.
+ * @type {{areas: LoadedArea[], ids: Set<string>, rects: WindowMeta[], pinned: Pinned | null, lastDownload: string | null}}
  */
-const loaded = { areas: [], ids: new Set(), planCells: null, pinned: null, cache: null, lastDownload: null };
+const loaded = { areas: [], ids: new Set(), rects: [], pinned: null, lastDownload: null };
 
 /**
  * Stop the app with the crash screen for a failed action.
@@ -254,8 +232,10 @@ const crashFor = (error) => {
     crash(`The planner stopped (${error.error.type} error in ${error.error.where})`, error.error.message);
   } else if (error instanceof ContractError) {
     crash("A downloaded file breaks the data contract", error.message);
-  } else {
+  } else if (!(error instanceof WorkerError) && !(error instanceof ContractError)) {
     crash("The app stopped", failureText(error, String(error)));
+  } else {
+    throw new Error("unreachable: an error is a worker error, a contract error or another");
   }
 };
 
@@ -283,43 +263,17 @@ const onSlow = () => {
 
 /**
  * The client of the terrain worker.
- * @returns {{init: (version: string, dem: string) => Promise<Record<string, never>>, window: (bbox: Box, within: WindowMeta | null) => Promise<DemWindow>, tile: (z: number, x: number, y: number) => Promise<ImageBitmap>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>, design: (text: string) => Promise<import("./state.mjs").DesignSummary>}} its operations
+ * @returns {{init: (dem: string) => Promise<Record<string, never>>, mosaic: (boxes: Box[], keep: boolean) => Promise<LoadedMosaic>, edge: (edge: TerrainEdge) => Promise<LoadedMosaic>, tile: (z: number, x: number, y: number) => Promise<ImageBitmap>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>}} its operations
  */
 const createTerrainClient = () => {
-  const worker = new Worker(new URL("terrain_worker.mjs", import.meta.url), { type: "module" });
-  /**
-   * @type {Map<number, {resolve: (result: unknown) => void, reject: (error: Error) => void}>}
-   */
-  const pending = new Map();
-  const counter = { next: 1 };
-  worker.addEventListener(
-    "message",
-    /**
-     * One message of the terrain worker.
-     * @param {MessageEvent<{progress: string, pct: number} | {slow: string} | {id: number, result: unknown} | {id: number, error: import("./rpc.mjs").WorkerFailure}>} event - the message
-     * @throws {Error} when the reply answers no pending request
-     */
-    ({ data }) => {
-      if ("progress" in data) {
-        onProgress(data.progress, data.pct);
-      } else if ("slow" in data) {
-        onSlow();
-      } else {
-        const waiting = pending.get(data.id);
-        if (waiting === undefined) {
-          throw new Error(`the terrain worker answered the unknown request ${String(data.id)}`);
-        }
-        pending.delete(data.id);
-        if ("error" in data) {
-          waiting.reject(new WorkerError(data.error));
-        } else {
-          waiting.resolve(data.result);
-        }
-      }
+  const send = createClient({
+    worker: new Worker(new URL("terrain_worker.mjs", import.meta.url), { type: "module" }),
+    name: "terrain worker",
+    onProgress,
+    onSlow,
+    onFatal: (message) => {
+      crash("The terrain worker stopped", message);
     },
-  );
-  worker.addEventListener("error", (event) => {
-    crash("The terrain worker stopped", event.message);
   });
   /**
    * One request of the terrain worker.
@@ -329,82 +283,35 @@ const createTerrainClient = () => {
    * @returns {Promise<TerrainOps[O]["result"]>} its answer
    */
   const call = async (op, args) =>
-    new Promise((resolve, reject) => {
-      const id = counter.next;
-      counter.next += 1;
-      // The terrain worker answers each operation with the result of that operation.
-      const settle =
-        /**
-         * @type {(result: unknown) => void}
-         */
-        (resolve);
-      pending.set(id, { resolve: settle, reject });
-      worker.postMessage({ id, op, args });
-    });
+    // The terrain worker answers each operation with the result of that operation.
+    /** @type {Promise<TerrainOps[O]["result"]>} */ (send({ op, args }, []));
   return {
-    init: async (version, dem) => call("init", { version, dem }),
-    window: async (bbox, within) => call("window", { bbox, within }),
+    init: async (dem) => call("init", { dem }),
+    mosaic: async (boxes, keep) => call("mosaic", { boxes, keep }),
+    edge: async ({ rect, side }) => call("edge", { rect, side }),
     tile: async (z, x, y) => call("tile", { z, x, y }),
     drape: async (z, x, y) => call("drape", { z, x, y }),
     drop: async () => call("drop", {}),
-    design: async (text) => call("design", { text }),
   };
 };
 
 const terrain = createTerrainClient();
 
 /**
- * Whether two windows hold the same cells.
- * @param {WindowMeta} first - one window
- * @param {WindowMeta} second - the other window
- * @returns {boolean} true for the same cells
+ * Show a loaded mosaic as the terrain mesh, with its edges, and hand it to the planner as {meta, values}: the rectangles and their values in the same order. A mosaic of the same rectangles leaves the mesh as it is.
+ * @param {LoadedMosaic} mosaic - the loaded mosaic
+ * @returns {PlannerWindow} the terrain for the planner
  */
-const sameCells = (first, second) =>
-  first.row0 === second.row0 && first.col0 === second.col0 && first.rows === second.rows && first.cols === second.cols;
-
-/**
- * Load a DEM window, show it as terrain mesh and hand it to the planner as {meta, values}. The planner holds one window, and each new one holds the cells of the one before, so the window samples the given bbox and keeps the given cells; a window of the same cells leaves the mesh as it is.
- * @param {Box} bbox - the area the window must cover
- * @param {WindowMeta | null} within - the cells the window must keep, null for a fresh start
- * @returns {Promise<PlannerWindow>} the window for the planner
- */
-const loadWindow = async (bbox, within) => {
-  const win = await terrain.window(withinCoverage(bbox), within);
-  if (loaded.planCells === null || !sameCells(loaded.planCells, win.meta)) {
-    present(app.view, "the map").setTerrain(win.bounds);
+const plannerTerrain = (mosaic) => {
+  if (JSON.stringify(mosaic.rects) !== JSON.stringify(loaded.rects)) {
+    present(app.view, "the map").setTerrain(mosaic.bounds, mosaic.rects);
   }
-  loaded.planCells = win.meta;
+  loaded.rects = mosaic.rects;
   return {
-    meta: { ...win.meta, alpinfans_version: present(app.version, "the data version").alpinfans_version },
-    values: win.values,
+    meta: { rects: mosaic.rects, alpinfans_version: present(app.version, "the data version").alpinfans_version },
+    values: mosaic.values,
   };
 };
-
-/**
- * Load a window that keeps the planner's cells while the work card shows its download.
- * @param {Box} bbox - the area the window must cover
- * @returns {Promise<PlannerWindow>} the window for the planner
- */
-const loadWindowOnWorkCard = async (bbox) => {
-  workCard.start(TERRAIN_STAGES);
-  progress.active = workCard;
-  try {
-    return await loadWindow(bbox, loaded.planCells);
-  } finally {
-    workCard.finish();
-    progress.active = null;
-  }
-};
-
-/**
- * Terrain an action needs beyond the loaded window: inside a load or an extension their own bar shows the bytes, otherwise the work card does, so every download is visible and its watchdog message can appear.
- * @param {Box} bbox - the area the action needs
- * @returns {Promise<PlannerWindow>} the window for the planner
- */
-const growTerrain = async (bbox) =>
-  progress.active === null
-    ? loadWindowOnWorkCard(pad(bbox, GROWTH_MARGIN_DEG))
-    : loadWindow(pad(bbox, GROWTH_MARGIN_DEG), loaded.planCells);
 
 const rpc = createRpc({
   worker: new Worker(new URL("worker.mjs", import.meta.url), { type: "module" }),
@@ -413,7 +320,6 @@ const rpc = createRpc({
   onFatal: (message) => {
     crash("The planner stopped", message);
   },
-  growTerrain,
 });
 
 // --- state and rendering ----------------------------------------------------------------------------------------
@@ -441,10 +347,10 @@ const setState = (state) => {
   if (app.proposal >= state.proposals.length) {
     app.proposal = 0;
   }
-  // The planner's loaded areas are the only record of what is loaded: an undone load forgets its areas and cells, so loading them again fetches and imports them.
+  // The planner's loaded areas are the only record of what is loaded: an undone load forgets its areas, so loading them again fetches and imports them.
   const areaIds = new Set(state.area_ids);
   loaded.areas = loaded.areas.filter((area) => areaIds.has(area.id));
-  loaded.ids = new Set(state.area_ids.filter((id) => !id.startsWith(CELL_PREFIX)));
+  loaded.ids = areaIds;
 };
 
 /**
@@ -454,9 +360,11 @@ const setState = (state) => {
 const currentRoute = () => {
   if (app.routes === null) {
     return null;
+  } else if (typeof app.routes === "object") {
+    return shownRoute(app, app.routes);
+  } else {
+    throw unreachable(app.routes);
   }
-  const [criterion] = itemAt(ROUTE_CRITERIA, app.routeCriterion);
-  return lookup(lookup(app.routes, app.routeCap, "route cap"), criterion, "route criterion");
 };
 
 /**
@@ -483,6 +391,12 @@ const render = () => {
 };
 
 /**
+ * Whether map input and actions wait: a request is in flight, the map draws the last result, or the app crashed.
+ * @returns {boolean} true while fenced
+ */
+const isFenced = () => app.busy || app.drawing || isCrashed();
+
+/**
  * Count one completed action on <body> for the end-to-end tests.
  */
 const countDone = () => {
@@ -495,9 +409,21 @@ const countDone = () => {
  * @param {() => Promise<void> | undefined} work - the action
  */
 async function act(work) {
-  if (app.busy || app.drawing || isCrashed()) {
-    return;
+  const isOpen = !isFenced();
+  if (!isOpen) {
+    // Input while a request is in flight or the map draws is ignored.
+  } else if (isOpen) {
+    await runAction(work);
+  } else {
+    throw new Error("unreachable: input is fenced or open");
   }
+}
+
+/**
+ * Run one action that is not fenced: it clears the previous refusal, waits until the map draws its result and counts as done.
+ * @param {() => Promise<void> | undefined} work - the action
+ */
+async function runAction(work) {
   app.busy = true;
   app.message = null;
   app.detached = [];
@@ -525,11 +451,15 @@ async function act(work) {
 function replayInput() {
   const held = heldInput.splice(0);
   for (const [position, input] of held.entries()) {
-    if (app.busy || app.drawing || isCrashed()) {
+    const isOpen = !isFenced();
+    if (!isOpen) {
       heldInput.push(...held.slice(position));
       return;
+    } else if (isOpen) {
+      dispatchInput(input);
+    } else {
+      throw new Error("unreachable: input is fenced or open");
     }
-    dispatchInput(input);
   }
 }
 
@@ -548,42 +478,110 @@ const isRefused = (reply) => "refused" in reply;
 const hasState = (reply) => "state" in reply;
 
 /**
- * One planner request; a refusal leaves the state unchanged, names the reason in the panel and returns null.
+ * Whether a reply asks to confirm an edit that discards open proposals.
+ * @param {import("./rpc.mjs").Reply} reply - the reply
+ * @returns {reply is import("./protocol.mjs").ConfirmReply} true for the question
+ */
+const isConfirmation = (reply) => "confirm" in reply;
+
+/**
+ * The question before an edit that discards the open proposals it touches.
+ * @param {number} discards - the proposals it discards
+ * @returns {string} the question
+ */
+const discardEditQuestion = (discards) => {
+  const isOne = discards === 1;
+  if (isOne) {
+    return "This edit touches where an open proposal attaches and discards it. Apply the edit?";
+  } else if (!isOne) {
+    return `This edit touches where ${discards} open proposals attach and discards them. Apply the edit?`;
+  } else {
+    throw new Error("unreachable: one proposal or several");
+  }
+};
+
+/**
+ * One planner request; a refusal leaves the state unchanged, names the reason in the panel and returns null. An edit that would discard open proposals is applied only once the user confirms it; declining changes nothing and returns null.
  * @template {Method} M
  * @param {M} method - the planner method
  * @param {Arguments} args - its arguments
  * @param {Float32Array | null} buf - the terrain buffer
- * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal
- * @throws {Error} when a changing request answers without a state
+ * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal or a declined edit
  */
 async function request(method, args, buf) {
-  const result = await rpc.call(method, args, buf);
-  if (isRefused(result)) {
-    app.message = refusalSentence(result.refused);
-    return null;
-  }
-  if (!READ_ONLY_METHODS.has(method)) {
-    if (!hasState(result)) {
-      throw new Error(`${method} answered without a state`);
-    }
-    setState(result.state);
-  }
-  return result;
+  return confirmedReply(method, await rpc.call(method, args, buf));
 }
 
 /**
- * One lasso request while the work card shows the planner's stages.
- * @param {LassoTool} method - the lasso tool
- * @param {LonLat[]} lasso - the closed lasso
- * @returns {Promise<Replies[LassoTool] | null>} the reply, or null for a refusal
+ * The reply of a request as the app takes it: an edit that would discard open proposals is applied once the user confirms it, and its reply is then the edit's own.
+ * @template {Method} M
+ * @param {M} method - the planner method
+ * @param {import("./rpc.mjs").Reply} result - its reply
+ * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal or a declined edit
  */
-const lassoOnWorkCard = async (method, lasso) => {
-  workCard.start(LASSO_STAGES[method]);
-  progress.active = workCard;
+async function confirmedReply(method, result) {
+  if (isConfirmation(result)) {
+    const isDeclined = !confirm(discardEditQuestion(result.confirm.discards));
+    if (isDeclined) {
+      return null;
+    } else if (!isDeclined) {
+      return settledReply(method, await rpc.call("confirm_edit", {}, null));
+    } else {
+      throw new Error("unreachable: the user confirms or declines");
+    }
+  } else if (!isConfirmation(result)) {
+    return settledReply(method, result);
+  } else {
+    throw new Error("unreachable: a reply asks for confirmation or not");
+  }
+}
+
+/**
+ * A reply that asks nothing: a refusal names its reason in the panel and gives null, every other reply carries its state, which the app takes.
+ * @template {Method} M
+ * @param {M} method - the planner method
+ * @param {import("./rpc.mjs").Reply} result - its reply
+ * @returns {Replies[M] | null} the reply, or null for a refusal
+ */
+function settledReply(method, result) {
+  if (isConfirmation(result)) {
+    throw new Error(`${method} asked for a confirmation twice`);
+  } else if (isRefused(result) && hasState(result)) {
+    // An edit applied in part: its name is set, its capacity refused.
+    setState(result.state);
+    app.message = refusalSentence(result.refused);
+    return null;
+  } else if (isRefused(result)) {
+    app.message = refusalSentence(result.refused);
+    return null;
+  } else if (READ_ONLY_METHODS.has(method)) {
+    return /** @type {Replies[M]} */ (result);
+  } else if (!hasState(result)) {
+    throw new Error(`${method} answered without a state`);
+  } else if (hasState(result)) {
+    setState(result.state);
+    return /** @type {Replies[M]} */ (result);
+  } else {
+    throw new Error("unreachable: a reply asks, is refused, read-only, without a state or with one");
+  }
+}
+
+/**
+ * Run an operation while a progress card shows its stages; the panel that holds the work card shows with it, also when it has nothing else to show, so the progress is visible from its start.
+ * @template T
+ * @param {ReturnType<typeof createProgress>} card - the loading or the work card
+ * @param {ReadonlyArray<import("./loading.mjs").Stage>} stages - the operation's stages
+ * @param {() => Promise<T>} work - the operation
+ * @returns {Promise<T>} its result
+ */
+const onCard = async (card, stages, work) => {
+  card.start(stages);
+  progress.active = card;
+  render();
   try {
-    return await request(method, { lasso }, null);
+    return await work();
   } finally {
-    workCard.finish();
+    card.finish();
     progress.active = null;
   }
 };
@@ -593,23 +591,66 @@ const lassoOnWorkCard = async (method, lasso) => {
  * Only a new proposal set has a new tool: a refusal keeps the open proposals, and with them their tool.
  * @param {LassoTool} method - the lasso tool
  * @param {LonLat[]} lasso - the closed lasso
- * @returns {Promise<Replies[LassoTool] | null>} the reply, or null for a refusal
+ * @returns {Promise<Replies[LassoTool] | null>} the reply, or null for a refusal or when the user keeps the open proposals
  */
 async function lassoTool(method, lasso) {
-  const reply = await lassoOnWorkCard(method, lasso);
-  if (reply !== null) {
-    app.proposalTool = method;
+  const open = present(app.state, "the state").proposals.length;
+  // A new lasso's proposals replace the open ones, which is a discard of all of them, so it is confirmed first.
+  const isDeclined = open > 0 && !confirm(`Discard all ${String(open)} open proposals for the new lasso?`);
+  if (isDeclined) {
+    return null;
+  } else if (!isDeclined) {
+    const reply = await onCard(workCard, LASSO_STAGES[method], async () => request(method, { lasso }, null));
+    if (reply !== null) {
+      app.proposalTool = method;
+    }
+    return reply;
+  } else {
+    throw new Error("unreachable: the user keeps the open proposals or not");
   }
-  return reply;
 }
 
 /**
  * The name of a slope or lift of the state.
  * @param {string} id - the object id
- * @returns {string} its name
  */
 function nameOf(id) {
   return present(findObject(present(app.state, "the state"), id), `the object ${id}`).obj.name;
+}
+
+/**
+ * Count one naming after an accept on <body> for the end-to-end tests.
+ */
+const countNamed = () => {
+  progress.named += 1;
+  document.body.dataset["named"] = String(progress.named);
+};
+
+/**
+ * Show the names the planner gave after an accept.
+ * @param {import("./rpc.mjs").Reply} reply - the reply of name_objects
+ */
+const applyNamed = (reply) => {
+  if (!hasState(reply)) {
+    throw new Error("name_objects answered without a state");
+  } else if (hasState(reply)) {
+    setState(reply.state);
+    render();
+    countNamed();
+  } else {
+    throw new Error("unreachable: a reply carries a state or not");
+  }
+};
+
+/**
+ * Rename the objects that hold a placeholder after an accept or a load: the accept never waits for its names, each new object shows its placeholder until the planner, in the worker, gives it its place name, and the app stays open meanwhile.
+ */
+async function nameInBackground() {
+  try {
+    applyNamed(await rpc.call("name_objects", {}, null));
+  } catch (error) {
+    crashFor(error);
+  }
 }
 
 // --- actions ----------------------------------------------------------------------------------------------------
@@ -630,15 +671,11 @@ const enterMode = (mode) => {
 };
 
 /**
- * The terrain of a load: the resorts' bbox plus the initial margin, grown like any work beyond it to the whole line of every unassigned feature kept with them, so loading never needs a second window.
- * @param {Box} resorts - the resorts' bbox
- * @param {Area[]} cells - the clipped unassigned cells
- * @returns {Box} the window's area
+ * The boxes of the terrain of a load: each resort's box plus the resort margin; the terrain worker stitches their rectangles into the mosaic.
+ * @param {readonly Box[]} resorts - the resorts' boxes
+ * @returns {Box[]} the boxes
  */
-const loadBox = (resorts, cells) => {
-  const kept = featuresBox(cells);
-  return union([pad(resorts, WINDOW_MARGIN_DEG), ...(kept === null ? [] : [pad(kept, GROWTH_MARGIN_DEG)])]);
-};
+const loadBoxes = (resorts) => resorts.map((box) => pad(box, RESORT_MARGIN_DEG));
 
 /**
  * The bytes of the small boot files move no bar: the boot stages are the runtime's.
@@ -648,27 +685,17 @@ const ignoreBytes = () => {
 };
 
 /**
- * A cached dataset file of the boot.
- * @param {string} url - its URL
- * @returns {Promise<unknown>} the parsed JSON
- */
-const fetchBootFile = async (url) =>
-  cachedJson({ cache: present(loaded.cache, "the cache"), url, onBytes: ignoreBytes, onSlow });
-
-/**
- * Every area or cell file at once, each checked whole before anything filters it, while one stage shows the real bytes of all of them.
- * @param {string[]} urls - the area or cell files
- * @param {"data" | "cells"} stage - the stage their download drives
+ * Every area file at once, each checked whole, while the data stage shows the real bytes of all of them.
+ * @param {string[]} urls - the area files
  * @returns {Promise<Area[]>} the areas, in order
  */
-const fetchAll = async (urls, stage) => {
+const fetchAll = async (urls) => {
   const bytes = stageBytes(urls.length, (pct) => {
-    onProgress(stage, pct);
+    onProgress("data", pct);
   });
   return Promise.all(
     urls.map(async (url, file) => {
-      const data = await cachedJson({
-        cache: present(loaded.cache, "the cache"),
+      const data = await downloadJson({
         url,
         onBytes: bytes.onBytes(file),
         onSlow,
@@ -695,66 +722,39 @@ const download = (text) => {
 };
 
 /**
- * Every destructive action is confirmed first (deleting objects or nodes, cutting a connection, discarding all proposals); declining changes nothing. ↩️ Undo still reverts a confirmed one.
- * @param {string} question - the question
- * @returns {boolean} true when the user confirms
+ * The selected slope or lift, null while none is selected.
+ * @returns {ReturnType<typeof findObject>} the object and its kind
  */
-const isConfirmed = (question) => confirm(question);
-
-/**
- * Run a loading operation on the loading card.
- * @param {() => Promise<void>} work - the operation
- */
-const onLoadCard = async (work) => {
-  progress.active = loadCard;
-  loadCard.start(LOAD_STAGES);
-  try {
-    await work();
-  } finally {
-    loadCard.finish();
-    progress.active = null;
+const selectedObject = () => {
+  if (app.selectedId === null) {
+    return null;
+  } else if (typeof app.selectedId === "string") {
+    return findObject(present(app.state, "the state"), app.selectedId);
+  } else {
+    throw unreachable(app.selectedId);
   }
 };
 
 /**
- * Load the areas of a chosen resort the design does not hold yet, with the unassigned cells they touch.
- * @param {IndexRow} row - the chosen resort
- * @throws {Error} when the planner refuses the load
+ * The question before the selected nodes are deleted.
+ * @param {number} count - the number of selected nodes
  */
-const loadAreas = async (row) => {
-  const ids = areasToFetch(row, loaded.ids);
-  const pinned = present(loaded.pinned, "the pinned revisions");
-  const fresh = await fetchAll(
-    ids.map((id) => areaUrl(pinned, indexIds(), id)),
-    "data",
-  );
-  // The chosen resort is always recorded; the planner imports each source feature once, so one whose every feature came
-  // with another loaded area adds no object twice.
-  if (fresh.length === 0) {
-    return;
+const deleteNodesQuestion = (count) => {
+  if (count === 1) {
+    return "Delete this node?";
+  } else if (count !== 1) {
+    return `Delete these ${String(count)} nodes?`;
+  } else {
+    throw new Error("unreachable: one node is selected or several");
   }
-  const resorts = union([...loaded.areas, ...fresh].map((area) => bboxOf(area.bbox)));
-  // Every touching cell, loaded before or not: only its features near the new resorts come with them.
-  const keys = cellsTouching(
-    present(app.unassigned, "the unassigned cells"),
-    fresh.map((area) => bboxOf(area.bbox)),
-  );
-  const newBoxes = fresh.map((area) => bboxOf(area.bbox));
-  const cells = clipCells(
-    await fetchAll(
-      keys.map((key) => cellUrl(pinned, key)),
-      "cells",
-    ),
-    newBoxes,
-    WINDOW_MARGIN_DEG,
-  );
-  const win = await loadWindow(loadBox(resorts, cells), loaded.planCells);
-  const result = await app.request("load_areas", { areas: [...fresh, ...cells], dem_meta: win.meta }, win.values);
-  if (result === null) {
-    throw new Error("load_areas was refused");
-  }
-  loaded.areas.push(...fresh);
 };
+
+/**
+ * What the page keeps of a loaded area: its id and box; its features live in the planner alone.
+ * @param {Area} area - the area
+ * @returns {LoadedArea} its id and box
+ */
+const loadedArea = (area) => ({ id: area.id, bbox: area.bbox });
 
 /**
  * The ids of the search index, the only resorts the app downloads.
@@ -763,86 +763,136 @@ const loadAreas = async (row) => {
 const indexIds = () => new Set(present(app.index, "the search index").map((row) => row[0]));
 
 /**
- * Check a design file's summary before anything is downloaded for it: every resort must be one of the search index, and every node must lie inside the terrain coverage, so a file can neither reach another file or dataset nor ask for terrain beyond the DEM.
- * @param {import("./state.mjs").DesignSummary} summary - the design file's resorts and node positions
- * @throws {ContractError} when a resort is no resort of the index or a node lies outside the coverage
+ * Import newly fetched areas with their terrain into the planner and record them as loaded.
+ * @param {Area[]} fresh - the fetched areas, at least one
  */
-const checkDesign = (summary) => {
-  const ids = indexIds();
-  const foreign = summary.resort_ids.filter((id) => !ids.has(id));
-  const outside = summary.nodes.filter(
-    ([lon, lat]) => !contains(COVERAGE, { west: lon, south: lat, east: lon, north: lat }),
-  );
-  const isSound = foreign.length === 0 && outside.length === 0;
-  const isBroken = !isSound;
-  if (isSound) {
-    return;
-  } else if (isBroken) {
-    throw new ContractError(
-      `the design file names resorts outside the search index ${JSON.stringify(foreign)} or nodes outside the terrain coverage ${JSON.stringify(outside)}`,
-    );
+const importAreas = async (fresh) => {
+  // The loaded terrain stays, and the new resorts' terrain joins it.
+  const win = plannerTerrain(await terrain.mosaic(loadBoxes(fresh.map((area) => bboxOf(area.bbox))), true));
+  const result = await app.request("load_areas", { areas: fresh, dem_meta: win.meta }, win.values);
+  if (result === null) {
+    throw new Error("load_areas was refused");
+  } else if (result !== null) {
+    loaded.areas.push(...fresh.map((area) => loadedArea(area)));
   } else {
-    throw new Error("unreachable: a design file is sound or not");
+    throw new Error("unreachable: a load is refused or applied");
   }
 };
 
 /**
- * Load a design file: its resorts, their cells and the terrain of every node, then the design itself. The terrain worker parses the file, so a large one never blocks the page.
+ * Load the areas of a chosen resort the design does not hold yet: only the features alpinfans assigns them, never a feature of no area.
+ * @param {IndexRow} row - the chosen resort
+ */
+const loadAreas = async (row) => {
+  const ids = areasToFetch(row, loaded.ids);
+  const pinned = present(loaded.pinned, "the pinned revisions");
+  const fresh = await fetchAll(ids.map((id) => areaUrl(pinned, indexIds(), id)));
+  // The chosen resort is always recorded; the planner imports each source feature once, so one whose every feature came
+  // with another loaded area adds no object twice.
+  if (fresh.length === 0) {
+    // Nothing new to import.
+  } else if (fresh.length > 0) {
+    await importAreas(fresh);
+  } else {
+    throw new Error("unreachable: a load fetches new areas or none");
+  }
+};
+
+/**
+ * Check a design file's summary before anything is downloaded for it: every resort must be one of the search index, and every stored point must lie inside the terrain coverage, so a file can neither reach another file or dataset nor ask for terrain beyond the DEM.
+ * @param {import("./protocol.mjs").DesignSummary} summary - the design file's resorts and stored lines
+ */
+const checkDesign = (summary) => {
+  const ids = indexIds();
+  const foreign = summary.resort_ids.filter((id) => !ids.has(id));
+  const outside = summary.lines
+    .flat()
+    .filter(([lon, lat]) => !contains(COVERAGE, { west: lon, south: lat, east: lon, north: lat }));
+  if (foreign.length > 0 || outside.length > 0) {
+    throw new ContractError(
+      `the design file names resorts outside the search index ${JSON.stringify(foreign)} or points outside the terrain coverage ${JSON.stringify(outside)}`,
+    );
+  } else if (foreign.length === 0 && outside.length === 0) {
+    // A design of index resorts inside the coverage passes.
+  } else {
+    throw new Error("unreachable: a design lies inside the index and the coverage or not");
+  }
+};
+
+/**
+ * The terrain of a loaded design, which starts anew: its resorts' terrain exactly as loading them gives it, and every stored line of the design plus the growth margin, the union of all these boxes and no other cell; a design without resorts or geometry holds none.
+ * @param {object} design - the design's resorts and lines
+ * @param {Area[]} design.areas - its resorts
+ * @param {LonLat[][]} design.lines - its stored lines
+ * @returns {Promise<{meta: PlannerWindow["meta"] | null, values: Float32Array | null}>} the terrain for the planner
+ */
+const designTerrain = async ({ areas, lines }) => {
+  const resortBoxes = areas.map((area) => bboxOf(area.bbox));
+  const hasTerrain = resortBoxes.length > 0 || lines.length > 0;
+  const hasNoTerrain = !hasTerrain;
+  if (hasTerrain) {
+    const boxes = [...loadBoxes(resortBoxes), ...lineBoxes(lines).map((box) => pad(box, GROWTH_MARGIN_DEG))];
+    return plannerTerrain(await terrain.mosaic(boxes, false));
+  } else if (hasNoTerrain) {
+    loaded.rects = [];
+    // The terrain worker drops its terrain before the map asks it for the drape of the reloaded topo tiles.
+    await terrain.drop();
+    present(app.view, "the map").clearTerrain();
+    return { meta: null, values: null };
+  } else {
+    throw new Error("unreachable: a design holds terrain or none");
+  }
+};
+
+/**
+ * Load a design file: its resorts and the terrain under all its stored geometry, then the design itself. The planner checks the whole file and summarises it off the main thread, before anything is downloaded for it.
  * @param {string} text - the design file
- * @throws {Error} when the file breaks the contract or the planner refuses it
  */
 const loadDesign = async (text) => {
-  const summary = await terrain.design(text);
+  const summary = present(await app.request("design_summary", { project_json: text }, null), "the design summary");
   checkDesign(summary);
-  await onLoadCard(async () => {
+  await onCard(loadCard, LOAD_STAGES, async () => {
     const pinned = present(loaded.pinned, "the pinned revisions");
     const ids = indexIds();
-    const areas = await fetchAll(
-      summary.resort_ids.map((id) => areaUrl(pinned, ids, id)),
-      "data",
-    );
-    const resortBoxes = areas.map((area) => bboxOf(area.bbox));
-    const nodes = summary.nodes.map(([lon, lat]) => ({ west: lon, south: lat, east: lon, north: lat }));
-    const boxes = [...resortBoxes, ...nodes];
-    /**
-     * @type {{meta: PlannerWindow["meta"] | null, values: Float32Array | null}}
-     */
-    let dem = { meta: null, values: null };
-    /**
-     * @type {Area[]}
-     */
-    let cells = [];
-    if (boxes.length > 0) {
-      // The cells of the resorts, exactly as loading them did; the window also covers every node of the design.
-      const keys = cellsTouching(present(app.unassigned, "the unassigned cells"), resortBoxes);
-      cells = clipCells(
-        await fetchAll(
-          keys.map((key) => cellUrl(pinned, key)),
-          "cells",
-        ),
-        resortBoxes,
-        WINDOW_MARGIN_DEG,
-      );
-      // A loaded design starts its terrain afresh.
-      dem = await loadWindow(loadBox(union(boxes), cells), null);
-    } else {
-      // A design without resorts or nodes holds no terrain, so the next window starts afresh too.
-      loaded.planCells = null;
-      // The terrain worker drops its window before the map asks it for the drape of the reloaded topo tiles.
-      await terrain.drop();
-      present(app.view, "the map").clearTerrain();
-    }
-    const args = { project_json: text, areas: [...areas, ...cells], dem_meta: dem.meta };
+    const areas = await fetchAll(summary.resort_ids.map((id) => areaUrl(pinned, ids, id)));
+    const dem = await designTerrain({ areas, lines: summary.lines });
+    const args = { project_json: text, areas, dem_meta: dem.meta };
     const result = await app.request("load_project", args, dem.values);
     if (result === null) {
       throw new Error("load_project was refused");
-    }
-    loaded.areas = areas;
-    enterMode(null);
-    if (boxes.length > 0) {
-      present(app.view, "the map").flyTo(union(boxes));
+    } else if (result !== null) {
+      loaded.areas = areas.map((area) => loadedArea(area));
+      enterMode(null);
+      present(ui.sidebar, "the sidebar").forgetCore();
+      // A design saved before its names arrived holds placeholders, which are named again now.
+      void nameInBackground();
+      const boxes = [...areas.map((area) => bboxOf(area.bbox)), ...lineBoxes(summary.lines)];
+      if (boxes.length > 0) {
+        present(app.view, "the map").flyTo(union(boxes));
+      }
+    } else {
+      throw new Error("unreachable: a design load is refused or applied");
     }
   });
+};
+
+/**
+ * Load the next natural range beyond a clicked edge of the loaded terrain, while the work card shows its download, and derive the design on the grown terrain.
+ * @param {TerrainEdge} edge - the clicked edge
+ */
+const growAt = async (edge) =>
+  onCard(workCard, GROW_STAGES, async () => {
+    const win = plannerTerrain(await terrain.edge(edge));
+    await app.request("set_dem", { dem_meta: win.meta }, win.values);
+  });
+
+/**
+ * Whether the design holds anything a loaded design file would replace.
+ * @returns {boolean} true while it holds a resort or a node
+ */
+const isDesignEmpty = () => {
+  const state = present(app.state, "the state");
+  return state.resort_ids.length === 0 && state.nodes.length === 0;
 };
 
 /**
@@ -866,14 +916,84 @@ const nodesRequest = (method) => {
 };
 
 /**
- * Discard proposals.
+ * The sentence of a discard that took the proposals built on the discarded ones with it.
+ * @param {number} count - how many went with them
+ * @returns {string} the sentence
+ */
+const dependantsSentence = (count) => {
+  const isOne = count === 1;
+  if (isOne) {
+    return "Also discarded 1 proposal built on it.";
+  } else if (!isOne) {
+    return `Also discarded ${String(count)} proposals built on it.`;
+  } else {
+    throw new Error("unreachable: one proposal or several");
+  }
+};
+
+/**
+ * Discard proposals; the right panel names how many proposals built on them went with them.
  * @param {string[]} ids - the proposals
  */
 const discardProposals = (ids) => {
   run(async () => {
-    await app.request("discard_proposals", { proposal_ids: ids }, null);
+    const reply = present(await app.request("discard_proposals", { proposal_ids: ids }, null), "the discard reply");
     app.proposal = Math.min(app.proposal, Math.max(present(app.state, "the state").proposals.length - 1, 0));
+    const hasDependants = reply.dependants > 0;
+    if (hasDependants) {
+      // A proposal that built on a discarded one could no longer be accepted, so it went with it.
+      app.message = dependantsSentence(reply.dependants);
+    } else if (!hasDependants) {
+      // Only the chosen proposals went.
+    } else {
+      throw new Error("unreachable: a discard took dependants or none");
+    }
   });
+};
+
+/**
+ * A lift type button: it changes the type of the selected lift of another type, else toggles the lift mode with that type.
+ * @param {LiftType} type - the button's lift type
+ */
+const pressLiftButton = (type) => {
+  const found = selectedObject();
+  if (found !== null && found.kind === "lift" && found.obj.type !== type) {
+    const liftId = found.obj.id;
+    run(async () => {
+      await app.request("change_lift_type", { lift_id: liftId, type }, null);
+    });
+  } else if (found === null || found.kind !== "lift" || found.obj.type === type) {
+    run(() => {
+      const isActive = app.mode === "lift" && app.liftType === type;
+      const isInactive = !isActive;
+      if (isActive) {
+        enterMode(null);
+      } else if (isInactive) {
+        enterMode("lift");
+        app.liftType = type;
+      } else {
+        throw new Error("unreachable: a lift type is active or not");
+      }
+    });
+  } else {
+    throw new Error("unreachable: the selection is a lift of another type or not");
+  }
+};
+
+/**
+ * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, discarding all proposals); declining changes nothing. ↩️ Undo still reverts a confirmed one.
+ * @param {string} question - the question
+ * @param {() => void} action - the action
+ */
+const whenConfirmed = (question, action) => {
+  const isDeclined = !confirm(question);
+  if (isDeclined) {
+    // Declining changes nothing.
+  } else if (!isDeclined) {
+    action();
+  } else {
+    throw new Error("unreachable: the user confirms or declines");
+  }
 };
 
 /**
@@ -885,55 +1005,54 @@ function createActions() {
     toggleMode: (name) => {
       if (!isMode(name)) {
         throw new Error(`unknown mode ${name}`);
+      } else if (isMode(name)) {
+        const mode = name;
+        run(() => {
+          const isActive = app.mode === mode;
+          const isInactive = !isActive;
+          if (isActive) {
+            enterMode(null);
+          } else if (isInactive) {
+            enterMode(mode);
+          } else {
+            throw new Error("unreachable: a mode is active or not");
+          }
+        });
+      } else {
+        throw new Error("unreachable: a mode is known or not");
       }
-      const mode = name;
-      run(() => {
-        enterMode(app.mode === mode ? null : mode);
-      });
     },
     liftButton: (name) => {
       if (!isLiftType(name)) {
         throw new Error(`unknown lift type ${name}`);
+      } else if (isLiftType(name)) {
+        pressLiftButton(name);
+      } else {
+        throw new Error("unreachable: a lift type is known or not");
       }
-      const type = name;
-      const found = app.selectedId === null ? null : findObject(present(app.state, "the state"), app.selectedId);
-      if (found !== null && found.kind === "lift" && found.obj.type !== type) {
-        const liftId = found.obj.id;
-        run(async () => {
-          await app.request("change_lift_type", { lift_id: liftId, type }, null);
-        });
-        return;
-      }
-      run(() => {
-        if (app.mode === "lift" && app.liftType === type) {
-          enterMode(null);
-        } else {
-          enterMode("lift");
-          app.liftType = type;
-        }
-      });
     },
     loadResort: (row) => {
       run(async () => {
-        await onLoadCard(async () => loadAreas(row));
+        await onCard(loadCard, LOAD_STAGES, async () => loadAreas(row));
         present(app.view, "the map").flyTo(bboxOf(row[5]));
       });
     },
     loadProject: (file) => {
-      run(async () => {
-        await loadDesign(await file.text());
-      });
+      // A loaded design replaces the current one and its undo steps, so a design that holds anything is replaced only after confirmation.
+      const isKept = !isDesignEmpty() && !confirm(`Replace the current design with ${file.name}?`);
+      if (isKept) {
+        // Declining keeps the current design.
+      } else if (!isKept) {
+        run(async () => {
+          await loadDesign(await file.text());
+        });
+      } else {
+        throw new Error("unreachable: the current design is kept or replaced");
+      }
     },
     undo: () => {
       run(async () => {
         await app.request("undo", {}, null);
-      });
-    },
-    resetView: () => {
-      run(() => {
-        present(app.view, "the map").flyTo(
-          loaded.areas.length > 0 ? union(loaded.areas.map((area) => bboxOf(area.bbox))) : COVERAGE,
-        );
       });
     },
     save: () => {
@@ -941,8 +1060,11 @@ function createActions() {
         const result = await app.request("save", {}, null);
         if (result === null || typeof result.project_json !== "string") {
           throw new TypeError("save returned no project_json string");
+        } else if (typeof result.project_json === "string") {
+          download(result.project_json);
+        } else {
+          throw new Error("unreachable: a save returns its project_json string or not");
         }
-        download(result.project_json);
       });
     },
     close: () => {
@@ -964,35 +1086,28 @@ function createActions() {
       });
     },
     deleteObject: (id) => {
-      if (!isConfirmed(`Delete ${app.nameOf(id)}?`)) {
-        return;
-      }
-      run(async () => {
-        await app.request("delete_object", { object_id: id }, null);
+      whenConfirmed(`Delete ${app.nameOf(id)}?`, () => {
+        run(async () => {
+          await app.request("delete_object", { object_id: id }, null);
+        });
       });
     },
     mergeNodes: () => {
       nodesRequest("merge_nodes");
     },
     deleteNodes: () => {
-      if (
-        !isConfirmed(
-          app.selectedNodes.size === 1 ? "Delete this node?" : `Delete these ${app.selectedNodes.size} nodes?`,
-        )
-      ) {
-        return;
-      }
-      nodesRequest("delete_nodes");
+      whenConfirmed(deleteNodesQuestion(app.selectedNodes.size), () => {
+        nodesRequest("delete_nodes");
+      });
     },
     cut: () => {
-      if (!isConfirmed("Cut the connection between these two nodes?")) {
-        return;
-      }
-      run(async () => {
-        const [first, second] = app.selectedNodes;
-        if ((await app.request("cut_connection", { a: first, b: second }, null)) !== null) {
-          app.selectedNodes.clear();
-        }
+      whenConfirmed("Cut the connection between these two nodes?", () => {
+        run(async () => {
+          const [first, second] = app.selectedNodes;
+          if ((await app.request("cut_connection", { a: first, b: second }, null)) !== null) {
+            app.selectedNodes.clear();
+          }
+        });
       });
     },
     routeCap: (cap) => {
@@ -1013,17 +1128,19 @@ function createActions() {
     },
     accept: (ids) => {
       run(async () => {
-        await app.request("accept", { proposal_ids: ids }, null);
+        const reply = await app.request("accept", { proposal_ids: ids }, null);
+        if (reply !== null) {
+          void nameInBackground();
+        }
       });
     },
     discard: (ids) => {
       discardProposals(ids);
     },
     discardAll: (ids) => {
-      if (!isConfirmed(`Discard all ${ids.length} proposals?`)) {
-        return;
-      }
-      discardProposals(ids);
+      whenConfirmed(`Discard all ${ids.length} proposals?`, () => {
+        discardProposals(ids);
+      });
     },
   };
 }
@@ -1037,28 +1154,58 @@ const selectMode = {
     run(async () => {
       // Cables hang above the draped slopes on screen, so a lift under the mouse wins.
       const lift = await present(ui.overlay, "the overlay").pickLift(event.point);
-      const slope = lift === null ? slopeAt(app, event) : null;
-      if (slope === null && lift === null) {
-        return;
+      if (lift !== null) {
+        app.selectedId = lift;
+        app.draft = null;
+      } else if (lift === null) {
+        const slope = slopeAt(app, event);
+        if (slope === null) {
+          // A click on neither keeps the selection.
+        } else if (typeof slope === "string") {
+          app.selectedId = slope;
+          app.draft = null;
+        } else {
+          throw unreachable(slope);
+        }
+      } else {
+        throw unreachable(lift);
       }
-      app.selectedId = lift === null ? slope : lift;
-      app.draft = null;
     });
-  },
-  dblclick: () => {
-    // A double-click outside every mode does nothing.
   },
 };
 
 /**
- * Hand one map input to the active mode.
+ * The input handlers of the active mode, or of the selection outside every mode.
+ * @returns {ModeHandlers} the handlers
+ */
+const activeHandlers = () => {
+  if (app.mode === null) {
+    return selectMode;
+  } else if (typeof app.mode === "string") {
+    return MODES[app.mode];
+  } else {
+    throw unreachable(app.mode);
+  }
+};
+
+/**
+ * Hand one map input to the active mode; in every mode a click on an edge of the loaded terrain loads the next range beyond it instead, and a double-click there reaches no mode either.
  * @param {MapInput} input - the input
  */
 function dispatchInput({ type, event }) {
-  const mode = app.mode === null ? selectMode : MODES[app.mode];
-  const handler = mode[type];
-  if (handler !== undefined) {
-    handler(app, event);
+  const isClick = type === "click" || type === "dblclick";
+  const edge = isClick && present(app.view, "the map").edgeAt(event.point);
+  if (edge !== false && edge !== null) {
+    if (type === "click") {
+      run(async () => growAt(edge));
+    }
+  } else if (edge === false || edge === null) {
+    const handler = activeHandlers()[type];
+    if (handler !== undefined) {
+      handler(app, event);
+    }
+  } else {
+    throw unreachable(edge);
   }
 }
 
@@ -1067,16 +1214,28 @@ function dispatchInput({ type, event }) {
  * @param {MaplibreMap} map - the map
  */
 const routeMapEvents = (map) => {
+  // The edge of the loaded terrain under the mouse is highlighted in every mode, the sign that a click there loads more terrain; like every map input it waits behind the fence, since a pending edge update has replaced the edges the map has not drawn yet.
+  map.on("mousemove", (event) => {
+    const isOpen = !isFenced();
+    if (!isOpen) {
+      // Fenced input highlights no edge: the edges the map shows may be replaced before it draws the new ones.
+    } else if (isOpen) {
+      present(app.view, "the map").hoverEdge(event.point);
+    } else {
+      throw new Error("unreachable: map input is fenced or open");
+    }
+  });
   for (const type of MAP_EVENTS) {
     map.on(type, (event) => {
       if (app.busy || isCrashed()) {
-        return;
-      }
-      if (app.drawing) {
+        // Input while a request is in flight is ignored.
+      } else if (app.drawing) {
         heldInput.push({ type, event });
-        return;
+      } else if (!app.drawing) {
+        dispatchInput({ type, event });
+      } else {
+        throw new Error("unreachable: the map draws or not");
       }
-      dispatchInput({ type, event });
     });
   }
 };
@@ -1084,31 +1243,14 @@ const routeMapEvents = (map) => {
 // --- boot -------------------------------------------------------------------------------------------------------
 
 /**
- * A terrain tile for the map; a failed one stops the app.
- * @param {number} z - zoom
- * @param {number} x - column
- * @param {number} y - row
- * @returns {Promise<ImageBitmap>} the tile
+ * An answer of the terrain worker the map asks for, a terrain tile or a topo tile's drape; a failed one stops the app.
+ * @template T
+ * @param {Promise<T>} answer - the answer
+ * @returns {Promise<T>} the same answer
  */
-const terrainTile = async (z, x, y) => {
+const crashing = async (answer) => {
   try {
-    return await terrain.tile(z, x, y);
-  } catch (error) {
-    crashFor(error);
-    throw error;
-  }
-};
-
-/**
- * The drape of a topo tile on the current window; a failed one stops the app.
- * @param {number} z - zoom
- * @param {number} x - column
- * @param {number} y - row
- * @returns {Promise<import("./map.mjs").Drape>} the drape
- */
-const topoDrape = async (z, x, y) => {
-  try {
-    return await terrain.drape(z, x, y);
+    return await answer;
   } catch (error) {
     crashFor(error);
     throw error;
@@ -1117,17 +1259,14 @@ const topoDrape = async (z, x, y) => {
 
 /**
  * The designer runs only as its own page: a static page cannot forbid other sites to frame it, so a framed one stops before it loads anything.
- * @throws {Error} when the page is shown inside a frame
  */
 const requireOwnPage = () => {
-  const isOwnPage = window.top === window.self;
-  const isFramed = !isOwnPage;
-  if (isOwnPage) {
-    return;
-  } else if (isFramed) {
+  if (window.top !== window.self) {
     throw new Error("the designer runs only as its own page, never inside a frame of another page");
+  } else if (window.top === window.self) {
+    // The designer runs as its own page.
   } else {
-    throw new Error("unreachable: a page is framed or not");
+    throw new Error("unreachable: the page is framed or its own");
   }
 };
 
@@ -1141,42 +1280,42 @@ const pinVersion = async () => {
 };
 
 /**
- * Boot the planner, the map, the cache and the search data, then wire the input.
+ * Boot the planner, the map and the search data, then wire the input.
  */
 const boot = async () => {
   requireOwnPage();
   loadCard.start(BOOT_STAGES);
   const [{ pinned, version }, view] = await Promise.all([
     pinVersion(),
-    createMap({ container: requireElement(document, "#map", HTMLElement), terrainTile, drape: topoDrape }),
+    createMap({
+      container: requireElement(document, "#map", HTMLElement),
+      terrainTile: async (z, x, y) => crashing(terrain.tile(z, x, y)),
+      drape: async (z, x, y) => crashing(terrain.drape(z, x, y)),
+    }),
   ]);
   loaded.pinned = pinned;
   app.version = version;
   app.view = view;
-  ui.overlay = createOverlay(view.map);
-  loaded.cache = await openCache(version.alpinfans_version);
-  await evictStale(loaded.cache, pinned);
-  await terrain.init(version.alpinfans_version, pinned.dem);
-  const [index, unassigned] = await Promise.all([
-    fetchBootFile(`${pinned.areas}index.json`),
-    fetchBootFile(`${pinned.areas}unassigned.json`),
-  ]);
-  app.index = parseIndex(index);
-  app.unassigned = parseCells(unassigned);
+  ui.overlay = createOverlay(view.map, (cursorState) => view.cursor(cursorState));
+  await terrain.init(pinned.dem);
+  app.index = parseIndex(await downloadJson({ url: `${pinned.areas}index.json`, onBytes: ignoreBytes, onSlow }));
   // The planner names new objects after the places of the search index, so it boots with it.
   const first = await rpc.call("boot", { index: app.index }, null);
   if (!hasState(first)) {
     throw new Error("boot answered without a state");
+  } else if (hasState(first)) {
+    setState(first.state);
+    ui.sidebar = createSidebar(app);
+    loadCard.finish();
+    progress.active = null;
+    render();
+    await view.settled();
+    // Map input starts once the first state is drawn, so it never picks against features not drawn yet.
+    routeMapEvents(view.map);
+    countDone();
+  } else {
+    throw new Error("unreachable: boot answers with a state or without");
   }
-  setState(first.state);
-  ui.sidebar = createSidebar(app);
-  loadCard.finish();
-  progress.active = null;
-  render();
-  await view.settled();
-  // Map input starts once the first state is drawn, so it never picks against features not drawn yet.
-  routeMapEvents(view.map);
-  countDone();
 };
 
 try {

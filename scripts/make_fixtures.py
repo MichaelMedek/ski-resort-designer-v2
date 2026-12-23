@@ -5,11 +5,11 @@ python scripts/make_fixtures.py
 """
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, assert_never
 
 import imagecodecs
 import numpy as np
-from sets import HF_DIR, ROOT, report
+from sets import HF_DIR, ROOT, area_bounds, report
 
 from skicore.constants import DEM_WIDTH
 from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_str, load_json
@@ -26,7 +26,6 @@ AREAS = {
     "lermoos": "d5a7de306263a468a29d6d1c9fa093ed27b6452d",
     "biberwier": "8f63ee82162e69c39d10e6a73b73d005b4028fcd",
 }
-MARGIN_DEG = 0.02  # enough terrain around the areas for the router corridor and the extension fields
 NODATA_BOUNDS = Bounds(west=7.98, south=42.99, east=8.02, north=43.01)  # straddles a no-data edge of the published file
 STRIP_ROWS = 4  # the strips of the decoder test, saved as raw0 to raw3
 POSITION_DIMS = 2  # a dataset position is [lon, lat]
@@ -38,21 +37,13 @@ def _area(*, area_id: str) -> dict[str, Json]:
     return json_obj(value=load_json(text=text), where=area_id)
 
 
-def _bbox(*, docs: list[dict[str, Json]]) -> Bounds:
-    boxes = [json_nums(value=d["bbox"], where="bbox") for d in docs]
-    b = np.asarray(boxes, dtype=np.float64)
-    m = MARGIN_DEG
-    return Bounds(
-        west=float(b[:, 0].min() - m),
-        south=float(b[:, 1].min() - m),
-        east=float(b[:, 2].max() + m),
-        north=float(b[:, 3].max() + m),
-    )
+def _box(*, doc: dict[str, Json]) -> list[float]:
+    return json_nums(value=doc["bbox"], where="bbox")
 
 
 def _window(*, name: str, bounds: Bounds) -> None:
-    w = read_window(path=cache_path(), bounds=bounds)
-    np.savez_compressed(FIX / f"win_{name}.npz", values=w.values, row0=w.row0, col0=w.col0)
+    (r,) = read_window(path=cache_path(), bounds=bounds).rects  # one bounding box reads as one rectangle
+    np.savez_compressed(FIX / f"win_{name}.npz", values=r.values, row0=r.row0, col0=r.col0)
 
 
 def _strips() -> None:
@@ -109,9 +100,14 @@ def _check_positions(*, feature: Json, where: str) -> None:
         msg = f"unreachable: geometry type {kind} is a line, several or neither"
         raise ValueError(msg)
     for part in parts:
-        if not all(len(json_arr(value=p, where=where)) == POSITION_DIMS for p in json_arr(value=part, where=where)):
+        flat = all(len(json_arr(value=p, where=where)) == POSITION_DIMS for p in json_arr(value=part, where=where))
+        if not flat:
             msg = f"{where}: a position is not [lon, lat]"
             raise SystemExit(msg)
+        elif flat:
+            continue
+        else:
+            assert_never(flat)
 
 
 def main() -> None:
@@ -122,8 +118,8 @@ def main() -> None:
         for f in json_arr(value=d["features"], where=k):
             _check_positions(feature=f, where=k)
         (FIX / f"area_{k}.geojson").write_text(json.dumps(d, indent=4, ensure_ascii=False) + "\n")
-    _window(name="hochzeiger", bounds=_bbox(docs=[docs["hochzeiger"]]))
-    _window(name="pair", bounds=_bbox(docs=[docs["lermoos"], docs["biberwier"]]))
+    _window(name="hochzeiger", bounds=area_bounds(boxes=[_box(doc=docs["hochzeiger"])]))
+    _window(name="pair", bounds=area_bounds(boxes=[_box(doc=docs["lermoos"]), _box(doc=docs["biberwier"])]))
     _window(name="nodata", bounds=NODATA_BOUNDS)
     _strips()
     version = json_obj(value=load_json(text=(HF_DIR / "version.json").read_text()), where="version.json")

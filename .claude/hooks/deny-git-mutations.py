@@ -207,17 +207,21 @@ def strip_git_level_options(tokens: list[str]) -> list[str]:
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        if tok in GIT_OPTS_WITH_VALUE:
-            i += 2
-        elif (
+        standalone = (
             tok in GIT_OPTS_STANDALONE
             or any(tok.startswith(opt + "=") for opt in GIT_OPTS_WITH_VALUE)
             or tok.startswith("-c")
             and tok != "-c"
-        ):
+        )
+        if tok in GIT_OPTS_WITH_VALUE:
+            i += 2
+        elif standalone:
             i += 1
-        else:
+        elif not standalone:
             break
+        else:
+            msg = f"unreachable: git option {tok} is standalone or not"
+            raise ValueError(msg)
     return tokens[i:]
 
 
@@ -401,14 +405,25 @@ def structural_scan(command: str) -> str | None:
 
     segment: list[str] = []
     for tok in tokens:
-        if tok in SEGMENT_SEPARATORS:
-            reason = check_segment(segment) if segment else None
+        separator = tok in SEGMENT_SEPARATORS
+        if separator:
+            reason = segment_reason(segment)
             if reason:
                 return reason
             segment = []
-        else:
+        elif not separator:
             segment.append(tok)
-    return check_segment(segment) if segment else None
+        else:
+            msg = f"unreachable: token {tok} is a separator or not"
+            raise ValueError(msg)
+    return segment_reason(segment)
+
+
+def segment_reason(segment: list[str]) -> str | None:
+    """The deny reason of one command segment; an empty segment has none."""
+    if not segment:
+        return None
+    return check_segment(segment)
 
 
 # === Entry point ============================================================

@@ -21,4 +21,4 @@ const counts = buildPrograms().map(({ name, program }) => {
   }
   return diagnostics.length;
 });
-process.exitCode = counts.every((count) => count === 0) ? 0 : 1;
+process.exitCode = Number(counts.some((count) => count > 0));

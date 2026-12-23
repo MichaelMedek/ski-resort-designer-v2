@@ -6,20 +6,25 @@ It derives classes, lift geometry, graph, core flags, capacities, widths, names 
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
+from itertools import pairwise
 from typing import assert_never
 
 import numpy as np
 
 from skicore.capacity import LiftCapacity, lift_capacity
 from skicore.classify import classify
-from skicore.errors import ContractError, Refusal
+from skicore.cores import CoreGroup, core_groups
+from skicore.earthwork import SideCut, needs_unrealistic, side_cut
+from skicore.errors import ContractError
 from skicore.geo import F64, frame_for
+from skicore.glide import GlideMemo, entry_heads, memo_glide, new_glide_memo, node_head, profile_key, prune_glides
 from skicore.graph import Core, SkiGraph, build_graph, core
-from skicore.kinds import LiftOrigin, RunClass, Stage
+from skicore.kinds import Outcome, Reach, RunClass, Stage
 from skicore.lifts import LiftGeometry, LiftLine, build, range_notes
+from skicore.loading import same_object_tol
 from skicore.model import Builder, Lift, Model, Slope
 from skicore.places import ObjectNames
-from skicore.polyline import LineMeasure, measure
+from skicore.polyline import LineMeasure, measure, sub_measure
 from skicore.progress import Progress
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
@@ -32,37 +37,85 @@ class DeriveCache:
 
     measures: dict[bytes, LineMeasure]
     lifts: dict[tuple[str, bytes], LiftGeometry]
+    glides: GlideMemo
 
 
 def new_cache() -> DeriveCache:
-    return DeriveCache(measures={}, lifts={})
+    """An empty cache, one per session."""
+    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo())
+
+
+def in_core(*, reach: Reach | None) -> bool | None:
+    """Whether an object lies inside a core area, from how it stands to them; None while none exists.
+
+    Args:
+        reach: How the object stands to the core areas.
+    """
+    if reach is None:
+        return None
+    elif isinstance(reach, Reach):
+        return reach == Reach.CORE
+    else:
+        assert_never(reach)
+
+
+@dataclass(frozen=True, eq=False)
+class SegmentInfo:
+    """One segment of a slope between consecutive chain nodes, with its own figures and warnings.
+
+    Its measure, the class its own terrain gives, and the push and side cut of its stretch, each None where it glides
+    or keeps within the cut limit.
+    """
+
+    m: LineMeasure
+    terrain_class: RunClass
+    push: float | None
+    earthwork: SideCut | None
 
 
 @dataclass(frozen=True, eq=False)
 class SlopeInfo:
+    """One slope's derived facts: its class, measure, width, core flags, push, earthwork and name."""
+
     run_class: RunClass
     m: LineMeasure
     width: F64  # terrain-feasible, never above it
-    in_core: bool | None
-    one_way: bool | None
+    reach: Reach | None  # None while no core area exists to judge by
+    push: float | None  # m of head a skier pushes on a slope that is not real, beyond the height noise; else None
+    earthwork: SideCut | None  # the side cut of a slope off its mapped line needing unrealistic earthwork; else None
     name: str
+    segments: tuple[SegmentInfo, ...]  # one per pair of consecutive chain nodes, top first
+
+    @property
+    def in_core(self) -> bool | None:
+        """Whether the slope lies inside a core area; None while none exists."""
+        return in_core(reach=self.reach)
 
 
 @dataclass(frozen=True, eq=False)
 class LiftInfo:
+    """One lift's derived facts: its geometry, capacity, range notes, core flags and name."""
+
     geo: LiftGeometry
     capacity: LiftCapacity
     notes: list[dict[str, str]]
     warnings: list[dict[str, str]]
-    in_core: bool | None
-    one_way: bool | None
+    reach: Reach | None  # None while no core area exists to judge by
     name: str
+
+    @property
+    def in_core(self) -> bool | None:
+        """Whether the lift lies inside a core area; None while none exists."""
+        return in_core(reach=self.reach)
 
 
 @dataclass(frozen=True, eq=False)
 class Derived:
+    """Everything derived from one model."""
+
     graph: SkiGraph
     core: Core
+    cores: tuple[CoreGroup, ...]  # the core areas with their own and their loose objects, in summary order
     slopes: Mapping[str, SlopeInfo]
     lifts: Mapping[str, LiftInfo]
 
@@ -72,6 +125,7 @@ def _slope_key(*, slope: Slope) -> bytes:
 
 
 def measure_slope(*, slope: Slope, window: DemWindow, rules: Rules, cache: DeriveCache) -> LineMeasure:
+    """The slope's line measure on the terrain, memoised by its plan line."""
     key = _slope_key(slope=slope)
     if key not in cache.measures:
         frame = frame_for(lonlat=slope.coords[:, :2])
@@ -103,10 +157,13 @@ def lift_geometry(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, 
             window=window,
             rules=rules,
         )
-        if isinstance(geo, Refusal):
+        if geo.kind == Outcome.REFUSED:
             msg = f"stored lift {lift.id} cannot be built: {geo.reason}"
             raise ContractError(msg)
-        cache.lifts[key] = geo
+        elif geo.kind == Outcome.DONE:
+            cache.lifts[key] = geo.value
+        else:
+            assert_never(geo)
     return cache.lifts[key]
 
 
@@ -117,6 +174,7 @@ def _prune(*, cache: DeriveCache, model: Model) -> None:
         del cache.measures[k]
     for k2 in [k for k in cache.lifts if k not in keep_l]:
         del cache.lifts[k2]
+    prune_glides(memo=cache.glides)
 
 
 @dataclass(frozen=True, eq=False)
@@ -126,13 +184,18 @@ class _Network:
     graph: SkiGraph
     core: Core
     widths: Mapping[str, F64]  # every slope's terrain-feasible width per vertex
+    pushes: Mapping[str, float | None]  # every slope's push beyond the height noise, by its entry head
+    earthworks: Mapping[str, SideCut | None]  # every slope's side cut where it needs unrealistic earthwork
+    segments: Mapping[str, tuple[SegmentInfo, ...]]  # every slope's segments with their own figures and warnings
 
-    def flags(self, *, u: str, v: str) -> tuple[bool | None, bool | None]:
-        """Core membership and one-way flag of an object from u to v; None for both without a core."""
+    def reach(self, *, u: str, v: str) -> Reach | None:
+        """How an object from u to v stands to the core areas; None without a core."""
         if not self.core.exists:
-            return None, None
-        iu, iv = self.graph.index(node_id=u), self.graph.index(node_id=v)
-        return self.core.in_core(u=iu, v=iv), self.core.one_way(u=iu, v=iv)
+            return None
+        elif self.core.exists:
+            return self.core.reach(u=self.graph.index(node_id=u), v=self.graph.index(node_id=v))
+        else:
+            assert_never(self.core.exists)
 
 
 def _measures(
@@ -156,25 +219,132 @@ def _geometries(
     return geos
 
 
-def _slope_info(*, slope: Slope, m: LineMeasure, run_class: RunClass, net: _Network, name: str) -> SlopeInfo:
-    ic, ow = net.flags(u=slope.nodes[0], v=slope.nodes[-1])
+def needs_push(*, slope: Slope, m: LineMeasure, rules: Rules, entry_head: float, memo: GlideMemo) -> float | None:
+    """The push a skier needs on a slope not on its mapped line, where it exceeds the height noise; None otherwise.
+
+    Generated lines are admitted only where a skier glides, so the warning marks a sketched or edited slope; a real
+    slope on its mapped line is skied as mapped and never carries it, a real slope whose line an edit changed can.
+
+    Args:
+        slope: The slope.
+        m: Its line measure.
+        rules: The planner rules.
+        entry_head: The head a skier carries into its start node, m.
+        memo: The glides kept across derivations.
+
+    Returns:
+        The push, m of head, or None.
+    """
+    mapped = slope.on_mapped_line(tol=same_object_tol(rules=rules))
+    if mapped:
+        return None
+    elif not mapped:
+        push = memo_glide(m=m, line=profile_key(m=m), entry_head=entry_head, memo=memo).push
+        pushes = push > rules.hubs.level_eps_m
+        if pushes:
+            return push
+        elif not pushes:
+            return None
+        else:
+            assert_never(pushes)
+    else:
+        assert_never(mapped)
+
+
+@dataclass(frozen=True, eq=False)
+class Skied:
+    """How a skier comes down a slope: the head carried into its start node and the glides kept across derivations."""
+
+    entry_head: float  # m
+    memo: GlideMemo
+
+
+def slope_segments(
+    *, slope: Slope, m: LineMeasure, run_class: RunClass, rules: Rules, skied: Skied
+) -> tuple[SegmentInfo, ...]:
+    """The segments of a slope between its consecutive chain nodes, each measured from the slope's own draped line.
+
+    A segment's push is the glide of its stretch entered with the head the skier carries to its first node, so the
+    warnings follow the skier down the whole slope; its earthwork is judged at the slope's class.
+
+    Args:
+        slope: The slope.
+        m: Its line measure.
+        run_class: Its class.
+        rules: The planner rules.
+        skied: The head a skier carries into its start node and the glides kept across derivations.
+
+    Returns:
+        Its segments, top first.
+    """
+    memo = skied.memo
+    heads = memo_glide(m=m, line=profile_key(m=m), entry_head=skied.entry_head, memo=memo).heads
+    out: list[SegmentInfo] = []
+    for a, b in pairwise(slope.breaks):
+        sub = sub_measure(m=m, start=a, end=b)
+        out.append(
+            SegmentInfo(
+                m=sub,
+                terrain_class=classify(steep300=sub.steep300, rules=rules),
+                push=needs_push(slope=slope, m=sub, rules=rules, entry_head=float(heads[a]), memo=memo),
+                earthwork=heavy_earthwork(slope=slope, m=sub, run_class=run_class, rules=rules),
+            )
+        )
+    return tuple(out)
+
+
+def heavy_earthwork(*, slope: Slope, m: LineMeasure, run_class: RunClass, rules: Rules) -> SideCut | None:
+    """The side cut of a slope off its mapped line that needs unrealistic earthwork anywhere; else None.
+
+    Unrealistic earthwork is rare on real runs, so the warning marks slopes built across a sidehill; a real slope on its
+    mapped line is built as mapped and never carries it, and a generated one carries it on the short stretches its gate
+    allows.
+
+    Args:
+        slope: The slope.
+        m: Its line measure.
+        run_class: Its class.
+        rules: The planner rules.
+
+    Returns:
+        Its deepest vertical side cut and the length that needs it, or None.
+    """
+    mapped = slope.on_mapped_line(tol=same_object_tol(rules=rules))
+    if mapped:
+        return None
+    elif not mapped:
+        heavy = needs_unrealistic(m=m, run_class=run_class, rules=rules)
+        if heavy:
+            return side_cut(m=m, run_class=run_class, rules=rules)
+        elif not heavy:
+            return None
+        else:
+            assert_never(heavy)
+    else:
+        assert_never(mapped)
+
+
+def _slope_info(*, slope: Slope, m: LineMeasure, run_class: RunClass, net: _Network) -> SlopeInfo:
     return SlopeInfo(
         run_class=run_class,
         m=m,
         width=net.widths[slope.id],
-        in_core=ic,
-        one_way=ow,
-        name=name,
+        reach=net.reach(u=slope.nodes[0], v=slope.nodes[-1]),
+        push=net.pushes[slope.id],
+        earthwork=net.earthworks[slope.id],
+        segments=net.segments[slope.id],
+        name=own_name(name=slope.name, object_id=slope.id),
     )
 
 
 def _lift_info(*, lift: Lift, g: LiftGeometry, net: _Network, rules: Rules, name: str) -> LiftInfo:
     notes, warnings = range_notes(geo=g, rules=rules)
-    ic, ow = net.flags(u=lift.bottom, v=lift.top)
     capacity = lift_capacity(
         lift_type=lift.lift_type, capacity=lift.capacity, occupancy=lift.occupancy, ride=g.ride_time, rules=rules
     )
-    return LiftInfo(geo=g, capacity=capacity, notes=notes, warnings=warnings, in_core=ic, one_way=ow, name=name)
+    return LiftInfo(
+        geo=g, capacity=capacity, notes=notes, warnings=warnings, reach=net.reach(u=lift.bottom, v=lift.top), name=name
+    )
 
 
 def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache, progress: Progress) -> Derived:
@@ -197,38 +367,55 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     geos = _geometries(model=model, window=window, rules=rules, cache=cache, progress=progress)
     graph = build_graph(model=model, window=window, rules=rules)
     the_core = core(graph=graph, model=model)
-    widths = run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes)
+    widths = run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs)
     progress.advance(stage=Stage.NETWORK, done=1, total=1)
-    net = _Network(
-        graph=graph,
-        core=the_core,
-        widths=widths,
-    )
-    slope_info = {
-        s.id: _slope_info(
-            slope=s, m=measures[s.id], run_class=classes[s.id], net=net, name=own_name(name=s.name, object_id=s.id)
+    entries = entry_heads(model=model, graph=graph, measures=measures, memo=cache.glides)
+    pushes = {
+        s.id: needs_push(
+            slope=s,
+            m=measures[s.id],
+            rules=rules,
+            entry_head=node_head(heads=entries, node=s.nodes[0]),
+            memo=cache.glides,
         )
         for s in slopes
     }
+    earthworks = {
+        s.id: heavy_earthwork(slope=s, m=measures[s.id], run_class=classes[s.id], rules=rules) for s in slopes
+    }
+    segments = {
+        s.id: slope_segments(
+            slope=s,
+            m=measures[s.id],
+            run_class=classes[s.id],
+            rules=rules,
+            skied=Skied(entry_head=node_head(heads=entries, node=s.nodes[0]), memo=cache.glides),
+        )
+        for s in slopes
+    }
+    net = _Network(graph=graph, core=the_core, widths=widths, pushes=pushes, earthworks=earthworks, segments=segments)
+    slope_info = {s.id: _slope_info(slope=s, m=measures[s.id], run_class=classes[s.id], net=net) for s in slopes}
     lift_info = {
         x.id: _lift_info(lift=x, g=geos[x.id], net=net, rules=rules, name=own_name(name=x.name, object_id=x.id))
         for x in model.lifts.values()
     }
     _prune(cache=cache, model=model)
-    return Derived(graph=graph, core=the_core, slopes=slope_info, lifts=lift_info)
-
-
-__all__ = ["LiftOrigin", "derive"]
+    groups = core_groups(model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in geos.items()})
+    return Derived(graph=graph, core=the_core, cores=groups, slopes=slope_info, lifts=lift_info)
 
 
 def renamed(*, derived: Derived, object_id: str, name: str) -> Derived:
     """The derivation with one object's name changed; a name is no input of any other derived quantity."""
     if object_id in derived.slopes:
         return replace(derived, slopes={**derived.slopes, object_id: replace(derived.slopes[object_id], name=name)})
-    if object_id in derived.lifts:
+    elif object_id in derived.lifts:
         return replace(derived, lifts={**derived.lifts, object_id: replace(derived.lifts[object_id], name=name)})
-    msg = f"unknown object {object_id}"
-    raise ContractError(msg)
+    elif object_id not in derived.lifts:
+        msg = f"unknown object {object_id}"
+        raise ContractError(msg)
+    else:
+        msg = "unreachable: the object is a slope, a lift or unknown"
+        raise ValueError(msg)
 
 
 def own_name(*, name: str | None, object_id: str) -> str:
@@ -247,27 +434,8 @@ def with_names(*, model: Model, names: ObjectNames) -> Model:
     b = Builder.of(model=model)
     for sid, s in model.slopes.items():
         if s.name is None:
-            b.slopes[sid] = Slope(
-                id=s.id,
-                name=names.slopes[sid],
-                source=s.source,
-                nodes=s.nodes,
-                breaks=s.breaks,
-                coords=s.coords,
-                sketch=s.sketch,
-                difficulty=s.difficulty,
-            )
+            b.slopes[sid] = replace(s, name=names.slopes[sid])
     for lid, x in model.lifts.items():
         if x.name is None:
-            b.lifts[lid] = Lift(
-                id=x.id,
-                name=names.lifts[lid],
-                source=x.source,
-                lift_type=x.lift_type,
-                origin=x.origin,
-                bottom=x.bottom,
-                top=x.top,
-                capacity=x.capacity,
-                occupancy=x.occupancy,
-            )
+            b.lifts[lid] = replace(x, name=names.lifts[lid])
     return b.done()

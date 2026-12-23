@@ -1,22 +1,36 @@
 # Copyright (c) 2026 Michael Medek
 """Learn the names section of rules.json from the real names of the learning domains (laptop only, deterministic).
 
-A statistic counts presences: a word on one kind of object in one learning area, or a distinct word or segment of
-one area, so a name repeated along a mapped tour counts once. Each test is the one-sided binomial test at the
-significance level of the constants module.
+A statistic counts presences (a word on one kind of object in one area, or an area's distinct word or segment), so a
+name repeated along a mapped tour counts once; each test is one-sided binomial at the constants' significance.
 """
 
 from collections import Counter, defaultdict
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from types import MappingProxyType
+from typing import Final
 
+import numpy as np
 from scipy.stats import binom
-from sets import IndexRow, area
+from sets import IndexRow, area, index_json
 
-from skicore.constants import NAME_TEST_ALPHA, NAME_WORD_MIN_LETTERS
+from skicore.constants import NAME_TEST_ALPHA, TYPICAL_PCT
 from skicore.jsonvalue import Json
-from skicore.kinds import NAME_GROUPS, NAME_KINDS, Kind, LiftType, Ordinal
-from skicore.places import WORD, Numbered, segments, split_ordinal
+from skicore.kinds import NAME_GROUPS, NAME_KINDS, Kind, LiftType
+from skicore.loading import lift_stations
+from skicore.places import (
+    WORD,
+    Place,
+    index_places,
+    lift_places,
+    run_places,
+    segments,
+    sphere_xyz,
+    tokens,
+    without_ordinal,
+)
+from skicore.rules import NameRules
 
 HALF = 0.5  # a majority: more than half of the presences
 LIFT_KINDS = frozenset(t.value for t in LiftType)
@@ -24,6 +38,13 @@ LIFT_KINDS = frozenset(t.value for t in LiftType)
 Presence = tuple[str, str, object]  # (item, kind or group, the unit it is present in)
 Form = tuple[str, str, tuple[str, str]]  # (item, group, (area, the distinct word or segment it is present in))
 Counts = dict[str, Counter[str]]  # item -> kind or group -> its number of distinct presences
+
+
+# The definition of a word, which the planner reads from the names section: learning and naming share it.
+WORD_MIN_LETTERS: Final = 2
+WORD_OBJECTIVE: Final = (
+    "Definition: a word is a maximal run of at least this many letters; a single letter is a label or an initial."
+)
 
 
 @dataclass(frozen=True)
@@ -37,11 +58,7 @@ class Segment:
 
 
 def group_of(*, kind: str) -> str:
-    """The suffix group of a name kind: the slope, or a lift of any type.
-
-    Returns:
-        The group.
-    """
+    """The suffix group of a name kind: the slope, or a lift of any type."""
     if kind == Kind.SLOPE.value:
         return Kind.SLOPE.value
     if kind in LIFT_KINDS:
@@ -65,8 +82,8 @@ def significant(*, x: int, n: int, p: float) -> bool:
 
 
 def _segment(*, area_id: str, kind: str, text: str) -> Segment:
-    found = [m.group() for m in WORD.finditer(split_ordinal(text=text).base)]
-    kept = [w for w in found if len(w) >= NAME_WORD_MIN_LETTERS]
+    found = [m.group() for m in WORD.finditer(without_ordinal(text=text))]
+    kept = [w for w in found if len(w) >= WORD_MIN_LETTERS]
     return Segment(
         area_id=area_id,
         kind=kind,
@@ -84,7 +101,7 @@ def learning_segments(*, rows: tuple[IndexRow, ...]) -> tuple[list[Segment], lis
     out: set[Segment] = set()
     names: set[tuple[str, str, str]] = set()
     for row in rows:
-        a = area(row.id)
+        a = area(area_id=row.id)
         named = {(x.lift_type.value, x.name) for x in a.lifts} | {(Kind.SLOPE.value, x.name) for x in a.runs}
         for kind, name in named:
             names.add((row.id, kind, name))
@@ -167,15 +184,11 @@ class Compounds:
 def compounds(*, segs: list[Segment]) -> Compounds:
     """The productive word endings: those that close compounds.
 
-    A cut of a word into a stem and an ending, each at least a word long, joins a compound when its stem is a free
-    word, one the names write on its own. An ending is productive when the words it closes after a free stem are
-    significantly more of the words it closes than the share of free stems among all cuts of all words predicts.
-
-    Returns:
-        The compound endings.
+    A cut into a stem and an ending, each at least a word long, is a compound when its stem is a free word (written on
+    its own); an ending is productive when significantly more of its cuts have a free stem than the overall share.
     """
     free = {w for s in segs for w in s.words}
-    lo = NAME_WORD_MIN_LETTERS
+    lo = WORD_MIN_LETTERS
     cuts = [(w[:i], w[i:]) for w in sorted(free) for i in range(lo, len(w) - lo + 1)]
     p_free = sum(stem in free for stem, _ in cuts) / len(cuts)
     ends: defaultdict[str, set[str]] = defaultdict(set)
@@ -213,11 +226,7 @@ def facility_suffixes(*, segs: list[Segment], comp: Compounds) -> dict[str, list
 
 
 def function_words(*, segs: list[Segment]) -> set[str]:
-    """Words written in lower case after the first word of a segment significantly more often than not.
-
-    Returns:
-        The function words.
-    """
+    """Words written in lower case after the first word of a segment significantly more often than not."""
     inner: Counter[str] = Counter()
     lower: Counter[str] = Counter()
     for s in segs:
@@ -228,11 +237,7 @@ def function_words(*, segs: list[Segment]) -> set[str]:
 
 
 def heads(*, segs: list[Segment]) -> set[str]:
-    """Words heading a segment of several words significantly more often than a word's share of the heads predicts.
-
-    Returns:
-        The head words.
-    """
+    """Words heading a segment of several words significantly more often than a word's share of the heads predicts."""
     positions = sum(len(s.words) for s in segs)
     p_head = sum(1 for s in segs if len(s.words) > 1) / positions
     head: Counter[str] = Counter(s.words[0] for s in segs if len(s.words) > 1)
@@ -261,9 +266,8 @@ class Facilities:
 def generics(*, segs: list[Segment], comp: Compounds, facilities: Facilities) -> list[str]:
     """The productive endings and head words present in lift and slope names alike in many areas.
 
-    A form of a generic is a distinct compound it closes or a distinct segment it heads. Many: its forms lie in so
-    many areas that the sign test of presence alone is significant. Alike: present on lifts and on slopes, and almost
-    only on neither group.
+    A form is a distinct compound a generic closes or segment it heads. Many: its forms span enough areas for the
+    presence sign test to be significant. Alike: present on lifts and on slopes, and almost only on neither group.
 
     Returns:
         The sorted generics.
@@ -288,44 +292,73 @@ def generics(*, segs: list[Segment], comp: Compounds, facilities: Facilities) ->
     return sorted(out)
 
 
-@dataclass(frozen=True)
-class OrdinalFacts:
-    """How real names number objects that share a name."""
+def common_words(*, names: list[tuple[str, str, str]], rules: NameRules) -> list[str]:
+    """The words present in many learning areas, which name no place.
 
-    counts: dict[str, int]  # names that differ from another of their area and kind only by an ordinal, per form
-    first: int  # the most frequent number of the first numbered name beside a bare one
+    A place is local, so a word that the names of so many areas hold that the sign test of presence alone is
+    significant describes ("Panoramabahn", "Les Chamois", "Nordabfahrt") rather than naming where it stands.
 
-
-def ordinal_facts(*, names: list[tuple[str, str, str]]) -> OrdinalFacts:
-    """The ordinal forms of real names that differ from another name of their area and kind only by an ordinal.
+    Args:
+        names: The distinct (area, kind, name) of the learning domains.
+        rules: The learned facility words and suffixes, which cut a word's stem.
 
     Returns:
-        The count per form and the most frequent first number beside a bare name (the smaller number on a tie).
+        The sorted common words.
     """
-    groups: defaultdict[tuple[str, str, str], list[Numbered]] = defaultdict(list)
-    for area_id, kind, name in names:
-        n = split_ordinal(text=name)
-        groups[area_id, kind, n.base].append(n)
-    counts = Counter({o.value: 0 for o in Ordinal})
-    firsts: Counter[int] = Counter()
-    for members in groups.values():
-        numbers = [m.number for m in members if m.ordinal is not None]
-        bare = any(m.ordinal is None for m in members)
-        if len(members) > 1:
-            counts.update(m.ordinal.value for m in members if m.ordinal is not None)
-        if len(members) > 1 and numbers and bare:
-            firsts[min(numbers)] += 1
-    return OrdinalFacts(counts=dict(counts), first=min(firsts, key=lambda k: (-firsts[k], k)))
+    held: defaultdict[str, set[str]] = defaultdict(set)
+    for area_id, _, name in names:
+        for seg in segments(name=name):
+            for k in tokens(text=without_ordinal(text=seg), rules=rules):
+                held[k.word].add(area_id)
+    return sorted(
+        w for w, a in held.items() if len(w) >= rules.word_min_letters and significant(x=len(a), n=len(a), p=HALF)
+    )
 
 
-def name_rules(*, rows: tuple[IndexRow, ...]) -> dict[str, Json]:
-    """The learned names section: facility words and suffixes, toponymic generics and the ordinal form.
+def _area_places(*, area_id: str, rules: NameRules) -> list[tuple[int, Place]]:
+    """The places the real names of one area give where they put them, each with its feature's number."""
+    a = area(area_id=area_id)
+    out: list[tuple[int, Place]] = []
+    for k, x in enumerate(a.lifts):
+        st = lift_stations(lift=x)
+        out.extend((k, q) for q in lift_places(name=x.name, bottom=st[0], top=st[-1], rules=rules))
+    for k, r in enumerate(a.runs, start=len(a.lifts)):
+        out.extend((k, q) for q in run_places(name=r.name, start=r.lonlat[0], rules=rules))
+    return out
+
+
+def place_reach(*, rows: tuple[IndexRow, ...], rules: NameRules) -> float:
+    """How far a real name typically reaches for its place, m.
+
+    For every place a real name puts somewhere, the plain distance to the nearest place of the same text that another
+    feature of its area or the search index puts elsewhere; the reach is the upper typical percentile of them.
 
     Args:
         rows: The learning domains.
+        rules: The learned extraction.
 
     Returns:
-        The names section of rules.json.
+        The reach, m.
+    """
+    index = index_places(rows=index_json(), rules=rules).places
+    gaps: list[float] = []
+    for row in rows:
+        owned = [*_area_places(area_id=row.id, rules=rules), *((-1, q) for q in index)]
+        texts = np.asarray([q.text for _, q in owned])
+        owners = np.asarray([k for k, _ in owned])
+        xyz = sphere_xyz(lonlat=np.asarray([q.lonlat for _, q in owned], dtype=np.float64))
+        for i, (k, q) in enumerate(owned):
+            other = (texts == q.text) & (owners != k)
+            if k >= 0 and np.any(other):
+                gaps.append(float(np.min(np.linalg.norm(xyz[other] - xyz[i], axis=1))))
+    return round(float(np.percentile(gaps, TYPICAL_PCT)), 1)
+
+
+def name_rules(*, rows: tuple[IndexRow, ...]) -> dict[str, Json]:
+    """The learned names section: facility words and suffixes, toponymic generics and the place forms.
+
+    Args:
+        rows: The learning domains.
     """
     segs, names = learning_segments(rows=rows)
     comp = compounds(segs=segs)
@@ -334,13 +367,22 @@ def name_rules(*, rows: tuple[IndexRow, ...]) -> dict[str, Json]:
         suffixes=facility_suffixes(segs=segs, comp=comp),
         function=function_words(segs=segs),
     )
-    ordinal = ordinal_facts(names=names)
-    best = max(Ordinal, key=lambda o: (ordinal.counts[o.value], o.value))
+    found = generics(segs=segs, comp=comp, facilities=facilities)
+    # The common words, forms and reach are read with the extraction learned so far, which reads no form and no reach.
+    cutting = NameRules(
+        facility_words=MappingProxyType({k: tuple(v) for k, v in facilities.words.items()}),
+        facility_suffixes=MappingProxyType({g: tuple(v) for g, v in facilities.suffixes.items()}),
+        generics=tuple(found),
+        common_words=(),
+        reach_m=0.0,
+        word_min_letters=WORD_MIN_LETTERS,
+    )
+    extraction = replace(cutting, common_words=tuple(common_words(names=names, rules=cutting)))
     return {
         "facility_words": {k: list(v) for k, v in facilities.words.items()},
         "facility_suffixes": {g: list(v) for g, v in facilities.suffixes.items()},
-        "generics": list(generics(segs=segs, comp=comp, facilities=facilities)),
-        "ordinal": best.value,
-        "ordinal_first": ordinal.first,
-        "ordinal_names": dict(ordinal.counts),
+        "generics": list(found),
+        "common_words": list(extraction.common_words),
+        "reach_m": place_reach(rows=rows, rules=extraction),
+        "word_min_letters": {"value": WORD_MIN_LETTERS, "objective": WORD_OBJECTIVE},
     }

@@ -1,11 +1,13 @@
 # Copyright (c) 2026 Michael Medek
 """Import real areas into the model: de-duplicated features, runs in their skiing direction, ends joined into nodes.
 
-Real geometry is kept as mapped (resampled at the routing step). A run keeps its mapped direction unless its ends say
-clearly otherwise, and ends closer than the learned merge distance become one node, decided on the mapped ends.
+Real geometry is kept as mapped: the design line resampled at the routing step, its source the mapped vertices. A run
+keeps its mapped direction unless its ends say clearly otherwise, and ends closer than the learned merge distance become
+one node, decided on the mapped ends.
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from typing import Literal, assert_never
 
 import numpy as np
@@ -19,14 +21,16 @@ from skicore.areas import AreaData, RealLift, RealRun, base_id, importable
 from skicore.capacity import published
 from skicore.constants import ALPINFANS_DIFFICULTY, METRES_PER_DEG, STITCH_TOL_M
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for, pair_distance
-from skicore.junctions import frame_pad
-from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass, Stage
-from skicore.model import Builder, Deleted, Lift, Model, Slope, Source
+from skicore.geo import F64, frame_for, pair_distance, row_blocks
+from skicore.junctions import frame_pad, terrain_height
+from skicore.kinds import Kind, LiftType, RunClass, Stage
+from skicore.landing import insert_node, nearest_slope
+from skicore.lifts import lower_first
+from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source
 from skicore.polyline import hausdorff, resample
 from skicore.progress import Progress
 from skicore.rules import Rules
-from skicore.terrain import DemWindow, elevation
+from skicore.terrain import DemWindow
 
 Identity = tuple[str, str, bytes]
 HULL_MIN_POINTS = 3  # up to three points, every point is a candidate end of the farthest pair
@@ -40,6 +44,7 @@ class Piece:
     source_id: str
     name: str | None
     lonlat: F64  # a run's line, resampled, with its mapped ends exactly; a lift's two stations
+    mapped: F64  # the line its source keeps: a run's mapped vertices in its skiing direction; a lift's two stations
     lift_type: LiftType | None
     difficulty: RunClass | None  # a run's published class; None for a lift
     capacity: float | None  # a lift's published capacity; None when unpublished or for a run
@@ -92,7 +97,9 @@ def _farthest_pair(*, lonlat: F64) -> tuple[F64, float]:
     """
     xy = frame_for(lonlat=lonlat).xy_of(lonlat=lonlat)
     hull = xy[_extreme_points(xy=xy)]
-    far = np.amax(np.hypot(xy[:, None, 0] - hull[None, :, 0], xy[:, None, 1] - hull[None, :, 1]), axis=1)
+    far = np.empty(len(xy))
+    for blk in row_blocks(rows=len(xy), values_per_row=len(hull)):  # the point-by-vertex distances in bounded blocks
+        far[blk] = np.amax(np.hypot(xy[blk, None, 0] - hull[None, :, 0], xy[blk, None, 1] - hull[None, :, 1]), axis=1)
     best = float(np.amax(far))
     i = int(np.flatnonzero(far == best)[0])
     j = int(np.flatnonzero(np.hypot(xy[i, 0] - xy[:, 0], xy[i, 1] - xy[:, 1]) == best)[0])
@@ -107,29 +114,54 @@ def lift_stations(*, lift: RealLift) -> F64:
     pair, span = _farthest_pair(lonlat=np.vstack([np.vstack([p[0], p[-1]]) for p in lift.parts]))
     if span > 0:
         return pair
+    elif not span > 0:
+        return _loop_stations(lift=lift)
+    else:
+        msg = "unreachable: the ends of a lift are apart or not"
+        raise ValueError(msg)
+
+
+def _loop_stations(*, lift: RealLift) -> F64:
+    """The stations of a lift whose ends coincide: the farthest pair of its vertices."""
     pair, span = _farthest_pair(lonlat=np.vstack(lift.parts))
     if span > 0:
         return pair
-    msg = f"lift {lift.source_id} has a single point as its line"
-    raise ContractError(msg)
-
-
-def _z(*, window: DemWindow, lonlat: F64, what: str) -> F64:
-    z = elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])
-    if not np.isfinite(z).all():
-        msg = f"terrain is missing under {what}"
+    elif not span > 0:
+        msg = f"lift {lift.source_id} has a single point as its line"
         raise ContractError(msg)
-    return z
+    else:
+        msg = "unreachable: the vertices of a lift are apart or not"
+        raise ValueError(msg)
+
+
+def _mapped_name(*, name: str) -> str | None:
+    """A mapped object's name; alpinfans writes an unnamed object's name as the empty string, the model as None."""
+    unnamed = not name
+    if unnamed:
+        return None
+    elif not unnamed:
+        return name
+    else:
+        assert_never(unnamed)
+
+
+def mapped_uphill(*, z_ends: F64, eps: float) -> bool:
+    """Whether a mapped run runs uphill: its mapped start lies lower than its end beyond the height noise.
+
+    Piste maps draw a downhill run downhill; two ends within the height noise of each other are level for the terrain,
+    so their height difference is no evidence against the mapper's direction. Learning and import share this rule.
+
+    Args:
+        z_ends: The terrain heights of the mapped start and end, m.
+        eps: The terrain's height noise, m.
+    """
+    return bool(z_ends.item(1) - z_ends.item(0) > eps)
 
 
 def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
-    """A run in its skiing direction: as mapped, unless its mapped start lies lower than its end beyond the noise.
-
-    Piste maps draw a downhill run downhill; two ends within the height noise of each other are level for the terrain,
-    so their height difference is no evidence against the mapper's direction.
-    """
-    z = _z(window=window, lonlat=run.lonlat[[0, -1]], what=f"run {run.source_id}")
-    uphill = z.item(1) - z.item(0) > rules.hubs.level_eps_m
+    """A run in its skiing direction: as mapped, unless it runs uphill by the shared orientation rule."""
+    z = terrain_height(window=window, lonlat=run.lonlat[[0, -1]], what=f"run {run.source_id}")
+    uphill = mapped_uphill(z_ends=z, eps=rules.hubs.level_eps_m)
     if uphill:
         line = run.lonlat[::-1]
     elif not uphill:
@@ -142,8 +174,9 @@ def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
     return Piece(
         kind=Kind.SLOPE,
         source_id=run.source_id,
-        name=run.name or None,
+        name=_mapped_name(name=run.name),
         lonlat=out,
+        mapped=line.copy(),
         lift_type=None,
         difficulty=ALPINFANS_DIFFICULTY[run.diff],  # every imported run is a confirmed piste with its grade
         capacity=None,
@@ -154,8 +187,8 @@ def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
 def _lift_piece(*, lift: RealLift, window: DemWindow) -> Piece:
     """A lift with its two stations, the lower one first: every lift carries skiers up."""
     st = lift_stations(lift=lift)
-    z = _z(window=window, lonlat=st, what=f"lift {lift.source_id}")
-    bottom_first = z.item(0) <= z.item(1)
+    z = terrain_height(window=window, lonlat=st, what=f"lift {lift.source_id}")
+    bottom_first = lower_first(z=z)
     if bottom_first:
         stations = st
     elif not bottom_first:
@@ -165,8 +198,9 @@ def _lift_piece(*, lift: RealLift, window: DemWindow) -> Piece:
     return Piece(
         kind=Kind.LIFT,
         source_id=lift.source_id,
-        name=lift.name or None,
+        name=_mapped_name(name=lift.name),
         lonlat=stations,
+        mapped=stations.copy(),
         lift_type=lift.lift_type,
         difficulty=None,
         capacity=published(value=lift.capacity, where=f"lift {lift.source_id} capacity"),
@@ -196,17 +230,15 @@ def pieces(
     return out + [_lift_piece(lift=x, window=window) for x in lifts]
 
 
-def _joinable(
-    *, members: list[int], lonlat: F64, owner: NDArray[np.intp], anchor: NDArray[np.bool_], radius: float
-) -> bool:
-    """Whether ends may form one cluster: no object twice, at most one anchor, and at most the radius across."""
+def _joinable(*, members: list[int], lonlat: F64, owner: NDArray[np.intp], radius: float) -> bool:
+    """Whether ends may form one cluster: no object twice, at most one existing node, at most the radius across."""
     owners = owner[members]
     objects = owners[owners >= 0]
     rows = np.repeat(members, len(members))
     cols = np.tile(members, len(members))
     return bool(
         np.unique(objects).size == objects.size
-        and int(np.sum(anchor[members])) <= 1
+        and int(np.sum(owners < 0)) <= 1
         and float(np.amax(pair_distance(a=lonlat[rows], b=lonlat[cols]))) <= radius
     )
 
@@ -224,17 +256,16 @@ def _close_ends(*, lonlat: F64, radius: float) -> list[tuple[int, int]]:
     return list(zip(i[order].tolist(), j[order].tolist(), strict=True))
 
 
-def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], anchor: NDArray[np.bool_], radius: float) -> NDArray[np.intp]:
+def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], radius: float) -> NDArray[np.intp]:
     """Ends joined into clusters of at most the radius across, nearest pairs first.
 
-    A cluster never holds two ends of one object nor two anchors (lift stations and nodes that exist already), so every
-    station and every existing node keeps its own place; bounding the whole cluster, not each step, keeps a chain of
-    near ends from spanning any distance.
+    A cluster never holds two ends of one object nor two existing nodes, so lifts ending close together share one
+    station and a lift never ends on itself; bounding the whole cluster, not each step, keeps a chain of near ends
+    from spanning far.
 
     Args:
         lonlat: (n, 2) every end.
         owner: The object of each end; -1 for an existing node, which belongs to none.
-        anchor: Whether each end is a lift station or an existing node.
         radius: The merge distance, m.
 
     Returns:
@@ -246,7 +277,7 @@ def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], anchor: NDArray[np.boo
     for a, b in _close_ends(lonlat=lonlat, radius=radius):
         ra, rb = int(root[a]), int(root[b])
         joined = sorted(set(members[ra]) | set(members[rb]))
-        can = ra != rb and _joinable(members=joined, lonlat=lonlat, owner=owner, anchor=anchor, radius=radius)
+        can = ra != rb and _joinable(members=joined, lonlat=lonlat, owner=owner, radius=radius)
         if can:
             keep, gone = min(ra, rb), max(ra, rb)
             root[members[gone]] = keep
@@ -310,10 +341,8 @@ def _near_pairs(*, stored: list[F64], fresh: list[F64], tol: float) -> NDArray[n
 def same_objects(*, stored: list[Source], fresh: list[Source], tol: float) -> dict[int, int]:
     """Each stored source's fresh counterpart, one to one: competing correspondences are resolved jointly.
 
-    Two lines can be one object only when each lies within tol of the other along its whole length. Among those pairs
-    the assignment matches as many sources as possible, then keeps as many of them under their own id as possible,
-    then takes the least total distance. Sources that share no chain of admissible pairs never compete, so each
-    connected component of the admissible pairs is assigned on its own.
+    Lines match only when each lies within tol of the other all along; per component of such pairs, the assignment
+    maximises matches, then matches under the source's own id, then minimises the total distance.
 
     Args:
         stored: The stored sources of one kind.
@@ -325,6 +354,15 @@ def same_objects(*, stored: list[Source], fresh: list[Source], tol: float) -> di
     """
     if not stored or not fresh:
         return {}
+    elif stored and fresh:
+        return _matched(stored=stored, fresh=fresh, tol=tol)
+    else:
+        msg = "unreachable: both kinds hold sources or one is empty"
+        raise ValueError(msg)
+
+
+def _matched(*, stored: list[Source], fresh: list[Source], tol: float) -> dict[int, int]:
+    """The one-to-one matching of stored and fresh sources, both non-empty."""
     pairs = _near_pairs(stored=[x.line for x in stored], fresh=[x.line for x in fresh], tol=tol)
     dist = np.asarray([_line_distance(a=stored[i].line, b=fresh[j].line, step=tol / 2) for i, j in pairs.tolist()])
     admissible = dist <= tol
@@ -390,8 +428,19 @@ def match_sources(
     out: dict[Kind, list[int | None]] = {}
     for kind in (Kind.SLOPE, Kind.LIFT):
         match = same_objects(stored=stored[kind], fresh=fresh[kind], tol=tol)
-        out[kind] = [match[k] if k in match else None for k in range(len(stored[kind]))]
+        out[kind] = [_fresh_of(match=match, k=k) for k in range(len(stored[kind]))]
     return out
+
+
+def _fresh_of(*, match: Mapping[int, int], k: int) -> int | None:
+    """The fresh feature a stored source matched, or None where no fresh feature is the same object."""
+    if k in match:
+        return match[k]
+    elif k not in match:
+        return None
+    else:
+        msg = "unreachable: a stored source is matched or not"
+        raise ValueError(msg)
 
 
 def renamed(*, source: Source, fresh: list[Source], at: int | None) -> Source:
@@ -407,7 +456,10 @@ def renamed(*, source: Source, fresh: list[Source], at: int | None) -> Source:
     """
     if at is None:
         return source
-    return Source(id=fresh[at].id, line=source.line)
+    elif isinstance(at, int):
+        return Source(id=fresh[at].id, line=source.line)
+    else:
+        assert_never(at)
 
 
 def _deletions(
@@ -432,24 +484,6 @@ def _deletions(
     return gone, renewed
 
 
-def merged_area(*, old: AreaData, new: AreaData) -> AreaData:
-    """An unassigned cell loaded again for another resort: its features so far plus the new ones.
-
-    The browser brings only a cell's features near the loaded resorts, so one cell can arrive in several parts.
-    """
-    have = known_features(areas=[old])
-    runs = tuple(r for r in new.runs if run_identity(run=r) not in have)
-    lifts = tuple(x for x in new.lifts if lift_identity(lift=x) not in have)
-    return AreaData(
-        id=old.id,
-        name=old.name,
-        bbox=old.bbox,
-        lifts=old.lifts + lifts,
-        runs=old.runs + runs,
-        excluded=tuple(sorted(set(old.excluded) | set(new.excluded))),
-    )
-
-
 def known_features(*, areas: list[AreaData]) -> frozenset[Identity]:
     """Every feature identity the given (already loaded) areas hold."""
     runs, lifts = unique_features(areas=areas)
@@ -457,15 +491,15 @@ def known_features(*, areas: list[AreaData]) -> frozenset[Identity]:
 
 
 def _new_node(*, b: Builder, lonlat: F64, window: DemWindow) -> str:
-    z = _z(window=window, lonlat=lonlat[None, :], what="a junction")
+    z = terrain_height(window=window, lonlat=lonlat[None, :], what="a junction")
     return b.new_node(lon=float(lonlat[0]), lat=float(lonlat[1]), z=float(z[0]))
 
 
 def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: float) -> list[tuple[str, str]]:
     """The start and end node of every new piece: its mapped ends clustered with each other and the existing nodes.
 
-    A cluster with an existing node is that node; one with a lift station sits on the station; any other sits at the
-    component-wise median of its ends.
+    A cluster with an existing node is that node; one with lift stations sits at the component-wise median of its
+    stations (one station: exactly on it); any other at the component-wise median of its ends.
     """
     existing = sorted(b.nodes)
     ends = np.vstack([p.lonlat[[0, -1]] for p in new])
@@ -474,7 +508,7 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
     station = np.concatenate(
         [np.zeros(len(existing), dtype=np.bool_), np.repeat([p.kind == Kind.LIFT for p in new], 2)]
     )
-    root = end_clusters(lonlat=lonlat, owner=owner, anchor=station | (owner < 0), radius=merge_m)
+    root = end_clusters(lonlat=lonlat, owner=owner, radius=merge_m)
     node_of: dict[int, str] = {}
     for r in np.unique(root).tolist():
         members = np.flatnonzero(root == r)
@@ -483,7 +517,7 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
         if old.size:
             node_of[r] = existing[int(old[0])]
         elif at.size:
-            node_of[r] = _new_node(b=b, lonlat=lonlat[at[0]], window=window)  # the station's exact place
+            node_of[r] = _new_node(b=b, lonlat=np.median(lonlat[at], axis=0), window=window)  # on its stations
         elif not at.size:
             node_of[r] = _new_node(b=b, lonlat=np.median(lonlat[members], axis=0), window=window)
         else:
@@ -493,14 +527,106 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
     return [(node_of[int(root[first + 2 * k])], node_of[int(root[first + 2 * k + 1])]) for k in range(len(new))]
 
 
+def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules: Rules) -> Model:
+    """Every new end beside a slope line put on that line, as a drag lands: split there by a shared node.
+
+    An end within the merge distance of the interior of another slope's line, farther than the merge distance along it
+    from each of its chain nodes, is that slope's new node at the foot of the point on its nearest segment, so the run
+    reaches the station or the run end and the design shows them joined. Ends near another node are joined by the end
+    clusters alone, which bound a node across, and an end that would make a lift end on itself stays.
+
+    Args:
+        model: The design with the new pieces.
+        nodes: The nodes the import made, in order.
+        window: The loaded DEM window the new vertices stand on.
+        rules: The learned merge distance.
+
+    Returns:
+        The design with its new ends on the lines beside them.
+    """
+    out = model
+    for nid in nodes:
+        on = nearest_slope(model=out, lonlat=out.nodes[nid].lonlat, within=rules.hubs.merge_m, besides=frozenset({nid}))
+        if isinstance(on, str):
+            split = insert_node(
+                model=out, slope_id=on, at=out.nodes[nid].lonlat, merge_m=rules.hubs.merge_m, window=window
+            )
+            out = _substituted(model=split.model, old=nid, new=split.new_id, fresh=split.new_id not in out.nodes)
+        elif on is None:
+            pass  # no slope line passes within the merge distance
+        else:
+            assert_never(on)
+    return out
+
+
+def _substituted(*, model: Model, old: str, new: str, fresh: bool) -> Model:
+    """The design with a node replaced by a new split node, unless a lift or a slope would then end on itself.
+
+    A slope keeps its vertices between its ends as mapped; its end vertex moves onto the new node.
+    """
+    lifts = {k: x for k, x in model.lifts.items() if old in {x.bottom, x.top}}
+    slopes = {k: x for k, x in model.slopes.items() if old in x.nodes}
+    loops = any(new in {x.bottom, x.top} for x in lifts.values()) or any(new in x.nodes for x in slopes.values())
+    inner = any(old in x.nodes[1:-1] for x in slopes.values())  # a slope's own junction stays where it is
+    stays = loops or not fresh or inner
+    if stays:
+        return model
+    elif not stays:
+        b = Builder.of(model=model)
+        node = model.nodes[new]
+        for k, x in lifts.items():
+            b.lifts[k] = replace(
+                x, bottom=_renamed(ref=x.bottom, old=old, new=new), top=_renamed(ref=x.top, old=old, new=new)
+            )
+        for k, slope in slopes.items():
+            b.slopes[k] = _joined_end(slope=slope, old=old, new=node)
+        del b.nodes[old]
+        return b.done()
+    else:
+        assert_never(stays)
+
+
+def _joined_end(*, slope: Slope, old: str, new: Node) -> Slope:
+    """A slope whose end node is replaced, its end vertex on the new node; its vertices between stay as mapped.
+
+    Raises:
+        ContractError: The node is no end of the slope; an import lands only the ends of its new pieces.
+    """
+    row = np.asarray([new.lon, new.lat, new.z], dtype=np.float64)
+    ends = [k for k, n in ((0, slope.nodes[0]), (-1, slope.nodes[-1])) if n == old]
+    held = bool(ends)
+    if held:
+        coords, sketch = slope.coords.copy(), slope.sketch.copy()
+        coords[ends, :] = row
+        sketch[ends, :] = row[:2]
+        nodes = tuple(_renamed(ref=n, old=old, new=new.id) for n in slope.nodes)
+        return replace(slope, nodes=nodes, coords=coords, sketch=sketch)
+    elif not held:
+        msg = f"slope {slope.id}: node {old} is no end of it"
+        raise ContractError(msg)
+    else:
+        assert_never(held)
+
+
+def _renamed(*, ref: str, old: str, new: str) -> str:
+    """A node reference with one node replaced by another."""
+    if ref == old:
+        return new
+    elif ref != old:
+        return ref
+    else:
+        msg = "unreachable: a reference is the node or not"
+        raise ValueError(msg)
+
+
 def _add_piece(*, b: Builder, p: Piece, start: str, end: str, window: DemWindow) -> None:
     """Add one new piece between its end nodes: a run as a slope on the terrain, a lift as a real lift.
 
     Its source keeps the imported line apart from the design geometry, which later edits change.
     """
-    source = Source(id=p.source_id, line=p.lonlat.copy())
+    source = Source(id=p.source_id, line=p.mapped)
     if p.kind == Kind.SLOPE:
-        z = _z(window=window, lonlat=p.lonlat, what=f"run {p.source_id}")
+        z = terrain_height(window=window, lonlat=p.lonlat, what=f"run {p.source_id}")
         sid = b.new_slope_id()
         b.slopes[sid] = Slope(
             id=sid,
@@ -531,7 +657,6 @@ def _add_lift(*, b: Builder, p: Piece, source: Source, start: str, end: str) -> 
             name=p.name,
             source=source,
             lift_type=lift_type,
-            origin=LiftOrigin.REAL,
             bottom=start,
             top=end,
             capacity=p.capacity,
@@ -561,8 +686,14 @@ def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rule
     """
     b = Builder.of(model=model)
     for a in load.areas:
-        if not a.id.startswith("cell:") and a.id not in b.resort_ids:
+        if a.id in b.resort_ids:
+            msg = f"resort {a.id} is loaded already"
+            raise ContractError(msg)
+        elif a.id not in b.resort_ids:
             b.resort_ids.append(a.id)
+        else:
+            msg = f"unreachable: resort {a.id} is loaded already or not"
+            raise ValueError(msg)
     every_run, every_lift = unique_features(areas=load.loaded + load.areas)
     gone, deleted = _deletions(
         deleted=model.deleted, runs=every_run, lifts=every_lift, tol=same_object_tol(rules=rules)
@@ -580,7 +711,12 @@ def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rule
     )
     if not new:
         return b.done()
-    ends = _end_nodes(b=b, new=new, window=window, merge_m=rules.hubs.merge_m)
-    for p, (start, end) in zip(new, ends, strict=True):
-        _add_piece(b=b, p=p, start=start, end=end, window=window)
-    return b.done()
+    elif new:
+        before = frozenset(b.nodes)
+        ends = _end_nodes(b=b, new=new, window=window, merge_m=rules.hubs.merge_m)
+        for p, (start, end) in zip(new, ends, strict=True):
+            _add_piece(b=b, p=p, start=start, end=end, window=window)
+        return landed_on_lines(model=b.done(), nodes=sorted(set(b.nodes) - before), window=window, rules=rules)
+    else:
+        msg = "unreachable: the areas add pieces or none"
+        raise ValueError(msg)

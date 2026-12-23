@@ -15,9 +15,11 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
 from skicore.classify import classify
-from skicore.constants import CHAIKIN_PASSES, PLAN_ARRAY_BYTES
-from skicore.errors import Refusal
+from skicore.constants import CHAIKIN_PASSES, PERCENT
+from skicore.earthwork import buildable, class_excess
+from skicore.errors import Done, Refusal
 from skicore.geo import F64, Arr, LocalFrame
+from skicore.glide import CRUISE_HEAD_M, glides
 from skicore.kinds import RUN_CLASS_ORDER, RefusalReason, RunClass
 from skicore.polyline import (
     LineMeasure,
@@ -29,7 +31,7 @@ from skicore.polyline import (
     resample,
 )
 from skicore.rules import Calibration, Rules, RunRules, count
-from skicore.terrain import DemWindow, TerrainGrid, elevation, grid
+from skicore.terrain import DemWindow, TerrainGrid, along_cross, elevation, grid
 
 Ints = TypeAliasType("Ints", NDArray[np.intp])
 
@@ -64,8 +66,6 @@ _GAPS: F64 = np.diff(_WRAPPED)
 # A lattice heading stands for every real heading up to half a gap to its neighbours, so a lattice turn exceeds the
 # real turn it represents by at most the widest gap between neighbouring headings (atan 1/2, about 26.6 degrees).
 HEADING_SLACK_DEG = float(np.max(_GAPS))
-# The most float64 values one vectorised corridor array holds within the planning memory budget.
-_ROUTE_VALUES = PLAN_ARRAY_BYTES // np.dtype(np.float64).itemsize
 
 
 @dataclass(frozen=True, eq=False)
@@ -88,13 +88,15 @@ class Corridor:
     cell_xy: F64  # (cells, 2)
     indptr: Ints  # the state graph's CSR structure, sorted by source state once per corridor
     dst: Ints
-    ds: F64  # move length per edge
-    g: F64  # along-grade per edge (positive downhill)
-    c: F64  # cross-slope per edge
-    base: F64  # the class-independent cost: length, sketch distance, backtracking and turn
+    move: Ints  # the move of each edge: the grade and cross-slope terms depend on the move alone
+    ds: F64  # length per move
+    g: F64  # along-grade per move (positive downhill)
+    c: F64  # cross-slope per move
+    base: F64  # per edge, the class-independent cost: length, sketch distance, backtracking and turn
     n_states: int
     start: int
     end_states: Ints
+    floor: float  # a lower bound on every path's cost: an edge costs at least its move's length, a path moves once
 
 
 @dataclass(frozen=True, eq=False)
@@ -128,9 +130,6 @@ def corridor_width(*, length: float, rules: Rules) -> float:
     Args:
         length: The sketch length in metres.
         rules: The planner rules.
-
-    Returns:
-        The corridor width in metres.
     """
     cal = rules.calibration
     width: float = np.clip(cal.corridor_share * length, cal.corridor_min_m, cal.corridor_max_m)
@@ -138,7 +137,7 @@ def corridor_width(*, length: float, rules: Rules) -> float:
 
 
 def grade_penalty(*, g: F64, run: RunRules, rules: Rules) -> F64:
-    """P_g: infinite below the uphill limit, then the uphill, below-target, target-to-cap and over-cap pieces.
+    """P_g: the uphill, below-target, target-to-cap and over-cap pieces; a steep climb is costly, never barred.
 
     Args:
         g: Along-grades in percent (positive downhill).
@@ -150,12 +149,10 @@ def grade_penalty(*, g: F64, run: RunRules, rules: Rules) -> F64:
     """
     cal = rules.calibration
     t, cap = run.target, run.cap100
-    excess: F64 = np.maximum(0.0, (cal.grade_flat - g) / 2.0)
-    flat = excess**2
+    flat: F64 = cal.grade_flat_w * np.maximum(0.0, cal.grade_flat - g) ** 2
     penalty: F64 = np.select(
-        (g < cal.grade_uphill_limit, g < 0, g < t, g <= cap),
+        (g < 0, g < t, g <= cap),
         (
-            np.full_like(g, np.inf),
             cal.grade_uphill_base - cal.grade_uphill_slope * g,
             cal.grade_below_w * ((t - g) / t) ** 2 + flat,
             cal.grade_above_w * ((g - t) / (cap - t)) ** 2 + flat,
@@ -215,12 +212,27 @@ def _sketch_fields(*, terrain: TerrainGrid, sketch_xy: F64, step: float) -> tupl
     return dist, s_cells[inverse].reshape(ny, nx)
 
 
-def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
-    """Whether the corridor of a sketch fits the planning memory budget, decided before any of it is built.
+def corridor_edges(*, length: float, rules: Rules) -> int:
+    """An upper bound on the state-graph edges of the corridor of a sketch of the given length.
 
-    Its terrain covers the padded bounding box. Every corridor cell lies within W of a sketch cell, so its square of
-    side h lies within R = W + sqrt(2) h of the sketch, and n h^2 <= 2 R L + pi R^2 bounds the n cells whose allowed
-    turns make the state-graph edges.
+    Every corridor cell lies within W of a sketch cell, so its square of side h lies within R = W + sqrt(2) h of the
+    sketch, and n h^2 <= 2 R L + pi R^2 bounds the n cells whose allowed turns make the edges.
+
+    Args:
+        length: The sketch length, m.
+        rules: The planner rules.
+    """
+    step = rules.calibration.grid_route_m
+    reach = corridor_width(length=length, rules=rules) + math.sqrt(2.0) * step
+    cells = math.floor((2.0 * reach * length + math.pi * reach**2) / step**2)
+    return cells * int(np.count_nonzero(_turn_table(cal=rules.calibration)[0]))
+
+
+def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
+    """Whether the corridor of a sketch fits the route budget, decided before any of it is built.
+
+    The budget is the corridor of the longest real run, so only a sketch longer than every real one is refused; its
+    terrain covers the padded bounding box, which the budget holds as well.
 
     Args:
         sketch_xy: The sketch, (n, 2) local metres.
@@ -231,13 +243,10 @@ def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
     """
     step = rules.calibration.grid_route_m
     length = cumulative_length(xy=sketch_xy).item(-1)
-    width = corridor_width(length=length, rules=rules)
-    x0, y0, x1, y1 = _padded_bbox(xy=sketch_xy, width=width, step=step)
+    x0, y0, x1, y1 = _padded_bbox(xy=sketch_xy, width=corridor_width(length=length, rules=rules), step=step)
     box = (math.floor((x1 - x0) / step) + 1) * (math.floor((y1 - y0) / step) + 1)
-    reach = width + math.sqrt(2.0) * step
-    cells = math.floor((2.0 * reach * length + math.pi * reach**2) / step**2)
-    turns = int(np.count_nonzero(_turn_table(cal=rules.calibration)[0]))
-    return box <= _ROUTE_VALUES and cells * turns <= _ROUTE_VALUES
+    budget = count(value=rules.calibration.route_edges_max)
+    return box <= budget and corridor_edges(length=length, rules=rules) <= budget
 
 
 def _corridor_cells(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rules: Rules) -> _Cells | None:
@@ -251,10 +260,14 @@ def _corridor_cells(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rul
     cy, cx = np.nonzero(inside)
     if cy.size == 0:
         return None
-    cell_x: F64 = np.multiply(cx, step)
-    cell_y: F64 = np.multiply(cy, step)
-    cell_xy = np.column_stack((terrain.x0 + cell_x, terrain.y0 + cell_y))
-    return _Cells(terrain=terrain, width=width, dist=dist, s_near=s_near, cy=cy, cx=cx, cell_xy=cell_xy)
+    elif cy.size != 0:
+        cell_x: F64 = np.multiply(cx, step)
+        cell_y: F64 = np.multiply(cy, step)
+        cell_xy = np.column_stack((terrain.x0 + cell_x, terrain.y0 + cell_y))
+        return _Cells(terrain=terrain, width=width, dist=dist, s_near=s_near, cy=cy, cx=cx, cell_xy=cell_xy)
+    else:
+        msg = "unreachable: a corridor has cells or not"
+        raise ValueError(msg)
 
 
 def _nearest_cell(*, cell_xy: F64, p: F64, step: float) -> int:
@@ -273,48 +286,45 @@ def _nearest_cell(*, cell_xy: F64, p: F64, step: float) -> int:
 def _targets(*, cells: _Cells) -> Ints:
     """Per corridor cell and heading, the corridor cell the move reaches, or -1 when it leaves the corridor."""
     ny, nx = cells.terrain.shape
-    cell_id = np.full((ny, nx), -1, dtype=np.int64)
-    cell_id[cells.cy, cells.cx] = np.arange(cells.cy.size)
-    tgt: Ints = np.full((cells.cy.size, N_HEAD), -1)
-    for h in range(N_HEAD):
-        ty, tx = cells.cy + MOVES.item(h, 1), cells.cx + MOVES.item(h, 0)
-        ok = (ty >= 0) & (ty < ny) & (tx >= 0) & (tx < nx)
-        tgt[ok, h] = cell_id[ty[ok], tx[ok]]
+    # A border as wide as the longest move holds no cell, so every move of every cell is one lookup.
+    rim = int(np.max(np.abs(MOVES)))
+    cell_id: Ints = np.full((ny + 2 * rim, nx + 2 * rim), -1)
+    cell_id[cells.cy + rim, cells.cx + rim] = np.arange(cells.cy.size)
+    tgt: Ints = cell_id[(cells.cy + rim)[:, None] + MOVES[:, 1], (cells.cx + rim)[:, None] + MOVES[:, 0]]
     return tgt
 
 
 def _moves(*, cells: _Cells, cal: Calibration) -> _Moves:
-    """The moves between corridor cells; steeper uphill steps are infinite for every class, so never an edge."""
+    """The moves between corridor cells, every king step to a corridor cell."""
     tgt = _targets(cells=cells)
     ms, mh = np.nonzero(tgt >= 0)
     md = tgt[ms, mh]
-    vec: F64 = np.multiply(MOVES[mh], cal.grid_route_m)
-    ds: F64 = np.hypot(vec[:, 0], vec[:, 1])
+    step: F64 = np.multiply(MOVES, cal.grid_route_m)  # per heading, then per move
+    vec = step[mh]
+    ds: F64 = np.hypot(step[:, 0], step[:, 1])[mh]
     z = cells.terrain.z[cells.cy, cells.cx]
-    g = 100.0 * (z[ms] - z[md]) / ds
-    keep = g >= cal.grade_uphill_limit
-    return _Moves(src=ms[keep], dst=md[keep], head=mh[keep], vec=vec[keep], ds=ds[keep], g=g[keep])
+    g = PERCENT * (z[ms] - z[md]) / ds
+    return _Moves(src=ms, dst=md, head=mh, vec=vec, ds=ds, g=g)
 
 
 def _cross_slope(*, cells: _Cells, moves: _Moves) -> F64:
     """The cross-slope per move from the gradient averaged over its two cells."""
-    terrain, cy, cx, ms, md = cells.terrain, cells.cy, cells.cx, moves.src, moves.dst
+    terrain, ms, md = cells.terrain, moves.src, moves.dst
     ux, uy = moves.vec[:, 0] / moves.ds, moves.vec[:, 1] / moves.ds
-    gx = 0.5 * (terrain.dzdx[cy[ms], cx[ms]] + terrain.dzdx[cy[md], cx[md]])
-    gy = 0.5 * (terrain.dzdy[cy[ms], cx[ms]] + terrain.dzdy[cy[md], cx[md]])
-    norm: F64 = np.hypot(gx, gy)
-    steep = 100.0 * norm
-    g_mid = -100.0 * (gx * ux + gy * uy)
-    c: F64 = np.sqrt(np.maximum(steep**2 - g_mid**2, 0.0))
+    dzdx, dzdy = terrain.dzdx[cells.cy, cells.cx], terrain.dzdy[cells.cy, cells.cx]  # per cell, then per move
+    gx = 0.5 * (dzdx[ms] + dzdx[md])
+    gy = 0.5 * (dzdy[ms] + dzdy[md])
+    _, c = along_cross(gx=gx, gy=gy, ux=ux, uy=uy)
     return c
 
 
 def _move_base(*, cells: _Cells, moves: _Moves, cal: Calibration) -> F64:
     """The class-independent cost per move: its length weighted by sketch distance and backtracking."""
-    cy, cx, ms, md = cells.cy, cells.cx, moves.src, moves.dst
-    d = cells.dist[cy[md], cx[md]]
-    back = (cells.s_near[cy[md], cx[md]] < cells.s_near[cy[ms], cx[ms]]).astype(np.float64)
-    per_m = 1.0 + cal.router_w_sketch * (d / cells.width) ** 2 + cal.router_w_back * back
+    ms, md = moves.src, moves.dst
+    far = ((cells.dist[cells.cy, cells.cx] / cells.width) ** 2)[md]  # per cell, then per move
+    s_near = cells.s_near[cells.cy, cells.cx]
+    back = (s_near[md] < s_near[ms]).astype(np.float64)
+    per_m = 1.0 + cal.router_w_sketch * far + cal.router_w_back * back
     return moves.ds * per_m
 
 
@@ -329,30 +339,25 @@ def _turn_table(*, cal: Calibration) -> tuple[Arr, F64]:
     return allowed, turn
 
 
-def _turn_pairs(*, moves: _Moves, n: int, allowed: Arr) -> tuple[Ints, Ints, Ints, Ints]:
-    """The allowed transitions, cell-major so the source states come out sorted: (cell, h_in, h_out, move)."""
-    move_of: Ints = np.full((n, N_HEAD), -1)
-    move_of[moves.src, moves.head] = np.arange(moves.src.size)
-    pair_in, pair_out = np.nonzero(allowed)  # the allowed turns, ordered by incoming heading
-    e_cell, e_pair = np.nonzero(move_of[:, pair_out] >= 0)
-    e_in, e_out = pair_in[e_pair], pair_out[e_pair]
-    return e_cell, e_in, e_out, move_of[e_cell, e_out]
-
-
 def _edges(*, moves: _Moves, n: int, c_start: int, cal: Calibration) -> tuple[Ints, Ints, F64]:
-    """The state-graph edges: (source state, move, turn cost) per edge, sorted by source state.
+    """The state-graph edges by source state: the edge count of every state, and per edge its move and turn cost.
 
-    States are (cell, heading of arrival); turn admissibility and cost depend on the two headings only, so the edges
-    come out sorted by source state, a CSR every class and escalation reuses. The virtual start state, the last one,
-    leaves the start cell any way.
+    States are (cell, arrival heading); edges are allowed turns into a cell's moves, sorted by source state then
+    heading, a CSR every class and escalation reuses. The virtual start state, the last one, leaves the start any way.
     """
     allowed, turn = _turn_table(cal=cal)
-    e_cell, e_in, e_out, e_move = _turn_pairs(moves=moves, n=n, allowed=allowed)
+    move_of: Ints = np.full(n * N_HEAD, -1)
+    move_of[moves.src * N_HEAD + moves.head] = np.arange(moves.src.size)
+    has = (move_of >= 0).reshape(n, N_HEAD)
+    turn_in, turn_out = np.nonzero(allowed)  # by h_in, then h_out
+    into = move_of.reshape(n, N_HEAD)[:, turn_out]  # per cell and allowed turn, the move it turns into, or -1
+    on = into >= 0
+    # The allowed turns into moves it has, counted by a float product: exact for counts this small, and fast.
+    per_state = (has.astype(np.float64) @ allowed.T.astype(np.float64)).astype(np.intp).ravel()
     first = np.flatnonzero(moves.src == c_start)
-    start = n * N_HEAD
-    src = np.concatenate((e_cell * N_HEAD + e_in, np.full(first.size, start)))
-    cost = np.concatenate((turn[e_in, e_out], np.zeros(first.size)))
-    return src, np.concatenate((e_move, first)), cost
+    count = np.concatenate((per_state, np.asarray([first.size], dtype=np.intp)))
+    cost = np.concatenate((np.broadcast_to(turn[turn_in, turn_out], into.shape)[on], np.zeros(first.size)))
+    return count, np.concatenate((into[on], first)), cost
 
 
 def build_corridor(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rules: Rules) -> Corridor | None:
@@ -371,47 +376,149 @@ def build_corridor(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rule
     cells = _corridor_cells(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)
     if cells is None:
         return None
+    elif isinstance(cells, _Cells):
+        return _corridor_of(cells=cells, frame=frame, sketch_xy=sketch_xy, cal=cal)
+    else:
+        assert_never(cells)
+
+
+def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calibration) -> Corridor | None:
+    """The corridor over its cells, or None when no corridor cell lies at the sketch's start or end."""
     c_start = _nearest_cell(cell_xy=cells.cell_xy, p=sketch_xy[0, :], step=cal.grid_route_m)
     c_end = _nearest_cell(cell_xy=cells.cell_xy, p=sketch_xy[-1, :], step=cal.grid_route_m)
     if c_start < 0 or c_end < 0:
         return None
-    moves = _moves(cells=cells, cal=cal)
-    c = _cross_slope(cells=cells, moves=moves)
-    move_base = _move_base(cells=cells, moves=moves, cal=cal)
-    n = cells.cy.size
-    src, e_move, turn_cost = _edges(moves=moves, n=n, c_start=c_start, cal=cal)
-    n_states = n * N_HEAD + 1
-    return Corridor(
-        frame=frame,
-        sketch_xy=sketch_xy,
-        cell_xy=cells.cell_xy,
-        indptr=np.concatenate(((0,), np.cumsum(np.bincount(src, minlength=n_states)))),
-        dst=moves.dst[e_move] * N_HEAD + moves.head[e_move],
-        ds=moves.ds[e_move],
-        g=moves.g[e_move],
-        c=c[e_move],
-        base=move_base[e_move] + turn_cost,
-        n_states=n_states,
-        start=n_states - 1,
-        end_states=c_end * N_HEAD + np.arange(N_HEAD),
-    )
+    elif not (c_start < 0 or c_end < 0):
+        moves = _moves(cells=cells, cal=cal)
+        c = _cross_slope(cells=cells, moves=moves)
+        move_base = _move_base(cells=cells, moves=moves, cal=cal)
+        n = cells.cy.size
+        count, e_move, turn_cost = _edges(moves=moves, n=n, c_start=c_start, cal=cal)
+        n_states = n * N_HEAD + 1
+        return Corridor(
+            frame=frame,
+            sketch_xy=sketch_xy,
+            cell_xy=cells.cell_xy,
+            indptr=np.concatenate(((0,), np.cumsum(count))),
+            dst=(moves.dst * N_HEAD + moves.head)[e_move],  # each move's arrival state, then per edge
+            move=e_move,
+            ds=moves.ds,
+            g=moves.g,
+            c=c,
+            base=move_base[e_move] + turn_cost,
+            n_states=n_states,
+            start=n_states - 1,
+            end_states=c_end * N_HEAD + np.arange(N_HEAD),
+            floor=max(float(np.hypot(*(cells.cell_xy[c_end] - cells.cell_xy[c_start]))), cal.grid_route_m),
+        )
+    else:
+        msg = "unreachable: the sketch ends have corridor cells or not"
+        raise ValueError(msg)
 
 
-def _solve(*, cor: Corridor, fixed: F64, graded: F64, w_g: float) -> F64 | None:
-    """The cheapest path for one grade weight; `fixed` and `graded` are the class's per-edge cost parts."""
+@dataclass(frozen=True, eq=False)
+class _Solved:
+    """The cheapest path of one grade weight: its points and the state-graph edge of each of its steps."""
+
+    xy: F64
+    edges: Ints
+
+
+def _path_edges(*, cor: Corridor, states: Ints) -> Ints:
+    """The edge of each step of a state path: a state reaches the next by exactly one edge, in its short CSR row."""
+    u, v = states[:-1], states[1:]
+    lo, hi = cor.indptr[u], cor.indptr[u + 1]
+    slot = lo[:, None] + np.arange(int(np.max(hi - lo)))[None, :]
+    hit = (slot < hi[:, None]) & (cor.dst[np.minimum(slot, cor.dst.size - 1)] == v[:, None])
+    return np.asarray(slot[np.arange(u.size), np.argmax(hit, axis=1)], dtype=np.intp)
+
+
+def _settled(*, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], limit: float) -> tuple[F64, Ints]:
+    """The least-cost search from the start that settles the states of cost at most `limit`, with predecessors."""
+    dist, pred = dijkstra(mat, directed=True, indices=cor.start, limit=limit, return_predecessors=True)
+    return np.asarray(dist, dtype=np.float64), np.asarray(pred, dtype=np.intp)
+
+
+def _search(
+    *, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], bound: float, factor: float
+) -> tuple[F64, Ints] | None:
+    """The bounded search that reaches an end state, or None when no end state is reachable.
+
+    With no known path the bound grows from the cost floor by `factor` until an end settles, settling only states below
+    about `factor` times the cheapest; past the sum of all edge costs it is unbounded: an unsettled end is unreachable.
+
+    Raises:
+        ValueError: The known path is not within the bound it was costed at.
+    """
+    known = not math.isinf(bound)
+    if known:
+        dist, pred = _settled(cor=cor, mat=mat, limit=bound)
+        within = bool(np.isfinite(dist[cor.end_states]).any())
+        if not within:
+            msg = "unreachable: a path costed at the bound lies within it"
+            raise ValueError(msg)
+        elif within:
+            return dist, pred
+        else:
+            assert_never(within)
+    elif not known:
+        total = float(np.sum(mat.data))
+        limit = cor.floor
+        while True:
+            dist, pred = _settled(cor=cor, mat=mat, limit=limit)
+            if np.isfinite(dist[cor.end_states]).any():
+                return dist, pred
+            elif math.isinf(limit):
+                return None
+            elif not math.isinf(limit):
+                limit *= factor
+                if limit >= total:
+                    limit = math.inf
+            else:
+                msg = "unreachable: the search bound is infinite or not"
+                raise ValueError(msg)
+    else:
+        assert_never(known)
+
+
+def _solve(*, cor: Corridor, weights: F64, bound: float, factor: float) -> _Solved | None:
+    """The cheapest path for one grade weight, its cost per edge the class's fixed part plus the weighted grade part.
+
+    States settle in cost order, so a search bounded by at least the cheapest cost settles every state of the cheapest
+    path at its exact cost and predecessor, and leaves the rest of the corridor unsearched.
+
+    Args:
+        cor: The corridor.
+        weights: The cost per edge at the grade weight.
+        bound: The cost of a known path from the start to the end, infinite when none is known.
+        factor: The growth of the search bound while no path is known.
+
+    Returns:
+        The cheapest path, or None when the end is unreachable.
+    """
     mat: csr_array[np.float64, tuple[int, int]] = csr_array(
-        (fixed + w_g * graded, cor.dst, cor.indptr), shape=(cor.n_states, cor.n_states)
+        (weights, cor.dst, cor.indptr), shape=(cor.n_states, cor.n_states)
     )
-    dist, pred = dijkstra(mat, directed=True, indices=cor.start, return_predecessors=True)
-    k = int(np.argmin(dist[cor.end_states]))
-    end = cor.end_states.item(k)
-    if not np.isfinite(dist.item(end)):
+    found = _search(cor=cor, mat=mat, bound=bound, factor=factor)
+    if found is None:
         return None
-    path = [end]
-    while path[-1] != cor.start:
-        path.append(pred.item(path[-1]))
-    cells = [s // N_HEAD for s in path[:-1][::-1]]
-    return np.vstack((cor.sketch_xy[:1], cor.cell_xy[cells]))  # the virtual start state sits at the sketch start
+    elif isinstance(found, tuple):
+        dist, pred = found
+        end = cor.end_states.item(int(np.argmin(dist[cor.end_states])))
+        path = [end]
+        while path[-1] != cor.start:
+            path.append(pred.item(path[-1]))
+        states = np.asarray(path[::-1], dtype=np.intp)
+        cells = states[1:] // N_HEAD
+        xy = np.vstack((cor.sketch_xy[:1], cor.cell_xy[cells]))  # the virtual start state sits at the sketch start
+        return _Solved(xy=xy, edges=_path_edges(cor=cor, states=states))
+    else:
+        assert_never(found)
+
+
+def _cost(*, weights: F64, edges: Ints) -> float:
+    """A path's cost at a grade weight's edge costs, summed step after step from the start as the search sums it."""
+    return float(np.cumsum(weights[edges]).item(-1))
 
 
 def finish_line(*, window: DemWindow, frame: LocalFrame, path_xy: F64, rules: Rules) -> LineMeasure | None:
@@ -434,12 +541,16 @@ def finish_line(*, window: DemWindow, frame: LocalFrame, path_xy: F64, rules: Ru
     ring_x = np.concatenate((xy[:, 0] + h, xy[:, 0] - h, xy[:, 0], xy[:, 0]))
     ring_y = np.concatenate((xy[:, 1], xy[:, 1], xy[:, 1] + h, xy[:, 1] - h))
     rlon, rlat = frame.to_lonlat(x=ring_x, y=ring_y)
-    if not (
+    known = bool(
         np.isfinite(elevation(window=window, lon=lon, lat=lat)).all()
         and np.isfinite(elevation(window=window, lon=rlon, lat=rlat)).all()
-    ):
+    )
+    if not known:
         return None
-    return measure(window=window, frame=frame, xy=xy, gradient_h=h)
+    elif known:
+        return measure(window=window, frame=frame, xy=xy, gradient_h=h)
+    else:
+        assert_never(known)
 
 
 @dataclass(frozen=True, eq=False)
@@ -472,9 +583,9 @@ def routed_run(*, m: LineMeasure, run_class: RunClass, sketch_xy: F64, rules: Ru
     )
 
 
-def _descends(*, m: LineMeasure, rules: Rules) -> bool:
-    """Whether a finished line descends overall and climbs no more than the uphill limit on the way."""
-    return m.uphill <= rules.calibration.uphill_max_m and m.drop > 0
+def _descends(*, m: LineMeasure) -> bool:
+    """Whether a finished line descends overall; how much it climbs on the way only ranks a generated run."""
+    return m.drop > 0
 
 
 def admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
@@ -490,52 +601,104 @@ def admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
     Returns:
         Whether the line is a run of the class.
     """
-    return _descends(m=m, rules=rules) and m.steep300 <= rules.runs[run_class].cap300
+    return _descends(m=m) and m.steep300 <= rules.runs[run_class].cap300
 
 
-def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules: Rules) -> ClassRoute:
-    """Route one class on a corridor, doubling the grade weight while steep300 exceeds the class cap.
+def generated_admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules, entry_head: float) -> bool:
+    """The admission of a generated line: the router's, a skier never stops on it, and no long unrealistic earthwork.
+
+    A user's sketch is held to the router's admission alone; a built slope that needs pushing or heavy earthwork carries
+    a warning.
+
+    Args:
+        m: The finished, measured line.
+        run_class: The class the line is a run of.
+        rules: The planner rules.
+        entry_head: The head a skier enters the line with, m.
+
+    Returns:
+        Whether the line is a generated run of the class.
+    """
+    return (
+        admitted(m=m, run_class=run_class, rules=rules)
+        and glides(m=m, entry_head=entry_head, rules=rules)
+        and buildable(m=m, run_class=run_class, rules=rules)
+    )
+
+
+def _admits(*, m: LineMeasure, run_class: RunClass, rules: Rules, glide: bool) -> bool:
+    """The admission a route is held to: a generated line's with the glide rule, a sketch's without it.
+
+    A route does not know where its line will start, so it is held to the glide rule at the most a skier can enter
+    with, the cruising head; the run on its final line is held to it again at its start node's entry head.
+    """
+    if glide:
+        return generated_admitted(m=m, run_class=run_class, rules=rules, entry_head=CRUISE_HEAD_M)
+    elif not glide:
+        return admitted(m=m, run_class=run_class, rules=rules)
+    else:
+        assert_never(glide)
+
+
+def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules: Rules, glide: bool) -> ClassRoute:
+    """Route one class on a corridor, doubling the grade weight while its line is not admitted.
+
+    The escalation weighs the grade penalty, flats and climbs included, ever more, so a line that is too steep or
+    on which a skier would stop gives way to one that follows the class's grades more closely.
 
     Args:
         window: The loaded DEM window.
         cor: The sketch's corridor.
         run_class: The class to route.
         rules: The planner rules.
-
-    Returns:
-        The class's route outcome.
+        glide: Whether the line is generated, so the glide rule admits it too.
     """
     cal = rules.calibration
     rr = rules.runs[run_class]
     w_g = 1.0
     best: float | None = None
-    fixed = cor.base + cor.ds * cal.router_w_cross * cross_penalty(c=cor.c, run=rr)
-    graded = cor.ds * grade_penalty(g=cor.g, run=rr, rules=rules)
+    # Each move's terms once, then per edge: a move is the edge of every turn into it. Earthwork beyond the cut limit
+    # costs the length of normally graded piste that moves as much earth, at its learned weight.
+    earth = cal.router_w_earth * class_excess(cross_slope=cor.c, run_class=run_class, rules=rules)
+    fixed = cor.base + (cor.ds * (cal.router_w_cross * cross_penalty(c=cor.c, run=rr) + earth))[cor.move]
+    graded = (cor.ds * grade_penalty(g=cor.g, run=rr, rules=rules))[cor.move]
+    bound = math.inf  # the escalation's previous path, costed at the new weight, bounds the next search
+    weights = fixed + w_g * graded
     for _ in range(count(value=cal.escalation_count) + 1):
-        path = _solve(cor=cor, fixed=fixed, graded=graded, w_g=w_g)
-        if path is None:
+        solved = _solve(cor=cor, weights=weights, bound=bound, factor=cal.escalation_factor)
+        if solved is None or (m := finish_line(window=window, frame=cor.frame, path_xy=solved.xy, rules=rules)) is None:
             return ClassRoute(run=None, path=None, best_steep300=best)
-        m = finish_line(window=window, frame=cor.frame, path_xy=path, rules=rules)
-        if m is None:
-            return ClassRoute(run=None, path=None, best_steep300=best)
-        if admitted(m=m, run_class=run_class, rules=rules):
+        elif admitted := _admits(m=m, run_class=run_class, rules=rules, glide=glide):
             run = routed_run(m=m, run_class=run_class, sketch_xy=cor.sketch_xy, rules=rules)
-            return ClassRoute(run=run, path=path, best_steep300=m.steep300)
-        if _descends(m=m, rules=rules):  # a descending line over the cap certifies how close the class came
-            if best is None:
-                best = m.steep300
-            elif isinstance(best, float):
-                best = min(best, m.steep300)
-            else:
-                assert_never(best)
-        w_g *= cal.escalation_factor
+            return ClassRoute(run=run, path=solved.xy, best_steep300=m.steep300)
+        elif not admitted:
+            best = _closest(m=m, cap300=rr.cap300, best=best)
+            w_g *= cal.escalation_factor
+            weights = fixed + w_g * graded
+            bound = _cost(weights=weights, edges=solved.edges)
+        else:
+            assert_never(admitted)
     return ClassRoute(run=None, path=None, best_steep300=best)
+
+
+def _closest(*, m: LineMeasure, cap300: float, best: float | None) -> float | None:
+    """The smallest steep300 so far: a descending line over the cap certifies how close the escalation came."""
+    certifies = _descends(m=m) and m.steep300 > cap300
+    if certifies and best is None:
+        return m.steep300
+    elif certifies and isinstance(best, float):
+        return min(best, m.steep300)
+    elif not certifies:
+        return best
+    else:
+        msg = "unreachable: a line certifies the cap or not"
+        raise ValueError(msg)
 
 
 def class_path(
     *, window: DemWindow, frame: LocalFrame, sketch_xy: F64, run_class: RunClass, rules: Rules
 ) -> F64 | None:
-    """The router's path for one class along a sketch.
+    """The router's path for one class along a generated run's sketch, held to the glide rule too.
 
     A pure function of its inputs, so it runs anywhere the same terrain window is loaded and the line finished from
     it is the same.
@@ -550,12 +713,15 @@ def class_path(
     Returns:
         The path, or None when the class has no route or the sketch does not fit the planning memory budget.
     """
-    if not sketch_fits(sketch_xy=sketch_xy, rules=rules):
+    if (
+        not sketch_fits(sketch_xy=sketch_xy, rules=rules)
+        or (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)) is None
+    ):
         return None
-    cor = build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)
-    if cor is None:
-        return None
-    return route_class(window=window, cor=cor, run_class=run_class, rules=rules).path
+    elif isinstance(cor, Corridor):
+        return route_class(window=window, cor=cor, run_class=run_class, rules=rules, glide=True).path
+    else:
+        assert_never(cor)
 
 
 def orient_sketch(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64) -> F64:
@@ -582,7 +748,7 @@ def orient_sketch(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64) -> F6
 
 def route_auto(
     *, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rules: Rules, classes: tuple[RunClass, ...]
-) -> RoutedRun | Refusal:
+) -> Done[RoutedRun] | Refusal:
     """Automatic difficulty over `classes`: the feasible class whose run lies closest to the sketch.
 
     Exact ties go to the easier class; with no feasible class, the refusal reports the smallest steep300 the
@@ -600,23 +766,40 @@ def route_auto(
     """
     if not sketch_fits(sketch_xy=sketch_xy, rules=rules):
         return Refusal(reason=RefusalReason.SKETCH_TOO_LARGE, detail={})
-    cor = build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)
-    if cor is None:
+    elif (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)) is None:
         return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail={})
+    elif isinstance(cor, Corridor):
+        return _route_classes(window=window, cor=cor, rules=rules, classes=classes)
+    else:
+        assert_never(cor)
+
+
+def _route_classes(
+    *, window: DemWindow, cor: Corridor, rules: Rules, classes: tuple[RunClass, ...]
+) -> Done[RoutedRun] | Refusal:
+    """The feasible class whose run lies closest to the sketch, or the refusal naming the closest certificate."""
     feasible: list[RoutedRun] = []
     certificate: dict[str, float | str] = {}
     best_cert: float | None = None
     for cls in classes:
-        res = route_class(window=window, cor=cor, run_class=cls, rules=rules)
-        if res.run is not None:
+        res = route_class(window=window, cor=cor, run_class=cls, rules=rules, glide=False)
+        if isinstance(res.run, RoutedRun):
             feasible.append(res.run)
-        elif res.best_steep300 is not None and (best_cert is None or res.best_steep300 < best_cert):
-            best_cert = res.best_steep300
-            certificate = {
-                "best": round(res.best_steep300, 1),
-                "cap": round(rules.runs[cls].cap300, 1),
-                "class": cls.value,
-            }
+        elif res.run is None:
+            # The refusal names the class whose escalated search came closest to its cap.
+            if res.best_steep300 is not None and (best_cert is None or res.best_steep300 < best_cert):
+                best_cert = res.best_steep300
+                certificate = {
+                    "best": round(res.best_steep300, 1),
+                    "cap": round(rules.runs[cls].cap300, 1),
+                    "class": cls.value,
+                }
+        else:
+            assert_never(res.run)
     if not feasible:
         return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail=certificate)
-    return min(feasible, key=lambda r: (r.deviation, RUN_CLASS_ORDER.index(r.routed_as)))
+    elif feasible:
+        return Done(value=min(feasible, key=lambda r: (r.deviation, RUN_CLASS_ORDER.index(r.routed_as))))
+    else:
+        msg = "unreachable: a class is feasible or none is"
+        raise ValueError(msg)

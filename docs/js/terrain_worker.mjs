@@ -1,24 +1,33 @@
 /*
-Terrain worker: loads DEM windows (one Range request each, decoded off the main thread), keeps exactly the planner's current window, and renders from it the terrarium tiles of the map and the drape of its topo tiles.
+Terrain worker: loads the terrain mosaic (disjoint rectangles of DEM cells, one Range request per run of strips it lacks, decoded off the main thread), keeps exactly the planner's current mosaic, and renders from it the terrarium tiles of the map and the drape of its topo tiles.
 */
-import { ContractError, cachedBytes, openCache } from "./hf.mjs";
-import { designSummary } from "./state.mjs";
+import { ContractError, downloadBytes } from "./hf.mjs";
 import {
   HEADER_BYTES,
+  SIDES,
   cellRange,
+  copyHeldRows,
   decodeWindow,
+  grownMosaic,
+  mergeRects,
+  mosaicBounds,
   readHeader,
-  sampleWindow,
+  rectOfRange,
+  rowsToLoad,
+  sameRect,
+  sampleMosaic,
   stripSpan,
-  windowBounds,
+  unionRects,
+  withinCoverage,
 } from "./eurodem.mjs";
 import { TILE_PX, drapeOf, tileLat, tileLon } from "./drape.mjs";
 import { lookup } from "./planner.mjs";
+import { messageOf, unreachable } from "./strict.mjs";
 
 /**
- * @typedef {import("./eurodem.mjs").DemWindow} DemWindow
+ * @typedef {import("./eurodem.mjs").MosaicRect} MosaicRect
  * @typedef {import("./eurodem.mjs").WindowMeta} WindowMeta
- * @typedef {import("./eurodem.mjs").CellRange} CellRange
+ * @typedef {import("./eurodem.mjs").Side} Side
  * @typedef {import("./protocol.mjs").Box} Box
  */
 /**
@@ -48,10 +57,10 @@ const ALPHA = 3;
 const PIXEL_CENTRE = 0.5;
 
 /**
- * The session's cache bucket, the DEM file at its pinned revision and the file header, each set once, and the planner's current window, null while it holds none.
- * @type {{cache: Cache | null, url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: DemWindow | null}}
+ * The DEM file at its pinned revision and the file header, each set once, and the rectangles of the planner's current mosaic, none while it holds no terrain.
+ * @type {{url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: MosaicRect[]}}
  */
-const session = { cache: null, url: null, header: null, current: null };
+const session = { url: null, header: null, current: [] };
 
 /**
  * Report terrain bytes as progress.
@@ -59,7 +68,15 @@ const session = { cache: null, url: null, header: null, current: null };
  * @param {number} total - bytes expected, 0 when unknown
  */
 const progress = (received, total) => {
-  postMessage({ progress: "terrain", pct: total > 0 ? (PERCENT * received) / total : 0 });
+  const isSized = total > 0;
+  const isUnsized = !isSized;
+  if (isSized) {
+    postMessage({ progress: "terrain", pct: (PERCENT * received) / total });
+  } else if (isUnsized) {
+    postMessage({ progress: "terrain", pct: 0 });
+  } else {
+    throw new Error("unreachable: a download size is known or not");
+  }
 };
 
 /**
@@ -73,31 +90,20 @@ const onSlow = () => {
  * Ignore byte progress of the small header ranges.
  */
 const ignoreBytes = () => {
-  // The header ranges are small; only window downloads report bytes.
-};
-
-/**
- * The cache bucket opened by init.
- * @returns {Cache} the bucket
- * @throws {Error} before init
- */
-const sessionCache = () => {
-  if (session.cache === null) {
-    throw new Error("the terrain worker has no cache before init");
-  }
-  return session.cache;
+  // The header ranges are small; only mosaic downloads report bytes.
 };
 
 /**
  * The DEM file at the revision init pinned.
- * @returns {string} its URL
- * @throws {Error} before init
  */
 const demUrl = () => {
   if (session.url === null) {
     throw new Error("the terrain worker has no DEM file before init");
+  } else if (session.url !== null) {
+    return session.url;
+  } else {
+    throw new Error("unreachable: init pinned the DEM file or not");
   }
-  return session.url;
 };
 
 /**
@@ -107,87 +113,167 @@ const demUrl = () => {
 const ensureHeader = async () => {
   if (session.header !== null) {
     return session.header;
+  } else if (session.header === null) {
+    const url = demUrl();
+    const head = await downloadBytes({ url, range: [0, HEADER_BYTES], onBytes: ignoreBytes, onSlow });
+    /**
+     * Load more header bytes.
+     * @param {number} start - first byte
+     * @param {number} end - byte after the last
+     * @returns {Promise<Uint8Array>} the bytes
+     */
+    const fetchRange = async (start, end) => downloadBytes({ url, range: [start, end], onBytes: ignoreBytes, onSlow });
+    session.header = await readHeader({ head, fetchRange });
+    return session.header;
+  } else {
+    throw unreachable(session.header);
   }
-  const cache = sessionCache();
-  const url = demUrl();
-  const head = await cachedBytes({ cache, url, range: [0, HEADER_BYTES], onBytes: ignoreBytes, onSlow });
+};
+
+/**
+ * The loaded terrain as the planner receives it: the rectangles of the mosaic, their values concatenated in the same order, and the bounds of the whole.
+ * @typedef {object} LoadedMosaic
+ * @property {WindowMeta[]} rects - the disjoint rectangles
+ * @property {Float32Array} values - every rectangle's row-major values, one after the other
+ * @property {Box} bounds - the bounds of the mosaic's bounding rectangle
+ */
+
+/**
+ * The downloads of one rectangle of the new mosaic: one cell range and its byte span per run of consecutive rows no loaded rectangle holds whole.
+ * @param {WindowMeta} rect - the rectangle
+ * @param {import("./eurodem.mjs").DemHeader} header - the strip tables
+ * @returns {{range: import("./eurodem.mjs").CellRange, span: [number, number]}[]} the downloads
+ */
+const downloads = (rect, header) =>
+  rowsToLoad(rect, session.current).map(([row0, row1]) => {
+    const range = { row0, row1, col0: rect.col0, col1: rect.col0 + rect.cols };
+    return { range, span: stripSpan(header, range) };
+  });
+
+/**
+ * The values of one rectangle of the new mosaic: a loaded rectangle of the same cells keeps its values; any other copies the rows a loaded rectangle holds whole and downloads the others, one Range request per run of consecutive rows.
+ * @param {object} args - the rectangle and the downloads
+ * @param {WindowMeta} args.rect - the rectangle
+ * @param {import("./eurodem.mjs").DemHeader} args.header - the strip tables
+ * @param {(span: [number, number]) => Promise<Uint8Array>} args.fetchSpan - downloads one byte range
+ * @returns {Promise<MosaicRect>} the rectangle and its values
+ */
+const rectValues = async ({ rect, header, fetchSpan }) => {
+  const same = session.current.find(({ meta }) => sameRect(meta, rect));
+  if (same !== undefined) {
+    return same;
+  } else if (same === undefined) {
+    const target = { meta: rect, values: new Float32Array(rect.rows * rect.cols) };
+    copyHeldRows(target, session.current);
+    for (const { range, span } of downloads(rect, header)) {
+      const blob = await fetchSpan(span);
+      target.values.set(
+        decodeWindow({ header, range, blob, blobStart: span[0] }),
+        (range.row0 - rect.row0) * rect.cols,
+      );
+    }
+    return target;
+  } else {
+    throw unreachable(same);
+  }
+};
+
+/**
+ * The bytes the new mosaic downloads: the strips of every run of rows no loaded rectangle holds whole.
+ * @param {readonly WindowMeta[]} rects - the rectangles of the new mosaic
+ * @param {import("./eurodem.mjs").DemHeader} header - the strip tables
+ */
+const bytesToLoad = (rects, header) =>
+  rects
+    .filter((rect) => session.current.every(({ meta }) => !sameRect(meta, rect)))
+    .flatMap((rect) => downloads(rect, header).map(({ span }) => span[1] - span[0]))
+    .reduce((sum, bytes) => sum + bytes, 0);
+
+/**
+ * Every rectangle's values one after the other, in the order of the rectangles: the buffer the planner receives.
+ * @param {readonly MosaicRect[]} rects - the rectangles
+ * @returns {Float32Array} the values
+ */
+const concatenated = (rects) => {
+  const values = new Float32Array(rects.reduce((sum, rect) => sum + rect.values.length, 0));
+  let at = 0;
+  for (const rect of rects) {
+    values.set(rect.values, at);
+    at += rect.values.length;
+  }
+  return values;
+};
+
+/**
+ * Load the planner's next mosaic, which replaces the current one, while the bytes of all its downloads drive one progress bar.
+ * @param {readonly WindowMeta[]} rects - the disjoint rectangles of the new mosaic
+ * @returns {Promise<LoadedMosaic>} the mosaic
+ */
+const loadMosaic = async (rects) => {
+  const header = await ensureHeader();
+  const total = bytesToLoad(rects, header);
+  const done = { bytes: 0 };
   /**
-   * Load more header bytes.
-   * @param {number} start - first byte
-   * @param {number} end - byte after the last
+   * Download one byte range, its bytes counted after those of the ranges before it.
+   * @param {[number, number]} span - the byte range
    * @returns {Promise<Uint8Array>} the bytes
    */
-  const fetchRange = async (start, end) =>
-    cachedBytes({ cache, url, range: [start, end], onBytes: ignoreBytes, onSlow });
-  session.header = await readHeader({ head, fetchRange });
-  return session.header;
-};
-
-/**
- * The cells bilinear sampling inside the box needs, joined with the cells of a window the new one must contain.
- * A loaded window's cells are authoritative: its edge bounds never pass through cellRange again, which would pad them once more on every request.
- * @param {Box} bbox - the box to sample in
- * @param {WindowMeta | null} within - the cells to keep, or null
- * @returns {CellRange} the cells to load
- */
-const coveringRange = (bbox, within) => {
-  const range = cellRange(bbox);
-  if (within === null) {
-    return range;
-  }
-  return {
-    row0: Math.min(range.row0, within.row0),
-    row1: Math.max(range.row1, within.row0 + within.rows),
-    col0: Math.min(range.col0, within.col0),
-    col1: Math.max(range.col1, within.col0 + within.cols),
+  const fetchSpan = async (span) => {
+    const blob = await downloadBytes({
+      url: demUrl(),
+      range: span,
+      onBytes: (received) => {
+        progress(done.bytes + received, total);
+      },
+      onSlow,
+    });
+    done.bytes += blob.byteLength;
+    return blob;
   };
+  /**
+   * @type {MosaicRect[]}
+   */
+  const loadedRects = [];
+  for (const rect of rects) {
+    loadedRects.push(await rectValues({ rect, header, fetchSpan }));
+  }
+  progress(1, 1);
+  session.current = loadedRects;
+  return { rects: loadedRects.map(({ meta }) => meta), values: concatenated(loadedRects), bounds: mosaicBounds(rects) };
 };
 
 /**
- * Whether a window holds every cell of a range.
- * @param {WindowMeta} meta - the window's cells
- * @param {CellRange} range - the range
- * @returns {boolean} true when it holds them
+ * The mosaic of the boxes: each box's cells, merged where rectangles meet; a grown mosaic also holds every rectangle loaded now, a fresh start (a loaded design) exactly the union of the boxes, so its many overlapping line boxes neither splinter nor load the empty corners of their bounding rectangles.
+ * @param {readonly Box[]} boxes - the boxes to sample in, at least one
+ * @param {boolean} keep - whether the mosaic keeps the loaded rectangles
+ * @returns {WindowMeta[]} the rectangles
  */
-const holds = (meta, range) =>
-  meta.row0 <= range.row0 &&
-  meta.col0 <= range.col0 &&
-  meta.row0 + meta.rows >= range.row1 &&
-  meta.col0 + meta.cols >= range.col1;
-
-/**
- * Whether a window holds exactly the cells of a range.
- * @param {WindowMeta} meta - the window's cells
- * @param {CellRange} range - the range
- * @returns {boolean} true for the same cells
- */
-const isExactly = (meta, range) =>
-  meta.row0 === range.row0 &&
-  meta.col0 === range.col0 &&
-  meta.row0 + meta.rows === range.row1 &&
-  meta.col0 + meta.cols === range.col1;
-
-/**
- * The planner's next window, which replaces the current one: a grown window keeps the current one's cells, so the current one serves when it already covers the box; a fresh start (within null) holds exactly the box's cells, so nothing of an earlier design shapes the mesh.
- * @param {Box} bbox - the box to sample in
- * @param {WindowMeta | null} within - the cells the window must contain as well, or null for a fresh start
- * @returns {Promise<DemWindow>} the window
- */
-const loadWindow = async (bbox, within) => {
-  const header = await ensureHeader();
-  const range = coveringRange(bbox, within);
-  const { current } = session;
-  if (current !== null && (within === null ? isExactly(current.meta, range) : holds(current.meta, range))) {
-    progress(1, 1);
-    return current;
+const boxMosaic = (boxes, keep) => {
+  const fresh = boxes.map((box) => rectOfRange(cellRange(withinCoverage(box))));
+  const isFresh = !keep;
+  if (keep) {
+    return mergeRects([...session.current.map(({ meta }) => meta), ...fresh]);
+  } else if (isFresh) {
+    return mergeRects(unionRects(fresh));
+  } else {
+    throw new Error("unreachable: a mosaic keeps the loaded terrain or starts afresh");
   }
-  const span = stripSpan(header, range);
-  const blob = await cachedBytes({ cache: sessionCache(), url: demUrl(), range: span, onBytes: progress, onSlow });
-  const values = decodeWindow({ header, range, blob, blobStart: span[0] });
-  const meta = { row0: range.row0, col0: range.col0, rows: range.row1 - range.row0, cols: range.col1 - range.col0 };
-  const win = { meta, values, bounds: windowBounds(meta) };
-  session.current = win;
-  return win;
+};
+
+/**
+ * The height MapLibre lays the mesh at: the elevation, or its own 0 m without data.
+ * @param {number} height - the elevation, NaN without data
+ */
+const meshHeight = (height) => {
+  const isNoData = Number.isNaN(height);
+  const isHeight = !isNoData;
+  if (isNoData) {
+    return 0;
+  } else if (isHeight) {
+    return height;
+  } else {
+    throw new Error("unreachable: an elevation is a number or NaN");
+  }
 };
 
 /**
@@ -197,7 +283,7 @@ const loadWindow = async (bbox, within) => {
  * @param {number} height - the elevation, NaN without data
  */
 const encodePixel = (rgba, pixel, height) => {
-  const value = (Number.isNaN(height) ? 0 : height) + TERRARIUM_OFFSET;
+  const value = meshHeight(height) + TERRARIUM_OFFSET;
   rgba[pixel] = Math.floor(value / BYTE_BASE);
   rgba[pixel + GREEN] = Math.floor(value) % BYTE_BASE;
   rgba[pixel + BLUE] = Math.floor((value - Math.floor(value)) * BYTE_BASE);
@@ -205,15 +291,14 @@ const encodePixel = (rgba, pixel, height) => {
 };
 
 /**
- * The elevation of the current window at a point, NaN outside it or while the planner holds none.
+ * The elevation of the planner's current mosaic at a point, NaN outside every rectangle and while the planner holds no terrain.
  * @param {number} lon - longitude
  * @param {number} lat - latitude
- * @returns {number} the elevation
  */
-const elevation = (lon, lat) => (session.current === null ? NaN : sampleWindow(session.current, lon, lat));
+const elevation = (lon, lat) => sampleMosaic(session.current, lon, lat);
 
 /**
- * Render one terrarium tile from the current window.
+ * Render one terrarium tile from the current mosaic.
  * @param {{z: number, x: number, y: number}} tileId - the tile
  * @returns {Promise<ImageBitmap>} the tile image
  */
@@ -230,185 +315,214 @@ const tile = async ({ z, x, y }) => {
 };
 
 /**
- * The drape of one topo tile on the mesh of the current window: whole, or an alpha mask that keeps the pixels over terrain with data and over the flat map without data, and clears those over a wall between them.
+ * The drape of one topo tile on the mesh of the current mosaic: whole, or an alpha mask that keeps the pixels over terrain with data and over the flat map without data, and clears those over a wall between them.
  * @param {{z: number, x: number, y: number}} tileId - the topo tile
- * @returns {Promise<{kind: "whole"} | {kind: "masked", mask: ImageBitmap}>} the drape
+ * @returns {Promise<OpResult>} the drape, with its mask transferred
  */
 const drape = async (tileId) => {
   const found = drapeOf(tileId, elevation);
-  if (found.kind === "whole") {
-    return found;
+  if (found.kind === "whole" || found.kind === "none") {
+    return { result: found, transfer: [] };
+  } else if (found.kind === "masked") {
+    const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
+    for (const [pixel, flag] of found.keep.entries()) {
+      rgba[RGBA * pixel + ALPHA] = flag * OPAQUE;
+    }
+    const mask = await createImageBitmap(new ImageData(rgba, TILE_PX, TILE_PX));
+    /**
+     * @type {import("./drape.mjs").DrapeImage}
+     */
+    const result = { kind: "masked", mask };
+    return { result, transfer: [mask] };
+  } else {
+    throw unreachable(found);
   }
-  const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
-  for (const [pixel, flag] of found.keep.entries()) {
-    rgba[RGBA * pixel + ALPHA] = flag * OPAQUE;
-  }
-  return { kind: "masked", mask: await createImageBitmap(new ImageData(rgba, TILE_PX, TILE_PX)) };
 };
 
 /**
  * The arguments of a request as an object.
  * @param {unknown} args - the arguments
  * @returns {object} the arguments
- * @throws {TypeError} when they are no object
  */
 const argsObject = (args) => {
   if (typeof args !== "object" || args === null) {
     throw new TypeError("terrain arguments are no object");
+  } else if (typeof args === "object") {
+    return args;
+  } else {
+    throw new Error("unreachable: terrain arguments are an object or not");
   }
-  return args;
 };
 
 /**
- * The bbox argument of a window request.
- * @param {unknown} args - the arguments
+ * One box of a mosaic request.
+ * @param {unknown} value - the box
  * @returns {Box} the box
- * @throws {TypeError} when it is no box
  */
-const boxArg = (args) => {
-  const object = argsObject(args);
-  if (!("bbox" in object)) {
-    throw new TypeError("terrain window arguments hold no bbox");
-  }
-  const bbox = argsObject(object.bbox);
+const boxOf = (value) => {
+  const bbox = argsObject(value);
   if (
-    "west" in bbox &&
-    typeof bbox.west === "number" &&
-    "south" in bbox &&
-    typeof bbox.south === "number" &&
-    "east" in bbox &&
-    typeof bbox.east === "number" &&
-    "north" in bbox &&
-    typeof bbox.north === "number"
+    !("west" in bbox) ||
+    typeof bbox.west !== "number" ||
+    !("south" in bbox) ||
+    typeof bbox.south !== "number" ||
+    !("east" in bbox) ||
+    typeof bbox.east !== "number" ||
+    !("north" in bbox) ||
+    typeof bbox.north !== "number"
   ) {
+    throw new TypeError("a terrain box is not {west, south, east, north}");
+  } else if (typeof bbox.north === "number") {
     return { west: bbox.west, south: bbox.south, east: bbox.east, north: bbox.north };
+  } else {
+    throw new Error("unreachable: a terrain box is a box or not");
   }
-  throw new TypeError("terrain window bbox is not {west, south, east, north}");
 };
 
 /**
- * A whole number of cells of a window description.
- * @param {object} within - the window description
- * @param {string} key - the field
- * @returns {number} its value
- * @throws {TypeError} when the field is missing or no whole number
- */
-const wholeCells = (within, key) => {
-  // A missing field reads as undefined, which is no number.
-  const value = /** @type {Readonly<Record<string, unknown>>} */ (within)[key];
-  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
-    throw new TypeError(`terrain window within.${key} is no whole number of cells`);
-  }
-  return value;
-};
-
-/**
- * The cells a window request must keep: null, or the whole cells of a loaded window.
+ * The arguments of a mosaic request: at least one box, and whether the mosaic keeps the loaded terrain.
  * @param {unknown} args - the arguments
- * @returns {WindowMeta | null} the cells
- * @throws {TypeError} when they are neither null nor whole cells
+ * @returns {{boxes: Box[], keep: boolean}} the boxes and the flag
  */
-const withinArg = (args) => {
+const mosaicArgs = (args) => {
   const object = argsObject(args);
-  if (!("within" in object)) {
-    throw new TypeError("terrain window arguments hold no within");
+  if (
+    !("boxes" in object) ||
+    !Array.isArray(object.boxes) ||
+    object.boxes.length === 0 ||
+    !("keep" in object) ||
+    typeof object.keep !== "boolean"
+  ) {
+    throw new TypeError("terrain mosaic arguments are not {boxes, keep} with at least one box");
+  } else if (typeof object.keep === "boolean") {
+    return { boxes: object.boxes.map((box) => boxOf(box)), keep: object.keep };
+  } else {
+    throw new Error("unreachable: mosaic arguments are {boxes, keep} or not");
   }
-  if (object.within === null) {
-    return null;
+};
+
+/**
+ * A whole number of cells of a rectangle.
+ * @param {object} rect - the rectangle
+ * @param {string} key - the field
+ */
+const wholeCells = (rect, key) => {
+  // A missing field reads as undefined, which is no number.
+  const value = /** @type {Readonly<Record<string, unknown>>} */ (rect)[key];
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) {
+    throw new TypeError(`terrain rectangle ${key} is no whole number of cells`);
+  } else if (Number.isSafeInteger(value)) {
+    return value;
+  } else {
+    throw new Error("unreachable: a field is a whole number of cells or not");
   }
-  const within = argsObject(object.within);
-  return {
-    row0: wholeCells(within, "row0"),
-    col0: wholeCells(within, "col0"),
-    rows: wholeCells(within, "rows"),
-    cols: wholeCells(within, "cols"),
-  };
+};
+
+/**
+ * Whether a value names a side.
+ * @param {unknown} value - the value
+ * @returns {value is Side} true for a side
+ */
+const isSide = (value) => SIDES.some((side) => side === value);
+
+/**
+ * The arguments of an edge request: the clicked rectangle and its side.
+ * @param {unknown} args - the arguments
+ * @returns {{rect: WindowMeta, side: Side}} the rectangle and the side
+ */
+const edgeArgs = (args) => {
+  const object = argsObject(args);
+  if (!("rect" in object) || !("side" in object) || !isSide(object.side)) {
+    throw new TypeError("terrain edge arguments are not {rect, side}");
+  } else if (isSide(object.side)) {
+    const rect = argsObject(object.rect);
+    return {
+      rect: {
+        row0: wholeCells(rect, "row0"),
+        col0: wholeCells(rect, "col0"),
+        rows: wholeCells(rect, "rows"),
+        cols: wholeCells(rect, "cols"),
+      },
+      side: object.side,
+    };
+  } else {
+    throw new Error("unreachable: edge arguments are {rect, side} or not");
+  }
 };
 
 /**
  * The tile argument of a tile request.
  * @param {unknown} args - the arguments
  * @returns {{z: number, x: number, y: number}} the tile
- * @throws {TypeError} when it is no tile
  */
 const tileArg = (args) => {
   const object = argsObject(args);
   if (
-    "z" in object &&
-    typeof object.z === "number" &&
-    "x" in object &&
-    typeof object.x === "number" &&
-    "y" in object &&
-    typeof object.y === "number"
+    !("z" in object) ||
+    typeof object.z !== "number" ||
+    !("x" in object) ||
+    typeof object.x !== "number" ||
+    !("y" in object) ||
+    typeof object.y !== "number"
   ) {
+    throw new TypeError("terrain tile arguments are not {z, x, y}");
+  } else if (typeof object.y === "number") {
     return { z: object.z, x: object.x, y: object.y };
-  }
-  throw new TypeError("terrain tile arguments are not {z, x, y}");
-};
-
-/**
- * The text argument of a design request.
- * @param {unknown} args - the arguments
- * @returns {string} the design file
- * @throws {TypeError} when it holds no text
- */
-const textArg = (args) => {
-  const object = argsObject(args);
-  const hasText = "text" in object && typeof object.text === "string";
-  const lacksText = !hasText;
-  if (hasText) {
-    return String(object.text);
-  } else if (lacksText) {
-    throw new TypeError("a design request holds no text");
   } else {
-    throw new Error("unreachable: a design request holds its text or not");
+    throw new Error("unreachable: tile arguments are {z, x, y} or not");
   }
 };
 
 /**
- * The arguments of the init request.
+ * The argument of the init request: the DEM file at its pinned revision.
  * @param {unknown} args - the arguments
- * @returns {{version: string, dem: string}} the alpinfans data version and the DEM file at its pinned revision
- * @throws {TypeError} when either is no string
  */
 const initArgs = (args) => {
   const object = argsObject(args);
-  if ("version" in object && typeof object.version === "string" && "dem" in object && typeof object.dem === "string") {
-    return { version: object.version, dem: object.dem };
+  if (!("dem" in object) || typeof object.dem !== "string") {
+    throw new TypeError("terrain init arguments hold no dem string");
+  } else if (typeof object.dem === "string") {
+    return object.dem;
+  } else {
+    throw new Error("unreachable: init arguments hold a dem string or not");
   }
-  throw new TypeError("terrain init arguments hold no version and dem strings");
 };
 
 /**
  * @type {Readonly<Record<string, (args: unknown) => OpResult | Promise<OpResult>>>}
  */
 const OPS = Object.freeze({
-  init: async (args) => {
-    const { version, dem } = initArgs(args);
-    session.cache = await openCache(version);
-    session.url = dem;
+  init: (args) => {
+    session.url = initArgs(args);
     return { result: {}, transfer: [] };
   },
-  window: async (args) => {
-    const win = await loadWindow(boxArg(args), withinArg(args));
-    const values = win.values.slice();
-    return { result: { meta: win.meta, bounds: win.bounds, values }, transfer: [values.buffer] };
+  mosaic: async (args) => {
+    const { boxes, keep } = mosaicArgs(args);
+    const loaded = await loadMosaic(boxMosaic(boxes, keep));
+    return { result: loaded, transfer: [loaded.values.buffer] };
   },
-  // A design file is parsed here, off the main thread, however large it is.
-  design: (args) => ({ result: designSummary(textArg(args)), transfer: [] }),
-  // The planner dropped its window (a design without terrain was loaded), so the mesh drops it too.
+  // A click on an edge of the loaded terrain loads the next natural range beyond it as a rectangle of its own.
+  edge: async (args) => {
+    const { rect, side } = edgeArgs(args);
+    const loaded = await loadMosaic(
+      grownMosaic(
+        session.current.map(({ meta }) => meta),
+        rect,
+        side,
+      ),
+    );
+    return { result: loaded, transfer: [loaded.values.buffer] };
+  },
+  // The planner dropped its terrain (a design without terrain was loaded), so the mesh drops it too.
   drop: () => {
-    session.current = null;
+    session.current = [];
     return { result: {}, transfer: [] };
   },
   tile: async (args) => {
     const bitmap = await tile(tileArg(args));
     return { result: bitmap, transfer: [bitmap] };
   },
-  drape: async (args) => {
-    const found = await drape(tileArg(args));
-    return { result: found, transfer: found.kind === "whole" ? [] : [found.mask] };
-  },
+  drape: async (args) => drape(tileArg(args)),
 });
 
 /**
@@ -419,32 +533,26 @@ const OPS = Object.freeze({
 const run = async (request) => lookup(OPS, request.op, "terrain operation")(request.args);
 
 /**
- * The message of a thrown value, as the error reply carries it.
- * @param {unknown} thrown - the thrown value
- * @returns {string} its message
- */
-const messageOf = (thrown) =>
-  String(typeof thrown === "object" && thrown !== null && "message" in thrown ? thrown.message : thrown);
-
-/**
  * A request of the main thread, checked at the boundary.
  * @param {unknown} data - the message data
  * @returns {TerrainRequest} the request
- * @throws {TypeError} when the message is not {id, op, args}
  */
 const parseRequest = (data) => {
   if (
-    typeof data === "object" &&
-    data !== null &&
-    "id" in data &&
-    typeof data.id === "number" &&
-    "op" in data &&
-    typeof data.op === "string" &&
-    "args" in data
+    typeof data !== "object" ||
+    data === null ||
+    !("id" in data) ||
+    typeof data.id !== "number" ||
+    !("op" in data) ||
+    typeof data.op !== "string" ||
+    !("args" in data)
   ) {
+    throw new TypeError("a terrain request is not {id, op, args}");
+  } else if ("args" in data) {
     return { id: data.id, op: data.op, args: data.args };
+  } else {
+    throw new Error("unreachable: a terrain request is {id, op, args} or not");
   }
-  throw new TypeError("a terrain request is not {id, op, args}");
 };
 
 /**

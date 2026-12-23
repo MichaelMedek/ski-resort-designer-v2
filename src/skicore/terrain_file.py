@@ -32,7 +32,7 @@ from skicore.constants import (
     DEM_WIDTH,
 )
 from skicore.errors import ContractError
-from skicore.terrain import Bounds, DemWindow, cell_range
+from skicore.terrain import Bounds, DemRect, DemWindow, cell_range
 
 if TYPE_CHECKING:
     import http.client
@@ -82,9 +82,12 @@ def cache_path() -> Path:
         <user_data_dir>/AlpinArchitect/data/alps_dem.tif, or $SKIRESORT_DATA_ROOT/data/alps_dem.tif when set.
     """
     root = os.environ.get("SKIRESORT_DATA_ROOT")  # the documented override, absent by default
-    if root is not None:
+    if isinstance(root, str):
         return Path(root) / "data" / "alps_dem.tif"
-    return Path(platformdirs.user_data_dir(APP_DIR, appauthor=False)) / "data" / "alps_dem.tif"
+    elif root is None:
+        return Path(platformdirs.user_data_dir(APP_DIR, appauthor=False)) / "data" / "alps_dem.tif"
+    else:
+        assert_never(root)
 
 
 def ensure_cached() -> Path:
@@ -94,18 +97,46 @@ def ensure_cached() -> Path:
 
     Returns:
         The path of the complete cached file.
+    """
+    path = cache_path()
+    cached = path.exists()
+    if cached:
+        return path
+    elif not cached:
+        return _download(path=path)
+    else:
+        assert_never(cached)
+
+
+def _download(*, path: Path) -> Path:
+    """Stream the published file to a part file and give it its name once it holds every byte.
 
     Raises:
         ContractError: The DEM URL is not HTTPS, or the download is incomplete or unverifiable.
     """
-    path = cache_path()
-    if path.exists():
-        return path
-    if not DEM_URL.startswith(HTTPS):
+    https = DEM_URL.startswith(HTTPS)
+    if not https:
         msg = f"the DEM URL {DEM_URL} is not an HTTPS URL"
         raise ContractError(msg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    part = path.with_suffix(".part")
+    elif https:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_suffix(".part")
+        total = _stream(part=part)
+        complete = part.stat().st_size == total
+        if not complete:
+            msg = f"DEM download has {part.stat().st_size} bytes, expected {total}"
+            raise ContractError(msg)
+        elif complete:
+            part.replace(path)
+            return path
+        else:
+            assert_never(complete)
+    else:
+        assert_never(https)
+
+
+def _stream(*, part: Path) -> int:
+    """Stream the published file into the part file in chunks; its announced length, so completeness can be checked."""
     # urlopen is typed loosely; an https URL always answers with an HTTPResponse.
     response = cast(
         "http.client.HTTPResponse",
@@ -116,14 +147,13 @@ def ensure_cached() -> Path:
         if length is None:
             msg = f"the DEM download {DEM_URL} sends no Content-Length, so completeness cannot be checked"
             raise ContractError(msg)
-        total = int(length)
-        while chunk := r.read(DEM_DOWNLOAD_CHUNK):
-            f.write(chunk)
-    if part.stat().st_size != total:
-        msg = f"DEM download has {part.stat().st_size} bytes, expected {total}"
-        raise ContractError(msg)
-    part.replace(path)
-    return path
+        elif isinstance(length, str):
+            total = int(length)
+            while chunk := r.read(DEM_DOWNLOAD_CHUNK):
+                f.write(chunk)
+            return total
+        else:
+            assert_never(length)
 
 
 @dataclass(frozen=True)
@@ -149,13 +179,17 @@ def _ifd(*, data: bytes) -> dict[int, tuple[int, int, int]]:
     if data[:4] != b"II*\x00":
         msg = "DEM is not a little-endian classic TIFF"
         raise ContractError(msg)
-    (off,) = cast("tuple[int]", struct.unpack_from("<I", data, 4))
-    (n,) = cast("tuple[int]", struct.unpack_from("<H", data, off))
-    tags: dict[int, tuple[int, int, int]] = {}
-    for k in range(n):
-        tag, typ, cnt, val = cast("tuple[int, int, int, int]", struct.unpack_from("<HHII", data, off + 2 + 12 * k))
-        tags[tag] = (typ, cnt, val)
-    return tags
+    elif data[:4] == b"II*\x00":
+        (off,) = cast("tuple[int]", struct.unpack_from("<I", data, 4))
+        (n,) = cast("tuple[int]", struct.unpack_from("<H", data, off))
+        tags: dict[int, tuple[int, int, int]] = {}
+        for k in range(n):
+            tag, typ, cnt, val = cast("tuple[int, int, int, int]", struct.unpack_from("<HHII", data, off + 2 + 12 * k))
+            tags[tag] = (typ, cnt, val)
+        return tags
+    else:
+        msg = "unreachable: the file is a little-endian classic TIFF or not"
+        raise ValueError(msg)
 
 
 def _values(*, data: bytes, entry: tuple[int, int, int]) -> list[float]:
@@ -177,10 +211,11 @@ def _ascii(*, data: bytes, entry: tuple[int, int, int]) -> str:
     _, cnt, val = entry
     if cnt > TIFF_INLINE_BYTES:
         return bytes(data[val : val + cnt]).rstrip(b"\x00").decode()
-    if cnt <= TIFF_INLINE_BYTES:
+    elif cnt <= TIFF_INLINE_BYTES:
         return struct.pack("<I", val)[:cnt].rstrip(b"\x00").decode()
-    msg = "unreachable: an ASCII value fits inline or not"
-    raise ValueError(msg)
+    else:
+        msg = "unreachable: an ASCII value fits inline or not"
+        raise ValueError(msg)
 
 
 def read_header(*, path: Path) -> TiffHeader:
@@ -189,51 +224,90 @@ def read_header(*, path: Path) -> TiffHeader:
     Args:
         path: The cached DEM file.
 
-    Returns:
-        The strip table.
-
     Raises:
         ContractError: Any deviation from the documented facts.
     """
     with path.open("rb") as fh:
         data = fh.read(1 << 20)
     tags = _ifd(data=data)
-    for need in REQUIRED_TAGS:
-        if need not in tags:
-            msg = f"DEM header lacks tag {need}"
-            raise ContractError(msg)
+    missing = next((need for need in REQUIRED_TAGS if need not in tags), None)
+    if isinstance(missing, int):
+        msg = f"DEM header lacks tag {missing}"
+        raise ContractError(msg)
+    elif missing is None:
+        _check_facts(data=data, tags=tags)
+        _check_grid(data=data, tags=tags)
+        _check_nodata(data=data, tags=tags)
+        return _strips(data=data, tags=tags)
+    else:
+        assert_never(missing)
 
-    def one(tag: int) -> float:
+
+def _check_facts(*, data: bytes, tags: dict[int, tuple[int, int, int]]) -> None:
+    """The documented size, sample layout and compression of the file."""
+
+    def one(*, tag: int) -> float:
         return _values(data=data, entry=tags[tag])[0]
 
     facts = {
-        "width": (one(TAG_WIDTH), DEM_WIDTH),
-        "height": (one(TAG_HEIGHT), DEM_HEIGHT),
-        "bits": (one(TAG_BITS), DEM_BITS),
-        "compression": (one(TAG_COMPRESSION), DEM_COMPRESSION_LZW),
-        "rows per strip": (one(TAG_ROWS_PER_STRIP), 1),
-        "predictor": (one(TAG_PREDICTOR), DEM_PREDICTOR_NONE),
-        "sample format": (one(TAG_SAMPLE_FORMAT), DEM_SAMPLE_FORMAT_INT),
+        "width": (one(tag=TAG_WIDTH), DEM_WIDTH),
+        "height": (one(tag=TAG_HEIGHT), DEM_HEIGHT),
+        "bits": (one(tag=TAG_BITS), DEM_BITS),
+        "compression": (one(tag=TAG_COMPRESSION), DEM_COMPRESSION_LZW),
+        "rows per strip": (one(tag=TAG_ROWS_PER_STRIP), 1),
+        "predictor": (one(tag=TAG_PREDICTOR), DEM_PREDICTOR_NONE),
+        "sample format": (one(tag=TAG_SAMPLE_FORMAT), DEM_SAMPLE_FORMAT_INT),
     }
-    for name, (got, want) in facts.items():
-        if got != want:
-            msg = f"DEM {name} is {got}, documented {want}"
-            raise ContractError(msg)
+    differs = next(((name, got, want) for name, (got, want) in facts.items() if got != want), None)
+    if isinstance(differs, tuple):
+        name, got, want = differs
+        msg = f"DEM {name} is {got}, documented {want}"
+        raise ContractError(msg)
+    elif differs is None:
+        return
+    else:
+        assert_never(differs)
+
+
+def _check_grid(*, data: bytes, tags: dict[int, tuple[int, int, int]]) -> None:
+    """The documented cell size and tie point of the grid."""
     scale = _values(data=data, entry=tags[TAG_PIXEL_SCALE])
     tie = _values(data=data, entry=tags[TAG_TIE_POINT])
-    if scale[:2] != [DEM_CELL_ARCSEC, DEM_CELL_ARCSEC] or tie[3:5] != [DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC]:
+    documented = scale[:2] == [DEM_CELL_ARCSEC, DEM_CELL_ARCSEC] and tie[3:5] == [DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC]
+    if not documented:
         msg = f"DEM grid {scale[:2]} / tie {tie[3:5]} differs from the documented one"
         raise ContractError(msg)
+    elif documented:
+        return
+    else:
+        assert_never(documented)
+
+
+def _check_nodata(*, data: bytes, tags: dict[int, tuple[int, int, int]]) -> None:
+    """The documented no-data value."""
     nodata = _ascii(data=data, entry=tags[TAG_GDAL_NODATA])
     if int(nodata) != DEM_NODATA:
         msg = f"DEM no-data is {nodata}, documented {DEM_NODATA}"
         raise ContractError(msg)
+    elif int(nodata) == DEM_NODATA:
+        return
+    else:
+        msg = "unreachable: the no-data value is the documented one or not"
+        raise ValueError(msg)
+
+
+def _strips(*, data: bytes, tags: dict[int, tuple[int, int, int]]) -> TiffHeader:
+    """The strip table, one strip per row."""
     offsets = np.asarray(_values(data=data, entry=tags[TAG_STRIP_OFFSETS]), dtype=np.int64)
     counts = np.asarray(_values(data=data, entry=tags[TAG_STRIP_COUNTS]), dtype=np.int64)
-    if offsets.size != DEM_HEIGHT or counts.size != DEM_HEIGHT:
+    per_row = offsets.size == DEM_HEIGHT and counts.size == DEM_HEIGHT
+    if not per_row:
         msg = "DEM strip tables do not hold one strip per row"
         raise ContractError(msg)
-    return TiffHeader(strip_offsets=offsets, strip_counts=counts)
+    elif per_row:
+        return TiffHeader(strip_offsets=offsets, strip_counts=counts)
+    else:
+        assert_never(per_row)
 
 
 def _codes(*, data: bytes) -> list[int]:
@@ -255,33 +329,35 @@ def _codes(*, data: bytes) -> list[int]:
     bits = acc = pos = 0
     width, size, first = LZW_MIN_WIDTH, LZW_FIRST_FREE, True
     n = len(data)
-    while True:
-        while bits < width:
-            if pos >= n:
-                msg = "LZW strip ends without an end code"
-                raise ContractError(msg)
+    while width <= LZW_MAX_WIDTH:
+        while bits < width and pos < n:
             acc = ((acc << 8) | data[pos]) & 0xFFFFFFFF
             pos += 1
             bits += 8
-        bits -= width
-        code = (acc >> bits) & ((1 << width) - 1)
-        out.append(code)
-        if code == LZW_END:
-            return out
-        if code == LZW_CLEAR:
-            width, size, first = LZW_MIN_WIDTH, LZW_FIRST_FREE, True
-            continue
-        if first:
-            first = False
-        elif not first:
-            size += 1
+        if bits < width:
+            msg = "LZW strip ends without an end code"
+            raise ContractError(msg)
+        elif bits >= width:
+            bits -= width
+            code = (acc >> bits) & ((1 << width) - 1)
+            out.append(code)
+            if code == LZW_END:
+                return out
+            elif code == LZW_CLEAR:
+                width, size, first = LZW_MIN_WIDTH, LZW_FIRST_FREE, True
+            elif code != LZW_CLEAR:
+                size += not first  # the first code after a clear adds no table entry
+                first = False
+                width += size + 1 >= (1 << width)  # early change: one bit more once the next entry would not fit
+            else:
+                msg = "unreachable: a code is the end, a clear or an entry"
+                raise ValueError(msg)
         else:
-            assert_never(first)
-        if size + 1 >= (1 << width):
-            if width == LZW_MAX_WIDTH:
-                msg = "LZW table overflow without a clear code"
-                raise ContractError(msg)
-            width += 1
+            msg = "unreachable: the strip holds the next code or ends early"
+            raise ValueError(msg)
+    # The table outgrew 12-bit codes: a width beyond the maximum is the overflow.
+    msg = "LZW table overflow without a clear code"
+    raise ContractError(msg)
 
 
 def lzw_decode(*, data: bytes, size: int) -> bytes:
@@ -300,32 +376,42 @@ def lzw_decode(*, data: bytes, size: int) -> bytes:
     out = bytearray()
     table: list[bytes] = [*(bytes([i]) for i in range(LZW_CLEAR)), b"", b""]
     prev = b""
-    for code in _codes(data=data):
-        if code == LZW_END:
-            break
+    for code in _codes(data=data)[:-1]:  # the stream ends in its one end code
         if code == LZW_CLEAR:
             del table[LZW_FIRST_FREE:]
             prev = b""
-            continue
-        if code < len(table):
-            entry = table[code]
-            if prev:
-                table.append(prev + entry[:1])
-        elif code == len(table) and prev:
-            entry = prev + prev[:1]
-            table.append(entry)
-        elif code > len(table) or (code == len(table) and not prev):
-            msg = f"invalid LZW code {code} at table size {len(table)}"
-            raise ContractError(msg)
+        elif code != LZW_CLEAR:
+            if code < len(table):
+                entry = table[code]
+                if prev:
+                    table.append(prev + entry[:1])
+            elif code == len(table) and prev:
+                entry = prev + prev[:1]
+                table.append(entry)
+            elif code > len(table) or (code == len(table) and not prev):
+                msg = f"invalid LZW code {code} at table size {len(table)}"
+                raise ContractError(msg)
+            else:
+                msg = "unreachable: an LZW code is in the table, the next free one or beyond"
+                raise ValueError(msg)
+            out += entry
+            prev = entry
         else:
-            msg = "unreachable: an LZW code is in the table, the next free one or beyond"
+            msg = "unreachable: a code is the end, a clear or an entry"
             raise ValueError(msg)
-        out += entry
-        prev = entry
+    return _exactly(out=out, size=size)
+
+
+def _exactly(*, out: bytearray, size: int) -> bytes:
+    """The decoded strip, which holds exactly the strip size."""
     if len(out) != size:
         msg = f"LZW strip decodes to {len(out)} bytes, expected exactly {size}"
         raise ContractError(msg)
-    return bytes(out)
+    elif len(out) == size:
+        return bytes(out)
+    else:
+        msg = "unreachable: the strip decodes to its size or not"
+        raise ValueError(msg)
 
 
 def read_window(*, path: Path, bounds: Bounds) -> DemWindow:
@@ -353,4 +439,4 @@ def read_window(*, path: Path, bounds: Bounds) -> DemWindow:
         nodata: NDArray[np.bool_] = row == DEM_NODATA
         row[nodata] = np.nan
         values[k] = row
-    return DemWindow(values=values, row0=row0, col0=col0)
+    return DemWindow(rects=(DemRect(values=values, row0=row0, col0=col0),))

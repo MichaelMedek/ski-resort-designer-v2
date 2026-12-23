@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """Project files: only primary facts, every derived quantity recomputed on load.
 
-The facts are geometry, sketches, names, types, stations, sources and deletions. A real object's source holds its id and
-the line it was imported with, apart from its design geometry; real objects are re-matched to the fresh data by that
-line, never by id and never by the geometry an edit gave them.
+The facts are geometry, sketches, names, types, stations, sources and deletions. A real object's source holds its id
+and imported line, by which it is re-matched to fresh data, never by id or by the geometry an edit gave it.
 """
 
 import json
@@ -18,22 +17,25 @@ from skicore.constants import PROJECT_FORMAT, PROJECT_VERSION
 from skicore.errors import ContractError
 from skicore.geo import F64
 from skicore.jsonvalue import (
+    JSON_VALUE,
     Json,
     json_arr,
     json_int,
     json_keys,
+    json_line,
     json_num,
     json_obj,
+    json_opt_run_class,
     json_opt_str,
-    json_rows,
     json_str,
     json_strs,
     load_json,
 )
-from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass
+from skicore.kinds import Kind, LiftType, RunClass
 from skicore.loading import match_sources, renamed, same_object_tol, source_lines, unique_features
-from skicore.model import Deleted, Lift, Model, Node, Slope, Source, frozen_map
+from skicore.model import ID_PREFIX, SLOPE_MIN_NODES, Deleted, Lift, Model, Node, Slope, Source, frozen_map
 from skicore.rules import Rules
+from skicore.terrain import DemWindow, elevation
 
 TOP_KEYS = frozenset(
     {"format", "version", "alpinfans_version", "resort_ids", "nodes", "slopes", "lifts", "deleted_sources", "counters"}
@@ -43,11 +45,7 @@ SLOPE_KEYS = frozenset({"name", "source", "nodes", "coords", "sketch", "difficul
 LIFT_KEYS = frozenset({"name", "source", "type", "bottom", "top", "capacity", "occupancy"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
-# Id prefix of each counted kind: a node id is "n<number>", and so on.
-COUNTER_PREFIX: Final = (("node", "n"), ("slope", "s"), ("lift", "l"))
-COUNTER_KEYS = frozenset(kind for kind, _ in COUNTER_PREFIX)
-# A stored line has at least its two ends; a chain at least its two end nodes.
-_MIN_POINTS: Final = 2
+COUNTER_KEYS = frozenset(kind.value for kind in ID_PREFIX)
 KINDS: Final = (Kind.SLOPE, Kind.LIFT)  # the kinds a real object has
 
 
@@ -119,76 +117,62 @@ def _at(*, where: str) -> str:
     return f"project file {where}"
 
 
-def json_opt_run_class(*, value: Json, where: str) -> RunClass | None:
-    """A run class name or null, as a project file or a worker message carries it; any other value breaks the contract.
-
-    Args:
-        value: The JSON value.
-        where: The value's place, for errors.
-    """
-    name = json_opt_str(value=value, where=where)
-    if name is None:
-        return None
-    elif isinstance(name, str):
-        if name not in {c.value for c in RunClass}:
-            msg = f"{where}: expected a run class or null"
-            raise ContractError(msg)
-        return RunClass(name)
-    else:
-        assert_never(name)
-
-
 def _opt_published(*, v: Json, where: str) -> float | None:
     """A published or set capacity or occupancy: null or a finite positive number."""
     if v is None:
         return None
+    elif isinstance(v, JSON_VALUE):
+        return _published(v=v, where=where)
+    else:
+        assert_never(v)
+
+
+def _published(*, v: Json, where: str) -> float:
+    """A published or set capacity or occupancy that is not null: a finite positive number."""
     value = json_num(value=v, where=_at(where=where))
-    if not published_valid(value=value):
+    valid = published_valid(value=value)
+    if not valid:
         msg = f"{_at(where=where)}: expected a finite positive number or null"
         raise ContractError(msg)
-    return value
-
-
-def _array(*, v: Json, cols: int, where: str) -> F64:
-    rows = json_rows(value=v, where=_at(where=where))
-    if len(rows) < _MIN_POINTS or any(len(p) != cols for p in rows):
-        msg = f"{_at(where=where)}: expected at least two [{cols} numbers]"
-        raise ContractError(msg)
-    return np.asarray(rows, dtype=np.float64)
+    elif valid:
+        return value
+    else:
+        assert_never(valid)
 
 
 def _source(*, v: Json, where: str) -> Source:
     s = json_keys(value=v, keys=SOURCE_KEYS, where=_at(where=where))
     return Source(
         id=json_str(value=s["id"], where=_at(where=f"{where}.id")),
-        line=_array(v=s["line"], cols=2, where=f"{where}.line"),
+        line=json_line(value=s["line"], cols=2, where=_at(where=f"{where}.line")),
     )
 
 
 def _opt_source(*, v: Json, where: str) -> Source | None:
     if v is None:
         return None
-    return _source(v=v, where=where)
-
-
-def _origin(*, source: Source | None) -> LiftOrigin:
-    """A lift with a source is real; every other stored lift was placed (an accepted proposal included)."""
-    if source is None:
-        return LiftOrigin.PLACED
-    elif isinstance(source, Source):
-        return LiftOrigin.REAL
+    elif isinstance(v, JSON_VALUE):
+        return _source(v=v, where=where)
     else:
-        assert_never(source)
+        assert_never(v)
 
 
 def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
     s = json_keys(value=raw, keys=SLOPE_KEYS, where=_at(where=f"slopes.{sid}"))
-    coords = _array(v=s["coords"], cols=3, where=f"slopes.{sid}.coords")
+    coords = json_line(value=s["coords"], cols=3, where=_at(where=f"slopes.{sid}.coords"))
     chain = json_strs(value=s["nodes"], where=_at(where=f"slopes.{sid}.nodes"))
-    if len(chain) < _MIN_POINTS or any(n not in nodes for n in chain):
+    known = len(chain) >= SLOPE_MIN_NODES and all(n in nodes for n in chain)
+    if not known:
         msg = f"project file slopes.{sid}: unknown or too few chain nodes"
         raise ContractError(msg)
-    # Ends are the first and last vertex; an interior chain node lies exactly on a vertex (it was inserted there).
+    elif known:
+        return _chained_slope(sid=sid, s=s, coords=coords, chain=chain, nodes=nodes)
+    else:
+        assert_never(known)
+
+
+def _breaks(*, sid: str, coords: F64, chain: list[str], nodes: dict[str, Node]) -> list[int]:
+    """The vertex of every chain node: ends are the first and last vertex, an interior node lies exactly on one."""
     breaks = [0]
     for nid in chain[1:-1]:
         hit = np.nonzero((coords[:, 0] == nodes[nid].lon) & (coords[:, 1] == nodes[nid].lat))[0]
@@ -196,8 +180,19 @@ def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
         if hit.size == 0:
             msg = f"project file slopes.{sid}: node {nid} is not on the slope in chain order"
             raise ContractError(msg)
-        breaks.append(int(hit.item(0)))
+        elif hit.size:
+            breaks.append(int(hit.item(0)))
+        else:
+            msg = "unreachable: the node lies on a later vertex or none"
+            raise ValueError(msg)
     breaks.append(len(coords) - 1)
+    return breaks
+
+
+def _chained_slope(*, sid: str, s: dict[str, Json], coords: F64, chain: list[str], nodes: dict[str, Node]) -> Slope:
+    """A stored slope whose chain nodes are all known."""
+    # Ends are the first and last vertex; an interior chain node lies exactly on a vertex (it was inserted there).
+    breaks = _breaks(sid=sid, coords=coords, chain=chain, nodes=nodes)
     return Slope(
         id=sid,
         name=json_opt_str(value=s["name"], where=_at(where=f"slopes.{sid}.name")),
@@ -205,7 +200,7 @@ def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
         nodes=tuple(chain),
         breaks=tuple(breaks),
         coords=coords,
-        sketch=_array(v=s["sketch"], cols=2, where=f"slopes.{sid}.sketch"),
+        sketch=json_line(value=s["sketch"], cols=2, where=_at(where=f"slopes.{sid}.sketch")),
         difficulty=json_opt_run_class(value=s["difficulty"], where=_at(where=f"slopes.{sid}.difficulty")),
     )
 
@@ -216,16 +211,25 @@ def _lift(*, lid: str, raw: Json, nodes: dict[str, Node]) -> Lift:
     lift_type = json_str(value=x["type"], where=f"{where}.type")
     bottom = json_str(value=x["bottom"], where=f"{where}.bottom")
     top = json_str(value=x["top"], where=f"{where}.top")
-    if lift_type not in {t.value for t in LiftType} or bottom not in nodes or top not in nodes:
+    known = lift_type in {t.value for t in LiftType} and bottom in nodes and top in nodes
+    if not known:
         msg = f"{where}: bad type or station"
         raise ContractError(msg)
+    elif known:
+        return _typed_lift(lid=lid, x=x, lift_type=lift_type, bottom=bottom, top=top)
+    else:
+        assert_never(known)
+
+
+def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, top: str) -> Lift:
+    """A stored lift of a known type between known stations."""
+    where = _at(where=f"lifts.{lid}")
     src = _opt_source(v=x["source"], where=f"lifts.{lid}.source")
     return Lift(
         id=lid,
         name=json_opt_str(value=x["name"], where=f"{where}.name"),
         source=src,
         lift_type=LiftType(lift_type),
-        origin=_origin(source=src),
         bottom=bottom,
         top=top,
         capacity=_opt_published(v=x["capacity"], where=f"lifts.{lid}.capacity"),
@@ -241,9 +245,18 @@ def parse(*, text: str) -> Model:
         msg = f"project file is not JSON: {e}"
         raise ContractError(msg) from e
     d = json_keys(value=doc, keys=TOP_KEYS, where=_at(where="$"))
-    if d["format"] != PROJECT_FORMAT or d["version"] != PROJECT_VERSION:
+    known = d["format"] == PROJECT_FORMAT and d["version"] == PROJECT_VERSION
+    if not known:
         msg = "project file: unknown format or version"
         raise ContractError(msg)
+    elif known:
+        return _model(d=d)
+    else:
+        assert_never(known)
+
+
+def _model(*, d: dict[str, Json]) -> Model:
+    """The stored model of a project file of the known format and version."""
     version = json_str(value=d["alpinfans_version"], where=_at(where="alpinfans_version"))
     nodes: dict[str, Node] = {}
     for nid, raw in json_obj(value=d["nodes"], where=_at(where="nodes")).items():
@@ -264,20 +277,24 @@ def parse(*, text: str) -> Model:
         for lid, raw in json_obj(value=d["lifts"], where=_at(where="lifts")).items()
     }
     deleted = _deleted(v=d["deleted_sources"])
-    counters = _counters(v=d["counters"], ids={"node": set(nodes), "slope": set(slopes), "lift": set(lifts)})
+    counters = _counters(v=d["counters"], ids={Kind.NODE: set(nodes), Kind.SLOPE: set(slopes), Kind.LIFT: set(lifts)})
     used = {n for s in slopes.values() for n in s.nodes} | {n for x in lifts.values() for n in (x.bottom, x.top)}
     if used != set(nodes):
         msg = "project file: nodes and references disagree"
         raise ContractError(msg)
-    return Model(
-        alpinfans_version=version,
-        resort_ids=tuple(json_strs(value=d["resort_ids"], where=_at(where="resort_ids"))),
-        nodes=frozen_map(d=nodes),
-        slopes=frozen_map(d=slopes),
-        lifts=frozen_map(d=lifts),
-        deleted=tuple(deleted),
-        counters=frozen_map(d=counters),
-    )
+    elif used == set(nodes):
+        return Model(
+            alpinfans_version=version,
+            resort_ids=tuple(json_strs(value=d["resort_ids"], where=_at(where="resort_ids"))),
+            nodes=frozen_map(d=nodes),
+            slopes=frozen_map(d=slopes),
+            lifts=frozen_map(d=lifts),
+            deleted=tuple(deleted),
+            counters=frozen_map(d=counters),
+        )
+    else:
+        msg = "unreachable: the nodes and references agree or not"
+        raise ValueError(msg)
 
 
 def _deleted(*, v: Json) -> list[Deleted]:
@@ -289,32 +306,98 @@ def _deleted(*, v: Json) -> list[Deleted]:
         if kind not in {k.value for k in KINDS}:
             msg = f"{where}: bad kind"
             raise ContractError(msg)
-        out.append(Deleted(kind=Kind(kind), source=_source(v=e["source"], where=f"deleted_sources[{i}].source")))
+        elif kind in {k.value for k in KINDS}:
+            out.append(Deleted(kind=Kind(kind), source=_source(v=e["source"], where=f"deleted_sources[{i}].source")))
+        else:
+            msg = f"unreachable: kind {kind!r} is known or not"
+            raise ValueError(msg)
     return out
 
 
-def _counters(*, v: Json, ids: dict[str, set[str]]) -> dict[str, int]:
+def _beyond_counter(*, ids: set[str], prefix: str, counter: int) -> bool:
+    """Whether an id lacks its prefix and number, or numbers beyond its counter."""
+    numbers = [k.removeprefix(prefix) for k in ids]
+    prefixed = all(k.startswith(prefix) for k in ids)
+    # isdigit alone admits non-ASCII digits such as "²" that int() rejects; ids carry ASCII numbers only.
+    return not prefixed or any(not (n.isascii() and n.isdigit()) or int(n) > counter for n in numbers)
+
+
+def _counters(*, v: Json, ids: dict[Kind, set[str]]) -> dict[str, int]:
     """The id counters; a counter below an existing id would let the next edit overwrite that object."""
     counters = json_keys(value=v, keys=COUNTER_KEYS, where=_at(where="counters"))
     out: dict[str, int] = {}
-    for kind, prefix in COUNTER_PREFIX:
-        c = json_int(value=counters[kind], where=_at(where=f"counters.{kind}"))
-        numbers = [k.removeprefix(prefix) for k in ids[kind] if k.startswith(prefix)]
-        if any(not n.isdigit() or int(n) > c for n in numbers):
-            msg = f"project file counters.{kind}: below an existing id, or an id without its number"
+    for kind, prefix in ID_PREFIX.items():
+        c = json_int(value=counters[kind.value], where=_at(where=f"counters.{kind}"))
+        if c < 0:
+            msg = f"project file counters.{kind}: negative"
             raise ContractError(msg)
-        out[kind] = c
+        elif bad := _beyond_counter(ids=ids[kind], prefix=prefix, counter=c):
+            msg = f"project file counters.{kind}: below an existing id, or an id without its prefix and number"
+            raise ContractError(msg)
+        elif not bad:
+            out[kind.value] = c
+        else:
+            assert_never(bad)
     return out
+
+
+def stored_lines(*, model: Model) -> list[F64]:
+    """Every stored (n, 2) lon/lat line, the extent whose terrain the design needs before it loads.
+
+    Each node is a one-point line; a lift adds its current station line, as a moved or placed lift has no imported one.
+    """
+    nodes = [np.asarray([[n.lon, n.lat]]) for n in model.nodes.values()]
+    slopes = [
+        line for s in model.slopes.values() for line in (s.coords[:, :2], s.sketch, *_source_line(source=s.source))
+    ]
+    lifts = [
+        line
+        for x in model.lifts.values()
+        for line in (model.lonlats(ids=(x.bottom, x.top)), *_source_line(source=x.source))
+    ]
+    return [*nodes, *slopes, *lifts, *(d.source.line for d in model.deleted)]
+
+
+def _source_line(*, source: Source | None) -> list[F64]:
+    """A real object's imported line, none for a drawn or proposed one."""
+    if source is None:
+        return []
+    elif isinstance(source, Source):
+        return [source.line]
+    else:
+        assert_never(source)
+
+
+def check_heights(*, model: Model, window: DemWindow) -> None:
+    """Every stored height of a loaded design is the EuroDEM's at its point, the one terrain every design is built on.
+
+    Each height was read from the EuroDEM's float32 cells, so a stored one agrees with the loaded terrain to within the
+    cells' own precision; a height from another terrain, an edited file or a point without terrain does not.
+
+    Raises:
+        ContractError: A node or slope vertex height differs from the loaded EuroDEM at its point.
+    """
+    rows = [np.asarray([[n.lon, n.lat, n.z] for n in model.nodes.values()], dtype=np.float64).reshape(-1, 3)]
+    rows += [s.coords for s in model.slopes.values()]
+    points = np.vstack(rows)
+    fresh = elevation(window=window, lon=points[:, 0], lat=points[:, 1])
+    agrees = np.isclose(fresh, points[:, 2], rtol=float(np.finfo(np.float32).eps), atol=0.0)
+    if not bool(np.all(agrees)):
+        k = int(np.flatnonzero(~agrees)[0])
+        msg = f"project file: the height {points[k, 2]} at {points[k, :2].tolist()} is not the EuroDEM's {fresh[k]}"
+        raise ContractError(msg)
+    elif bool(np.all(agrees)):
+        return
+    else:
+        msg = "unreachable: the heights agree or not"
+        raise ValueError(msg)
 
 
 def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_version: str) -> Model:
     """Refresh the source ids of real objects, live and deleted, from the fresh data by their imported lines.
 
-    One assignment per kind pairs every stored source with at most one fresh feature and the other way round, so a
-    nearby parallel object never takes the identity of its neighbour, and an edited object never takes the identity
-    of a feature its edit moved it onto. An object that no longer matches keeps its stored source: it stays real (a
-    real lift is never refused), is never moved, and its feature belongs to a loaded area, so it is never imported
-    twice.
+    A one-to-one assignment per kind keeps neighbours and edit targets from taking an identity; an unmatched object
+    keeps its stored source, stays real and unmoved, and is never imported twice, as its feature's area is loaded.
     """
     runs, lifts = unique_features(areas=areas)
     fresh = source_lines(runs=runs, lifts=lifts)

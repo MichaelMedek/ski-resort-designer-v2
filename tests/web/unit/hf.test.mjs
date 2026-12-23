@@ -1,4 +1,4 @@
-// The Hugging Face client: bounded retry with linear backoff, the no-progress watchdog, and the versioned cache.
+// The Hugging Face client: bounded retry with linear backoff and the no-progress watchdog; it stores nothing.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -46,8 +46,11 @@ const ok = (bytes, status) =>
 const requestInit = (init) => {
   if (init === undefined) {
     throw new Error("the request carries no options");
+  } else if (init !== undefined) {
+    return init;
+  } else {
+    throw new Error("unreachable: the request carries options or not");
   }
-  return init;
 };
 
 /**
@@ -59,10 +62,13 @@ const requestInit = (init) => {
 const tickUntilSettled = async (watch, elapsed) => {
   if (watch.isSettled) {
     return elapsed;
+  } else if (!watch.isSettled) {
+    await setImmediate();
+    mock.timers.tick(250);
+    return tickUntilSettled(watch, elapsed + 250);
+  } else {
+    throw new Error("unreachable: the download is settled or not");
   }
-  await setImmediate();
-  mock.timers.tick(250);
-  return tickUntilSettled(watch, elapsed + 250);
 };
 
 /**
@@ -99,11 +105,13 @@ const ignore = () => {
 const urlOf = (input) => {
   if (typeof input === "string") {
     return input;
-  }
-  if (input instanceof URL) {
+  } else if (input instanceof URL) {
     return input.href;
+  } else if (input instanceof Request) {
+    return input.url;
+  } else {
+    throw new Error("unreachable: a fetch input is a string, a URL or a request");
   }
-  return input.url;
 };
 
 // Two commits and the session's revisions pinned to them.
@@ -120,7 +128,15 @@ const PINNED = {
  * @param {string} right - the other
  * @returns {number} negative, zero or positive
  */
-const byCodeUnits = (left, right) => (left < right ? -1 : Number(left > right));
+const byCodeUnits = (left, right) => {
+  if (left < right) {
+    return -1;
+  } else if (left >= right) {
+    return Number(left > right);
+  } else {
+    throw new Error("unreachable: two strings are ordered");
+  }
+};
 
 await test("the retry policy is three retries with 1.5 s linear backoff and a 25 s watchdog", () => {
   assert.equal(hf.RETRIES, 3);
@@ -136,8 +152,11 @@ await test("a transient failure is retried with linear backoff and the bytes and
     counter.calls += 1;
     if (counter.calls < 3) {
       throw new TypeError("network down");
+    } else if (counter.calls >= 3) {
+      return ok(new Uint8Array([1, 2, 3]), 200);
+    } else {
+      throw new Error("unreachable: the network is down or up");
     }
-    return ok(new Uint8Array([1, 2, 3]), 200);
   };
   /** @type {[number, number][]} */
   const seen = [];
@@ -160,6 +179,45 @@ await test("a transient failure is retried with linear backoff and the bytes and
   assert.equal(counter.calls, 3);
   assert.ok(elapsed >= 1000 * (1.5 + 3), `waited ${String(elapsed)} ms`);
   assert.deepEqual(seen.at(-1), [3, 3]);
+});
+
+await test("a retry reads the body again but its progress never goes back", async () => {
+  // Regression: a retry restarted the reported bytes at 0, so the bar of a multi-file stage fell back.
+  mock.timers.enable({ apis: ["setTimeout"] });
+  const counter = { calls: 0 };
+  const whole = new Uint8Array([1, 2, 3, 4]);
+  network.impl = async () => {
+    await roundTrip();
+    counter.calls += 1;
+    if (counter.calls === 1) {
+      return new Response(whole.slice(0, 3), { status: 200, headers: { "content-length": "4" } });
+    } else if (counter.calls > 1) {
+      return ok(whole, 200);
+    } else {
+      throw new Error("unreachable: the first attempt or a later one");
+    }
+  };
+  /** @type {number[]} */
+  const seen = [];
+  const { result } = await drive(
+    hf.fetchWithRetry({
+      url: "https://huggingface.co/x/again",
+      range: null,
+      onBytes: (received) => {
+        seen.push(received);
+      },
+      onSlow: ignore,
+    }),
+  );
+  const { bytes } = await result;
+  mock.timers.reset();
+  assert.deepEqual([...bytes], [1, 2, 3, 4]);
+  assert.equal(counter.calls, 2);
+  assert.ok(
+    seen.every((received, position) => position === 0 || received >= Number(seen[position - 1])),
+    seen.join(", "),
+  );
+  assert.equal(seen.at(-1), 4);
 });
 
 await test("a compressed body reports its size as unknown, since its Content-Length counts other bytes than the reader", async () => {
@@ -213,19 +271,25 @@ await test("a stalled download reports slowness, is aborted and retried", async 
     counter.calls += 1;
     if (counter.calls > 1) {
       return ok(new Uint8Array([7]), 200);
-    }
-    const { signal } = requestInit(init);
-    if (signal === undefined || signal === null) {
-      throw new Error("the download carries no abort signal");
-    }
-    const body = new ReadableStream({
-      start(controller) {
-        signal.addEventListener("abort", () => {
-          controller.error(new DOMException("aborted", "AbortError"));
+    } else if (counter.calls <= 1) {
+      const { signal } = requestInit(init);
+      if (signal === undefined || signal === null) {
+        throw new Error("the download carries no abort signal");
+      } else if (signal !== undefined && signal !== null) {
+        const body = new ReadableStream({
+          start(controller) {
+            signal.addEventListener("abort", () => {
+              controller.error(new DOMException("aborted", "AbortError"));
+            });
+          },
         });
-      },
-    });
-    return new Response(body, { status: 200 });
+        return new Response(body, { status: 200 });
+      } else {
+        throw new Error("unreachable: the download carries an abort signal or not");
+      }
+    } else {
+      throw new Error("unreachable: a call is the first or a later one");
+    }
   };
   const { result, elapsed } = await drive(
     hf.fetchWithRetry({
@@ -262,9 +326,12 @@ await test("a range must come back as exactly that partial content", async () =>
     const { headers } = requestInit(init);
     if (headers === undefined || headers instanceof Headers || Array.isArray(headers)) {
       throw new TypeError("the range request carries no plain header object");
+    } else if (headers !== undefined && !(headers instanceof Headers) && !Array.isArray(headers)) {
+      assert.equal(headers["Range"], "bytes=10-13");
+      return partial(new Uint8Array([1, 2, 3, 4]), "bytes 10-13/100");
+    } else {
+      throw new Error("unreachable: the range request carries a plain header object or not");
     }
-    assert.equal(headers["Range"], "bytes=10-13");
-    return partial(new Uint8Array([1, 2, 3, 4]), "bytes 10-13/100");
   };
   const { bytes } = await hf.fetchWithRetry({
     url: "https://huggingface.co/x/d",
@@ -275,17 +342,21 @@ await test("a range must come back as exactly that partial content", async () =>
   assert.equal(bytes.length, 4);
 });
 
-await test("a partial answer that names other bytes is a broken contract: no retry, nothing cached", async () => {
-  // Regression: the bytes of a range were cached and decoded without checking which bytes the server sent.
+await test("a partial answer that names other bytes is a broken contract: no retry, nothing decoded", async () => {
+  // Regression: the bytes of a range were decoded without checking which bytes the server sent.
   for (const contentRange of [null, "bytes 0-3/100", "bytes 10-12/100", "bytes 10-13/12", "items 10-13/100"]) {
     const counter = { calls: 0 };
     network.impl = async () => {
       await roundTrip();
       counter.calls += 1;
       const bytes = new Uint8Array([1, 2, 3, 4]);
-      return contentRange === null
-        ? new Response(bytes, { status: 206, headers: { "content-length": "4" } })
-        : partial(bytes, contentRange);
+      if (contentRange === null) {
+        return new Response(bytes, { status: 206, headers: { "content-length": "4" } });
+      } else if (contentRange !== null) {
+        return partial(bytes, contentRange);
+      } else {
+        throw new Error("unreachable: a partial answer names its bytes or not");
+      }
     };
     await assert.rejects(
       hf.fetchWithRetry({ url: "https://huggingface.co/x/e", range: [10, 14], onBytes: ignore, onSlow: ignore }),
@@ -317,136 +388,19 @@ await test("a range answered as the whole file is a broken contract", async () =
   );
 });
 
-/**
- * A Cache Storage method the client never calls.
- * @returns {Promise<never>} never resolves
- * @throws {Error} always
- */
-const unused = async () => {
-  await roundTrip();
-  throw new Error("the client called a Cache method it never uses");
-};
-
-/**
- * An in-memory Cache Storage, since Node has none.
- * @returns {{ stores: Map<string, Map<string, Response>>, storage: CacheStorage }} the buckets and the storage
- */
-const fakeCaches = () => {
-  /** @type {Map<string, Map<string, Response>>} */
-  const stores = new Map();
-  /**
-   * One bucket, created on first use.
-   * @param {string} name - the bucket name
-   * @returns {Map<string, Response>} the bucket
-   * @throws {Error} never; the bucket exists once created
-   */
-  const bucket = (name) => {
-    const existing = stores.get(name);
-    if (existing !== undefined) {
-      return existing;
-    }
-    /** @type {Map<string, Response>} */
-    const created = new Map();
-    stores.set(name, created);
-    return created;
-  };
-  const storage = {
-    keys: async () => {
-      await roundTrip();
-      return Array.from(stores, ([name]) => name);
-    },
-    delete: async (/** @type {string} */ name) => {
-      await roundTrip();
-      return stores.delete(name);
-    },
-    open: async (/** @type {string} */ name) => {
-      await roundTrip();
-      const store = bucket(name);
-      const cache = {
-        match: async (/** @type {string} */ key) => {
-          await roundTrip();
-          const response = store.get(key);
-          return response === undefined ? undefined : response.clone();
-        },
-        put: async (/** @type {string} */ key, /** @type {Response} */ response) => {
-          await roundTrip();
-          assert.equal(response.status, 200, "Cache Storage only takes complete responses");
-          store.set(key, response);
-        },
-        keys: async () => {
-          await roundTrip();
-          return Array.from(store, ([key]) => new Request(key));
-        },
-        delete: async (/** @type {Request} */ request) => {
-          await roundTrip();
-          return store.delete(request.url);
-        },
-        add: unused,
-        addAll: unused,
-        matchAll: unused,
-      };
-      return /** @type {Cache} */ (cache);
-    },
-  };
-  return { stores, storage: /** @type {CacheStorage} */ (storage) };
-};
-
-await test("the cache is versioned by the data version, drops older versions and stores ranges as complete responses", async () => {
-  const fake = fakeCaches();
-  // Node has no Cache Storage; the fake stands in for the browser's global.
-  Object.defineProperty(globalThis, "caches", { value: fake.storage, configurable: true, writable: true });
-  await fake.storage.open("hf-old");
-  await fake.storage.open("unrelated");
-  const cache = await hf.openCache("202612170004");
-  assert.deepEqual(Array.from(fake.stores, ([name]) => name).toSorted(byCodeUnits), ["hf-202612170004", "unrelated"]);
+await test("nothing is stored beyond the session: every download of a range reaches the network", async () => {
   const counter = { calls: 0 };
   network.impl = async () => {
     await roundTrip();
     counter.calls += 1;
     return partial(new Uint8Array([5, 6]), "bytes 100-101/1000");
   };
-  /** @type {Parameters<typeof hf.cachedBytes>[0]} */
-  const args = {
-    cache,
-    url: PINNED.dem,
-    range: [100, 102],
-    onBytes: ignore,
-    onSlow: ignore,
-  };
-  assert.deepEqual([...(await hf.cachedBytes(args))], [5, 6]);
-  assert.deepEqual([...(await hf.cachedBytes(args))], [5, 6]);
-  assert.equal(counter.calls, 1);
-  const bucket = fake.stores.get("hf-202612170004");
-  assert.ok(bucket !== undefined && bucket.has(`${PINNED.dem}?range=100-102`));
-});
-
-await test("the files of other commits leave the cache, those of the session's pinned commits stay", async () => {
-  // Regression: a dataset published again under the same alpinfans version kept its old commits' files for good.
-  const fake = fakeCaches();
-  Object.defineProperty(globalThis, "caches", { value: fake.storage, configurable: true, writable: true });
-  const cache = await hf.openCache("202612170004");
-  const old = {
-    areas: PINNED.areas.replace(AREAS_SHA, "b".repeat(40)),
-    dem: PINNED.dem.replace(DEM_SHA, "e".repeat(40)),
-  };
-  const keys = [
-    `${PINNED.areas}index.json`,
-    `${PINNED.dem}?range=0-16384`,
-    `${old.areas}index.json`,
-    `${old.dem}?range=0-16384`,
-  ];
-  for (const key of keys) {
-    await cache.put(key, new Response(new Uint8Array([1]), { status: 200 }));
-  }
-  await hf.evictStale(cache, PINNED);
-  const bucket = fake.stores.get("hf-202612170004");
-  if (bucket === undefined) {
-    throw new Error("the bucket is gone");
-  }
-  assert.deepEqual(
-    Array.from(bucket, ([key]) => key),
-    keys.slice(0, 2),
-  );
+  /** @type {Parameters<typeof hf.downloadBytes>[0]} */
+  const args = { url: PINNED.dem, range: [100, 102], onBytes: ignore, onSlow: ignore };
+  assert.deepEqual([...(await hf.downloadBytes(args))], [5, 6]);
+  assert.deepEqual([...(await hf.downloadBytes(args))], [5, 6]);
+  assert.equal(counter.calls, 2);
+  assert.equal("openCache" in hf, false);
 });
 
 /**
@@ -490,6 +444,7 @@ const areaFile = (features) => ({
   name: "X",
   bbox: [10, 47, 10.1, 47.1],
   features,
+  places: [],
 });
 
 await test("an area file is checked whole before anything filters it: any broken feature crashes", () => {
@@ -497,7 +452,7 @@ await test("an area file is checked whole before anything filters it: any broken
   assert.equal(hf.parseArea(areaFile([run("a")])).id, "x");
   const broken = [
     { ...run("a"), properties: { ...run("a").properties, lit: "no" } },
-    { ...run("a"), properties: { ...run("a").properties, extra: 1 } },
+    { ...run("a"), properties: { ...run("a").properties, lit: undefined } },
     { ...run("a"), geometry: { type: "LineString", coordinates: [[10, 47]] } },
     { ...run("a"), geometry: { type: "MultiLineString", coordinates: [] } },
     { ...run("a"), properties: { ...run("a").properties, kind: "building" } },
@@ -511,15 +466,20 @@ await test("an area file is checked whole before anything filters it: any broken
   assert.throws(() => hf.parseArea({ ...areaFile([]), extra: true }), /holds the keys/u);
 });
 
-await test("the search index and the cell list are checked whole, the index in its order by downhill km", () => {
+await test("the search index is checked whole, in its order by downhill km", () => {
   const row = ["a", "A", "AT", 10, 47, [10, 47, 10.1, 47.1], 3, 12.5];
   assert.equal(hf.parseIndex([row, [...row.slice(0, 7), 2]]).length, 2);
   assert.throws(() => hf.parseIndex([[...row.slice(0, 7), 2], row]), /order by downhill_km/u);
   assert.throws(() => hf.parseIndex([row.slice(0, 7)]), /fields/u);
   assert.throws(() => hf.parseIndex([[...row.slice(0, 6), "3", 12.5]]), /finite number/u);
-  assert.equal(hf.parseCells([["40_190", [10, 47, 10.25, 47.25]]]).length, 1);
-  assert.throws(() => hf.parseCells([["40_190", [10, 47, 10.25]]]), /finite numbers/u);
-  assert.throws(() => hf.parseCells({}), /no array/u);
+  assert.throws(() => hf.parseIndex([[...row.slice(0, 5), [10, 47, 10.1], 3, 12.5]]), /finite numbers/u);
+  assert.throws(() => hf.parseIndex({}), /no array/u);
+  // The data build lists only designable areas inside the terrain; any other row is a broken contract, never filtered.
+  // Regression: an empty alpinfans entry ("Silvretta Arena Ischgl/Samnaun", 0 lifts, 0 km) showed as a second Ischgl.
+  assert.throws(() => hf.parseIndex([[...row.slice(0, 6), 0, 0]]), /neither a lift nor a downhill kilometre/u);
+  assert.equal(hf.parseIndex([[...row.slice(0, 6), 0, 0.5]]).length, 1);
+  assert.equal(hf.parseIndex([[...row.slice(0, 6), 1, 0]]).length, 1);
+  assert.throws(() => hf.parseIndex([["x", "X", "DE", 18, 50, [18, 50, 18.1, 50.1], 1, 1]]), /outside the terrain/u);
 });
 
 await test("the area schema the browser checks is the planner's, key for key", () => {
@@ -533,8 +493,11 @@ await test("the area schema the browser checks is the planner's, key for key", (
     const line = source.split("\n").find((text) => text.startsWith(`${name} = (`));
     if (line === undefined) {
       throw new Error(`areas.py defines no tuple ${name}`);
+    } else if (line !== undefined) {
+      return Array.from(line.matchAll(/"(?<key>[a-z_]+)"/gu), (match) => String(match[1]));
+    } else {
+      throw new Error("unreachable: areas.py defines the tuple or not");
     }
-    return Array.from(line.matchAll(/"(?<key>[a-z_]+)"/gu), (match) => String(match[1]));
   };
   for (const [kind, prefix] of /** @type {const} */ ([
     ["lift", "LIFT"],
@@ -543,6 +506,47 @@ await test("the area schema the browser checks is the planner's, key for key", (
     assert.deepEqual(hf.FEATURE_SCHEMA[kind].texts, names(`${prefix}_TEXTS`));
     assert.deepEqual(hf.FEATURE_SCHEMA[kind].numbers, names(`${prefix}_NUMBERS`));
   }
+  assert.deepEqual(hf.FEATURE_SCHEMA.lift.published, names("LIFT_PUBLISHED"));
+});
+
+await test("a feature carries every attribute the source publishes, and null where it omits a number the planner never reads", () => {
+  // Regression: the build wrote an invented 0 or "" for an omitted attribute and copied only a fixed key list.
+  const omitted = { ...run("a"), properties: { ...run("a").properties, lit: null, operator: "Bergbahnen" } };
+  assert.equal(hf.parseArea(areaFile([omitted])).id, "x");
+  const lift = {
+    type: "Feature",
+    geometry: {
+      type: "LineString",
+      coordinates: [
+        [10, 47],
+        [10.01, 47.01],
+      ],
+    },
+    properties: {
+      kind: "lift",
+      id: "l",
+      name: "L",
+      ref: "",
+      type: "chair_lift",
+      status: "operating",
+      area: "",
+      capacity: 2400,
+      duration: 300,
+      occupancy: 6,
+      bubble: 0,
+      heating: 0,
+      sections: 1,
+      length: 1500,
+      ele_min: null,
+      ele_max: null,
+    },
+  };
+  assert.equal(hf.parseArea(areaFile([lift])).id, "x");
+  // A number the planner reads is always published: alpinfans writes 0 for an unpublished one, never null.
+  assert.throws(
+    () => hf.parseArea(areaFile([{ ...lift, properties: { ...lift.properties, capacity: null } }])),
+    /capacity/u,
+  );
 });
 
 await test("version.json without its required keys is a broken contract", async () => {
@@ -560,19 +564,18 @@ await test("a session pins each dataset to the commit its main branch names once
     await roundTrip();
     const url = urlOf(input);
     asked.push(url);
-    const sha = url.includes("alps_eurodem") ? DEM_SHA : AREAS_SHA;
+    let sha = AREAS_SHA;
+    if (url.includes("alps_eurodem")) {
+      sha = DEM_SHA;
+    }
     return ok(new TextEncoder().encode(JSON.stringify({ id: "x", sha })), 200);
   };
   const pinned = await hf.pinRevisions({ onBytes: ignore, onSlow: ignore });
   assert.deepEqual(asked.toSorted(byCodeUnits), [hf.revisionUrl(hf.AREAS_REPO), hf.revisionUrl(hf.DEM_REPO)]);
   assert.deepEqual(pinned, PINNED);
   assert.equal(
-    hf.areaUrl(pinned, "7b2a59ce"),
+    hf.areaUrl(pinned, new Set(["7b2a59ce"]), "7b2a59ce"),
     `https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas/resolve/${AREAS_SHA}/areas/7b/7b2a59ce.geojson`,
-  );
-  assert.equal(
-    hf.cellUrl(pinned, "40_190"),
-    `https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas/resolve/${AREAS_SHA}/unassigned/40_190.geojson`,
   );
 });
 
@@ -631,7 +634,10 @@ await test("a body cut short is a dropped connection and is retried, never accep
   network.impl = async () => {
     await roundTrip();
     counter.calls += 1;
-    const body = counter.calls === 1 ? [1, 2] : [1, 2, 3];
+    let body = [1, 2, 3];
+    if (counter.calls === 1) {
+      body = [1, 2];
+    }
     return new Response(new Uint8Array(body), {
       status: 200,
       headers: { "content-length": "3", "content-type": "application/json" },
@@ -644,4 +650,61 @@ await test("a body cut short is a dropped connection and is retried, never accep
   mock.timers.reset();
   assert.equal(counter.calls, 2);
   assert.deepEqual([...bytes], [1, 2, 3]);
+});
+
+await test("an area file is named only for an id of the search index, so a design file cannot reach another file or dataset", () => {
+  const ids = new Set(["7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797"]);
+  assert.match(hf.areaUrl(PINNED, ids, "7b2a59ce0b8fe5294ef35d77fe24f11f7f09c797"), /areas\/7b\/7b2a59ce/u);
+  // Regression: a traversal id from a design file built a URL into another Hugging Face dataset.
+  assert.throws(
+    () => hf.areaUrl(PINNED, ids, "../../../../../datasets/attacker/evilds/resolve/main/x"),
+    hf.ContractError,
+  );
+  assert.throws(() => hf.areaUrl(PINNED, ids, "0000000000000000000000000000000000000000"), hf.ContractError);
+});
+
+await test("a download starts only at Hugging Face or the app's own folder", async () => {
+  network.impl = async () => {
+    await roundTrip();
+    throw new Error("a foreign download reached the network");
+  };
+  await assert.rejects(
+    hf.fetchWithRetry({ url: "https://evil.example/x", range: null, onBytes: ignore, onSlow: ignore }),
+    /outside Hugging Face/u,
+  );
+});
+
+await test("a vendored runtime file must match the SHA-256 its manifest pins", async () => {
+  const bytes = new TextEncoder().encode("abc");
+  const sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  assert.equal(await hf.checkedVendored({ path: "pyodide/x.whl", bytes, sha256 }), bytes);
+  await assert.rejects(
+    hf.checkedVendored({ path: "pyodide/x.whl", bytes: new TextEncoder().encode("abd"), sha256 }),
+    hf.ContractError,
+  );
+});
+
+await test("every controlled download bypasses the browser's HTTP cache, since the app stores nothing", async () => {
+  // Regression: downloads used the default HTTP caching, which keeps HF files and the runtime on the device.
+  /** @type {(RequestInit | undefined)[]} */
+  const inits = [];
+  network.impl = async (_input, init) => {
+    inits.push(init);
+    await roundTrip();
+    const isRange = inits.length > 1;
+    const isWhole = !isRange;
+    if (isWhole) {
+      return ok(Uint8Array.from([1, 2]), 200);
+    } else if (isRange) {
+      return partial(Uint8Array.from([1, 2]), "bytes 0-1/10");
+    } else {
+      throw new Error("unreachable: a request is a range or a whole file");
+    }
+  };
+  await hf.fetchWithRetry({ url: "https://huggingface.co/x/nostore", range: null, onBytes: ignore, onSlow: ignore });
+  await hf.fetchWithRetry({ url: "https://huggingface.co/x/nostore", range: [0, 2], onBytes: ignore, onSlow: ignore });
+  assert.deepEqual(
+    inits.map((init) => requestInit(init).cache),
+    ["no-store", "no-store"],
+  );
 });

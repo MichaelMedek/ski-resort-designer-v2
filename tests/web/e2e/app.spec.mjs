@@ -2,6 +2,7 @@
 import { FIXTURE_HF, HAS_DEM, TILE_PATTERN } from "./routes.mjs";
 import {
   GRUENTEN,
+  PLACEHOLDER,
   ZUGSPITZE,
   act,
   appState,
@@ -13,11 +14,14 @@ import {
   openApp,
   project,
   searchAndLoad,
+  waitCameraRest,
+  waitNamed,
   summaryText,
 } from "./helpers.mjs";
 import { expect, test } from "@playwright/test";
-import { LIFT_NAME } from "../../../docs/js/planner.mjs";
-import { readFileSync } from "node:fs";
+import { CLASS_CHOICES, LIFT_NAME, ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "../../../docs/js/planner.mjs";
+import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
+import { readFileSync, writeFileSync } from "node:fs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
@@ -26,9 +30,13 @@ import { readFileSync } from "node:fs";
 
 const ACTION_MS = 240_000;
 const SHA_DIGITS = 40;
-// West, south, east and north of a corner of Grünten's terrain window that holds no node of Grünten or Kranzegg.
+// West, south, east and north of the south-west corner of the Zugspitze's loaded terrain, inside it and over 1 km from every line of the Zugspitze.
 /** @type {[number, number, number, number]} */
-const EMPTY_CORNER = [10.27, 47.51, 10.29, 47.53];
+const EMPTY_CORNER = [10.9, 47.355, 10.92, 47.375];
+// The Ehrwald resort beside the Zugspitze, and a box over both, west, south, east and north.
+const EHRWALD = "Ehrwalder";
+/** @type {[number, number, number, number]} */
+const ZUGSPITZE_EHRWALD = [10.915, 47.39, 11.012, 47.462];
 
 // The flows need the cached DEM; without it every test fails instead of passing silently.
 test.beforeEach(() => {
@@ -56,6 +64,72 @@ const pick = (coords, count) =>
   Array.from({ length: count }, (_, k) => itemAt(coords, Math.round((k * (coords.length - 1)) / (count - 1))));
 
 /**
+ * Order strings by their UTF-16 code units, as the default sort does.
+ * @param {string} left - one string
+ * @param {string} right - the other
+ * @returns {number} negative, zero or positive
+ */
+const byCodeUnits = (left, right) => Number(left > right) - Number(left < right);
+
+/**
+ * The selected slope or lift.
+ * @param {Page} page - the app page
+ * @returns {Promise<string | null>} its id
+ */
+const selectedId = async (page) =>
+  page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.selectedId,
+  );
+
+/**
+ * The slope with this id.
+ * @param {PlannerState} state - the planner state
+ * @param {string | null} id - the slope's id
+ * @returns {PlannerSlope} the slope
+ * @throws {Error} when the state holds no such slope
+ */
+const slopeById = (state, id) => {
+  const slope = state.slopes.find((candidate) => candidate.id === id);
+  if (slope === undefined) {
+    throw new Error(`no slope ${String(id)}`);
+  } else if (slope !== undefined) {
+    return slope;
+  } else {
+    throw new Error("unreachable: the slope exists or not");
+  }
+};
+
+/**
+ * Select a slope at the middle of its line and set another difficulty through its edit; the slope keeps exactly the chosen one as set, then the panel closes.
+ * @param {Page} page - the app page
+ * @param {PlannerSlope} slope - the slope
+ */
+async function editDifficulty(page, slope) {
+  const [lon, lat] = itemAt(slope.coords, Math.floor(slope.coords.length / 2));
+  await act(page, async () => clickAt(page, await project(page, lon, lat)));
+  await expect(page.locator("#panel")).toContainText("⛷️ Slope");
+  const selected = slopeById(await appState(page), await selectedId(page));
+  const choice = CLASS_CHOICES.find(([value]) => value !== selected.class);
+  if (choice === undefined) {
+    throw new Error("the difficulty table has a single class");
+  } else if (choice !== undefined) {
+    await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+    await page.locator(".edit-difficulty").selectOption(choice[0]);
+    await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
+    const edited = slopeById(await appState(page), selected.id);
+    expect(edited.class).toBe(choice[0]);
+    expect(edited.class_set).toBe(true);
+    expect(edited.name).toBe(selected.name);
+    await expect(page.locator("#panel")).toContainText(choice[1]);
+    await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  } else {
+    throw new Error("unreachable: the difficulty table has another class or not");
+  }
+}
+
+/**
  * The lift with this id.
  * @param {PlannerState} state - the planner state
  * @param {string | null} id - the lift's id
@@ -66,8 +140,11 @@ const liftById = (state, id) => {
   const lift = state.lifts.find((candidate) => candidate.id === id);
   if (lift === undefined) {
     throw new Error(`no lift ${String(id)}`);
+  } else if (lift !== undefined) {
+    return lift;
+  } else {
+    throw new Error("unreachable: the lift exists or not");
   }
-  return lift;
 };
 
 /**
@@ -81,8 +158,11 @@ const nodeById = (nodes, id) => {
   const node = nodes.get(id);
   if (node === undefined) {
     throw new Error(`no node ${id}`);
+  } else if (node !== undefined) {
+    return node;
+  } else {
+    throw new Error("unreachable: the node exists or not");
   }
-  return node;
 };
 
 /**
@@ -95,8 +175,11 @@ const firstJunction = (state) => {
   const junction = state.nodes.find((node) => !node.is_station && node.degree >= 2);
   if (junction === undefined) {
     throw new Error("the state has no junction");
+  } else if (junction !== undefined) {
+    return junction;
+  } else {
+    throw new Error("unreachable: the state has a junction or not");
   }
-  return junction;
 };
 
 /**
@@ -109,8 +192,11 @@ const viewport = (page) => {
   const size = page.viewportSize();
   if (size === null) {
     throw new Error("the page has no fixed viewport");
+  } else if (size !== null) {
+    return size;
+  } else {
+    throw new Error("unreachable: the page has a fixed viewport or not");
   }
-  return size;
 };
 
 /**
@@ -133,56 +219,137 @@ async function sketch(page, coords, count) {
 }
 
 /**
- * Check that the sketch made a slope or was refused: both are valid outcomes of a sketch, a crash never is.
+ * Check that a sketch along a mapped run made exactly one slope: a run skiers ride is feasible, so a refusal here is a failure, never an accepted outcome.
  * @param {Page} page - the app page
  * @param {number} before - the number of slopes before the sketch
  */
-async function expectSlopeOrRefusal(page, before) {
-  const state = await appState(page);
-  const refused = await page.locator(".refusal").count();
-  expect(state.slopes.length > before || refused > 0).toBe(true);
+async function expectSlope(page, before) {
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  expect((await appState(page)).slopes).toHaveLength(before + 1);
 }
 
 /**
- * The lift-type button that changes a lift of this type into another type.
+ * The type, and its button, a lift of this type changes into.
  * @param {string} type - the lift's type
- * @returns {string} the other type's button label
+ * @returns {{type: string, button: string}} the other type and its button label
  */
-const otherTypeButton = (type) => (type === "gondola" ? "Chairlift" : "Gondola");
+const otherType = (type) => {
+  const isGondola = type === "gondola";
+  const isOther = !isGondola;
+  if (isGondola) {
+    return { type: "chairlift", button: "Chairlift" };
+  } else if (isOther) {
+    return { type: "gondola", button: "Gondola" };
+  } else {
+    throw new Error("unreachable: a type is the gondola or not");
+  }
+};
 
 /**
- * Check that a type change either kept the lift's name or, when the type stayed, was refused.
+ * Check that a type change between two types the stations were placed with gave the new type and kept the lift's name: both types are feasible there, so a refusal is a failure.
  * @param {Page} page - the app page
  * @param {PlannerLift} changed - the lift after the change
  * @param {PlannerLift} lift - the lift before the change
+ * @param {string} type - the new type
  */
-async function expectTypeChangedOrRefused(page, changed, lift) {
-  expect(changed.type === lift.type ? (await page.locator(".refusal").count()) > 0 : changed.name === lift.name).toBe(
-    true,
-  );
+async function expectTypeChanged(page, changed, lift, type) {
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  expect(changed.type).toBe(type);
+  expect(changed.name).toBe(lift.name);
 }
 
 /**
- * Check that a refused merge left the state as it was.
+ * Change the selected lift into the other type with its lift-type button.
  * @param {Page} page - the app page
- * @param {PlannerState} after - the state after the merge
- * @param {PlannerState} moved - the state before the merge
+ * @param {PlannerLift} lift - the selected lift
+ * @returns {Promise<PlannerLift>} the lift before the change
  */
-async function expectRefusedMergeUnchanged(page, after, moved) {
-  if ((await page.locator(".refusal").count()) > 0) {
-    expect(after.version).toBe(moved.version);
-  }
+async function changeType(page, lift) {
+  const other = otherType(lift.type);
+  await act(page, async () => page.getByRole("button", { name: other.button }).click());
+  await expectTypeChanged(page, liftById(await appState(page), lift.id), lift, other.type);
+  return lift;
 }
 
 /**
- * Browse the routes and switch the difficulty cap, when routes were found.
+ * Everything a refused action leaves as it was: the whole planner state (design, proposals, undo depth, version), the mode and the selection.
  * @param {Page} page - the app page
- * @param {number} routes - the number of route browsers shown
+ * @returns {Promise<{ state: PlannerState, mode: string | null, selectedId: string | null, selectedNodes: string[] }>} the snapshot
  */
-async function browseRoutes(page, routes) {
-  if (routes === 0) {
-    return;
-  }
+const stableSnapshot = async (page) =>
+  page.evaluate(() => {
+    const { harnessApp } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis);
+    return {
+      state: harnessApp.state,
+      mode: harnessApp.mode,
+      selectedId: harnessApp.selectedId,
+      selectedNodes: [...harnessApp.selectedNodes],
+    };
+  });
+
+/**
+ * The deck layer of the planned route as the map draws it: how many routes it holds, the colour and line style of the first, how far its line floats above the route's own coordinates, and the criteria the route wins.
+ * @param {Page} page - the app page
+ */
+const routeLayer = async (page) =>
+  page.evaluate(() => {
+    /**
+     * @typedef {{coords: number[][], criteria: import("../../../docs/js/protocol.mjs").Criterion[]}} DrawnRoute
+     * @typedef {{data: DrawnRoute[], getColor: (r: DrawnRoute) => number[], getPath: (r: DrawnRoute) => number[][], getWidth: number, widthUnits: string, widthMinPixels: number, capRounded: boolean}} RouteProps
+     */
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    // The deck overlay is one of the map's controls and keeps the layers it last drew in its props.
+    const { _controls: controls } =
+      /** @type {{_controls: {_props?: {layers: {id: string, props: RouteProps}[]}}[]}} */
+      (/** @type {unknown} */ (map));
+    const found = controls
+      .map((control) => control._props)
+      .filter((props) => props !== undefined)
+      .flatMap((props) => props.layers)
+      .find((candidate) => candidate.id === "route");
+    if (found === undefined) {
+      throw new Error("the map draws no route layer");
+    } else if (found !== undefined) {
+      const { props } = found;
+      const [route] = props.data;
+      if (route === undefined) {
+        throw new Error("the route layer draws no route");
+      } else if (route !== undefined) {
+        const [first] = route.coords;
+        const [lifted] = props.getPath(route);
+        if (first === undefined || lifted === undefined) {
+          throw new Error("the drawn route has no point");
+        } else if (first !== undefined && lifted !== undefined) {
+          return {
+            count: props.data.length,
+            colour: props.getColor(route),
+            width: props.getWidth,
+            units: props.widthUnits,
+            minPx: props.widthMinPixels,
+            capRounded: props.capRounded,
+            float: Number(lifted[2]) - Number(first[2]),
+            criteria: route.criteria,
+          };
+        } else {
+          throw new Error("unreachable: the drawn route has a point or not");
+        }
+      } else {
+        throw new Error("unreachable: the route layer draws a route or not");
+      }
+    } else {
+      throw new Error("unreachable: the map draws the route layer or not");
+    }
+  });
+
+/**
+ * Browse the routes and switch the difficulty cap.
+ * @param {Page} page - the app page
+ */
+async function browseRoutes(page) {
   await act(page, async () => page.getByRole("button", { name: "▶" }).click());
   await act(page, async () => page.getByRole("button", { name: "max 🔵" }).click());
 }
@@ -199,21 +366,55 @@ async function acceptAllIfAny(page, state) {
 }
 
 /**
- * Accept one proposal, then all others, then undo the last acceptance; or, without proposals, check the refusal.
+ * The ids of a state's slopes and lifts, sorted.
+ * @param {PlannerState} state - the planner state
+ * @returns {string[]} the ids
+ */
+const objectIds = (state) =>
+  [...state.slopes.map((slope) => slope.id), ...state.lifts.map((lift) => lift.id)].toSorted((first, second) =>
+    first.localeCompare(second),
+  );
+
+/**
+ * The state before the last acceptance an accept of one proposal and then of all the rest performs: the state after the first one when proposals are left, else the state before it.
+ * @param {PlannerState} one - the state after accepting one proposal
+ * @param {PlannerState} state - the state before it
+ * @returns {PlannerState} the state the undo of the last acceptance returns to
+ */
+const beforeLastAcceptance = (one, state) => {
+  const hasMore = one.proposals.length > 0;
+  const isLast = !hasMore;
+  if (hasMore) {
+    return one;
+  } else if (isLast) {
+    return state;
+  } else {
+    throw new Error("unreachable: proposals are left or not");
+  }
+};
+
+/**
+ * Accept one proposal, then all others where any are left, then undo the last acceptance performed: the lasso is over open terrain an extension fills, so it must propose.
  * @param {Page} page - the app page
  * @param {PlannerState} state - the state after the lasso
  */
 async function acceptAndUndo(page, state) {
-  if (state.proposals.length === 0) {
-    await expect(page.locator(".refusal")).toHaveText("No valid extension in this area");
-    return;
-  }
-  const before = state.slopes.length + state.lifts.length;
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  expect(state.proposals.length).toBeGreaterThan(0);
   await act(page, async () => page.getByRole("button", { name: "✅ Accept", exact: true }).click());
+  // The accept answers with placeholders at once; the planner names the new objects right after, in the background.
+  await waitNamed(page, 1);
   const one = await appState(page);
-  expect(one.slopes.length + one.lifts.length).toBeGreaterThan(before);
+  expect(objectIds(one).length).toBeGreaterThan(objectIds(state).length);
+  const names = [...one.slopes, ...one.lifts].map((object) => object.name);
+  expect(names.filter((name) => PLACEHOLDER.test(name))).toEqual([]);
+  // Regression: a lasso with a single proposal has no second acceptance, so the last one performed is the first.
+  const lastBefore = beforeLastAcceptance(one, state);
   await acceptAllIfAny(page, one);
   await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
+  const undone = await appState(page);
+  // Undo reverts the whole last acceptance, never a part of it: the design is the one before that acceptance.
+  expect(objectIds(undone)).toEqual(objectIds(lastBefore));
 }
 
 /**
@@ -242,15 +443,20 @@ async function lasso(page) {
  * @param {{ k: number, point: ScreenPoint, rand: () => number }} input - the input's number, its point and the random source
  */
 async function fuzzInput(page, mode, { k, point, rand }) {
-  if (mode === "🔗 Node editor") {
+  const isDrag = mode === "🔗 Node editor";
+  const isLast = !isDrag && k === 5;
+  const isClick = !isDrag && !isLast;
+  if (isDrag) {
     await page.mouse.move(point.x, point.y);
     await page.mouse.down();
     await page.mouse.move(point.x + 30 * rand(), point.y + 30 * rand(), { steps: 4 });
     await page.mouse.up();
-  } else if (k === 5) {
+  } else if (isLast) {
     await page.mouse.dblclick(point.x, point.y);
-  } else {
+  } else if (isClick) {
     await page.mouse.click(point.x, point.y);
+  } else {
+    throw new Error("unreachable: a fuzzed input is a drag, the last double-click or a click");
   }
 }
 
@@ -278,6 +484,8 @@ test("boot reaches the empty designer with attribution and without Cancel or 3D 
 test("search loads the chosen resort; slopes of 2, 4 and 8 points; undo", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
+  // Regression: the mask that hides everything outside the loaded terrain hid the loaded terrain too.
+  await expectTerrainShown(page);
   const loaded = await appState(page);
   expect(loaded.lifts.length).toBeGreaterThan(0);
   expect(loaded.slopes.length).toBeGreaterThan(0);
@@ -287,18 +495,19 @@ test("search loads the chosen resort; slopes of 2, 4 and 8 points; undo", async 
   for (const count of [2, 4, 8]) {
     const before = (await appState(page)).slopes.length;
     await sketch(page, run.coords, count);
-    await expectSlopeOrRefusal(page, before);
+    await expectSlope(page, before);
   }
   const before = (await appState(page)).slopes.length;
   await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
-  expect((await appState(page)).slopes.length).toBeLessThanOrEqual(before);
+  expect((await appState(page)).slopes).toHaveLength(before - 1);
   await expectHealthy(page, errors);
 });
 
-test("a lift of each type, a type change, an edit of name and capacity, and delete", async ({ page }) => {
+test("a lift of each type, a type change, an edit of difficulty, name and capacity, and delete", async ({ page }) => {
   const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const run = longestSlope(await appState(page));
+  await editDifficulty(page, run);
   const [firstLon, firstLat] = itemAt(run.coords, 0);
   const [lastLon, lastLat] = itemAt(run.coords, -1);
   const bottom = await project(page, firstLon, firstLat);
@@ -324,9 +533,7 @@ test("a lift of each type, a type change, an edit of name and capacity, and dele
       /** @type {typeof globalThis & HarnessGlobals} */
       (globalThis).harnessApp.selectedId,
   );
-  const lift = liftById(await appState(page), selected);
-  await act(page, async () => page.getByRole("button", { name: otherTypeButton(lift.type) }).click());
-  await expectTypeChangedOrRefused(page, liftById(await appState(page), lift.id), lift);
+  const lift = await changeType(page, liftById(await appState(page), selected));
   // Regression: re-entering the derived capacity shown did not set it, since the form compared numbers.
   expect(liftById(await appState(page), lift.id).capacity_basis).not.toBe("set");
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
@@ -340,7 +547,9 @@ test("a lift of each type, a type change, an edit of name and capacity, and dele
   await page.locator(".edit-name").fill("Testbahn");
   await page.locator(".edit-capacity").fill("1500");
   // Regression: a render by any other action threw the typed values away.
-  await act(page, async () => page.locator("#reset-view").click());
+  await act(page, async () =>
+    Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "💾 Save" }).click()]),
+  );
   await expect(page.locator(".edit-name")).toHaveValue("Testbahn");
   await expect(page.locator(".edit-capacity")).toHaveValue("1500");
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
@@ -376,13 +585,71 @@ test("node editor: a drag re-routes linked slopes or detaches them, and every re
   });
   const moved = await appState(page);
   expect(moved.version).toBeGreaterThan(state.version);
-  // Merging two lift stations far apart is refused and leaves the state as it was.
-  const stations = moved.nodes.filter((node) => node.is_station);
-  const [first, second] = [itemAt(stations, 0), itemAt(stations, 1)];
-  await act(page, async () => clickAt(page, await project(page, first.lon, first.lat)));
-  await act(page, async () => clickAt(page, await project(page, second.lon, second.lat)));
+  // Merging the two stations of one lift is always refused, and the refusal leaves everything as it was.
+  const lift = itemAt(moved.lifts, 0);
+  const nodes = new Map(moved.nodes.map((node) => [node.id, node]));
+  for (const id of [lift.bottom, lift.top]) {
+    const node = nodeById(nodes, id);
+    await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
+  }
+  const selected = await stableSnapshot(page);
+  expect(selected.selectedNodes.toSorted(byCodeUnits)).toEqual([lift.bottom, lift.top].toSorted(byCodeUnits));
   await act(page, async () => page.getByRole("button", { name: "🔗 Merge" }).click());
-  await expectRefusedMergeUnchanged(page, await appState(page), moved);
+  await expect(page.locator(".refusal")).toHaveText("A lift's two stations cannot become one node.");
+  expect(await stableSnapshot(page)).toEqual(selected);
+  await expectHealthy(page, errors);
+});
+
+/**
+ * A node at the bottom end of a slope that no other slope or lift ends at.
+ * @param {PlannerState} state - the planner state
+ * @returns {PlannerState["nodes"][number]} the node
+ * @throws {Error} when the state has none
+ */
+const freeBottom = (state) => {
+  const isBottom = (/** @type {PlannerState["nodes"][number]} */ node) =>
+    state.slopes.some((slope) => {
+      const [lon, lat] = itemAt(slope.coords, -1);
+      return lon === node.lon && lat === node.lat;
+    });
+  const free = state.nodes.find((node) => !node.is_station && node.degree === 1 && isBottom(node));
+  if (free === undefined) {
+    throw new Error("the state has no free slope bottom");
+  } else if (free !== undefined) {
+    return free;
+  } else {
+    throw new Error("unreachable: the state has a free slope bottom or not");
+  }
+};
+
+test("a node dropped beside another slope's line snaps onto it, which a new node splits there", async ({ page }) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🔗 Node editor");
+  const state = await appState(page);
+  // A slope's free bottom end, dragged a short way down onto another slope's interior, so its slope can follow.
+  const free = freeBottom(state);
+  const gap = (/** @type {number[]} */ point) => Math.hypot(itemAt(point, 0) - free.lon, itemAt(point, 1) - free.lat);
+  const candidates = state.slopes
+    .filter((slope) => slope.coords.every(([lon, lat]) => lon !== free.lon || lat !== free.lat))
+    .flatMap((slope) => slope.coords.slice(2, -2))
+    .filter((point) => itemAt(point, 2) < free.z - 5)
+    .toSorted((first, second) => gap(first) - gap(second));
+  const [midLon, midLat] = itemAt(candidates, 0);
+  const start = await project(page, free.lon, free.lat);
+  const drop = await project(page, midLon, midLat);
+  await act(page, async () => {
+    await page.mouse.move(start.x, start.y);
+    await page.mouse.down();
+    await page.mouse.move((start.x + drop.x) / 2, (start.y + drop.y) / 2, { steps: 6 });
+    await page.mouse.move(drop.x + 1, drop.y, { steps: 6 });
+    await page.mouse.up();
+  });
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  const after = await appState(page);
+  // A node now lies on the other slope's line where the drop landed, and none is left where the dragged one was.
+  expect(after.nodes.some((node) => Math.hypot(node.lon - midLon, node.lat - midLat) < 0.0002)).toBe(true);
+  expect(after.nodes.some((node) => node.lon === free.lon && node.lat === free.lat)).toBe(false);
   await expectHealthy(page, errors);
 });
 
@@ -397,16 +664,31 @@ test("route planner between two nodes", async ({ page }) => {
     const node = nodeById(nodes, id);
     await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
   }
+  // A skier rides the lift up and skis back down, so a route from its top to its bottom exists.
+  await expect(page.locator(".refusal")).toHaveCount(0);
   const routes = await page.locator("#panel-body .browse").count();
-  const refused = await page.locator(".refusal").count();
-  expect(routes + refused).toBeGreaterThan(0);
-  await browseRoutes(page, routes);
+  expect(routes).toBeGreaterThan(0);
+  // The shown route is one wide translucent line in the colour of the first criterion it wins, floating above what it traces.
+  const layer = await routeLayer(page);
+  expect(layer.count).toBe(1);
+  const criterionColour = { fewest_lifts: [0, 200, 210, 150], shortest_slope: [240, 200, 20, 150] };
+  expect(layer.colour).toStrictEqual(criterionColour[itemAt(layer.criteria, 0)]);
+  expect([layer.width, layer.units, layer.minPx, layer.capRounded]).toStrictEqual([
+    ROUTE_WIDTH_M,
+    "meters",
+    ROUTE_MIN_PX,
+    true,
+  ]);
+  expect(layer.float).toBeCloseTo(ROUTE_FLOAT_M, 6);
+  await expect(page.locator("#panel-body .best-for")).toContainText("Best for:");
+  await browseRoutes(page);
   await expectHealthy(page, errors);
 });
 
 test("lasso extension with progress, then accept and accept all; undo reverts a whole acceptance", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
+  // Grünten alone, with its one low practice lift, offers no valid extension; the open terrain around the Zugspitze does.
+  await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
   await acceptAndUndo(page, await appState(page));
@@ -415,18 +697,24 @@ test("lasso extension with progress, then accept and accept all; undo reverts a 
 
 test("a connect lasso over two loaded resorts proposes the systems that join them", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  // The Zugspitze and Ehrwald share the terrain between them, so a lasso over both must join them; a refusal fails.
   await searchAndLoad(page, ZUGSPITZE);
-  await enterMode(page, "🤝 Connect");
-  await lasso(page);
+  await searchAndLoad(page, EHRWALD);
+  await lassoBox(page, "🤝 Connect", ZUGSPITZE_EHRWALD, ACTION_MS);
+  await expect(page.locator(".refusal")).toHaveCount(0);
   const state = await appState(page);
-  expect(state.proposals.length > 0 || (await page.locator(".refusal").count()) > 0).toBe(true);
+  expect(state.proposals.length).toBeGreaterThan(0);
   await acceptAllIfAny(page, state);
+  const joined = await appState(page);
+  expect(joined.lifts.length).toBeGreaterThan(state.lifts.length);
+  expect(joined.proposals).toEqual([]);
   await expectHealthy(page, errors);
 });
 
 test("a refused connect keeps the open extension proposals under their own tool", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
+  // Grünten alone offers no valid extension; the open terrain around the Zugspitze does.
+  await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
   const extended = await appState(page);
@@ -435,7 +723,7 @@ test("a refused connect keeps the open extension proposals under their own tool"
   // Regression: a refused lasso jumped the proposal browser back to the first proposal.
   await act(page, async () => page.getByRole("button", { name: "▶" }).click());
   const shown = 1 % extended.proposals.length;
-  // A lasso inside the terrain window but clear of every node of the resorts holds no resort to connect.
+  // A lasso inside the loaded terrain but clear of every node of the resorts holds no resort to connect.
   await lassoBox(page, "🤝 Connect", EMPTY_CORNER, ACTION_MS);
   await expect(page.locator(".refusal")).toHaveText(
     "Draw the lasso over at least one station or slope end of two resorts to connect them.",
@@ -457,7 +745,7 @@ test("a refused connect keeps the open extension proposals under their own tool"
   await expectHealthy(page, errors);
 });
 
-test("a session reads one pinned revision of each dataset, and the same terrain twice is downloaded once", async ({
+test("a session reads one pinned revision of each dataset, downloads the same terrain once, and stores nothing in Cache Storage", async ({
   page,
 }) => {
   const { errors, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -483,11 +771,13 @@ test("a session reads one pinned revision of each dataset, and the same terrain 
   }
   // Every Hugging Face request is a revision or a file at a pinned commit.
   expect(hf.urls).toHaveLength(revisions.length + hf.urls.filter((url) => url.includes("/resolve/")).length);
+  // The terrain is held in memory for the session only: the app keeps nothing in Cache Storage.
+  expect(await page.evaluate(async () => caches.keys())).toEqual([]);
   await expectHealthy(page, errors);
 });
 
-test("save and load round trip", async ({ page }, info) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+test("save and load round trip; loading over a design asks first", async ({ page }, info) => {
+  const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const before = await appState(page);
   const summary = await summaryText(page);
@@ -497,16 +787,79 @@ test("save and load round trip", async ({ page }, info) => {
   ]);
   const file = info.outputPath("design.json");
   await download.saveAs(file);
+  // Regression: a loaded design replaced the current one and its undo steps without asking. Declining keeps everything.
+  dialogs.declineNext = true;
+  const [declined] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "📂 Load" }).click(),
+  ]);
+  await declined.setFiles(file);
+  await expect.poll(() => dialogs.declineNext).toBe(false);
+  expect(await appState(page)).toEqual(before);
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "📂 Load" }).click(),
   ]);
   await act(page, async () => chooser.setFiles(file));
   const after = await appState(page);
+  await waitCameraRest(page);
+  await expectTerrainShown(page);
   expect(after.slopes).toHaveLength(before.slopes.length);
   expect(after.lifts).toHaveLength(before.lifts.length);
   expect(await summaryText(page)).toBe(summary);
   await expectHealthy(page, errors);
+});
+
+/**
+ * Save the loaded design, alter its file and load the altered file.
+ * @param {Page} page - the app page
+ * @param {string} file - where to keep the file
+ * @param {(project: {resort_ids: string[], nodes: Record<string, {lon: number, lat: number}>}) => void} alter - changes the parsed design file
+ */
+async function loadAltered(page, file, alter) {
+  const [download] = await Promise.all([
+    page.waitForEvent("download"),
+    page.getByRole("button", { name: "💾 Save" }).click(),
+  ]);
+  await download.saveAs(file);
+  /** @type {unknown} */
+  const parsed = JSON.parse(readFileSync(file, "utf8"));
+  const design = /** @type {{resort_ids: string[], nodes: Record<string, {lon: number, lat: number}>}} */ (parsed);
+  alter(design);
+  writeFileSync(file, JSON.stringify(design));
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "📂 Load" }).click(),
+  ]);
+  await chooser.setFiles(file);
+}
+
+test("a design file naming a resort outside the search index stops the app before it downloads anything for it", async ({
+  page,
+}, info) => {
+  const { hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const traversal = "../../../../../datasets/attacker/evilds/resolve/main/x";
+  await loadAltered(page, info.outputPath("foreign.json"), (design) => {
+    design.resort_ids.push(traversal);
+  });
+  await expect(page.locator("#crash")).toBeVisible();
+  await expect(page.locator("#crash")).toContainText("contract");
+  expect(hf.urls.filter((url) => url.includes("attacker"))).toEqual([]);
+});
+
+test("a design file with a node outside the terrain coverage stops the app before any terrain download", async ({
+  page,
+}, info) => {
+  const { hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const ranges = hf.ranges.length;
+  await loadAltered(page, info.outputPath("outside.json"), (design) => {
+    itemAt(Object.values(design.nodes), 0).lon = 1e300;
+  });
+  await expect(page.locator("#crash")).toBeVisible();
+  await expect(page.locator("#crash")).toContainText("contract");
+  expect(hf.ranges).toHaveLength(ranges);
 });
 
 test("fuzzed valid clicks and drags never crash the app", async ({ page }) => {
@@ -528,13 +881,16 @@ test("fuzzed valid clicks and drags never crash the app", async ({ page }) => {
           const crash = document.querySelector("#crash");
           if (!(crash instanceof HTMLElement)) {
             throw new TypeError("the page has no crash screen");
+          } else if (crash instanceof HTMLElement) {
+            return (
+              !(
+                /** @type {typeof globalThis & HarnessGlobals} */
+                (globalThis).harnessApp.busy
+              ) || crash.hidden === false
+            );
+          } else {
+            throw new Error("unreachable: the page has a crash screen or not");
           }
-          return (
-            !(
-              /** @type {typeof globalThis & HarnessGlobals} */
-              (globalThis).harnessApp.busy
-            ) || crash.hidden === false
-          );
         },
         null,
         { timeout: 240_000 },
@@ -593,8 +949,11 @@ const meshBounds = async (page) =>
     const source = sources["dem"];
     if (source === undefined || source.type !== "raster-dem" || source.bounds === undefined) {
       throw new Error("the map shows no terrain mesh");
+    } else if (source !== undefined && source.type === "raster-dem" && source.bounds !== undefined) {
+      return source.bounds;
+    } else {
+      throw new Error("unreachable: the map shows a terrain mesh or not");
     }
-    return source.bounds;
   });
 
 /**
@@ -628,32 +987,49 @@ const renderedPixels = async (page, points) =>
     const gl = canvas.getContext("webgl2");
     if (gl === null) {
       throw new Error("the map draws without WebGL2");
-    }
-    /** @type {number[][]} */
-    const out = [];
-    await new Promise((resolve) => {
-      // The drawing buffer still holds the frame while its render event runs.
-      map.once("render", () => {
-        const ratio = canvas.width / canvas.clientWidth;
-        for (const { x, y } of at) {
-          const rgba = new Uint8Array(4);
-          gl.readPixels(
-            Math.round(x * ratio),
-            Math.round(canvas.height - y * ratio),
-            1,
-            1,
-            gl.RGBA,
-            gl.UNSIGNED_BYTE,
-            rgba,
-          );
-          out.push([...rgba]);
-        }
-        resolve(out);
+    } else if (gl !== null) {
+      /** @type {number[][]} */
+      const out = [];
+      await new Promise((resolve) => {
+        // The drawing buffer still holds the frame while its render event runs.
+        map.once("render", () => {
+          const ratio = canvas.width / canvas.clientWidth;
+          for (const { x, y } of at) {
+            const rgba = new Uint8Array(4);
+            gl.readPixels(
+              Math.round(x * ratio),
+              Math.round(canvas.height - y * ratio),
+              1,
+              1,
+              gl.RGBA,
+              gl.UNSIGNED_BYTE,
+              rgba,
+            );
+            out.push([...rgba]);
+          }
+          resolve(out);
+        });
+        map.triggerRepaint();
       });
-      map.triggerRepaint();
-    });
-    return out;
+      return out;
+    } else {
+      throw new Error("unreachable: the map draws with WebGL2 or not");
+    }
   }, points);
+
+/**
+ * Check that the map shows the loaded terrain where the camera flew to: the middle of the free map area renders the terrain, not the empty background.
+ * @param {Page} page - the app page
+ */
+async function expectTerrainShown(page) {
+  const { width, height } = viewport(page);
+  const points = [0.4, 0.5, 0.6].flatMap((share) => [
+    { x: width * share, y: height * 0.45 },
+    { x: width * share, y: height * 0.55 },
+  ]);
+  const pixels = await renderedPixels(page, points);
+  expect(pixels.filter((rgba) => itemAt(rgba, 3) === 255).length).toBeGreaterThanOrEqual(points.length - 1);
+}
 
 /**
  * Whether a rendered pixel shows the lift purple, also where an antialiased cable edge blends it with the ground; no slope colour and no grey has red above green and blue far above red.
@@ -712,61 +1088,96 @@ async function hiddenInView(page, lift) {
     const gl = canvas.getContext("webgl2");
     if (gl === null) {
       throw new Error("the map draws without WebGL2");
-    }
-    const center = map.getCenter();
-    const camera = new harness.deck.WebMercatorViewport({
-      width: canvas.clientWidth,
-      height: canvas.clientHeight,
-      longitude: center.lng,
-      latitude: center.lat,
-      zoom: map.getZoom(),
-      bearing: map.getBearing(),
-      pitch: map.getPitch(),
-      altitude: 0.5 / Math.tan((map.getVerticalFieldOfView() * Math.PI) / 360),
-      position: [0, 0, map.getCenterElevation()],
-    });
-    const { width, height } = canvas;
-    const frame = new Uint8Array(width * height * 4);
-    await new Promise((resolve) => {
-      // The drawing buffer still holds the frame while its render event runs.
-      map.once("render", () => {
-        gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, frame);
-        resolve(frame);
+    } else if (gl !== null) {
+      const center = map.getCenter();
+      const camera = new harness.deck.WebMercatorViewport({
+        width: canvas.clientWidth,
+        height: canvas.clientHeight,
+        longitude: center.lng,
+        latitude: center.lat,
+        zoom: map.getZoom(),
+        bearing: map.getBearing(),
+        pitch: map.getPitch(),
+        altitude: 0.5 / Math.tan((map.getVerticalFieldOfView() * Math.PI) / 360),
+        position: [0, 0, map.getCenterElevation()],
       });
-      map.triggerRepaint();
-    });
-    const purple = (/** @type {number} */ x, /** @type {number} */ y) => {
-      const at = ((height - 1 - y) * width + x) * 4;
-      const [red = 0, green = 0, blue = 0] = frame.subarray(at, at + 3);
-      return red > green + 20 && blue > red + 40;
-    };
-    const fromCamera = (/** @type {number[]} */ point) => {
-      const [x, y, z] = camera.projectPosition(point);
-      const [cx = NaN, cy = NaN, cz = NaN] = camera.cameraPosition;
-      return Math.hypot(x - cx, y - cy, z - cz);
-    };
-    const offsets = Array.from({ length: 21 }, (_, k) => k - 10);
-    const vertices = cable.map((point) => {
-      const [x = NaN, y = NaN] = camera.project(point);
-      return { point, x, y, isOnMap: x > 420 && x < width - 40 && y > 40 && y < height - 40 };
-    });
-    // Below the screen's middle a vertex lies nearer than the camera's target, inside the depth range deck picks in, so deck alone would pick it.
-    const isNear = (/** @type {{ y: number }} */ v) => v.y > height / 2;
-    const isShown = vertices.some((v) => v.isOnMap && purple(Math.round(v.x), Math.round(v.y)));
-    const hidden = vertices.find((v) => {
-      if (
-        !v.isOnMap ||
-        !isNear(v) ||
-        offsets.some((dx) => offsets.some((dy) => purple(Math.round(v.x) + dx, Math.round(v.y) + dy)))
-      ) {
-        return false;
+      const { width, height } = canvas;
+      const frame = new Uint8Array(width * height * 4);
+      await new Promise((resolve) => {
+        // The drawing buffer still holds the frame while its render event runs.
+        map.once("render", () => {
+          gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, frame);
+          resolve(frame);
+        });
+        map.triggerRepaint();
+      });
+      const purple = (/** @type {number} */ x, /** @type {number} */ y) => {
+        const at = ((height - 1 - y) * width + x) * 4;
+        const [red = 0, green = 0, blue = 0] = frame.subarray(at, at + 3);
+        return red > green + 20 && blue > red + 40;
+      };
+      const fromCamera = (/** @type {number[]} */ point) => {
+        const [x, y, z] = camera.projectPosition(point);
+        const [cx = NaN, cy = NaN, cz = NaN] = camera.cameraPosition;
+        return Math.hypot(x - cx, y - cy, z - cz);
+      };
+      const offsets = Array.from({ length: 21 }, (_, k) => k - 10);
+      const vertices = cable.map((point) => {
+        const [x = NaN, y = NaN] = camera.project(point);
+        return { point, x, y, isOnMap: x > 420 && x < width - 40 && y > 40 && y < height - 40 };
+      });
+      // Below the screen's middle a vertex lies nearer than the camera's target, inside the depth range deck picks in, so deck alone would pick it.
+      const isNear = (/** @type {{ y: number }} */ v) => v.y > height / 2;
+      const isShown = vertices.some((v) => v.isOnMap && purple(Math.round(v.x), Math.round(v.y)));
+      const hidden = vertices.find((v) => {
+        const isRuledOut =
+          !v.isOnMap ||
+          !isNear(v) ||
+          offsets.some((dx) => offsets.some((dy) => purple(Math.round(v.x) + dx, Math.round(v.y) + dy)));
+        if (isRuledOut) {
+          return false;
+        } else if (!isRuledOut) {
+          const ground = map.unproject([v.x, v.y]);
+          const groundHeight = map.queryTerrainElevation(ground);
+          return groundHeight !== null && fromCamera([ground.lng, ground.lat, groundHeight]) < fromCamera(v.point) / 2;
+        } else {
+          throw new Error("unreachable: a vertex is ruled out or not");
+        }
+      });
+      if (hidden === undefined || !isShown) {
+        return null;
+      } else if (isShown) {
+        return { x: hidden.x, y: hidden.y };
+      } else {
+        throw new Error("unreachable: a shown cable hides a vertex or not");
       }
-      const ground = map.unproject([v.x, v.y]);
-      const groundHeight = map.queryTerrainElevation(ground);
-      return groundHeight !== null && fromCamera([ground.lng, ground.lat, groundHeight]) < fromCamera(v.point) / 2;
-    });
-    return hidden !== undefined && isShown ? { x: hidden.x, y: hidden.y } : null;
+    } else {
+      throw new Error("unreachable: the map draws with WebGL2 or not");
+    }
   }, lift.cable);
+}
+
+/**
+ * The screen point of a cable vertex the terrain hides in a low view at one centre and zoom, turning the bearing in steps.
+ * @param {Page} page - the app page
+ * @param {PlannerLift} lift - the lift
+ * @param {[number, number]} center - the view's centre, lon and lat
+ * @param {number} zoom - the view's zoom
+ * @returns {Promise<ScreenPoint | null>} the hidden vertex's screen point, null when no bearing hides one
+ */
+async function hiddenAtBearings(page, lift, center, zoom) {
+  for (let bearing = 0; bearing < 360; bearing += 30) {
+    await viewAndSettle(page, { center, zoom, pitch: 80, bearing });
+    const point = await hiddenInView(page, lift);
+    if (point !== null) {
+      return point;
+    } else if (point === null) {
+      // This view hides no vertex: the next bearing is tried.
+    } else {
+      throw new Error("unreachable: a view hides a vertex or not");
+    }
+  }
+  return null;
 }
 
 /**
@@ -781,30 +1192,19 @@ async function hiddenCablePoint(page, lifts) {
     for (const share of [0.25, 0.5, 0.75]) {
       const [lon, lat] = itemAt(lift.cable, Math.floor(lift.cable.length * share));
       for (const zoom of [14, 15, 16]) {
-        for (let bearing = 0; bearing < 360; bearing += 30) {
-          await viewAndSettle(page, { center: [lon, lat], zoom, pitch: 80, bearing });
-          const point = await hiddenInView(page, lift);
-          if (point !== null) {
-            return { lift, point };
-          }
+        const point = await hiddenAtBearings(page, lift, [lon, lat], zoom);
+        if (point !== null) {
+          return { lift, point };
+        } else if (point === null) {
+          // No bearing at this zoom hides a vertex: the next zoom is tried.
+        } else {
+          throw new Error("unreachable: a zoom hides a vertex or not");
         }
       }
     }
   }
   throw new Error("no tried view hides a cable vertex behind the terrain");
 }
-
-/**
- * The selected slope or lift.
- * @param {Page} page - the app page
- * @returns {Promise<string | null>} its id
- */
-const selectedId = async (page) =>
-  page.evaluate(
-    () =>
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.selectedId,
-  );
 
 /**
  * The ids of the nodes the map draws around a screen point.
@@ -837,8 +1237,11 @@ async function middleOf(page, selector) {
   const box = await page.locator(selector).boundingBox();
   if (box === null) {
     throw new Error(`${selector} is not shown`);
+  } else if (box !== null) {
+    return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  } else {
+    throw new Error("unreachable: the element is shown or not");
   }
-  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 }
 
 test("a fresh design load replaces the terrain mesh: nothing of the earlier window remains", async ({ page }, info) => {
@@ -866,33 +1269,54 @@ test("a fresh design load replaces the terrain mesh: nothing of the earlier wind
   await expectHealthy(page, errors);
 });
 
-test("beyond the terrain window the base map lies flat, and the map draws no wall down to it", async ({ page }) => {
+/**
+ * Screen points up the face of the west edge of the terrain window, where a wall down to the flat base map or a tile skirt would stand: along nine stretches of the edge around a latitude, each from its foot to its top, without the ends, whose pixels the filtering of the drape blends.
+ * @param {Page} page - the app page
+ * @param {number} west - the west edge of the window
+ * @param {{lat: number, reach: number, spacing: number}} stretch - the latitude in the middle of the stretches, how far into and out of the window a face reaches (within the DEM texel across the edge at the view's zoom), and the latitude between stretches
+ * @returns {Promise<ScreenPoint[]>} the points
+ */
+async function edgeFace(page, west, { lat, reach, spacing }) {
+  /** @type {ScreenPoint[]} */
+  const points = [];
+  for (let k = -4; k <= 4; k += 1) {
+    const at = lat + spacing * k;
+    const foot = await project(page, west - reach, at);
+    const top = await project(page, west + reach, at);
+    for (let step = 1; step < 10; step += 1) {
+      points.push({ x: foot.x + ((top.x - foot.x) * step) / 10, y: foot.y + ((top.y - foot.y) * step) / 10 });
+    }
+  }
+  return points;
+}
+
+test("outside the loaded terrain the map shows nothing: no base map, no flat map and no wall", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const [west, south, east, north] = await meshBounds(page);
   const lat = (south + north) / 2;
-  // From above, the terrain inside and the flat base map beyond the west edge both show; only the strip over the edge, where the mesh joins cells with data to cells without, shows nothing.
+  // From above, the terrain inside shows; beyond the west edge and over the edge itself nothing shows.
   await viewAndSettle(page, { center: [west, lat], zoom: 13, pitch: 0, bearing: 0 });
   const above = [
     await project(page, west + 0.02, lat),
     await project(page, west - 0.01, lat),
     await project(page, west, lat),
   ];
-  expect((await renderedPixels(page, above)).map((rgba) => itemAt(rgba, 3))).toEqual([255, 255, 0]);
-  // Seen from outside, the flat base map in front shows, and the screen up the edge, where a wall would stand, shows nothing.
-  await viewAndSettle(page, { center: [west, lat], zoom: 13, pitch: 70, bearing: 90 });
-  const foot = await project(page, west - 0.0008, lat);
-  const top = await project(page, west + 0.0005, lat);
-  const face = Array.from({ length: 11 }, (_, k) => ({
-    x: foot.x + ((top.x - foot.x) * k) / 10,
-    y: foot.y + ((top.y - foot.y) * k) / 10,
-  }));
-  const seen = await renderedPixels(page, [
-    await project(page, west + 0.02, lat),
-    await project(page, west - 0.01, lat),
-    ...face,
-  ]);
-  expect(seen.map((rgba) => itemAt(rgba, 3))).toEqual([255, 255, ...face.map(() => 0)]);
+  expect((await renderedPixels(page, above)).map((rgba) => itemAt(rgba, 3))).toEqual([255, 0, 0]);
+  // Seen obliquely from outside, from two angles like the review screenshots, nothing shows in front of the edge, and nowhere along the edge does the screen up the edge, where a wall or a tile skirt would stand, show anything.
+  for (const camera of [
+    { zoom: 13, pitch: 70, bearing: 90, reach: 0.0004 },
+    { zoom: 11.5, pitch: 60, bearing: 60, reach: 0.001 },
+  ]) {
+    await viewAndSettle(page, { center: [west, lat], zoom: camera.zoom, pitch: camera.pitch, bearing: camera.bearing });
+    const face = await edgeFace(page, west, {
+      lat,
+      reach: camera.reach,
+      spacing: (0.005 * 2 ** 13) / 2 ** camera.zoom,
+    });
+    const seen = await renderedPixels(page, [await project(page, west - 0.01, lat), ...face]);
+    expect(seen.map((rgba) => itemAt(rgba, 3))).toEqual([0, ...face.map(() => 0)]);
+  }
   // Outside the window the terrain is MapLibre's level without data, never a height of the DEM.
   expect(await drawnElevation(page, [west - 0.02, lat])).toBe(0);
   expect(await drawnElevation(page, [(west + east) / 2, lat])).toBeGreaterThan(500);
@@ -901,7 +1325,8 @@ test("beyond the terrain window the base map lies flat, and the map draws no wal
 
 test("a cable the terrain hides is neither drawn nor picked; a visible one is picked", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
+  // A search loads only the chosen resort, and Grünten alone has one low practice lift on gentle ground; the cable cars of the Zugspitze span ridges that hide their cables from low views.
+  await searchAndLoad(page, ZUGSPITZE);
   const { lifts } = await appState(page);
   const { lift, point } = await hiddenCablePoint(page, lifts);
   await act(page, async () => clickAt(page, point));
@@ -1039,5 +1464,87 @@ test("an action completes once the map draws its geometry, input waits until the
   ]);
   // The base-map tiles are still stalled now that the actions completed; they stay so until the page closes.
   expect(stalled.length).toBeGreaterThan(0);
+  await expectHealthy(page, errors);
+});
+
+/**
+ * The rectangles of the planner's terrain mosaic.
+ * @param {Page} page - the app page
+ * @returns {Promise<PlannerRect[]>} the rectangles
+ */
+const plannerRects = async (page) => {
+  const { dem_window: terrain } = await appState(page);
+  if (terrain === null) {
+    throw new Error("the planner holds no terrain");
+  } else if (terrain !== null) {
+    return terrain.rects;
+  } else {
+    throw new Error("unreachable: the planner holds terrain or not");
+  }
+};
+
+/**
+ * The first edge of the loaded terrain on one side.
+ * @param {PlannerRect[]} rects - the rectangles of the mosaic
+ * @param {import("../../../docs/js/eurodem.mjs").Side} side - the side
+ * @returns {import("../../../docs/js/eurodem.mjs").TerrainEdge} the edge
+ * @throws {Error} when the terrain has no edge on that side
+ */
+const edgeOf = (rects, side) => {
+  const edge = terrainEdges(rects).find((candidate) => candidate.side === side);
+  if (edge === undefined) {
+    throw new Error(`the loaded terrain has no ${side} edge`);
+  } else if (edge !== undefined) {
+    return edge;
+  } else {
+    throw new Error("unreachable: the loaded terrain has that edge or not");
+  }
+};
+
+/**
+ * The cursor the map shows.
+ * @param {Page} page - the app page
+ * @returns {Promise<string>} the cursor
+ */
+const mapCursor = async (page) =>
+  page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view.map.getCanvas().style.cursor,
+  );
+
+test("a click on each edge of the loaded terrain loads the next range beyond it in one request, and planner, mesh and edges agree", async ({
+  page,
+}) => {
+  const { errors, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  for (const side of SIDES) {
+    const before = await appState(page);
+    const rects = await plannerRects(page);
+    const edge = edgeOf(rects, side);
+    const [[lon0, lat0], [lon1, lat1]] = edge.line;
+    /** @type {[number, number]} */
+    const middle = [(lon0 + lon1) / 2, (lat0 + lat1) / 2];
+    await viewAndSettle(page, { center: middle, zoom: 12, pitch: 0, bearing: 0 });
+    const point = await project(page, ...middle);
+    // Inside the terrain, away from every edge, the cursor is the map's own; on the edge it shows the click.
+    const inside = sampledBox(mosaicBounds([edge.rect]));
+    const centre = await project(page, (inside.west + inside.east) / 2, (inside.south + inside.north) / 2);
+    await page.mouse.move(centre.x, centre.y);
+    await expect.poll(async () => mapCursor(page)).toBe("grab");
+    await page.mouse.move(point.x, point.y, { steps: 4 });
+    await expect.poll(async () => mapCursor(page)).toBe("pointer");
+    const ranges = hf.ranges.length;
+    await act(page, async () => clickAt(page, point));
+    const grown = grownMosaic(rects, edge.rect, side);
+    expect(await plannerRects(page)).toEqual(grown);
+    // The next natural range is one HTTP Range request over its strips.
+    expect(hf.ranges).toHaveLength(ranges + 1);
+    const box = sampledBox(mosaicBounds(grown));
+    expect(await meshBounds(page)).toEqual([box.west, box.south, box.east, box.north]);
+    const after = await appState(page);
+    expect(after.slopes.map((slope) => slope.id)).toEqual(before.slopes.map((slope) => slope.id));
+    expect(after.lifts.map((lift) => lift.id)).toEqual(before.lifts.map((lift) => lift.id));
+  }
   await expectHealthy(page, errors);
 });

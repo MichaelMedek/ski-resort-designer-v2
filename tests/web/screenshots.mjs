@@ -1,91 +1,125 @@
 /*
-The user guide's screenshots, taken from the running app on the local data build (HF files from data/hf/, DEM ranges from the cached alps_dem.tif, live OpenTopoMap tiles).
-Usage: node screenshots.mjs
+The images of the README and the user guide, taken from the running app with real mouse input on the local data build (HF files from data/hf/, DEM ranges from the cached alps_dem.tif, live OpenTopoMap tiles).
+They tell one story in the same resorts: the guide's steps in Ischgl, the two extensions (the Fimbatal from Ischgl to the Fuorcla Tasna, Flumserberg onto the Spitzmeilen plateau) and the three must-join connections, then the crash screen.
+For each extension and connection it prints the resorts, the lifts and slopes built and the seconds from the lasso's closing double-click to the proposals: the facts the captions state.
+Usage: node screenshots.mjs (from tests/web)
 */
 import { LOCAL_HF, TILE_PATTERN, installRoutes } from "./e2e/routes.mjs";
+import {
+  act,
+  actWithin,
+  appState,
+  clickAt,
+  itemAt,
+  loadRow,
+  loadTerrainOver,
+  localRow,
+  project,
+  waitCameraRest,
+} from "./e2e/helpers.mjs";
 import { mkdirSync, readFileSync } from "node:fs";
 import { chromium } from "@playwright/test";
+import connectCases from "../../scripts/connect_cases.json" with { type: "json" };
 import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { spawn } from "node:child_process";
+import { terrainEdges } from "../../docs/js/eurodem.mjs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
+ * @typedef {import("@playwright/test").Browser} Browser
  * @typedef {import("maplibre-gl").JumpToOptions} JumpToOptions
- * @typedef {{ name: string }} Named
+ * @typedef {[number, number]} LonLat
+ * @typedef {{ top: number, bottom: number, left: number, right: number }} Padding
+ * @typedef {{ padding: Padding, pitch: number, bearing: number, zoomIn: number }} View the padding, pitch and bearing of a framed view, and how far it zooms in beyond the fit from straight above
+ * @typedef {[string, string]} CaseEnd a resort and the name of one of its real lifts
+ * @typedef {{ ends: [CaseEnd, CaseEnd], pad_deg: number }} ConnectCase one must-join pair
+ * @typedef {{ budget_ms: number, cases: ConnectCase[] }} ConnectCases the shared must-join pairs
+ * @typedef {(page: Page) => Promise<void>} Step one extra step of a showcase case
+ * @typedef {object} Showcase one extension or connection of the showcase
+ * @property {string} name - the stem of its two images
+ * @property {"🤝 Connect" | "🪄 Extend"} tool - the lasso tool
+ * @property {string[]} resorts - the resorts it loads, in order
+ * @property {(state: PlannerState) => LonLat[]} lasso - the lasso's vertices, from the loaded state
+ * @property {number} bearing - the compass bearing of its two views
+ * @property {Step} beforeTerrain - the step after the resorts load, before the terrain over the lasso loads
+ * @property {Step} beforeClose - the step with the lasso drawn up to its last vertex, before the closing double-click
+ * @property {Step} afterAccept - the step after every proposal is accepted and both images are taken
  */
 
-const PORT = "8125";
+const PORT = "8128";
 const OUT = new URL("../../documentation/images/", import.meta.url);
-const VIEW_WIDTH = 1200;
-const VIEW_HEIGHT = 750;
-const VIEW = { width: VIEW_WIDTH, height: VIEW_HEIGHT };
-const HERO = "Serfaus";
-const HERO_ID = "e587928ea763f20b3232a5069c5d2438d09b6908";
-const AREA_SHARD_LENGTH = 2;
+const VIEW = { width: 1600, height: 1000 };
+const ISCHGL = "Ischgl/Samnaun – Silvretta Arena";
+const SCUOL = "Scuol Motta Naluns";
+const ISCHGL_SEARCH = "Ischgl";
 const POLL_MS = 200;
-const BOOT_MS = 300_000;
-const SETTLE_MS = 1_800_000;
+const BOOT_MS = 600_000;
+// A lasso may take long while other work loads the machine; every wait keys on the action-completion counter.
+const LASSO_MS = 3_600_000;
 // The last raster tiles fade in.
-const FADE_MS = 1500;
+const FADE_MS = 2000;
+// The JPEG quality of the map views: the panels' text stays sharp, the terrain shows no blocks.
+const JPEG_QUALITY = 70;
 const LOADING_SHOT_FRACTION = 0.3;
+const MS_PER_S = 1000;
 // The free map area between the sidebar and the right panel.
 const SIDEBAR_PX = 380;
 const PANEL_PX = 420;
 const MARGIN_Y_PX = 60;
 const HALF = 2;
 const MIN_SLOPE_M = 700;
-const BEARING = -25;
-const OVERVIEW_LON = 10.6;
-const OVERVIEW_LAT = 47.04;
-const OVERVIEW_ZOOM = 12.4;
-const OVERVIEW_PITCH = 62;
-const DETAIL_ZOOM = 14;
-const DETAIL_PITCH = 55;
-const SKETCH_ZOOM = 13.8;
-const LIFT_ZOOM = 13.4;
-const CLOSE_PITCH = 58;
-const PROPOSALS_PITCH = 55;
-const PROPOSALS_PADDING_Y = 80;
-const PROPOSALS_PADDING_LEFT = 400;
-const PROPOSALS_PADDING_RIGHT = 440;
-// Selection tries points along a line from its middle outwards, in tenths of its length.
-const TENTHS = 10;
-const MIDDLE_TENTH = 5;
-const SELECT_RINGS = 3;
-// A sketch of four points along a slope, from 5 % to 95 % of its length.
-const PERCENT = 100;
-const SKETCH_FIRST_PERCENT = 5;
-const SKETCH_STEP_PERCENT = 30;
-const SKETCH_POINTS = 4;
-// The extension lasso, as fractions of the view.
-const LASSO_A_X = 0.4;
-const LASSO_A_Y = 0.3;
-const LASSO_B_X = 0.6;
-const LASSO_B_Y = 0.28;
-const LASSO_C_X = 0.62;
-const LASSO_C_Y = 0.62;
-const LASSO_D_X = 0.42;
-const LASSO_D_Y = 0.66;
+const GUIDE_BEARING = -25;
 /** @type {JumpToOptions} */
-const OVERVIEW = { center: [OVERVIEW_LON, OVERVIEW_LAT], zoom: OVERVIEW_ZOOM, pitch: OVERVIEW_PITCH, bearing: BEARING };
-mkdirSync(OUT, { recursive: true });
-
-/**
- * One element of a list, which must exist.
- * @template T
- * @param {readonly T[]} items - the list
- * @param {number} index - the element's index
- * @returns {T} the element
- * @throws {Error} when the index lies outside the list
- */
-const itemAt = (items, index) => {
-  const item = items[index];
-  if (item === undefined) {
-    throw new Error(`no element ${String(index)} among ${String(items.length)}`);
-  }
-  return item;
+const ISCHGL_OVERVIEW = { center: [10.325, 46.972], zoom: 12.7, pitch: 60, bearing: GUIDE_BEARING };
+const CLOSE_PITCH = 55;
+// A close view frames its object in the free map area beside the open right panel.
+const CLOSE_PADDING = { top: 220, bottom: 160, left: 520, right: 560 };
+// Selection tries points along a line from its middle outwards, in tenths of its length.
+const SELECT_FRACTIONS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8];
+// A sketch of four points down the open flank below the Gampen, west into the Fimbatal.
+/** @type {LonLat[]} */
+const SKETCH = [
+  [10.296, 46.95],
+  [10.292, 46.951],
+  [10.288, 46.9525],
+  [10.283, 46.954],
+];
+// A sketch along the gentle floor of the Paznaun above Ischgl: the run a skier has to push along.
+// Seen from the north, so the valley's south flank does not hide it.
+const PUSH_SKETCH = {
+  points: /** @type {LonLat[]} */ ([
+    [10.276, 47.002],
+    [10.286, 47.008],
+  ]),
+  bearing: 160,
 };
+const PUSH_WARNING = "Needs pushing";
+// A sketch down the steep flank below the Pardatschgrat: a sidehill a piste cuts deep into.
+const EARTHWORK_SKETCH = {
+  points: /** @type {LonLat[]} */ ([
+    [10.318, 46.99],
+    [10.316, 46.984],
+  ]),
+  bearing: GUIDE_BEARING,
+};
+const EARTHWORK_WARNING = "Heavy earthwork";
+const SLOPE_HEADING = "⛷️ Slope";
+const SELECT_PADDING = { top: 200, bottom: 200, left: 560, right: 580 };
+const LASSO_PADDING = { top: 90, bottom: 90, left: 460, right: 480 };
+const PROPOSALS_PADDING = { top: 70, bottom: 50, left: 420, right: 440 };
+const OVERVIEW_PADDING = { top: 60, bottom: 50, left: 400, right: 60 };
+const SHOWCASE_PITCH = 50;
+// A tilted view shows the near half of a fit from straight above larger and the far half smaller, so it can zoom in.
+const SHOWCASE_ZOOM_IN = 0.5;
+const EDGE_ZOOM = 12.6;
+const EDGE_PITCH = 45;
+// The edge view centres this far north of the edge, so the lit edge lies in the lower half of the picture.
+const EDGE_VIEW_OFFSET_DEG = 0.012;
+const ROUTE_PADDING = { top: 120, bottom: 120, left: 460, right: 480 };
+const ROUTE_PITCH = 45;
+const AREA_SHARD_LENGTH = 2;
+mkdirSync(OUT, { recursive: true });
 
 /**
  * A value that must exist.
@@ -98,44 +132,70 @@ const itemAt = (items, index) => {
 const defined = (value, missing) => {
   if (value === undefined) {
     throw new Error(missing);
+  } else if (value !== undefined) {
+    return value;
+  } else {
+    throw new Error("unreachable: a value exists or not");
   }
-  return value;
 };
 
 /**
- * The last element of a list, which must exist.
+ * A value the app holds, which must not be null.
  * @template T
- * @param {readonly T[]} items - the list
- * @returns {T} the element
+ * @param {T | null} value - the value
+ * @param {string} missing - what is wrong when it is null
+ * @returns {T} the value
+ * @throws {Error} when the value is null
  */
-const lastOf = (items) => itemAt(items, items.length - 1);
+const present = (value, missing) => {
+  if (value === null) {
+    throw new Error(missing);
+  } else if (value !== null) {
+    return value;
+  } else {
+    throw new Error("unreachable: a value is null or not");
+  }
+};
 
 /**
  * The point at a fraction of a line's vertices.
- * @param {PlannerCoord[]} line - the line
+ * @param {readonly PlannerCoord[]} line - the line
  * @param {number} fraction - from 0 (first vertex) to 1 (last vertex)
- * @returns {PlannerCoord} the nearest vertex
+ * @returns {LonLat} the nearest vertex's ground point
  */
-const alongLine = (line, fraction) => itemAt(line, Math.round(fraction * (line.length - 1)));
-
-/**
- * Run one asynchronous step per item, each after the previous one has finished.
- * @template T
- * @param {readonly T[]} items - the items in order
- * @param {(item: T) => Promise<void>} step - the step for one item
- * @returns {Promise<void>} resolves after the last step
- */
-const inTurn = async (items, step) => {
-  const [first, ...rest] = items;
-  if (first === undefined) {
-    return;
-  }
-  await step(first);
-  await inTurn(rest, step);
+const alongLine = (line, fraction) => {
+  const [lon, lat] = itemAt(line, Math.round(fraction * (line.length - 1)));
+  return [lon, lat];
 };
 
-const serverScript = new URL("server.mjs", import.meta.url);
-const server = spawn(process.execPath, [serverScript.pathname, PORT], { stdio: "ignore" });
+/**
+ * The bounding box of points.
+ * @param {readonly LonLat[]} points - the points, at least one
+ * @returns {[LonLat, LonLat]} south-west and north-east corners
+ */
+const boundsOf = (points) => {
+  const lons = points.map((point) => point[0]);
+  const lats = points.map((point) => point[1]);
+  return [
+    [Math.min(...lons), Math.min(...lats)],
+    [Math.max(...lons), Math.max(...lats)],
+  ];
+};
+
+/**
+ * The ground points of planner coordinates.
+ * @param {readonly PlannerCoord[]} coords - the coordinates
+ * @returns {LonLat[]} their longitudes and latitudes
+ */
+const groundOf = (coords) => coords.map(([lon, lat]) => [lon, lat]);
+
+/**
+ * Screen position of a ground point.
+ * @param {Page} page - the app page
+ * @param {LonLat} point - the ground point
+ * @returns {Promise<ScreenPoint>} its position on the screen
+ */
+const screenOf = async (page, [lon, lat]) => project(page, lon, lat);
 
 /**
  * Whether the server answers its index page.
@@ -152,48 +212,29 @@ const isServerUp = async () => {
 
 /**
  * Resolve once the server answers, polling at a fixed interval.
- * @returns {Promise<void>} resolves when the server is up
  */
 const waitForServer = async () => {
-  if (await isServerUp()) {
-    return;
+  while (!(await isServerUp())) {
+    await sleep(POLL_MS);
   }
-  await sleep(POLL_MS);
-  await waitForServer();
-};
-
-await waitForServer();
-const browser = await chromium.launch({ channel: "chrome", headless: true });
-
-/**
- * A fresh page with the dataset routed from the local data build and the live base map.
- * @param {Record<string, string>} overrides - dataset paths answered with replacement bytes
- * @returns {Promise<Page>} the page
- */
-const open = async (overrides) => {
-  const context = await browser.newContext({ viewport: VIEW, deviceScaleFactor: 1 });
-  await installRoutes(context, { hfRoot: LOCAL_HF, overrides });
-  await context.unroute(TILE_PATTERN);
-  const page = await context.newPage();
-  page.on("pageerror", (error) => {
-    process.stderr.write(`pageerror ${error.message}\n`);
-  });
-  return page;
 };
 
 /**
- * Whether the page shows the crash screen.
+ * The crash screen's text, or null while the app runs.
  * @param {Page} page - the app page
- * @returns {Promise<boolean>} true when the app has crashed
+ * @returns {Promise<string | null>} the crash message
  */
-const crashed = async (page) =>
-  page.evaluate(() => {
-    const crash = document.querySelector("#crash");
-    if (!(crash instanceof HTMLElement)) {
-      throw new TypeError("the page has no crash screen");
-    }
-    return crash.hidden === false;
-  });
+const crashText = async (page) => {
+  const crash = page.locator("#crash");
+  const isHidden = await crash.isHidden();
+  if (isHidden) {
+    return null;
+  } else if (!isHidden) {
+    return crash.innerText();
+  } else {
+    throw new Error("unreachable: the crash screen shows or not");
+  }
+};
 
 /**
  * Fail the run with the crash message if the app has crashed.
@@ -201,13 +242,18 @@ const crashed = async (page) =>
  * @throws {Error} when the crash screen shows
  */
 const failOnCrash = async (page) => {
-  if (await crashed(page)) {
-    throw new Error(await page.locator("#crash").innerText());
+  const text = await crashText(page);
+  if (text !== null) {
+    throw new Error(`the app crashed: ${text}`);
+  } else if (text === null) {
+    // The app runs.
+  } else {
+    throw new Error("unreachable: a crash text exists or not");
   }
 };
 
 /**
- * Wait until the map has drawn the latest data; GeoJSON updates render asynchronously.
+ * Wait until the map rests with every tile drawn and no request is in flight, then let the last tiles fade in.
  * @param {Page} page - the app page
  */
 const settle = async (page) => {
@@ -216,95 +262,34 @@ const settle = async (page) => {
       const crash = document.querySelector("#crash");
       if (!(crash instanceof HTMLElement)) {
         throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        const { harnessApp } =
+          /** @type {typeof globalThis & HarnessGlobals} */
+          (globalThis);
+        return (
+          crash.hidden === false ||
+          (!harnessApp.busy && !harnessApp.drawing && harnessApp.view.map.loaded() && !harnessApp.view.map.isMoving())
+        );
+      } else {
+        throw new Error("unreachable: the crash screen is an element or not");
       }
-      const app =
-        /** @type {typeof globalThis & HarnessGlobals} */
-        (globalThis).harnessApp;
-      return crash.hidden === false || (!app.busy && app.view.map.loaded() && !app.view.map.isMoving());
     },
     null,
-    { timeout: SETTLE_MS },
+    { timeout: LASSO_MS, polling: POLL_MS },
   );
   await sleep(FADE_MS);
   await failOnCrash(page);
 };
 
 /**
- * Take one picture once the map has settled.
+ * Take one picture of the whole page once the map has settled, as a JPEG: a map view compresses to a fraction of its PNG and stays crisp, while the pictures that are mostly interface text stay PNG.
  * @param {Page} page - the app page
- * @param {string} name - file name of the picture
+ * @param {string} name - file name of the picture, ending in .jpg
  */
 const shot = async (page, name) => {
   await settle(page);
-  await page.screenshot({ path: new URL(name, OUT).pathname });
-};
-
-/**
- * The action-completion counter on the page body.
- * @param {Page} page - the app page
- * @returns {Promise<number>} the number of completed actions
- */
-const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
-
-/**
- * Run one user action and wait until the app counts it as completed and no request is in flight.
- * @param {Page} page - the app page
- * @param {() => Promise<unknown>} action - the user action
- */
-const act = async (page, action) => {
-  const before = await doneCount(page);
-  await action();
-  await page.waitForFunction(
-    (count) => {
-      const crash = document.querySelector("#crash");
-      if (!(crash instanceof HTMLElement)) {
-        throw new TypeError("the page has no crash screen");
-      }
-      const app =
-        /** @type {typeof globalThis & HarnessGlobals} */
-        (globalThis).harnessApp;
-      return crash.hidden === false || (Number(document.body.dataset["done"]) > count && !app.busy);
-    },
-    before,
-    { timeout: SETTLE_MS },
-  );
-  await failOnCrash(page);
-};
-
-/**
- * Screen position of a ground point of the terrain-draped map.
- * @param {Page} page - the app page
- * @param {PlannerCoord} coord - the ground point
- * @returns {Promise<ScreenPoint>} its position on the screen
- */
-const project = async (page, [lon, lat]) =>
-  page.evaluate(
-    (lonLat) =>
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.view.map.project(lonLat),
-    /** @type {[number, number]} */ ([lon, lat]),
-  );
-
-/**
- * The planner state the app holds.
- * @param {Page} page - the app page
- * @returns {Promise<PlannerState>} the state
- */
-const state = async (page) =>
-  page.evaluate(
-    () =>
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.state,
-  );
-
-/**
- * Click a ground point with the real mouse as one user action.
- * @param {Page} page - the app page
- * @param {PlannerCoord} coord - the ground point
- */
-const click = async (page, coord) => {
-  const point = await project(page, coord);
-  await act(page, async () => page.mouse.click(point.x, point.y));
+  await page.screenshot({ path: new URL(name, OUT).pathname, type: "jpeg", quality: JPEG_QUALITY });
+  process.stdout.write(`  ${name}\n`);
 };
 
 /**
@@ -312,44 +297,156 @@ const click = async (page, coord) => {
  * @param {Page} page - the app page
  * @param {string} name - the button label
  */
-const button = async (page, name) => act(page, async () => page.getByRole("button", { name, exact: true }).click());
-
-const SELECT_FRACTIONS = [
-  MIDDLE_TENTH,
-  ...Array.from({ length: SELECT_RINGS }, (_, ring) => [MIDDLE_TENTH - ring - 1, MIDDLE_TENTH + ring + 1]).flat(),
-].map((tenth) => tenth / TENTHS);
+const press = async (page, name) => act(page, async () => page.getByRole("button", { name, exact: true }).click());
 
 /**
- * Try the given points along a line in turn until the panel shows the object's heading and name.
+ * Click a ground point with the real mouse as one user action.
  * @param {Page} page - the app page
- * @param {Named} obj - the object to select
- * @param {string} heading - the panel heading of its kind
- * @param {PlannerCoord[]} line - the object's line
- * @param {number[]} fractions - the points still to try, as fractions of the line
- * @returns {Promise<boolean>} true once the object is selected, false when no point selects it
+ * @param {LonLat} point - the ground point
  */
-const trySelect = async (page, obj, heading, line, fractions) => {
-  const [fraction, ...rest] = fractions;
-  if (fraction === undefined) {
-    return false;
-  }
-  await click(page, alongLine(line, fraction));
-  const text = await page.locator("#panel").innerText();
-  return text.includes(heading) && text.includes(obj.name) ? true : trySelect(page, obj, heading, line, rest);
+const clickGround = async (page, point) => {
+  const screen = await screenOf(page, point);
+  await act(page, async () => clickAt(page, screen));
 };
 
 /**
- * Select an object with a real click and prove it: try points along its line, away from both ends where other objects meet it, until the right panel shows this object's heading and name; a wrong pick fails the run.
+ * Move the camera at once.
  * @param {Page} page - the app page
- * @param {Named} obj - the object to select
- * @param {string} heading - the panel heading of its kind
- * @param {PlannerCoord[]} line - the object's line
+ * @param {JumpToOptions} options - the camera position
+ */
+const camera = async (page, options) => {
+  await page.evaluate((jump) => {
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessApp.view.map.jumpTo(jump);
+  }, options);
+  await waitCameraRest(page);
+};
+
+/**
+ * Move the camera at once to fit points: the zoom that fits them seen from straight above, kept when the camera tilts, so a pitched view stays centred on them.
+ * @param {Page} page - the app page
+ * @param {readonly LonLat[]} points - the points to frame
+ * @param {View} view - padding, pitch, bearing and the zoom beyond the fit
+ */
+const frame = async (page, points, view) => {
+  await page.evaluate(
+    ([corners, { padding, pitch, bearing, zoomIn }]) => {
+      const { map } =
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.view;
+      const fit = map.cameraForBounds(corners, { padding, bearing });
+      if (fit === undefined || fit.center === undefined || fit.zoom === undefined) {
+        throw new Error("the points cannot be framed");
+      } else if (fit.center !== undefined && fit.zoom !== undefined) {
+        map.jumpTo({ center: fit.center, zoom: fit.zoom + zoomIn, bearing, pitch });
+      } else {
+        throw new Error("unreachable: a camera fits or not");
+      }
+    },
+    /** @type {[[LonLat, LonLat], View]} */ ([boundsOf(points), view]),
+  );
+  await settle(page);
+};
+
+/**
+ * Look at points from straight above, where nothing in front hides the ground a click aims at.
+ * @param {Page} page - the app page
+ * @param {readonly LonLat[]} points - the points the clicks aim at
+ */
+const topDown = async (page, points) =>
+  frame(page, points, { padding: SELECT_PADDING, pitch: 0, bearing: 0, zoomIn: 0 });
+
+/**
+ * A fresh page with the dataset routed from the local data build and the live base map; confirmation dialogs are answered yes.
+ * @param {Browser} browser - the browser
+ * @param {Record<string, string>} overrides - dataset paths answered with replacement bytes
+ * @returns {Promise<Page>} the page
+ */
+const open = async (browser, overrides) => {
+  const context = await browser.newContext({ viewport: VIEW, deviceScaleFactor: 1 });
+  await installRoutes(context, { hfRoot: LOCAL_HF, overrides });
+  await context.unroute(TILE_PATTERN);
+  const page = await context.newPage();
+  page.on("pageerror", (error) => {
+    process.stderr.write(`pageerror ${error.message}\n`);
+  });
+  page.on("dialog", async (dialog) => dialog.accept());
+  await page.goto(`http://localhost:${PORT}/`);
+  return page;
+};
+
+/**
+ * Wait until the app has booted and keep its read-only handle on the page's global object.
+ * @param {Page} page - a page that opened the app
+ */
+const booted = async (page) => {
+  await page.waitForFunction(
+    () => {
+      const crash = document.querySelector("#crash");
+      return Number(document.body.dataset["done"]) >= 1 || (crash instanceof HTMLElement && crash.hidden === false);
+    },
+    null,
+    { timeout: BOOT_MS, polling: POLL_MS },
+  );
+  await failOnCrash(page);
+  await page.evaluate(async (specifier) => {
+    /** @type {Promise<unknown>} */
+    const loading = import(specifier);
+    const main =
+      /** @type {{ app: HarnessApp }} */
+      (await loading);
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessApp = main.app;
+  }, "./js/main.mjs");
+};
+
+/**
+ * Load resorts one after the other by clicking their search matches.
+ * @param {Page} page - the booted app page
+ * @param {readonly string[]} resorts - the resorts' exact names
+ */
+const loadResorts = async (page, resorts) => {
+  for (const resort of resorts) {
+    await loadRow(page, localRow(resort));
+    await settle(page);
+  }
+};
+
+/**
+ * The selected object's id.
+ * @param {Page} page - the app page
+ * @returns {Promise<string | null>} the id, null while nothing is selected
+ */
+const selectedId = async (page) =>
+  page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.selectedId,
+  );
+
+/**
+ * Select an object with a real click and prove it, seen from straight above where nothing in front hides it: try points along its line from the middle outwards, away from both ends where other objects meet it, until the app selects it; then move the camera to the picture's view.
+ * @param {Page} page - the app page
+ * @param {{ id: string, name: string }} obj - the object
+ * @param {readonly PlannerCoord[]} line - the object's line
+ * @param {() => Promise<void>} look - moves the camera to the picture's view
  * @throws {Error} when no point along the line selects the object
  */
-const select = async (page, obj, heading, line) => {
-  if (!(await trySelect(page, obj, heading, line, SELECT_FRACTIONS))) {
-    throw new Error(`no click along ${obj.name} selects it`);
+const select = async (page, obj, line, look) => {
+  await topDown(page, groundOf(line));
+  for (const fraction of SELECT_FRACTIONS) {
+    await clickGround(page, alongLine(line, fraction));
+    const id = await selectedId(page);
+    if (id === obj.id) {
+      await look();
+      return;
+    } else if (id !== obj.id) {
+      // Another object or none: the next point.
+    } else {
+      throw new Error("unreachable: the panel shows the object or not");
+    }
   }
+  throw new Error(`no click along ${obj.name} selects it`);
 };
 
 /**
@@ -364,257 +461,610 @@ const isOnScreen = (point) =>
   point.y < VIEW.height - MARGIN_Y_PX;
 
 /**
- * The middle vertex of a line.
- * @param {PlannerCoord[]} coords - the line
- * @returns {PlannerCoord} its middle vertex
+ * The long slopes whose middle and ends lie in the free map area, nearest its middle first.
+ * @param {Page} page - the app page
+ * @returns {Promise<PlannerSlope[]>} the slopes
  */
-const mid = (coords) => itemAt(coords, Math.floor(coords.length / HALF));
-
-const page = await open({});
-await page.goto(`http://localhost:${PORT}/`);
-await page.waitForFunction((fraction) => {
-  const bar = document.querySelector("#loading progress");
-  if (!(bar instanceof HTMLProgressElement)) {
-    throw new TypeError("the page has no loading bar");
-  }
-  return bar.value > fraction;
-}, LOADING_SHOT_FRACTION);
-await page.screenshot({ path: new URL("01-loading.png", OUT).pathname });
-await page.waitForFunction((count) => Number(document.body.dataset["done"]) >= count, 1, { timeout: BOOT_MS });
-await page.evaluate(async (specifier) => {
-  /** @type {Promise<unknown>} */
-  const loading = import(specifier);
-  const main =
-    /** @type {{ app: HarnessApp }} */
-    (await loading);
-  /** @type {typeof globalThis & HarnessGlobals} */
-  (globalThis).harnessApp = main.app;
-}, "./js/main.mjs");
-
-await page.locator("#search").fill(HERO);
-await page.screenshot({ path: new URL("03-search.png", OUT).pathname });
-await act(page, async () => page.locator("#search").press("Enter"));
-await settle(page);
-
-/**
- * Move the camera at once.
- * @param {JumpToOptions} options - the camera position
- */
-const camera = async (options) =>
-  page.evaluate((jump) => {
-    /** @type {typeof globalThis & HarnessGlobals} */
-    (globalThis).harnessApp.view.map.jumpTo(jump);
-  }, options);
-// A closer camera than the resort overview, as a user would look at the slopes.
-await camera(OVERVIEW);
-await settle(page);
-await shot(page, "00-hero.png");
-
-// The long real slopes nearest the middle of the free map area, the first one opened in the panel.
-let current = await state(page);
-const centreX = (SIDEBAR_PX + VIEW.width - PANEL_PX) / HALF;
-const centreY = VIEW.height / HALF;
-const candidates = await Promise.all(
-  current.slopes
-    .filter((slope) => slope.stats.length > MIN_SLOPE_M)
-    .map(async (slope) => ({
+const visibleSlopes = async (page) => {
+  const { slopes } = await appState(page);
+  const centre = { x: (SIDEBAR_PX + VIEW.width - PANEL_PX) / HALF, y: VIEW.height / HALF };
+  const candidates = await Promise.all(
+    slopes
+      .filter((slope) => slope.stats.length > MIN_SLOPE_M)
+      .map(async (slope) => ({
+        slope,
+        points: await Promise.all(
+          [0, 0.5, 1].map(async (fraction) => screenOf(page, alongLine(slope.coords, fraction))),
+        ),
+      })),
+  );
+  return candidates
+    .filter(({ points }) => points.every((point) => isOnScreen(point)))
+    .map(({ slope, points }) => ({
       slope,
-      middle: await project(page, mid(slope.coords)),
-      ends: [await project(page, itemAt(slope.coords, 0)), await project(page, lastOf(slope.coords))],
-    })),
-);
-const visible = candidates
-  .filter(({ middle, ends }) => isOnScreen(middle) && ends.every((end) => isOnScreen(end)))
-  .map(({ slope, middle }) => ({ slope, distance: Math.hypot(middle.x - centreX, middle.y - centreY) }))
-  .toSorted((first, second) => first.distance - second.distance)
-  .map(({ slope }) => slope);
-const first = itemAt(visible, 0);
-await select(page, first, "⛷️ Slope", first.coords);
-await settle(page);
-await shot(page, "02-interface.png");
-
-/**
- * Move the camera close to the middle of a line.
- * @param {PlannerCoord[]} coords - the line
- * @param {number} zoom - the map zoom
- * @param {number} pitch - the camera pitch in degrees
- */
-const closeTo = async (coords, zoom, pitch) => {
-  const [lon, lat] = mid(coords);
-  await camera({ center: [lon, lat], zoom, pitch, bearing: BEARING });
+      distance: Math.hypot(itemAt(points, 1).x - centre.x, itemAt(points, 1).y - centre.y),
+    }))
+    .toSorted((first, second) => first.distance - second.distance)
+    .map(({ slope }) => slope);
 };
-// The same slope's panel seen from closer, so the profile and the slope on the map can be compared.
-await closeTo(first.coords, DETAIL_ZOOM, DETAIL_PITCH);
-await settle(page);
-await shot(page, "06-slope-details.png");
-await button(page, "✖️ Close");
-await page.locator("#sidebar .modes").screenshot({ path: new URL("07-lift-types.png", OUT).pathname });
-
-// A sketch along the second slope in view, then the finished slope.
-const second = itemAt(visible, 1);
-await closeTo(second.coords, SKETCH_ZOOM, CLOSE_PITCH);
-await settle(page);
-await button(page, "⛷️ Slope");
-const sketch = Array.from({ length: SKETCH_POINTS }, (_, index) =>
-  alongLine(second.coords, (SKETCH_FIRST_PERCENT + SKETCH_STEP_PERCENT * index) / PERCENT),
-);
-await inTurn(sketch.slice(0, -1), async (coord) => click(page, coord));
-await shot(page, "04-slope-sketch.png");
-const last = await project(page, lastOf(sketch));
-const before = new Set(current.slopes.map((slope) => slope.id));
-await act(page, async () => page.mouse.dblclick(last.x, last.y));
-await button(page, "⛷️ Slope");
-await settle(page);
-// The finished slope, selected so its discovered difficulty and statistics show in the panel.
-const sketched = await state(page);
-const made = defined(
-  sketched.slopes.find((slope) => !before.has(slope.id)),
-  "the sketch produced no slope",
-);
-await select(page, made, "⛷️ Slope", made.coords);
-await settle(page);
-await shot(page, "05-slope-finished.png");
-await button(page, "✖️ Close");
-
-// A chairlift from the bottom to the top of the third slope in view.
-const third = itemAt(visible, 2);
-await closeTo(third.coords, LIFT_ZOOM, CLOSE_PITCH);
-await settle(page);
-await act(page, async () => page.getByRole("button", { name: "Chairlift" }).click());
-await click(page, lastOf(third.coords));
-await shot(page, "08-lift-place.png");
-await click(page, itemAt(third.coords, 0));
-await act(page, async () => page.getByRole("button", { name: "Chairlift" }).click());
-await settle(page);
-
-await camera(OVERVIEW);
-await settle(page);
-// A real lift's details, selected near its bottom station where the cable is close to the ground.
-current = await state(page);
-const lift = itemAt(
-  current.lifts
-    .filter((candidate) => candidate.source_id !== null)
-    .toSorted((one, other) => other.stats.length - one.stats.length),
-  0,
-);
-await select(page, lift, "Lift", lift.cable);
-await settle(page);
-await shot(page, "09-lift-details.png");
-await button(page, "✖️ Close");
-
-// Node editor with two neighbouring stations selected.
-await button(page, "🔗 Node editor");
-current = await state(page);
-const nodes = new Map(current.nodes.map((node) => [node.id, node]));
 
 /**
- * The ground point of one node of the current state.
- * @param {string} id - the node id
- * @returns {PlannerCoord} its longitude and latitude
- * @throws {Error} when the state holds no such node
+ * A close, tilted view of points in the free map area beside the open right panel.
+ * @param {Page} page - the app page
+ * @param {readonly LonLat[]} points - the points to frame
+ * @param {number} bearing - the compass bearing the camera looks along
+ * @returns {() => Promise<void>} moves the camera there
  */
-const nodePoint = (id) => {
-  const node = nodes.get(id);
-  if (node === undefined) {
-    throw new Error(`no node ${id}`);
+const closeLook = (page, points, bearing) => async () =>
+  frame(page, points, { padding: CLOSE_PADDING, pitch: CLOSE_PITCH, bearing, zoomIn: 0 });
+
+/**
+ * Sketch a slope with real clicks and a closing double-click, taking a picture before the double-click, and return the new slope.
+ * @param {Page} page - the app page
+ * @param {readonly LonLat[]} sketch - the sketch's points, at least two
+ * @param {{ name: string, look: () => Promise<void> } | null} picture - the file name and view of the picture of the unfinished sketch, null for none
+ * @returns {Promise<PlannerSlope>} the slope the sketch produced
+ * @throws {Error} when the sketch produced no slope
+ */
+const sketchSlope = async (page, sketch, picture) => {
+  const before = new Set((await appState(page)).slopes.map((slope) => slope.id));
+  await topDown(page, sketch);
+  await press(page, SLOPE_HEADING);
+  for (const point of sketch.slice(0, -1)) {
+    await clickGround(page, point);
   }
-  return [node.lon, node.lat];
+  if (picture !== null) {
+    await picture.look();
+    await shot(page, picture.name);
+    await topDown(page, sketch);
+  } else if (picture === null) {
+    // No picture of this sketch.
+  } else {
+    throw new Error("unreachable: a picture is named or not");
+  }
+  const last = await screenOf(page, itemAt(sketch, -1));
+  await act(page, async () => page.mouse.dblclick(last.x, last.y));
+  await press(page, SLOPE_HEADING);
+  const made = (await appState(page)).slopes.find((slope) => !before.has(slope.id));
+  return defined(made, `the sketch produced no slope: ${await page.locator("#panel").innerText()}`);
 };
-await click(page, nodePoint(lift.top));
-await settle(page);
-await shot(page, "12-node-editor.png");
-await button(page, "🔗 Node editor");
 
-// Route planner from the top of the longest lift to the bottom of another one.
-await button(page, "🧭 Route planner");
-const other = defined(
-  current.lifts.find(
-    (candidate) => candidate.id !== lift.id && candidate.source_id !== null && candidate.bottom !== lift.bottom,
-  ),
-  "the resort has no second real lift",
-);
-await click(page, nodePoint(lift.top));
-await click(page, nodePoint(other.bottom));
-await settle(page);
-await shot(page, "13-route-planner.png");
-await button(page, "🧭 Route planner");
+/**
+ * Sketch a slope whose panel carries a warning, and picture it selected.
+ * @param {Page} page - the app page
+ * @param {{ points: LonLat[], bearing: number }} sketch - the sketch's points and the bearing of its picture
+ * @param {{ warning: string, picture: string }} expected - the warning its panel names and the picture's file name
+ * @throws {Error} when the panel does not name the warning
+ */
+const warningSketch = async (page, { points, bearing }, { warning, picture }) => {
+  const made = await sketchSlope(page, points, null);
+  await select(page, made, made.coords, closeLook(page, groundOf(made.coords), bearing));
+  const text = await page.locator("#panel").innerText();
+  if (!text.includes(warning)) {
+    throw new Error(`the sketch ${JSON.stringify(points)} has no warning ${warning}: ${text}`);
+  } else if (text.includes(warning)) {
+    await shot(page, picture);
+    await press(page, "✖️ Close");
+  } else {
+    throw new Error("unreachable: the panel names the warning or not");
+  }
+};
 
-// Extension lasso in the middle of the resort overview, then its proposals seen from closer.
-await button(page, "📷 Reset view");
-await settle(page);
-await button(page, "🪄 Extend");
-const lasso = [
-  { across: LASSO_A_X, down: LASSO_A_Y },
-  { across: LASSO_B_X, down: LASSO_B_Y },
-  { across: LASSO_C_X, down: LASSO_C_Y },
-  { across: LASSO_D_X, down: LASSO_D_Y },
-].map(({ across, down }) => ({ across: across * VIEW.width, down: down * VIEW.height }));
-await inTurn(lasso.slice(0, -1), async ({ across, down }) => act(page, async () => page.mouse.click(across, down)));
-const closing = lastOf(lasso);
-await page.mouse.move(closing.across, closing.down);
-await shot(page, "10-extend-lasso.png");
-await act(page, async () => page.mouse.dblclick(closing.across, closing.down));
-await settle(page);
-await page.evaluate(
-  (options) => {
-    const app =
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp;
-    const points = app.state.proposals.flatMap((proposal) => [
+/**
+ * Sketch a slope down the Gampen flank and show the finished slope, then the sketches whose slopes carry a warning.
+ * @param {Page} page - the app page
+ * @returns {Promise<PlannerSlope>} the sketched slope down the Gampen flank
+ */
+const slopeSteps = async (page) => {
+  const made = await sketchSlope(page, SKETCH, {
+    name: "slope-sketch.jpg",
+    look: closeLook(page, SKETCH, GUIDE_BEARING),
+  });
+  await select(page, made, made.coords, closeLook(page, groundOf(made.coords), GUIDE_BEARING));
+  await shot(page, "slope-finished.jpg");
+  await press(page, "✖️ Close");
+  await warningSketch(page, PUSH_SKETCH, { warning: PUSH_WARNING, picture: "slope-needs-pushing.jpg" });
+  await warningSketch(page, EARTHWORK_SKETCH, { warning: EARTHWORK_WARNING, picture: "slope-earthwork.jpg" });
+  return made;
+};
+
+/**
+ * Build a chairlift from the bottom to the top of the sketched slope, show its details, then select its top in the node editor.
+ * @param {Page} page - the app page
+ * @param {PlannerSlope} along - the sketched slope the lift serves
+ */
+const liftSteps = async (page, along) => {
+  const look = closeLook(page, groundOf(along.coords), GUIDE_BEARING);
+  const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
+  /** @type {LonLat[]} */
+  const stations = [alongLine(along.coords, 1), alongLine(along.coords, 0)];
+  await topDown(page, stations);
+  await act(page, async () => page.getByRole("button", { name: "Chairlift" }).click());
+  await clickGround(page, itemAt(stations, 0));
+  await look();
+  await shot(page, "lift-place.jpg");
+  await topDown(page, stations);
+  await clickGround(page, itemAt(stations, 1));
+  await act(page, async () => page.getByRole("button", { name: "Chairlift" }).click());
+  const state = await appState(page);
+  const lift = defined(
+    state.lifts.find((candidate) => !before.has(candidate.id)),
+    `the two stations built no lift: ${await page.locator("#panel").innerText()}`,
+  );
+  await select(page, lift, lift.cable, look);
+  await shot(page, "lift-details.jpg");
+  await press(page, "✖️ Close");
+  await press(page, "🔗 Node editor");
+  const top = defined(
+    state.nodes.find((node) => node.id === lift.top),
+    `no top station of ${lift.name}`,
+  );
+  await topDown(page, groundOf(lift.cable));
+  await clickGround(page, [top.lon, top.lat]);
+  await look();
+  await shot(page, "node-editor.jpg");
+  await press(page, "🔗 Node editor");
+};
+
+/**
+ * The guide's steps in Ischgl: loading, search, the interface, slope and lift building, their details and the node editor.
+ * @param {Browser} browser - the browser
+ */
+const guide = async (browser) => {
+  process.stdout.write("guide: Ischgl\n");
+  const page = await open(browser, {});
+  await page.waitForFunction((fraction) => {
+    const bar = document.querySelector("#loading progress");
+    if (!(bar instanceof HTMLProgressElement)) {
+      throw new TypeError("the page has no loading bar");
+    } else if (bar instanceof HTMLProgressElement) {
+      return bar.value > fraction;
+    } else {
+      throw new Error("unreachable: the loading bar is an element or not");
+    }
+  }, LOADING_SHOT_FRACTION);
+  await page.screenshot({ path: new URL("loading.png", OUT).pathname });
+  await booted(page);
+  await page.locator("#search").fill(ISCHGL_SEARCH);
+  await page.locator("#matches li").first().waitFor();
+  await page.locator("#sidebar").screenshot({ path: new URL("search.png", OUT).pathname });
+  await loadResorts(page, [ISCHGL]);
+  /**
+   * The overview of Ischgl's slopes.
+   */
+  const overview = async () => {
+    await camera(page, ISCHGL_OVERVIEW);
+    await settle(page);
+  };
+  await overview();
+  const [first] = await visibleSlopes(page);
+  const slope = defined(first, "no long slope in view");
+  await select(page, slope, slope.coords, overview);
+  await shot(page, "interface.jpg");
+  await closeLook(page, groundOf(slope.coords), GUIDE_BEARING)();
+  await shot(page, "slope-details.jpg");
+  await press(page, "✖️ Close");
+  await page.locator("#sidebar .modes").screenshot({ path: new URL("lift-types.png", OUT).pathname });
+  await liftSteps(page, await slopeSteps(page));
+  await page.context().close();
+};
+
+/**
+ * Close a lasso along ground points with real clicks and a closing double-click, seen from straight above.
+ * @param {Page} page - the app page
+ * @param {Showcase} showcase - the case
+ * @param {readonly LonLat[]} lasso - the lasso's vertices
+ * @returns {Promise<number>} the seconds from the closing double-click to the answer
+ */
+const closeLasso = async (page, showcase, lasso) => {
+  await frame(page, lasso, { padding: LASSO_PADDING, pitch: 0, bearing: 0, zoomIn: 0 });
+  await press(page, showcase.tool);
+  const corners = await Promise.all(lasso.map(async (point) => screenOf(page, point)));
+  for (const corner of corners.slice(0, -1)) {
+    await act(page, async () => clickAt(page, corner));
+  }
+  const last = itemAt(corners, -1);
+  await page.mouse.move(last.x, last.y);
+  await showcase.beforeClose(page);
+  const start = Date.now();
+  await actWithin(page, async () => page.mouse.dblclick(last.x, last.y), LASSO_MS);
+  return (Date.now() - start) / MS_PER_S;
+};
+
+/**
+ * Every point of the open proposals.
+ * @param {Page} page - the app page
+ * @returns {Promise<LonLat[]>} their slope and cable points
+ */
+const proposalPoints = async (page) => {
+  const { proposals } = await appState(page);
+  return groundOf(
+    proposals.flatMap((proposal) => [
       ...proposal.slopes.flatMap((slope) => slope.coords),
-      ...proposal.lifts.flatMap((proposed) => proposed.cable),
-    ]);
-    const lons = points.map((point) => point[0]);
-    const lats = points.map((point) => point[1]);
-    app.view.map.fitBounds(
-      [
-        [Math.min(...lons), Math.min(...lats)],
-        [Math.max(...lons), Math.max(...lats)],
-      ],
-      options,
+      ...proposal.lifts.flatMap((lift) => lift.cable),
+    ]),
+  );
+};
+
+/**
+ * Leave the lasso tool if accepting left it on, so clicks select objects again.
+ * @param {Page} page - the app page
+ * @param {string} tool - the lasso tool's label
+ */
+const leaveTool = async (page, tool) => {
+  const mode = await page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.mode,
+  );
+  if (mode !== null) {
+    await press(page, tool);
+  } else if (mode === null) {
+    // Accepting left the tool already.
+  } else {
+    throw new Error("unreachable: a mode is on or not");
+  }
+};
+
+/**
+ * The count of each lift type, as words.
+ * @param {readonly PlannerLift[]} lifts - the lifts
+ * @returns {string} for example "3 gondola, 1 chairlift"
+ */
+const typeCounts = (lifts) => {
+  const counts = Map.groupBy(lifts, (lift) => lift.type);
+  return [...counts].map(([type, members]) => `${String(members.length)} ${type}`).join(", ");
+};
+
+/**
+ * One extension or connection: load its resorts, close its lasso, picture its proposals, accept them all and picture the result.
+ * @param {Browser} browser - the browser
+ * @param {Showcase} showcase - the case
+ */
+const runShowcase = async (browser, showcase) => {
+  process.stdout.write(`${showcase.name}: ${showcase.resorts.join(" + ")}\n`);
+  const page = await open(browser, {});
+  await booted(page);
+  await loadResorts(page, showcase.resorts);
+  await showcase.beforeTerrain(page);
+  const before = await appState(page);
+  const lasso = showcase.lasso(before);
+  const [[west, south], [east, north]] = boundsOf(lasso);
+  await loadTerrainOver(page, [west, south, east, north]);
+  const seconds = await closeLasso(page, showcase, lasso);
+  const { proposals } = await appState(page);
+  if (proposals.length === 0) {
+    throw new Error(`the lasso proposed nothing: ${await page.locator("#panel").innerText()}`);
+  } else if (proposals.length > 0) {
+    const view = {
+      padding: PROPOSALS_PADDING,
+      pitch: SHOWCASE_PITCH,
+      bearing: showcase.bearing,
+      zoomIn: SHOWCASE_ZOOM_IN,
+    };
+    await frame(page, await proposalPoints(page), view);
+    await shot(page, `${showcase.name}-proposals.jpg`);
+  } else {
+    throw new Error("unreachable: a lasso proposes something or nothing");
+  }
+  await press(page, "✅ Accept all");
+  await leaveTool(page, showcase.tool);
+  const after = await appState(page);
+  const oldLifts = new Set(before.lifts.map((lift) => lift.id));
+  const oldSlopes = new Set(before.slopes.map((slope) => slope.id));
+  const lifts = after.lifts.filter((lift) => !oldLifts.has(lift.id));
+  const slopes = after.slopes.filter((slope) => !oldSlopes.has(slope.id));
+  const added = groundOf([...lifts.flatMap((lift) => lift.cable), ...slopes.flatMap((slope) => slope.coords)]);
+  await frame(page, added, {
+    padding: OVERVIEW_PADDING,
+    pitch: SHOWCASE_PITCH,
+    bearing: showcase.bearing,
+    zoomIn: SHOWCASE_ZOOM_IN,
+  });
+  await shot(page, `${showcase.name}.jpg`);
+  process.stdout.write(
+    `  ${seconds.toFixed(1)} s, ${String(proposals.length)} proposals, ${String(lifts.length)} lifts (${typeCounts(lifts)}), ${String(slopes.length)} slopes\n`,
+  );
+  await showcase.afterAccept(page);
+  await page.context().close();
+};
+
+/**
+ * No extra step.
+ */
+const noStep = async () => {};
+
+/**
+ * The top station of the one real lift of this name.
+ * @param {PlannerState} state - the planner state
+ * @param {string} name - the lift's name
+ * @returns {PlannerNode} its top station
+ * @throws {Error} when the state holds no single real lift of that name
+ */
+const topStation = (state, name) => {
+  const named = state.lifts.filter((lift) => lift.source_id !== null && lift.name === name);
+  if (named.length !== 1) {
+    throw new Error(`${String(named.length)} real lifts named ${name}`);
+  } else if (named.length === 1) {
+    const { top } = itemAt(named, 0);
+    return defined(
+      state.nodes.find((node) => node.id === top),
+      `no top station of ${name}`,
     );
+  } else {
+    throw new Error("unreachable: one real lift of a name or not");
+  }
+};
+
+const { cases: PAIRS } =
+  /** @type {ConnectCases} */
+  (/** @type {unknown} */ (connectCases));
+
+/**
+ * The must-join pair of two resorts.
+ * @param {string} resortA - the first resort
+ * @param {string} resortB - the second resort
+ * @returns {ConnectCase} the pair
+ */
+const pairOf = (resortA, resortB) =>
+  defined(
+    PAIRS.find(({ ends }) => ends[0][0] === resortA && ends[1][0] === resortB),
+    `no must-join pair ${resortA} and ${resortB}`,
+  );
+
+/**
+ * The lasso of a must-join pair: the box around the named top station of each resort.
+ * @param {ConnectCase} pair - the pair
+ * @returns {(state: PlannerState) => LonLat[]} the lasso from the loaded state
+ */
+const pairLasso =
+  ({ ends, pad_deg: pad }) =>
+  (state) => {
+    const tops = ends.map(([, lift]) => topStation(state, lift));
+    const [[west, south], [east, north]] = boundsOf(tops.map((node) => [node.lon, node.lat]));
+    return [
+      [west - pad, south - pad],
+      [east + pad, south - pad],
+      [east + pad, north + pad],
+      [west - pad, north + pad],
+    ];
+  };
+
+/**
+ * Hover the mouse over the south edge of the loaded terrain, seen from beyond it looking north, so the lit edge lies in front of the terrain.
+ * @param {Page} page - the app page with a resort loaded
+ * @throws {Error} when the loaded terrain has no south edge
+ */
+const edgeStep = async (page) => {
+  const { dem_window: terrain } = await appState(page);
+  const { rects } = present(terrain, "no terrain is loaded");
+  const edge = defined(
+    terrainEdges(rects).find((candidate) => candidate.side === "south"),
+    "the loaded terrain has no south edge",
+  );
+  const [[lon0, lat0], [lon1, lat1]] = edge.line;
+  /** @type {LonLat} */
+  const middle = [(lon0 + lon1) / HALF, (lat0 + lat1) / HALF];
+  await camera(page, {
+    center: [middle[0], middle[1] + EDGE_VIEW_OFFSET_DEG],
+    zoom: EDGE_ZOOM,
+    pitch: EDGE_PITCH,
+    bearing: 0,
+  });
+  await settle(page);
+  const point = await screenOf(page, middle);
+  await page.mouse.move(point.x, point.y, { steps: 2 });
+  const cursor = await page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view.map.getCanvas().style.cursor,
+  );
+  if (cursor !== "pointer") {
+    throw new Error(`the mouse on the south edge does not light it up: the cursor is ${cursor}`);
+  } else if (cursor === "pointer") {
+    await shot(page, "terrain-edge.jpg");
+  } else {
+    throw new Error("unreachable: the edge lights up or not");
+  }
+};
+
+/**
+ * Open the resort summary's picker with the two loaded resorts listed.
+ * @param {Page} page - the app page with Ischgl and Scuol loaded
+ */
+const summaryStep = async (page) => {
+  await page.locator("[data-core-picker] > summary").click();
+  await settle(page);
+  await page.locator("#sidebar").screenshot({ path: new URL("summary.png", OUT).pathname });
+  process.stdout.write("  summary.png\n");
+  await page.locator("[data-core-picker] > summary").click();
+};
+
+/**
+ * A route from Ischgl's Piz Val Grondabahn to Scuol's Champatsch I over the joined resorts, seen along the route.
+ * @param {Page} page - the app page with Ischgl and Scuol joined
+ * @throws {Error} when the planner finds no route
+ */
+const routeStep = async (page) => {
+  const state = await appState(page);
+  const [[, liftA], [, liftB]] = pairOf(ISCHGL, SCUOL).ends;
+  const from = topStation(state, liftA);
+  const to = topStation(state, liftB);
+  /** @type {LonLat[]} */
+  const ends = [
+    [from.lon, from.lat],
+    [to.lon, to.lat],
+  ];
+  await frame(page, ends, { padding: ROUTE_PADDING, pitch: 0, bearing: 0, zoomIn: 0 });
+  await press(page, "🧭 Route planner");
+  for (const end of ends) {
+    await clickGround(page, end);
+  }
+  const routes = await page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.routes,
+  );
+  const found = Object.values(present(routes, "the route planner holds no routes"))
+    .flatMap((byCriterion) => Object.values(byCriterion))
+    .filter((route) => route !== null);
+  if (found.length === 0) {
+    throw new Error(`no route from ${liftA} to ${liftB}: ${await page.locator("#panel").innerText()}`);
+  } else if (found.length > 0) {
+    const points = groundOf(found.flatMap((route) => route.coords));
+    await frame(page, points, {
+      padding: PROPOSALS_PADDING,
+      pitch: ROUTE_PITCH,
+      bearing: GUIDE_BEARING,
+      zoomIn: SHOWCASE_ZOOM_IN,
+    });
+    await shot(page, "route-planner.jpg");
+  } else {
+    throw new Error("unreachable: routes found or none");
+  }
+};
+
+/*
+The whole Fimbatal (Val Fenga) south of Ischgl: from the Gampenbahn's bottom station at the Gampenalp south past the Heidelberger Hütte to the head of the valley below the Fuorcla Tasna.
+The lasso follows the ridges on both sides (west to the Fluchthorn ridge, east to the Piz Val Gronda ridge with the Piz Val Grondabahn inside) and closes just south of the Fuorcla Tasna.
+*/
+/** @type {LonLat[]} */
+const FIMBATAL = [
+  [10.268, 46.963],
+  [10.3, 46.963],
+  [10.3, 46.945],
+  [10.296, 46.922],
+  [10.288, 46.905],
+  [10.29, 46.89],
+  [10.276, 46.879],
+  [10.258, 46.868],
+  [10.246, 46.861],
+  [10.235, 46.864],
+  [10.233, 46.88],
+  [10.231, 46.9],
+  [10.238, 46.92],
+  [10.243, 46.94],
+  [10.25, 46.956],
+];
+
+/*
+The high plateau of the Flumserberge south and south-west of the ski area's tops: the lasso holds the Leist and Maschgenkamm tops in the north, runs south along the east flank past the Spitzmeilenhütte, closes about 1 km south of the Spitzmeilen and returns north along the west side of the Magerrain and the Erdisgulmen.
+*/
+/** @type {LonLat[]} */
+const FLUMSERBERG = [
+  [9.262, 47.074],
+  [9.262, 47.058],
+  [9.266, 47.036],
+  [9.258, 47.02],
+  [9.24, 47.014],
+  [9.222, 47.016],
+  [9.208, 47.026],
+  [9.205, 47.04],
+  [9.207, 47.052],
+  [9.215, 47.064],
+  [9.228, 47.074],
+];
+
+/**
+ * The lasso of an extension, a fixed polygon.
+ * @param {LonLat[]} polygon - its vertices
+ * @returns {() => LonLat[]} the lasso, whatever the loaded state
+ */
+const fixedLasso = (polygon) => () => polygon;
+
+/**
+ * Picture the Fimbatal lasso drawn up to its last vertex.
+ * @param {Page} page - the app page
+ */
+const lassoStep = async (page) => shot(page, "extend-lasso.jpg");
+
+/** @type {Showcase[]} */
+const SHOWCASE = [
+  {
+    name: "extend-fimbatal",
+    tool: "🪄 Extend",
+    resorts: [ISCHGL],
+    lasso: fixedLasso(FIMBATAL),
+    bearing: -20,
+    beforeTerrain: edgeStep,
+    beforeClose: lassoStep,
+    afterAccept: noStep,
   },
   {
-    padding: {
-      top: PROPOSALS_PADDING_Y,
-      bottom: PROPOSALS_PADDING_Y,
-      left: PROPOSALS_PADDING_LEFT,
-      right: PROPOSALS_PADDING_RIGHT,
-    },
-    pitch: PROPOSALS_PITCH,
-    duration: 0,
+    name: "extend-flumserberg",
+    tool: "🪄 Extend",
+    resorts: ["Flumserberg"],
+    lasso: fixedLasso(FLUMSERBERG),
+    bearing: -20,
+    beforeTerrain: noStep,
+    beforeClose: noStep,
+    afterAccept: noStep,
   },
-);
-await settle(page);
-await shot(page, "11-extend-proposals.png");
-await page.context().close();
-
-// The crash screen on a broken data contract: an area file with an unknown feature kind.
-const path = `areas/${HERO_ID.slice(0, AREA_SHARD_LENGTH)}/${HERO_ID}.geojson`;
-/** @type {unknown} */
-const parsed = JSON.parse(readFileSync(`${LOCAL_HF}${path}`, "utf8"));
-const broken =
-  /** @type {{ features: { properties: { kind: string } }[] }} */
-  (parsed);
-itemAt(broken.features, 0).properties.kind = "teleporter";
-const crashPage = await open({ [path]: JSON.stringify(broken) });
-await crashPage.goto(`http://localhost:${PORT}/`);
-await crashPage.waitForFunction((count) => Number(document.body.dataset["done"]) >= count, 1, { timeout: BOOT_MS });
-await crashPage.locator("#search").fill(HERO);
-await crashPage.locator("#search").press("Enter");
-await crashPage.waitForFunction(
-  () => {
-    const crash = document.querySelector("#crash");
-    if (!(crash instanceof HTMLElement)) {
-      throw new TypeError("the page has no crash screen");
-    }
-    return crash.hidden === false;
+  {
+    name: "connect-ischgl-scuol",
+    tool: "🤝 Connect",
+    resorts: [ISCHGL, SCUOL],
+    lasso: pairLasso(pairOf(ISCHGL, SCUOL)),
+    bearing: 70,
+    beforeTerrain: summaryStep,
+    beforeClose: noStep,
+    afterAccept: routeStep,
   },
-  null,
-  { timeout: BOOT_MS },
-);
-await crashPage.screenshot({ path: new URL("14-crash.png", OUT).pathname });
+  {
+    name: "connect-arlberg-kappl",
+    tool: "🤝 Connect",
+    resorts: ["Ski Arlberg", "Kappl"],
+    lasso: pairLasso(pairOf("Ski Arlberg", "Kappl")),
+    bearing: 0,
+    beforeTerrain: noStep,
+    beforeClose: noStep,
+    afterAccept: noStep,
+  },
+  {
+    name: "connect-see-serfaus",
+    tool: "🤝 Connect",
+    resorts: ["See", "Serfaus Fiss Ladis"],
+    lasso: pairLasso(pairOf("See", "Serfaus Fiss Ladis")),
+    bearing: -20,
+    beforeTerrain: noStep,
+    beforeClose: noStep,
+    afterAccept: noStep,
+  },
+];
 
+/**
+ * The crash screen on a broken data contract: Ischgl's area file with an unknown feature kind.
+ * @param {Browser} browser - the browser
+ */
+const crashScreen = async (browser) => {
+  process.stdout.write("crash screen\n");
+  const [id] = localRow(ISCHGL);
+  const file = `areas/${id.slice(0, AREA_SHARD_LENGTH)}/${id}.geojson`;
+  /** @type {unknown} */
+  const parsed = JSON.parse(readFileSync(`${LOCAL_HF}${file}`, "utf8"));
+  const broken =
+    /** @type {{ features: { properties: { kind: string } }[] }} */
+    (parsed);
+  itemAt(broken.features, 0).properties.kind = "teleporter";
+  const page = await open(browser, { [file]: JSON.stringify(broken) });
+  await booted(page);
+  await page.locator("#search").fill(ISCHGL_SEARCH);
+  await page.locator("#matches li").first().waitFor();
+  await page.locator("#search").press("Enter");
+  await page.locator("#crash").waitFor({ state: "visible", timeout: BOOT_MS });
+  await page.screenshot({ path: new URL("crash.png", OUT).pathname });
+  process.stdout.write("  crash.png\n");
+  await page.context().close();
+};
+
+const server = spawn(process.execPath, [new URL("server.mjs", import.meta.url).pathname, PORT], { stdio: "ignore" });
+await waitForServer();
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+await guide(browser);
+for (const showcase of SHOWCASE) {
+  await runShowcase(browser, showcase);
+}
+await crashScreen(browser);
 await browser.close();
 server.kill();
-process.stdout.write("screenshots written to documentation/images/\n");
+process.stdout.write("images written to documentation/images/\n");

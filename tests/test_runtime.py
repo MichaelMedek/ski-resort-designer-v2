@@ -13,7 +13,22 @@ import zipfile
 import pytest
 from conftest import ROOT
 
-from skicore.constants import EXTENSION_MARGIN_DEG, WINDOW_MARGIN_DEG
+from skicore.constants import (
+    DEM_BITS,
+    DEM_CELL_ARCSEC,
+    DEM_COMPRESSION_LZW,
+    DEM_HEIGHT,
+    DEM_NODATA,
+    DEM_PREDICTOR_NONE,
+    DEM_SAMPLE_FORMAT_INT,
+    DEM_TIE_X_ARCSEC,
+    DEM_TIE_Y_ARCSEC,
+    DEM_WIDTH,
+    EXTENSION_MARGIN_DEG,
+    RETRIES,
+    RETRY_BACKOFF_S,
+    WINDOW_MARGIN_DEG,
+)
 from skicore.jsonvalue import load_json
 
 
@@ -50,9 +65,34 @@ def test_numpy_and_scipy_pins_equal_the_vendored_runtime() -> None:
 
 
 def test_the_app_window_margins_equal_the_constants_module() -> None:
-    """The main thread pads terrain windows itself; its margins must stay the documented ones."""
-    main = (ROOT / "docs" / "js" / "main.mjs").read_text(encoding="utf-8")
-    for name, value in (("WINDOW_MARGIN_DEG", WINDOW_MARGIN_DEG), ("GROWTH_MARGIN_DEG", EXTENSION_MARGIN_DEG)):
-        found = re.search(rf"const {name} = ([\d.]+);", main)
+    """The browser pads the terrain rectangles itself; its margins must stay the documented ones."""
+    reader = (ROOT / "docs" / "js" / "eurodem.mjs").read_text(encoding="utf-8")
+    for name, value in (("RESORT_MARGIN_DEG", WINDOW_MARGIN_DEG), ("GROWTH_MARGIN_DEG", EXTENSION_MARGIN_DEG)):
+        found = re.search(rf"export const {name} = ([\d.]+);", reader)
         assert found is not None, name
         assert float(found.group(1)) == pytest.approx(value, rel=0.0, abs=0.0), name  # exactly the documented value
+
+
+@pytest.mark.parametrize(
+    ("module", "name", "value"),
+    [
+        ("hf.mjs", "RETRIES", RETRIES),
+        ("hf.mjs", "BACKOFF_S", RETRY_BACKOFF_S),
+        ("eurodem.mjs", "width", DEM_WIDTH),
+        ("eurodem.mjs", "height", DEM_HEIGHT),
+        ("eurodem.mjs", "cellArcsec", DEM_CELL_ARCSEC),
+        ("eurodem.mjs", "tieX", DEM_TIE_X_ARCSEC),
+        ("eurodem.mjs", "tieY", DEM_TIE_Y_ARCSEC),
+        ("eurodem.mjs", "nodata", DEM_NODATA),
+        ("eurodem.mjs", "compression", DEM_COMPRESSION_LZW),
+        ("eurodem.mjs", "bits", DEM_BITS),
+        ("eurodem.mjs", "sampleFormat", DEM_SAMPLE_FORMAT_INT),
+        ("eurodem.mjs", "predictor", DEM_PREDICTOR_NONE),
+    ],
+)
+def test_the_browser_constants_equal_the_constants_module(module: str, name: str, value: float) -> None:
+    """The browser reads the DEM and retries downloads itself; each value it writes again is the planner's exactly."""
+    text = (ROOT / "docs" / "js" / module).read_text(encoding="utf-8")
+    found = re.findall(rf"(?:export const {name} =|^  {name}:) ([\d_.]+)[;,]$", text, flags=re.MULTILINE)
+    assert len(found) == 1, (module, name, found)
+    assert float(found[0].replace("_", "")) == pytest.approx(value, rel=0.0, abs=0.0), (module, name)

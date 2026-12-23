@@ -8,14 +8,16 @@ const status = { hasCrashed: false };
  * @param {string} selector - the CSS selector
  * @param {new () => T} type - the element class the page defines there
  * @returns {T} the element
- * @throws {Error} when the page holds no such element
  */
 export const requireElement = (root, selector, type) => {
   const found = root.querySelector(selector);
   if (!(found instanceof type)) {
     throw new TypeError(`the page has no ${type.name} ${selector}`);
+  } else if (found instanceof type) {
+    return found;
+  } else {
+    throw new Error("unreachable: the found node is of the type or not");
   }
-  return found;
 };
 
 /**
@@ -24,10 +26,18 @@ export const requireElement = (root, selector, type) => {
  * @param {string} description - the text of a failure without a stack
  * @returns {string} the text for the crash screen
  */
-export const failureText = (reason, description) =>
-  typeof reason === "object" && reason !== null && "stack" in reason && typeof reason.stack === "string"
-    ? reason.stack
-    : description;
+export const failureText = (reason, description) => {
+  const hasStack =
+    typeof reason === "object" && reason !== null && "stack" in reason && typeof reason.stack === "string";
+  const lacksStack = !hasStack;
+  if (hasStack) {
+    return String(reason.stack);
+  } else if (lacksStack) {
+    return description;
+  } else {
+    throw new Error("unreachable: a failure carries a stack or not");
+  }
+};
 
 /**
  * Whether the crash screen is up.
@@ -42,14 +52,17 @@ export const isCrashed = () => status.hasCrashed;
  */
 export const crash = (what, message) => {
   if (status.hasCrashed) {
-    return;
+    // Only the first crash shows.
+  } else if (!status.hasCrashed) {
+    status.hasCrashed = true;
+    const overlay = requireElement(document, "#crash", HTMLElement);
+    requireElement(overlay, "[data-crash-what]", HTMLElement).textContent = what;
+    requireElement(overlay, "[data-crash-message]", HTMLElement).textContent = message;
+    overlay.hidden = false;
+    requireElement(overlay, "button", HTMLButtonElement).focus();
+  } else {
+    throw new Error("unreachable: the app has crashed or not");
   }
-  status.hasCrashed = true;
-  const overlay = requireElement(document, "#crash", HTMLElement);
-  requireElement(overlay, "[data-crash-what]", HTMLElement).textContent = what;
-  requireElement(overlay, "[data-crash-message]", HTMLElement).textContent = message;
-  overlay.hidden = false;
-  requireElement(overlay, "button", HTMLButtonElement).focus();
 };
 
 /**

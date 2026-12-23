@@ -2,6 +2,7 @@
 Shared harness of the end-to-end specs: routed network, collected console errors, long tasks and progress values, and waits keyed on the action-completion counter on <body>.
 */
 import { LOCAL_HF, installRoutes } from "./routes.mjs";
+import { cellRange, grownMosaic, rectOfRange, sameRect, terrainEdges } from "../../../docs/js/eurodem.mjs";
 import { expect } from "@playwright/test";
 import path from "node:path";
 import { readFileSync } from "node:fs";
@@ -17,9 +18,14 @@ import { readFileSync } from "node:fs";
 export const GRUENTEN = "Grünten";
 export const ZUGSPITZE = "Zugspitze";
 const LONG_TASK_MS = 200;
+// Where along an edge a click may aim, as fractions of its line, and the degrees of a half turn.
+const CLICK_FRACTIONS = [0.5, 0.3, 0.7, 0.15, 0.85];
+const HALF_TURN_DEG = 180;
 const ACTION_MS = 240_000;
 const AREA_SHARD_LENGTH = 2;
 const LASSO_PADDING = { top: 90, bottom: 90, left: 460, right: 480 };
+// Zooming out by the overshoot of the farthest point brings it inside the frame within a few steps, as a lower camera height only shrinks the terrain's displacement.
+const FRAME_STEPS = 4;
 
 /**
  * Record in the page, before any app code runs, the main-thread long tasks and every progress-bar value.
@@ -38,21 +44,51 @@ function instrument() {
   }).observe({ type: "longtask", buffered: true });
   /** @type {("loading" | "work")[]} */
   const panels = ["loading", "work"];
-  const poll = () => {
-    for (const id of panels) {
-      const panel = document.querySelector(`#${id}`);
-      const seq = harness.harnessProgress[id];
-      if (panel instanceof HTMLElement && panel.hidden === false) {
-        const bar = panel.querySelector("progress");
-        if (bar === null) {
-          throw new TypeError(`#${id} holds no progress bar`);
-        }
-        if (seq.length === 0 || seq.at(-1) !== bar.value) {
-          seq.push(bar.value);
-        }
-      } else if (panel instanceof HTMLElement && seq.length > 0 && seq.at(-1) !== "end") {
+  /**
+   * Record the value of a shown panel's progress bar when it changed.
+   * @param {HTMLElement} panel - the shown panel
+   * @param {"loading" | "work"} id - the panel's id
+   * @throws {TypeError} when the panel holds no progress bar
+   */
+  const recordBar = (panel, id) => {
+    const seq = harness.harnessProgress[id];
+    const bar = panel.querySelector("progress");
+    if (bar === null) {
+      throw new TypeError(`#${id} holds no progress bar`);
+    } else if (bar !== null) {
+      if (seq.length === 0 || seq.at(-1) !== bar.value) {
+        seq.push(bar.value);
+      }
+    } else {
+      throw new Error("unreachable: the panel holds a progress bar or not");
+    }
+  };
+  /**
+   * Record the value of one progress bar while its panel shows, and its end once the panel hides.
+   * @param {"loading" | "work"} id - the panel
+   * @throws {TypeError} when a shown panel holds no progress bar
+   */
+  const record = (id) => {
+    const panel = document.querySelector(`#${id}`);
+    const seq = harness.harnessProgress[id];
+    const isParsed = panel instanceof HTMLElement;
+    const isUnparsed = !isParsed;
+    const isHiddenPanel = isParsed && panel.hidden !== false;
+    if (isUnparsed) {
+      // Before the page parsed its panels nothing shows.
+    } else if (panel.hidden === false) {
+      recordBar(panel, id);
+    } else if (isHiddenPanel) {
+      if (seq.length > 0 && seq.at(-1) !== "end") {
         seq.push("end");
       }
+    } else {
+      throw new Error("unreachable: a parsed panel is shown or hidden");
+    }
+  };
+  const poll = () => {
+    for (const id of panels) {
+      record(id);
     }
     requestAnimationFrame(poll);
   };
@@ -77,13 +113,41 @@ export async function waitDone(page, count) {
       const crash = document.querySelector("#crash");
       if (!(crash instanceof HTMLElement)) {
         throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        return Number(document.body.dataset["done"]) >= wanted || crash.hidden === false;
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
       }
-      return Number(document.body.dataset["done"]) >= wanted || crash.hidden === false;
     },
     count,
     { timeout: ACTION_MS },
   );
 }
+
+/**
+ * Wait until the planner has named the objects of `count` accepts or loads, or the app has crashed: the naming counter on <body>.
+ * @param {Page} page - the app page
+ * @param {number} count - the number of namings to wait for
+ */
+export async function waitNamed(page, count) {
+  await page.waitForFunction(
+    (wanted) => {
+      const crash = document.querySelector("#crash");
+      if (!(crash instanceof HTMLElement)) {
+        throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        return Number(document.body.dataset["named"]) >= wanted || crash.hidden === false;
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
+      }
+    },
+    count,
+    { timeout: ACTION_MS },
+  );
+}
+
+// The placeholder an accepted object holds until it is named: "New <adjective> <noun> <type>".
+export const PLACEHOLDER = /^New [a-z]+ [a-z]+ (?:Lift|Run)$/v;
 
 /**
  * Open the app on routed fixtures and wait until it has booted.
@@ -107,9 +171,11 @@ export async function openApp(page, { overrides, hfRoot }) {
     if (dialogs.declineNext) {
       dialogs.declineNext = false;
       await dialog.dismiss();
-      return;
+    } else if (!dialogs.declineNext) {
+      await dialog.accept();
+    } else {
+      throw new Error("unreachable: a dialog is declined or not");
     }
-    await dialog.accept();
   });
   page.on("worker", (worker) =>
     worker.on("console", (message) => {
@@ -153,14 +219,17 @@ export async function actWithin(page, action, ms) {
       const crash = document.querySelector("#crash");
       if (!(crash instanceof HTMLElement)) {
         throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        const { harnessApp } =
+          /** @type {typeof globalThis & HarnessGlobals} */
+          (globalThis);
+        return (
+          crash.hidden === false ||
+          (Number(document.body.dataset["done"]) > count && !harnessApp.busy && !harnessApp.drawing)
+        );
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
       }
-      const { harnessApp } =
-        /** @type {typeof globalThis & HarnessGlobals} */
-        (globalThis);
-      return (
-        crash.hidden === false ||
-        (Number(document.body.dataset["done"]) > count && !harnessApp.busy && !harnessApp.drawing)
-      );
     },
     before,
     { timeout: ms },
@@ -208,7 +277,7 @@ export const project = async (page, lon, lat) =>
  * Wait until the camera rests, so screen positions are stable.
  * @param {Page} page - the app page
  */
-async function waitCameraRest(page) {
+export async function waitCameraRest(page) {
   await page.waitForFunction(
     () =>
       !(
@@ -249,9 +318,11 @@ function expectMonotonic(seq) {
       last = -1;
     } else if (value === 0 && last === -1) {
       last = 0;
-    } else {
+    } else if (typeof value === "number") {
       expect(value).toBeGreaterThanOrEqual(last);
       last = value;
+    } else {
+      throw new Error("unreachable: a progress value is a number or the end");
     }
   }
 }
@@ -308,12 +379,15 @@ const localIndex = () => {
  */
 export const localRow = (name) => {
   const [row] = localIndex()
-    .filter((candidate) => candidate[1] === name && (candidate[6] > 0 || candidate[7] > 0))
+    .filter((candidate) => candidate[1] === name)
     .toSorted((first, second) => second[7] - first[7]);
   if (row === undefined) {
     throw new Error(`no resort ${name} in the local data build`);
+  } else if (row !== undefined) {
+    return row;
+  } else {
+    throw new Error("unreachable: the local build holds the resort or not");
   }
-  return row;
 };
 
 /**
@@ -336,7 +410,9 @@ export const localArea = (row) => {
  */
 export async function loadRow(page, row) {
   await page.locator("#search").fill(row[1]);
-  const match = page.locator("#matches li", { hasText: `${row[1]} (${row[2]})` }).first();
+  // The match must be this resort's whole line: "See (AT)" is also part of "Zell am See (AT)", which lists first.
+  const line = `${row[1]} (${row[2]}) · ${String(row[7])} km`;
+  const match = page.locator("#matches").getByText(line, { exact: true });
   await act(page, async () => match.click());
   await waitCameraRest(page);
 }
@@ -353,8 +429,74 @@ export function itemAt(items, index) {
   const item = items.at(index);
   if (item === undefined) {
     throw new Error(`no item ${String(index)} in a list of ${String(items.length)}`);
+  } else if (item !== undefined) {
+    return item;
+  } else {
+    throw new Error("unreachable: the list holds the item or not");
   }
-  return item;
+}
+
+/**
+ * The screen positions of points on the terrain, with the camera zoomed out about its centre until a click on every one lands on the map canvas. Framing a box frames it at sea level, while the map draws each point at its terrain height, which at close zoom pushes a high corner outside the frame, onto the attribution or a panel; each step zooms out by the farthest point's overshoot of the lasso frame, which lies inside the free map area.
+ * @param {Page} page - the app page
+ * @param {readonly [number, number][]} lonLats - the points
+ * @returns {Promise<ScreenPoint[]>} their screen positions, every one on the map canvas
+ * @throws {Error} when zooming out does not bring every point onto the map canvas
+ */
+async function framedCorners(page, lonLats) {
+  const viewport = page.viewportSize();
+  if (viewport === null) {
+    throw new Error("the page has no viewport size");
+  } else if (viewport !== null) {
+    const frame = {
+      left: LASSO_PADDING.left,
+      right: viewport.width - LASSO_PADDING.right,
+      top: LASSO_PADDING.top,
+      bottom: viewport.height - LASSO_PADDING.bottom,
+    };
+    const centre = { x: (frame.left + frame.right) / 2, y: (frame.top + frame.bottom) / 2 };
+    for (let step = 0; step < FRAME_STEPS; step += 1) {
+      /** @type {ScreenPoint[]} */
+      const points = [];
+      for (const [lon, lat] of lonLats) {
+        points.push(await project(page, lon, lat));
+      }
+      // How far beyond the frame the farthest point lies, as a ratio of its offset from the frame centre to the frame's half size.
+      const ratio = Math.max(
+        ...points.map((point) =>
+          Math.max(
+            Math.abs(point.x - centre.x) / ((frame.right - frame.left) / 2),
+            Math.abs(point.y - centre.y) / ((frame.bottom - frame.top) / 2),
+          ),
+        ),
+      );
+      // Done once each point lands on the map canvas itself, clear of the sidebar, the panel and the attribution.
+      const onMap = await page.evaluate((screen) => {
+        const canvas =
+          /** @type {typeof globalThis & HarnessGlobals} */
+          (globalThis).harnessApp.view.map.getCanvas();
+        return screen.every((point) => document.elementFromPoint(point.x, point.y) === canvas);
+      }, points);
+      if (onMap) {
+        return points;
+      } else if (ratio <= 1) {
+        throw new Error(`a point inside the lasso frame lies off the map canvas: ${JSON.stringify(points)}`);
+      } else if (ratio > 1) {
+        await page.evaluate((zoomOut) => {
+          const { map } =
+            /** @type {typeof globalThis & HarnessGlobals} */
+            (globalThis).harnessApp.view;
+          map.jumpTo({ zoom: map.getZoom() - zoomOut });
+        }, Math.log2(ratio));
+        await waitCameraRest(page);
+      } else {
+        throw new Error("unreachable: the points lie beyond the frame or not");
+      }
+    }
+    throw new Error(`${String(FRAME_STEPS)} zoom steps did not frame ${JSON.stringify(lonLats)}`);
+  } else {
+    throw new Error("unreachable: the page has a viewport size or not");
+  }
 }
 
 /**
@@ -377,9 +519,6 @@ export async function lassoBox(page, label, [west, south, east, north], ms) {
     (globalThis).harnessApp.view.map.fitBounds(corners, { padding, duration: 0, pitch: 0, bearing: 0 });
   }, /** @type {[typeof bounds, typeof LASSO_PADDING]} */ ([bounds, LASSO_PADDING]));
   await waitCameraRest(page);
-  await enterMode(page, label);
-  /** @type {ScreenPoint[]} */
-  const corners = [];
   /** @type {[number, number][]} */
   const lonLats = [
     [west, south],
@@ -387,9 +526,8 @@ export async function lassoBox(page, label, [west, south, east, north], ms) {
     [east, north],
     [west, north],
   ];
-  for (const [lon, lat] of lonLats) {
-    corners.push(await project(page, lon, lat));
-  }
+  const corners = await framedCorners(page, lonLats);
+  await enterMode(page, label);
   for (const corner of corners.slice(0, -1)) {
     await act(page, async () => clickAt(page, corner));
   }
@@ -428,8 +566,11 @@ export async function routesBothWays(page, from, to) {
     );
     if (routes === null) {
       throw new Error("the route planner shows routes but holds none");
+    } else if (routes !== null) {
+      out.push(routes);
+    } else {
+      throw new Error("unreachable: the route planner holds routes or not");
     }
-    out.push(routes);
   }
   return out;
 }
@@ -440,3 +581,155 @@ export async function routesBothWays(page, from, to) {
  * @returns {Promise<string>} the summary as shown
  */
 export const summaryText = async (page) => page.locator("[data-summary]").innerText();
+
+/**
+ * The cells of the given cell range a mosaic holds.
+ * @param {readonly PlannerRect[]} rects - the disjoint rectangles of the mosaic
+ * @param {PlannerRect} range - the cell range as a rectangle
+ * @returns {number} the cells of the range the mosaic holds
+ */
+const heldCells = (rects, range) =>
+  rects.reduce(
+    (sum, rect) =>
+      sum +
+      Math.max(0, Math.min(rect.row0 + rect.rows, range.row0 + range.rows) - Math.max(rect.row0, range.row0)) *
+        Math.max(0, Math.min(rect.col0 + rect.cols, range.col0 + range.cols) - Math.max(rect.col0, range.col0)),
+    0,
+  );
+
+/**
+ * The point of an edge line a click aims at: of a few evenly spread points along it, the one farthest from every other edge, so the click hits this edge and no edge beside it.
+ * @param {import("../../../docs/js/eurodem.mjs").TerrainEdge} edge - the edge to click
+ * @param {readonly import("../../../docs/js/eurodem.mjs").TerrainEdge[]} edges - every edge of the loaded terrain
+ * @returns {[number, number]} the point, lon and lat
+ */
+const clickPoint = (edge, edges) => {
+  const [[lon0, lat0], [lon1, lat1]] = edge.line;
+  const others = edges.filter((other) => other !== edge);
+  /**
+   * The plane distance in degrees of latitude from a point to the nearest other edge line.
+   * @param {[number, number]} point - the point
+   * @returns {number} the distance, Infinity without another edge
+   */
+  const clearance = ([lon, lat]) =>
+    Math.min(
+      Infinity,
+      ...others.map((other) => {
+        const [[a0, b0], [a1, b1]] = other.line;
+        const kx = Math.cos((lat * Math.PI) / HALF_TURN_DEG);
+        const [dx, dy] = [(a1 - a0) * kx, b1 - b0];
+        const t = Math.max(0, Math.min(1, ((lon - a0) * kx * dx + (lat - b0) * dy) / (dx * dx + dy * dy)));
+        return Math.hypot((lon - a0) * kx - t * dx, lat - b0 - t * dy);
+      }),
+    );
+  /** @type {[number, number][]} */
+  const points = CLICK_FRACTIONS.map((f) => [lon0 + f * (lon1 - lon0), lat0 + f * (lat1 - lat0)]);
+  return points.reduce(
+    (best, point) => {
+      const isClearer = clearance(point) > clearance(best);
+      if (isClearer) {
+        return point;
+      } else if (!isClearer) {
+        return best;
+      } else {
+        throw new Error("unreachable: a point is clearer or not");
+      }
+    },
+    itemAt(points, 0),
+  );
+};
+
+/**
+ * Grow the loaded terrain once by a click on the edge that adds the most cells of the range.
+ * @param {Page} page - the app page
+ * @param {readonly PlannerRect[]} loaded - the loaded terrain's rectangles
+ * @param {PlannerRect} range - the box's cell range as a rectangle
+ * @param {number} held - the cells of the range the loaded terrain holds
+ * @param {[number, number, number, number]} box - west, south, east and north of the box
+ * @throws {Error} when no edge grows the terrain over the box, or the click does not grow it as predicted
+ */
+async function growTowards(page, loaded, range, held, box) {
+  const edges = terrainEdges(loaded);
+  const ranked = edges
+    .map((edge) => {
+      const grown = grownMosaic(loaded, edge.rect, edge.side);
+      return { edge, grown, gain: heldCells(grown, range) - held };
+    })
+    .toSorted((first, second) => second.gain - first.gain);
+  const best = ranked[0];
+  if (best === undefined || best.gain === 0) {
+    throw new Error(`no edge of the loaded terrain grows it over ${JSON.stringify(box)}`);
+  } else if (best !== undefined && best.gain !== 0) {
+    const centre = clickPoint(best.edge, edges);
+    // Top down over the click point, once the map has drawn the edge there, so the click hits it.
+    await page.evaluate(async (point) => {
+      const { map } =
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.view;
+      await new Promise((resolve) => {
+        map.once("idle", resolve);
+        map.jumpTo({
+          center: point,
+          zoom: 12,
+          pitch: 0,
+          bearing: 0,
+          padding: { top: 0, bottom: 0, left: 0, right: 0 },
+        });
+        map.triggerRepaint();
+      });
+    }, centre);
+    await waitCameraRest(page);
+    const point = await project(page, centre[0], centre[1]);
+    await page.mouse.move(point.x, point.y, { steps: 2 });
+    await act(page, async () => clickAt(page, point));
+    const { dem_window: grownTerrain } = await appState(page);
+    if (grownTerrain === null) {
+      throw new Error("a click on an edge dropped the terrain");
+    } else if (grownTerrain !== null) {
+      const { rects } = grownTerrain;
+      const same =
+        rects.length === best.grown.length && best.grown.every((rect) => rects.some((other) => sameRect(rect, other)));
+      if (!same) {
+        throw new Error(
+          `a click on the ${best.edge.side} edge did not grow the terrain as predicted: ${JSON.stringify(rects)} instead of ${JSON.stringify(best.grown)}`,
+        );
+      } else if (same) {
+        // The click grew the terrain as predicted: the next round sees whether it covers the box.
+      } else {
+        throw new Error("unreachable: the terrain grew as predicted or not");
+      }
+    } else {
+      throw new Error("unreachable: the click kept the terrain or dropped it");
+    }
+  } else {
+    throw new Error("unreachable: an edge grows the terrain or none does");
+  }
+}
+
+/**
+ * Load terrain over a box the way a user does, by clicking with the real mouse edges of the loaded terrain until the mosaic holds every cell the box samples. Each click is chosen from the mosaic alone: the edge whose next range adds the most cells of the box, so every click adds some and the loop ends; a click that leaves the mosaic other than the mosaic predicts fails at once.
+ * @param {Page} page - the app page
+ * @param {[number, number, number, number]} box - west, south, east and north of the box
+ * @throws {Error} when no terrain is loaded, no edge grows the terrain over the box, or a click does not grow the terrain as predicted
+ */
+export async function loadTerrainOver(page, box) {
+  const [west, south, east, north] = box;
+  const range = rectOfRange(cellRange({ west, south, east, north }));
+  for (;;) {
+    const { dem_window: terrain } = await appState(page);
+    if (terrain === null) {
+      throw new Error("no terrain is loaded to grow");
+    } else if (terrain !== null) {
+      const held = heldCells(terrain.rects, range);
+      if (held === range.rows * range.cols) {
+        return;
+      } else if (held !== range.rows * range.cols) {
+        await growTowards(page, terrain.rects, range, held, box);
+      } else {
+        throw new Error("unreachable: the terrain covers the box or not");
+      }
+    } else {
+      throw new Error("unreachable: terrain is loaded or not");
+    }
+  }
+}

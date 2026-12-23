@@ -2,23 +2,24 @@
 import {
   areasToFetch,
   canAccept,
-  cellsTouching,
-  clipCells,
   colourOf,
   extremaOf,
-  segmentMeetsBox,
-  featuresBox,
   hubLinkFeatures,
   kmByColour,
   liftWarningSentence,
   noteSentence,
+  fmtM,
+  fmtCut,
   objectWarnings,
   pxPerMetreZ0,
   REFUSALS,
   refusalSentence,
-  routeLegs,
+  routeBestFor,
+  routeLegText,
+  routeRgba,
   searchIndex,
   slopeSegments,
+  slopeWarnings,
   union,
 } from "../../../docs/js/state.mjs";
 import { CLIENT_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
@@ -28,8 +29,6 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 /**
- * @typedef {import("../../../docs/js/state.mjs").AreaFeature} AreaFeature
- * @typedef {import("../../../docs/js/state.mjs").CellRow} CellRow
  * @typedef {import("../../../docs/js/state.mjs").IndexRow} IndexRow
  * @typedef {import("../../../docs/js/protocol.mjs").LonLat} LonLat
  */
@@ -51,13 +50,25 @@ const pythonEnum = (name) => {
   const start = lines.indexOf(`class ${name}(StrEnum):`);
   if (start === -1) {
     throw new Error(`kinds.py defines no StrEnum ${name}`);
+  } else if (start !== -1) {
+    const body = lines.slice(start + 1);
+    const end = body.findIndex((line) => line !== "" && !line.startsWith(INDENT));
+    let members = body;
+    if (end !== -1) {
+      members = body.slice(0, end);
+    }
+    /** @type {string[]} */
+    const values = [];
+    for (const line of members) {
+      const match = ENUM_MEMBER.exec(line);
+      if (match !== null && match.groups !== undefined) {
+        values.push(String(match.groups["value"]));
+      }
+    }
+    return values;
+  } else {
+    throw new Error("unreachable: kinds.py defines the StrEnum or not");
   }
-  const body = lines.slice(start + 1);
-  const end = body.findIndex((line) => line !== "" && !line.startsWith(INDENT));
-  return (end === -1 ? body : body.slice(0, end)).flatMap((line) => {
-    const match = ENUM_MEMBER.exec(line);
-    return match === null || match.groups === undefined ? [] : String(match.groups["value"]);
-  });
 };
 
 /**
@@ -82,19 +93,15 @@ const KRANZEGG = "25ee088e6dc7293a78ff6d3cbeef6526c5495df3";
  * @param {string} right - the other
  * @returns {number} negative, zero or positive
  */
-const byCodeUnits = (left, right) => (left < right ? -1 : Number(left > right));
-
-/**
- * A run feature on the given line.
- * @param {string} id - the run id
- * @param {LonLat[]} coords - the line
- * @returns {AreaFeature} the feature
- */
-const line = (id, coords) => ({
-  type: "Feature",
-  properties: { kind: "run", id },
-  geometry: { type: "LineString", coordinates: coords },
-});
+const byCodeUnits = (left, right) => {
+  if (left < right) {
+    return -1;
+  } else if (left >= right) {
+    return Number(left > right);
+  } else {
+    throw new Error("unreachable: two strings are ordered");
+  }
+};
 
 await test("every refusal reason has its sentence, and the extension refusal reads exactly as the guide says", () => {
   const details = {
@@ -112,7 +119,6 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     merge_no_descent: {},
     node_not_deletable: { why: "lift station" },
     not_adjacent: {},
-    insert_too_close: { distance: 12, limit: 30 },
     no_route: { why: "separate" },
     same_node: {},
     no_valid_extension: {},
@@ -121,9 +127,11 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     invalid_capacity: {},
     line_profile: {},
     nothing_to_connect: {},
-    no_connection: {},
+    no_lift_fits: {},
     lasso_too_large: {},
     too_steep: { steep: 47.3, cap: 43.5 },
+    design_changed: {},
+    drop_not_followed: {},
   };
   // Every reason of the planner's enum, and no other, has a sentence and a case here.
   const reasons = pythonEnum("RefusalReason").toSorted(byCodeUnits);
@@ -140,9 +148,9 @@ await test("every refusal reason has its sentence, and the extension refusal rea
   for (const why of ["lift station", "shared junction", "sole segment"]) {
     assert.match(refusalSentence({ reason: "node_not_deletable", detail: { why } }), /delete the/u);
   }
-  for (const why of ["separate", "direction"]) {
-    assert.match(refusalSentence({ reason: "no_route", detail: { why } }), /^No route /u);
-  }
+  assert.match(refusalSentence({ reason: "no_route", detail: { why: "separate" } }), /^No route /u);
+  assert.match(refusalSentence({ reason: "no_route", detail: { why: "direction" } }), /^No route /u);
+  assert.throws(() => refusalSentence({ reason: "no_route", detail: { why: "unknown" } }));
   assert.throws(() => refusalSentence({ reason: "something_else", detail: {} }));
   assert.throws(() => refusalSentence({ reason: "node_not_deletable", detail: { why: "unknown" } }));
 });
@@ -168,8 +176,10 @@ await test("lift notes and warnings compare with real lifts of the type", () => 
   assert.match(liftWarningSentence({ field: "pylons", band: "none" }, "aerial_tram"), /without pylons/u);
   assert.throws(() => noteSentence({ field: "speed", band: "high" }, "chairlift"));
   assert.throws(() => liftWarningSentence({ field: "pylons", band: "other" }, "chairlift"));
+  // The pylon fallbacks are gone: every lift gets a strict layout, so their bands are broken contracts now.
+  assert.throws(() => liftWarningSentence({ field: "pylons", band: "doubled_span" }, "chairlift"));
+  assert.throws(() => liftWarningSentence({ field: "pylons", band: "reduced_clearance" }, "chairlift"));
   // A proposal lift carries the same {field, band} entries; any other shape is a broken contract.
-  assert.match(liftWarningSentence({ field: "pylons", band: "doubled_span" }, "chairlift"), /doubled spans/u);
   /** @type {unknown} */
   const extraKey = { field: "length", band: "high", value: 3 };
   assert.throws(() => noteSentence(/** @type {{field: string, band: string}} */ (extraKey), "chairlift"), TypeError);
@@ -181,12 +191,29 @@ await test("lift notes and warnings compare with real lifts of the type", () => 
   );
 });
 
-await test("connectivity warnings stay silent while no core exists", () => {
-  assert.deepEqual(objectWarnings({ in_core: null, one_way: null }), []);
-  assert.deepEqual(objectWarnings({ in_core: false, one_way: true }), [
+await test("connectivity warnings stay silent while no core exists, and name a disconnected object and a dead end apart", () => {
+  assert.deepEqual(objectWarnings({ reach: null }), []);
+  assert.deepEqual(objectWarnings({ reach: "core" }), []);
+  // Regression: a dead end a skier reaches from the core was also called disconnected from it.
+  assert.deepEqual(objectWarnings({ reach: "dead_end" }), ["One-way trip"]);
+  assert.deepEqual(objectWarnings({ reach: "disconnected" }), ["Disconnected from the core area"]);
+});
+
+await test("a slope that needs pushing says how much, after its connectivity warnings", () => {
+  assert.deepEqual(slopeWarnings({ reach: "core", push: null, earthwork: null }), []);
+  assert.deepEqual(slopeWarnings({ reach: "disconnected", push: 12.4, earthwork: null }), [
     "Disconnected from the core area",
-    "One-way trip",
+    `Needs pushing: ${fmtM(12.4)}`,
   ]);
+});
+
+await test("a slope with heavy earthwork says how deep a side cut it needs and over how long, after its push", () => {
+  const cut = { height: 4.83, length: 1234 };
+  assert.deepEqual(slopeWarnings({ reach: "core", push: 9, earthwork: cut }), [
+    `Needs pushing: ${fmtM(9)}`,
+    fmtCut(cut),
+  ]);
+  assert.equal(fmtCut(cut), "🚜 Heavy earthwork: up to 4.8 m vertical side cut over 1,234 m");
 });
 
 await test("advanced and expert runs are both black; an unknown class is a broken contract", () => {
@@ -201,15 +228,12 @@ await test("advanced and expert runs are both black; an unknown class is a broke
   assert.throws(() => colourOf("freeride"));
 });
 
-await test("search folds case and accents and lists only areas inside the terrain coverage", () => {
+await test("search folds case and accents", () => {
   assert.deepEqual(
     searchIndex(index, "grunten", 8).map((row) => row[0]),
     [GRUENTEN],
   );
   assert.deepEqual(searchIndex(index, "  ", 8), []);
-  /** @type {IndexRow[]} */
-  const outside = [["x", "Grünten Nord", "DE", 18, 50, [18, 50, 18.1, 50.1], 1, 1]];
-  assert.deepEqual(searchIndex(outside, "Grünten", 8), []);
 });
 
 await test("choosing a resort fetches exactly that resort, never an overlapping neighbour, and nothing already loaded", () => {
@@ -217,120 +241,13 @@ await test("choosing a resort fetches exactly that resort, never an overlapping 
   const chosen = index.find((row) => row[0] === GRUENTEN);
   if (chosen === undefined) {
     throw new Error("the fixture index lacks Grünten");
+  } else if (chosen !== undefined) {
+    assert.deepEqual(areasToFetch(chosen, new Set()), [GRUENTEN]);
+    assert.deepEqual(areasToFetch(chosen, new Set([KRANZEGG])), [GRUENTEN]);
+    assert.deepEqual(areasToFetch(chosen, new Set([GRUENTEN])), []);
+  } else {
+    throw new Error("unreachable: the fixture index holds Grünten or not");
   }
-  assert.deepEqual(areasToFetch(chosen, new Set()), [GRUENTEN]);
-  assert.deepEqual(areasToFetch(chosen, new Set([KRANZEGG])), [GRUENTEN]);
-  assert.deepEqual(areasToFetch(chosen, new Set([GRUENTEN])), []);
-});
-
-await test("the search lists no area without a lift or a downhill kilometre", () => {
-  // Regression: an empty alpinfans entry ("Silvretta Arena Ischgl/Samnaun", 0 lifts, 0 km) showed as a second Ischgl.
-  /** @type {IndexRow[]} */
-  const rows = [
-    ["a", "Ischgl/Samnaun", "AT", 10.3, 46.9, [10.28, 46.92, 10.4, 47.01], 46, 156.8],
-    ["b", "Silvretta Arena Ischgl/Samnaun", "AT", 10.3, 46.9, [10.3, 46.94, 10.36, 46.99], 0, 0],
-  ];
-  assert.deepEqual(
-    searchIndex(rows, "ischgl", 8).map((row) => row[0]),
-    ["a"],
-  );
-});
-
-await test("unassigned cells are fetched when they touch the resorts", () => {
-  /** @type {CellRow[]} */
-  const cells = [
-    ["1_1", [10, 47, 10.25, 47.25]],
-    ["1_2", [11, 47, 11.25, 47.25]],
-  ];
-  const box = { west: 10.2, south: 47.1, east: 10.3, north: 47.2 };
-  assert.deepEqual(cellsTouching(cells, [box]), ["1_1"]);
-});
-
-await test("an unassigned cell brings only the features that reach into the resort, and the window fits them", () => {
-  // Regression: a quarter-degree cell was imported whole and the window grew to its full extent.
-  const cell = {
-    type: "FeatureCollection",
-    id: "cell:x",
-    features: [
-      line("near", [
-        [10.21, 47.1],
-        [10.3, 47.12],
-      ]),
-      line("far", [
-        [10.9, 47.2],
-        [10.95, 47.21],
-      ]),
-    ],
-  };
-  const resort = { west: 10.1, south: 47.05, east: 10.25, north: 47.15 };
-  const [clipped] = clipCells([cell], [resort], 0.05);
-  if (clipped === undefined) {
-    throw new Error("clipping dropped the cell");
-  }
-  assert.deepEqual(
-    clipped.features.map((feature) => feature.properties.id),
-    ["near"],
-  );
-  assert.deepEqual(featuresBox([clipped]), { west: 10.21, south: 47.1, east: 10.3, north: 47.12 });
-  assert.equal(featuresBox([{ features: [] }]), null);
-});
-
-await test("two distant resorts bring only the cells each resort's own box touches", () => {
-  // Regression: cells were picked from the union box of all resorts, which also swept in every cell between them.
-  /** @type {CellRow[]} */
-  const cells = [
-    ["a", [10, 47, 10.25, 47.25]],
-    ["between", [10.5, 47, 10.75, 47.25]],
-    ["b", [11, 47, 11.25, 47.25]],
-  ];
-  const west = { west: 10.1, south: 47.1, east: 10.2, north: 47.2 };
-  const east = { west: 11.1, south: 47.1, east: 11.2, north: 47.2 };
-  assert.deepEqual(cellsTouching(cells, [west, east]), ["a", "b"]);
-});
-
-await test("a line crossing the resort with every vertex outside it still comes with the resort", () => {
-  // Regression: features were kept by their vertices only, so a long segment straight across the box was dropped.
-  const resort = { west: 10.1, south: 47.1, east: 10.2, north: 47.2 };
-  const cell = {
-    type: "FeatureCollection",
-    id: "cell:x",
-    features: [
-      line("across", [
-        [10, 47.15],
-        [10.3, 47.15],
-      ]),
-      line("diagonal-miss", [
-        [10.24, 47.1],
-        [10.3, 47.16],
-      ]),
-      line("diagonal-cut", [
-        [10.05, 47.12],
-        [10.15, 47.25],
-      ]),
-    ],
-  };
-  const [clipped] = clipCells([cell], [resort], 0);
-  if (clipped === undefined) {
-    throw new Error("clipping dropped the cell");
-  }
-  assert.deepEqual(
-    clipped.features.map((feature) => feature.properties.id),
-    ["across", "diagonal-cut"],
-  );
-  assert.ok(segmentMeetsBox([10.15, 47], [10.15, 47.3], resort));
-  assert.ok(!segmentMeetsBox([10.21, 47], [10.21, 47.3], resort));
-  assert.ok(segmentMeetsBox([10.2, 47.3], [10.2, 47.25], { ...resort, north: 47.25 }));
-});
-
-await test("a cell that only shares an edge or a corner with the resort is fetched too", () => {
-  /** @type {CellRow[]} */
-  const cells = [
-    ["edge", [10.25, 47, 10.5, 47.25]],
-    ["corner", [10.25, 47.25, 10.5, 47.5]],
-    ["apart", [10.5, 47, 10.75, 47.25]],
-  ];
-  const box = { west: 10.1, south: 47.1, east: 10.25, north: 47.25 };
-  assert.deepEqual(cellsTouching(cells, [box]), ["edge", "corner"]);
 });
 
 await test("a proposal can be accepted once nothing it depends on is pending", () => {
@@ -374,44 +291,93 @@ await test("walk connections are drawn from their own end coordinates", () => {
   assert.equal(itemAt(features, 0).properties.both, false);
 });
 
-await test("route legs join steps on one object by kind and id, never by display name", () => {
-  // Regression: two adjacent slopes that share a name ("Talabfahrt") became one instruction.
-  /** @type {import("../../../docs/js/protocol.mjs").RouteStep[]} */
-  const steps = [
-    { kind: "slope", id: "s1" },
-    { kind: "slope", id: "s1" },
-    { kind: "slope", id: "s2" },
-    { kind: "walk", id: "" },
-    { kind: "walk", id: "" },
-    { kind: "lift", id: "l1" },
-    { kind: "lift_down", id: "l1" },
-    { kind: "slope", id: "s1" },
-  ];
-  assert.deepEqual(
-    routeLegs(steps).map((step) => [step.kind, step.id]),
-    [
-      ["slope", "s1"],
-      ["slope", "s2"],
-      ["walk", ""],
-      ["lift", "l1"],
-      ["lift_down", "l1"],
-      ["slope", "s1"],
-    ],
+/**
+ * A slope of a test state, with only what a route leg reads.
+ * @param {string} id - its id
+ * @param {string} name - its name
+ * @param {string} runClass - its class
+ */
+const legSlope = (id, name, runClass) => ({ id, name, class: runClass });
+
+/**
+ * A route of a test, with only the criteria it wins.
+ * @param {import("../../../docs/js/protocol.mjs").Criterion[]} criteria - the criteria
+ * @returns {import("../../../docs/js/protocol.mjs").Route} the route
+ */
+const wonRoute = (criteria) =>
+  /** @type {import("../../../docs/js/protocol.mjs").Route} */ (/** @type {unknown} */ ({ criteria }));
+
+await test("a route leg reads as a lift by its type's icon and name, or as its first three slopes and walks", () => {
+  const state = /** @type {import("../../../docs/js/protocol.mjs").State} */ (
+    /** @type {unknown} */ ({
+      slopes: [
+        legSlope("s1", "Talabfahrt", "novice"),
+        legSlope("s2", "Talabfahrt", "intermediate"),
+        legSlope("s3", "Velillscharte", "advanced"),
+        legSlope("s4", "Höllenkar", "expert"),
+      ],
+      lifts: [{ id: "l1", name: "Silvrettabahn", type: "gondola" }],
+    })
   );
-  assert.deepEqual(routeLegs([]), []);
+  assert.equal(routeLegText({ kind: "lift", id: "l1" }, state), "🚡 Silvrettabahn");
+  assert.equal(routeLegText({ kind: "lift_down", id: "l1" }, state), "🚡 Silvrettabahn (down)");
+  // Two adjacent slopes of one name stay two parts, each after its own difficulty's dot.
+  assert.equal(
+    routeLegText(
+      {
+        kind: "ski",
+        parts: [
+          { kind: "slope", id: "s1" },
+          { kind: "slope", id: "s2" },
+          { kind: "walk", id: "" },
+        ],
+      },
+      state,
+    ),
+    "⛷️ 🟢 Talabfahrt · 🔴 Talabfahrt · 🚶 Walk",
+  );
+  // A leg of more slopes than it names ends in an ellipsis.
+  assert.equal(
+    routeLegText(
+      {
+        kind: "ski",
+        parts: [
+          { kind: "slope", id: "s1" },
+          { kind: "slope", id: "s2" },
+          { kind: "slope", id: "s3" },
+          { kind: "slope", id: "s4" },
+        ],
+      },
+      state,
+    ),
+    "⛷️ 🟢 Talabfahrt · 🔴 Talabfahrt · ⚫ Velillscharte …",
+  );
+  // A leg naming an object the state does not hold is a broken contract.
+  assert.throws(() => routeLegText({ kind: "lift", id: "gone" }, state));
+});
+
+await test("a route's colour and best-for sentence follow the first criterion it wins and its cap", () => {
+  // A route that wins both criteria is drawn in the colour of the fewest lifts.
+  assert.deepEqual(routeRgba(wonRoute(["fewest_lifts", "shortest_slope"])), [0, 200, 210, 150]);
+  assert.deepEqual(routeRgba(wonRoute(["shortest_slope"])), [240, 200, 20, 150]);
+  assert.equal(
+    routeBestFor(wonRoute(["fewest_lifts", "shortest_slope"]), "intermediate"),
+    "Best for: fewest lifts, shortest slope · max red",
+  );
+  assert.equal(routeBestFor(wonRoute(["shortest_slope"]), "advanced"), "Best for: shortest slope · max black");
 });
 
 await test("extrema and box unions stream over any number of values and refuse an empty input", () => {
   // Regression: Math.min(...values) passed whole coordinate arrays as argument lists, which the engine caps.
-  const many = Array.from({ length: 1_000_000 }, (_value, index) => (-1) ** index * index);
+  const many = Array.from({ length: 1_000_000 }, (_value, position) => (-1) ** position * position);
   assert.deepEqual(extremaOf(many), { min: -999_999, max: 999_998 });
   assert.deepEqual(extremaOf([3]), { min: 3, max: 3 });
   assert.throws(() => extremaOf([]), /no values/u);
-  const boxes = Array.from({ length: 300_000 }, (_value, index) => ({
-    west: index,
-    south: -index,
-    east: index + 1,
-    north: 1 - index,
+  const boxes = Array.from({ length: 300_000 }, (_value, position) => ({
+    west: position,
+    south: -position,
+    east: position + 1,
+    north: 1 - position,
   }));
   assert.deepEqual(union(boxes), { west: 0, south: -299_999, east: 300_000, north: 1 });
   assert.throws(() => union([]), /no values/u);

@@ -33,41 +33,52 @@ const TIMEOUT_BUDGETS = 60;
 const MS_PER_S = 1000;
 
 /**
- * Load a resort of the local data build and find the source id of its named lift.
+ * Load a resort of the local data build that holds the named lift; the name, not the source id, which changes with
+ * every data build, names the lift.
  * @param {Page} page - the app page
  * @param {CaseEnd} end - the resort and the lift's name
- * @returns {Promise<string>} the lift's source id
+ * @returns {Promise<string>} the lift's name
  * @throws {Error} when the resort has no lift of that name
  */
 async function loadEnd(page, [resort, lift]) {
   const row = localRow(resort);
-  const feature = localArea(row).features.find(
+  const named = localArea(row).features.some(
     (candidate) => candidate.properties.kind === "lift" && candidate.properties.name === lift,
   );
-  if (feature === undefined) {
+  if (!named) {
     throw new Error(`${resort} has no lift ${lift}`);
+  } else if (named) {
+    await loadRow(page, row);
+    return lift;
+  } else {
+    throw new Error("unreachable: the resort has the lift or not");
   }
-  await loadRow(page, row);
-  return feature.properties.id;
 }
 
 /**
- * The top station of the real lift with this source id.
+ * The top station of the one real lift of this name.
  * @param {PlannerState} state - the planner state
- * @param {string} sourceId - the lift's source id
+ * @param {string} name - the lift's name
  * @returns {PlannerNode} its top station
- * @throws {Error} when the state holds no such lift or station
+ * @throws {Error} when the state holds no single lift of that name, or no such station
  */
-function topStation(state, sourceId) {
-  const lift = state.lifts.find((candidate) => candidate.source_id === sourceId);
-  if (lift === undefined) {
-    throw new Error(`no lift with source id ${sourceId}`);
+function topStation(state, name) {
+  const named = state.lifts.filter((candidate) => candidate.source_id !== null && candidate.name === name);
+  const lift = named[0];
+  if (lift === undefined || named.length !== 1) {
+    throw new Error(`${String(named.length)} real lifts named ${name}`);
+  } else if (lift !== undefined && named.length === 1) {
+    const top = state.nodes.find((node) => node.id === lift.top);
+    if (top === undefined) {
+      throw new Error(`no top station ${lift.top}`);
+    } else if (top !== undefined) {
+      return top;
+    } else {
+      throw new Error("unreachable: the top station exists or not");
+    }
+  } else {
+    throw new Error("unreachable: the state holds one lift of that name or not");
   }
-  const top = state.nodes.find((node) => node.id === lift.top);
-  if (top === undefined) {
-    throw new Error(`no top station ${lift.top}`);
-  }
-  return top;
 }
 
 /**
@@ -99,9 +110,9 @@ for (const { ends, pad_deg: PAD_DEG } of CASES) {
     expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
     test.setTimeout(900_000);
     const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-    const ids = [await loadEnd(page, endA), await loadEnd(page, endB)];
+    const names = [await loadEnd(page, endA), await loadEnd(page, endB)];
     const before = await appState(page);
-    const tops = ids.map((id) => topStation(before, id));
+    const tops = names.map((name) => topStation(before, name));
     const [topA, topB] = [itemAt(tops, 0), itemAt(tops, 1)];
     /** @type {[number, number, number, number]} */
     const box = [

@@ -1,22 +1,7 @@
 #!/usr/bin/env python3
-"""Ski-resort data lookups from the alpinfans explorer (OpenSkiMap / OpenStreetMap), the planner's only lift and run source.
+"""Ski-resort lookups from alpinfans (OpenSkiMap / OpenStreetMap), the planner's only lift and run source; see --help.
 
-Lookup commands:
-  version                              current alpinfans data version (data-build freshness)
-  resort "<name>" [--cc XX]            find an area by name substring (+ optional country)
-  facts <area_id>                      one area: km by colour, longest run, vertical drop, operating lifts, elevation
-  country <ISO2> [--min N] [--top N]   a country's areas ranked by groomed km
-  combine <area_id> [<area_id>...]     sum groomed km across the areas of one lift-ticket domain
-  lift <area_id> "<lift-name>"         every alpinfans field of the matching lift(s)
-
-Planner commands (planner lift types, planner units):
-  lifts <area_id>                      every lift: planner type, length, vertical, rise, capacity, occupancy, duration, speed
-  runs <area_id>                       every run: class, length, drop, mean grade
-  liftstats [ids...] [--cc XX --min N --top N]   per-planner-type percentiles over many areas (+ implied tram dwell)
-  runstats  [ids...] [--cc XX --min N --top N]   per-class percentiles of run length, drop and mean grade
-
-Every command fails fast: a bad id, country or network error prints a clear `ERROR: ...` to stderr and exits 2.
-Lengths, elevations, capacity, occupancy and duration are alpinfans attributes as published (0 = unpublished = null); nothing is draped on a DEM here.
+Run it with the repo's .venv: the lift-type table, its exclusions and the lift types are skicore's own, never a copy.
 Editing rule: never edit this file by insertion; rewrite the whole file in one go so the constants stay at the top.
 """
 
@@ -25,20 +10,23 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from functools import cache
+from typing import Any
 
-CACHE = os.path.join(tempfile.gettempdir(), "af_ski_cache")
-os.makedirs(CACHE, exist_ok=True)
+from skicore.constants import ALPINFANS_DIFFICULTY, ALPINFANS_EXCLUDED_LIFT_TYPES, ALPINFANS_LIFT_TYPE, IMPORT_STATUS
+from skicore.kinds import LiftType
+
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
 AF = "https://explorer.alpinfans.com/"  # alpinfans explorer base (serves OpenSkiMap / OpenStreetMap)
-GROOMED = ("novice", "easy", "intermediate", "advanced", "expert")  # green, blue, red, black, black
+GROOMED = tuple(ALPINFANS_DIFFICULTY)  # novice, easy, intermediate, advanced, expert: green, blue, red, black, black
 ROUTES = ("freeride", "extreme")  # ski routes / off-piste
+DH_KEYS = frozenset({*GROOMED, *ROUTES, "other"})  # alpinfans omits a difficulty with 0 km from `dh`
+EXCLUDED = "excluded"  # the planner type of a documented exclusion
 LIFT_KEYS = (
     "name",
     "type",
@@ -53,22 +41,12 @@ LIFT_KEYS = (
     "heating",
     "sections",
 )
-# alpinfans lift type -> planner type, exactly as the planner's lift-type table; anything else is reported as unmapped.
-PLANNER_TYPE = {
-    "drag_lift": "surface_lift",
-    "t-bar": "surface_lift",
-    "j-bar": "surface_lift",
-    "platter": "surface_lift",
-    "rope_tow": "surface_lift",
-    "magic_carpet": "surface_lift",
-    "chair_lift": "chairlift",
-    "gondola": "gondola",
-    "mixed_lift": "gondola",
-    "cable_car": "aerial_tram",
-    "funicular": "aerial_tram",
-}
-PLANNER_TYPES = ("surface_lift", "chairlift", "gondola", "aerial_tram")
 PCTS = (1, 10, 50, 90, 99)
+EPILOG = """\
+Every command reads one data revision, resolved once per run, and keeps no cache. Every command fails fast: a bad id,
+country, unknown lift type, unexpected field or network error prints a clear `ERROR: ...` to stderr and exits 2.
+Lengths, elevations, capacity, occupancy and duration are alpinfans attributes as published (0 = unpublished = null);
+nothing is draped on a DEM here."""
 # areas.json row = [0 id,1 name,2 cc,3 region,4 lng,5 lat,6 kind,7 status,8 dh_km,9 nordic_km,10 lifts,11 emax,12 af,13 town]
 
 
@@ -76,47 +54,67 @@ class SkillError(Exception):
     """A clear, user-facing failure. main() prints it and exits non-zero; the tool never returns a silent null."""
 
 
-def _get(url: str, name: str, ttl: int = 86400) -> bytes:
-    p = os.path.join(CACHE, name)
-    if os.path.exists(p) and os.path.getsize(p) > 0 and time.time() - os.path.getmtime(p) < ttl:
-        return open(p, "rb").read()
+def _fetch(url: str) -> bytes:
     try:
         with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40) as r:
-            data = r.read()
+            data: bytes = r.read()
     except urllib.error.HTTPError as e:
         raise SkillError(f"HTTP {e.code} fetching {url}") from e
     except (urllib.error.URLError, TimeoutError) as e:
-        raise SkillError(f"cannot reach {url}: {getattr(e, 'reason', e)}") from e
-    open(p, "wb").write(data)
-    time.sleep(0.3)
+        raise SkillError(f"cannot reach {url}: {e}") from e
+    time.sleep(0.3)  # politeness towards the explorer between requests
     return data
 
 
-def _version() -> dict:
-    return json.loads(_get(AF + "data/version.json", "version.json", 3600))
+@cache
+def _version() -> dict[str, Any]:
+    """The one data revision of this run: every later read is under its `data` prefix, so answers never mix builds."""
+    return json.loads(_fetch(AF + "data/version.json"))
 
 
-def _ver() -> str:
-    return _version()["data"]
+@cache
+def areas() -> list[list[Any]]:
+    return json.loads(_fetch(AF + _version()["data"] + "areas.json"))
 
 
-def areas() -> list:
-    return json.loads(_get(AF + _ver() + "areas.json", "areas.json"))
-
-
-def area(aid: str) -> dict:
+@cache
+def area(aid: str) -> dict[str, Any]:
     try:
-        raw = _get(AF + _ver() + f"area/{aid}.json", f"area_{aid}.json")
+        raw = _fetch(AF + _version()["data"] + f"area/{aid}.json")
     except SkillError as e:
         raise SkillError(f'no alpinfans area with id "{aid}" ({e}); find ids with:  resort "<name>"') from e
-    d = json.loads(raw)
-    if "dh" not in d or "lifts" not in d:
-        raise SkillError(f'area "{aid}" returned an unexpected shape (missing dh/lifts); the source format may have changed')
+    d: dict[str, Any] = json.loads(raw)
+    unknown = set(d["dh"]) - DH_KEYS
+    if unknown:
+        raise SkillError(f'area "{aid}" has unknown difficulties {sorted(unknown)}; the source format changed')
     return d
 
 
-def _km(dh: dict, keys) -> float:
-    return round(sum(dh.get(k, 0.0) for k in keys), 1)
+def planner_type(af_type: str) -> str:
+    """The planner type of an alpinfans lift type, `excluded` for a documented exclusion; any other type is an error."""
+    if af_type in ALPINFANS_LIFT_TYPE:
+        return ALPINFANS_LIFT_TYPE[af_type].value
+    elif af_type in ALPINFANS_EXCLUDED_LIFT_TYPES:
+        return EXCLUDED
+    elif af_type not in ALPINFANS_LIFT_TYPE and af_type not in ALPINFANS_EXCLUDED_LIFT_TYPES:
+        raise SkillError(f'unknown alpinfans lift type "{af_type}": neither in the lift-type table nor an exclusion')
+    else:
+        msg = "unreachable: a lift type is mapped, excluded or unknown"
+        raise ValueError(msg)
+
+
+def _dh_km(dh: dict[str, float], key: str) -> float:
+    if key in dh:
+        return float(dh[key])
+    elif key not in dh:
+        return 0.0  # alpinfans omits a difficulty with 0 km
+    else:
+        msg = "unreachable: a difficulty is in dh or not"
+        raise ValueError(msg)
+
+
+def _km(dh: dict[str, float], keys: tuple[str, ...]) -> float:
+    return round(sum(_dh_km(dh, k) for k in keys), 1)
 
 
 def _pct(values: list[float], q: float) -> float:
@@ -127,151 +125,225 @@ def _pct(values: list[float], q: float) -> float:
     return s[lo] + (s[hi] - s[lo]) * (pos - lo)
 
 
-def _dist(values: list[float], digits: int) -> dict | None:
+def _dist(values: list[float], digits: int) -> dict[str, float] | None:
     if not values:
         return None
-    out = {f"p{q}": round(_pct(values, q), digits) for q in PCTS}
-    out["n"] = len(values)
-    return out
+    elif values:
+        out = {f"p{q}": round(_pct(values, q), digits) for q in PCTS}
+        out["n"] = len(values)
+        return out
+    else:
+        msg = "unreachable: a list is empty or not"
+        raise ValueError(msg)
 
 
-def _operating(d: dict) -> list[dict]:
-    return [lf for lf in d["lifts"] if lf.get("status") == "operating"]
+def _operating(d: dict[str, Any]) -> list[dict[str, Any]]:
+    return [lf for lf in d["lifts"] if lf["status"] in IMPORT_STATUS]
 
 
-def _num(v, positive: bool) -> float | None:
-    # alpinfans fields are external data: absent or non-numeric values are null, never guessed;
-    # alpinfans writes 0 for an unpublished capacity/occupancy/duration, so those fields need positive=True
-    if not isinstance(v, (int, float)) or not math.isfinite(v):
+def published_number(value: object, *, positive: bool, what: str) -> float | None:
+    """A published number; null is unpublished, and so is alpinfans' 0 for a capacity, occupancy, duration or length."""
+    if value is None:
         return None
-    return float(v) if v > 0 or not positive else None
+    elif isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise SkillError(f"{what} is {value!r}, not a finite number; the source format changed")
+    elif positive and value < 0:
+        raise SkillError(f"{what} is {value!r}, a negative measurement; the source format changed")
+    elif positive and value == 0:
+        return None
+    elif not positive or value > 0:
+        return float(value)
+    else:
+        msg = "unreachable: a number is unpublished or published"
+        raise ValueError(msg)
 
 
-def lift_row(lf: dict) -> dict:
-    """One lift in planner units; derived values only from present raw fields."""
-    length = _num(lf.get("length"), positive=True)
-    emin, emax = _num(lf.get("ele_min"), positive=False), _num(lf.get("ele_max"), positive=False)
-    cap = _num(lf.get("capacity"), positive=True)
-    occ = _num(lf.get("occupancy"), positive=True)
-    dur = _num(lf.get("duration"), positive=True)
-    vertical = emax - emin if emin is not None and emax is not None else None
-    rise = 100 * vertical / length if vertical is not None and length else None
-    speed = length / dur if length and dur else None
+def _minus(hi: float | None, lo: float | None) -> float | None:
+    if hi is None or lo is None:
+        return None
+    elif hi is not None and lo is not None:
+        return hi - lo
+    else:
+        msg = "unreachable: both values are published or not"
+        raise ValueError(msg)
+
+
+def _ratio(num: float | None, den: float | None, *, scale: float, digits: int) -> float | None:
+    if num is None or den is None:
+        return None
+    elif num is not None and den is not None:
+        return round(scale * num / den, digits)
+    else:
+        msg = "unreachable: both values are published or not"
+        raise ValueError(msg)
+
+
+def _tram_dwell(ptype: str, cap: float | None, occ: float | None, dur: float | None) -> float | None:
     # reversible tram: Q = 3600·n / (T + dwell)  =>  dwell = 3600·n / Q − T
-    dwell = 3600 * occ / cap - dur if lf.get("type") == "cable_car" and cap and occ and dur else None
+    if ptype != LiftType.AERIAL_TRAM or cap is None or occ is None or dur is None:
+        return None
+    elif ptype == LiftType.AERIAL_TRAM and cap is not None and occ is not None and dur is not None:
+        return round(3600 * occ / cap - dur, 1)
+    else:
+        msg = "unreachable: a lift is a tram with published attributes or not"
+        raise ValueError(msg)
+
+
+def _by_length(length: float | None) -> float:
+    """Sort key: the longest first, an unpublished length last."""
+    if length is None:
+        return math.inf
+    elif length is not None:
+        return -length
+    else:
+        msg = "unreachable: a length is published or not"
+        raise ValueError(msg)
+
+
+def lift_row(lf: dict[str, Any]) -> dict[str, Any]:
+    """One lift in planner units; derived values only from published raw fields."""
+    where = f'lift "{lf["name"]}"'
+    length = published_number(lf["length"], positive=True, what=f"{where} length")
+    emin = published_number(lf["ele_min"], positive=False, what=f"{where} ele_min")
+    emax = published_number(lf["ele_max"], positive=False, what=f"{where} ele_max")
+    cap = published_number(lf["capacity"], positive=True, what=f"{where} capacity")
+    occ = published_number(lf["occupancy"], positive=True, what=f"{where} occupancy")
+    dur = published_number(lf["duration"], positive=True, what=f"{where} duration")
+    ptype = planner_type(lf["type"])
+    vertical = _minus(emax, emin)
     return {
-        "name": lf.get("name"),
-        "af_type": lf.get("type"),
-        "planner_type": PLANNER_TYPE.get(lf.get("type"), "unmapped"),
+        "name": lf["name"],
+        "af_type": lf["type"],
+        "planner_type": ptype,
         "length_m": length,
         "vertical_m": vertical,
-        "rise_per_length_pct": round(rise, 1) if rise is not None else None,
+        "rise_per_length_pct": _ratio(vertical, length, scale=100, digits=1),
         "capacity_pph": cap,
         "occupancy": occ,
         "duration_s": dur,
-        "speed_m_s": round(speed, 2) if speed is not None else None,
-        "tram_dwell_s": round(dwell, 1) if dwell is not None else None,
+        "speed_m_s": _ratio(length, dur, scale=1, digits=2),
+        "tram_dwell_s": _tram_dwell(ptype, cap, occ, dur),
     }
 
 
-def run_row(r: dict) -> dict:
+def run_row(r: dict[str, Any]) -> dict[str, Any]:
     """One run in planner units; the mean grade is drop over alpinfans length."""
-    length = _num(r.get("length"), positive=True)
-    emin, emax = _num(r.get("ele_min"), positive=False), _num(r.get("ele_max"), positive=False)
-    drop = emax - emin if emin is not None and emax is not None else None
-    grade = 100 * drop / length if drop is not None and length else None
+    where = f'run "{r["name"]}"'
+    length = published_number(r["length"], positive=True, what=f"{where} length")
+    drop = _minus(
+        published_number(r["ele_max"], positive=False, what=f"{where} ele_max"),
+        published_number(r["ele_min"], positive=False, what=f"{where} ele_min"),
+    )
     return {
-        "name": r.get("name"),
-        "class": r.get("diff"),
+        "name": r["name"],
+        "class": r["diff"],
         "length_m": length,
         "drop_m": drop,
-        "mean_grade_pct": round(grade, 1) if grade is not None else None,
+        "mean_grade_pct": _ratio(drop, length, scale=100, digits=1),
     }
 
 
-def facts(aid: str) -> dict:
+def _longest(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not runs:
+        return None
+    elif runs:
+        top = max(runs, key=lambda r: r["length"])
+        return {"name": top["name"], "km": round(top["length"] / 1000, 1)}
+    else:
+        msg = "unreachable: an area has runs or not"
+        raise ValueError(msg)
+
+
+def facts(aid: str) -> dict[str, Any]:
     d = area(aid)
     dh = d["dh"]
-    lifts = d["lifts"]
     operating = _operating(d)
-    nonoperating = dict(Counter(lf.get("status") for lf in lifts if lf.get("status") != "operating"))
-    runs = d.get("runs", [])
-    emin, emax = d.get("emin"), d.get("emax")
-    longest = max(runs, key=lambda r: r.get("length", 0), default=None)
+    nonoperating = dict(Counter(lf["status"] for lf in d["lifts"] if lf["status"] not in IMPORT_STATUS))
     return {
         "id": aid,
-        "name": d.get("name"),
-        "nearest_town": d.get("loc"),
-        "green_novice": round(dh.get("novice", 0.0), 1),
-        "blue_easy": round(dh.get("easy", 0.0), 1),
-        "red_intermediate": round(dh.get("intermediate", 0.0), 1),
-        "black_advanced_expert": round(dh.get("advanced", 0.0) + dh.get("expert", 0.0), 1),
+        "name": d["name"],
+        "nearest_town": d["loc"],
+        "green_novice": _km(dh, ("novice",)),
+        "blue_easy": _km(dh, ("easy",)),
+        "red_intermediate": _km(dh, ("intermediate",)),
+        "black_advanced_expert": _km(dh, ("advanced", "expert")),
         "blue_red_combined": _km(dh, ("easy", "intermediate")),
         "groomed_total": _km(dh, GROOMED),
         "ski_routes_freeride": _km(dh, ROUTES),
-        "nordic": round(d.get("nordic", 0.0), 1),
-        "longest_run": {"name": longest.get("name"), "km": round(longest.get("length", 0) / 1000, 1)}
-        if longest
-        else None,
+        "nordic": round(d["nordic"], 1),
+        "longest_run": _longest(d["runs"]),
         "lifts_operating": len(operating),
-        "lift_types_operating": dict(Counter(lf.get("type") for lf in operating)),
-        "lift_types_operating_planner": dict(Counter(PLANNER_TYPE.get(lf.get("type"), "unmapped") for lf in operating)),
+        "lift_types_operating": dict(Counter(lf["type"] for lf in operating)),
+        "lift_types_operating_planner": dict(Counter(planner_type(lf["type"]) for lf in operating)),
         "lifts_nonoperating": nonoperating,
-        "lift_length_total_km": round(sum(lf.get("length", 0) for lf in operating) / 1000, 1),
-        "elev_min": emin,
-        "elev_max": emax,
-        "vertical_drop_m": (emax - emin) if (emin is not None and emax is not None) else None,
-        "position_lng_lat": d.get("pt"),
-        "bbox": d.get("bbox"),
+        "lift_length_total_km": round(sum(lf["length"] for lf in operating) / 1000, 1),
+        "elev_min": d["emin"],
+        "elev_max": d["emax"],
+        "vertical_drop_m": _minus(d["emax"], d["emin"]),
+        "position_lng_lat": d["pt"],
+        "bbox": d["bbox"],
     }
 
 
-def _select_ids(args) -> list[str]:
+def _country_rows(cc: str, minimum: float) -> list[list[Any]]:
+    """A country's operating areas with at least `minimum` groomed km, largest first."""
+    rows = [r for r in areas() if r[2] == cc and r[7] == "operating"]
+    return sorted((r for r in rows if r[8] >= minimum), key=lambda r: -r[8])
+
+
+def _select_ids(args: argparse.Namespace) -> list[str]:
     """Explicit ids win; otherwise the top areas of one country by groomed km."""
     if args.area_ids:
-        return args.area_ids
-    if not args.cc:
+        return list(args.area_ids)
+    elif not args.cc:
         raise SkillError("give area ids, or --cc <ISO2> [--min N] [--top N] to select a country's largest areas")
-    rows = [r for r in areas() if r[2] == args.cc and r[7] == "operating" and isinstance(r[8], (int, float))]
-    rows = sorted((r for r in rows if r[8] >= args.min), key=lambda r: -r[8])[: args.top]
-    if not rows:
-        raise SkillError(f'no operating areas in "{args.cc}" with >= {args.min} km groomed; lower --min')
-    return [r[0] for r in rows]
+    elif args.cc:
+        rows = _country_rows(args.cc, args.min)[: args.top]
+        if not rows:
+            raise SkillError(f'no operating areas in "{args.cc}" with >= {args.min} km groomed; lower --min')
+        return [r[0] for r in rows]
+    else:
+        msg = "unreachable: a selection has ids or a country or neither"
+        raise ValueError(msg)
 
 
-def cmd_version(args):
+def cmd_version(args: argparse.Namespace) -> None:
     print(json.dumps(_version(), ensure_ascii=False, indent=2))
 
 
-def cmd_resort(args):
+def cmd_types(args: argparse.Namespace) -> None:
+    table = {t.value: sorted(k for k, v in ALPINFANS_LIFT_TYPE.items() if v == t) for t in LiftType}
+    print(json.dumps({**table, EXCLUDED: sorted(ALPINFANS_EXCLUDED_LIFT_TYPES)}, ensure_ascii=False, indent=2))
+
+
+def cmd_resort(args: argparse.Namespace) -> None:
     q = args.name.lower()
-    matches = [
-        r for r in areas() if q in (r[1] or "").lower() and (not args.cc or r[2] == args.cc) and r[7] == "operating"
-    ]
+    matches = [r for r in areas() if q in r[1].lower() and r[7] == "operating" and (not args.cc or r[2] == args.cc)]
     if not matches:
-        where = f" in country {args.cc}" if args.cc else ""
-        raise SkillError(f'no operating area matching "{args.name}"{where}; try a shorter name or drop --cc')
+        raise SkillError(f'no operating area matching "{args.name}" (country filter: {args.cc}); try a shorter name')
     for r in matches:
         print(f"  {r[8]:7.1f} km  lifts={r[10]:>3}  top={r[11]}m  {r[2]}  id={r[0]}  {r[1]}")
 
 
-def cmd_facts(args):
+def cmd_facts(args: argparse.Namespace) -> None:
     print(json.dumps(facts(args.area_id), ensure_ascii=False, indent=2))
 
 
-def cmd_country(args):
-    in_cc = [r for r in areas() if r[2] == args.cc and r[7] == "operating" and isinstance(r[8], (int, float))]
+def cmd_country(args: argparse.Namespace) -> None:
+    in_cc = _country_rows(args.cc, -math.inf)
     if not in_cc:
         raise SkillError(f'no operating areas for country code "{args.cc}"; use an ISO2 code like AT, CH, IT, FR, DE')
-    rows = sorted((r for r in in_cc if r[8] >= args.min), key=lambda r: -r[8])
+    rows = _country_rows(args.cc, args.min)
     if not rows:
-        raise SkillError(f'country "{args.cc}" has {len(in_cc)} areas, but none with >= {args.min} km groomed; lower --min')
+        raise SkillError(
+            f'country "{args.cc}" has {len(in_cc)} areas, but none with >= {args.min} km groomed; lower --min'
+        )
     for r in rows[: args.top]:
         print(f"  {r[8]:7.1f} km  lifts={r[10]:>3}  top={r[11]}m  id={r[0]}  {r[1]}")
     print(f"  ({len(rows)} areas in {args.cc} with >= {args.min} km groomed)")
 
 
-def cmd_combine(args):
+def cmd_combine(args: argparse.Namespace) -> None:
     resolved = [facts(aid) for aid in args.area_ids]  # resolve all first: a bad id fails before any output
     total = round(sum(f["groomed_total"] for f in resolved), 1)
     print("one lift-ticket domain, summed from its alpinfans/OpenSkiMap areas:")
@@ -280,35 +352,40 @@ def cmd_combine(args):
     print(f"  = {total} km groomed")
 
 
-def cmd_lift(args):
-    hits = [lf for lf in area(args.area_id)["lifts"] if args.name.lower() in (lf.get("name") or "").lower()]
+def cmd_lift(args: argparse.Namespace) -> None:
+    hits = [lf for lf in area(args.area_id)["lifts"] if args.name.lower() in lf["name"].lower()]
     if not hits:
-        raise SkillError(f'no lift matching "{args.name}" in area {args.area_id}; list them with:  lifts {args.area_id}')
+        raise SkillError(
+            f'no lift matching "{args.name}" in area {args.area_id}; list them with:  lifts {args.area_id}'
+        )
     for lf in hits:
-        print(json.dumps({**{k: lf.get(k) for k in LIFT_KEYS}, **lift_row(lf)}, ensure_ascii=False))
+        print(json.dumps({**{k: lf[k] for k in LIFT_KEYS}, **lift_row(lf)}, ensure_ascii=False))
 
 
-def cmd_lifts(args):
+def cmd_lifts(args: argparse.Namespace) -> None:
     rows = [lift_row(lf) for lf in _operating(area(args.area_id))]
-    for row in sorted(rows, key=lambda r: (r["planner_type"], -(r["length_m"] or 0))):
+    for row in sorted(rows, key=lambda r: (r["planner_type"], _by_length(r["length_m"]))):
         print(json.dumps(row, ensure_ascii=False))
     print(f"  ({len(rows)} operating lifts; {dict(Counter(r['planner_type'] for r in rows))})")
 
 
-def cmd_runs(args):
-    rows = [run_row(r) for r in area(args.area_id).get("runs", [])]
-    for row in sorted(rows, key=lambda r: (str(r["class"]), -(r["length_m"] or 0))):
+def cmd_runs(args: argparse.Namespace) -> None:
+    rows = [run_row(r) for r in area(args.area_id)["runs"]]
+    for row in sorted(rows, key=lambda r: (r["class"], _by_length(r["length_m"]))):
         print(json.dumps(row, ensure_ascii=False))
     print(f"  ({len(rows)} runs; {dict(Counter(r['class'] for r in rows))})")
 
 
-def cmd_liftstats(args):
+def cmd_liftstats(args: argparse.Namespace) -> None:
     ids = _select_ids(args)
     rows = [lift_row(lf) for aid in ids for lf in _operating(area(aid))]
-    out = {"areas": len(ids), "unmapped_types": dict(Counter(r["af_type"] for r in rows if r["planner_type"] == "unmapped"))}
-    for t in PLANNER_TYPES:
+    out: dict[str, Any] = {
+        "areas": len(ids),
+        "excluded_types": dict(Counter(r["af_type"] for r in rows if r["planner_type"] == EXCLUDED)),
+    }
+    for t in LiftType:
         sel = [r for r in rows if r["planner_type"] == t]
-        out[t] = {
+        out[t.value] = {
             key: _dist([r[key] for r in sel if r[key] is not None], digits)
             for key, digits in (
                 ("length_m", 0),
@@ -320,14 +397,14 @@ def cmd_liftstats(args):
             )
         }
     trams = [r["tram_dwell_s"] for r in rows if r["tram_dwell_s"] is not None]
-    out["aerial_tram"]["tram_dwell_s"] = _dist(trams, 1)
+    out[LiftType.AERIAL_TRAM.value]["tram_dwell_s"] = _dist(trams, 1)
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
-def cmd_runstats(args):
+def cmd_runstats(args: argparse.Namespace) -> None:
     ids = _select_ids(args)
-    rows = [run_row(r) for aid in ids for r in area(aid).get("runs", [])]
-    out = {"areas": len(ids)}
+    rows = [run_row(r) for aid in ids for r in area(aid)["runs"]]
+    out: dict[str, Any] = {"areas": len(ids)}
     for c in (*GROOMED, *ROUTES):
         sel = [r for r in rows if r["class"] == c]
         out[c] = {
@@ -337,47 +414,55 @@ def cmd_runstats(args):
     print(json.dumps(out, ensure_ascii=False, indent=2))
 
 
-def _add_selection(s) -> None:
-    s.add_argument("area_ids", nargs="*")
-    s.add_argument("--cc")
-    s.add_argument("--min", type=float, default=0.0)
-    s.add_argument("--top", type=int, default=20)
+def _add_selection(s: argparse.ArgumentParser) -> None:
+    s.add_argument("area_ids", nargs="*", help="the areas; without any, a country's areas by --cc, --min and --top")
+    s.add_argument("--cc", help="ISO2 country code")
+    s.add_argument("--min", type=float, default=0.0, help="least groomed km of an area (default 0)")
+    s.add_argument("--top", type=int, default=20, help="the largest N areas (default 20)")
 
 
-def main():
-    p = argparse.ArgumentParser(description="alpinfans ski-resort data lookups")
+def main() -> None:
+    p = argparse.ArgumentParser(
+        description="alpinfans ski-resort data lookups; the planner commands use planner lift types and units.",
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("version")
+    s = sub.add_parser("version", help="current alpinfans data version (data-build freshness)")
     s.set_defaults(fn=cmd_version)
-    s = sub.add_parser("resort")
+    s = sub.add_parser("types", help="the planner's alpinfans lift-type table and its documented exclusions")
+    s.set_defaults(fn=cmd_types)
+    s = sub.add_parser("resort", help='find an area by name substring: resort "<name>" [--cc XX]')
     s.add_argument("name")
-    s.add_argument("--cc")
+    s.add_argument("--cc", help="ISO2 country code")
     s.set_defaults(fn=cmd_resort)
-    s = sub.add_parser("facts")
+    s = sub.add_parser("facts", help="one area: km by colour, longest run, vertical drop, operating lifts, elevation")
     s.add_argument("area_id")
     s.set_defaults(fn=cmd_facts)
-    s = sub.add_parser("country")
+    s = sub.add_parser("country", help="a country's areas ranked by groomed km: country <ISO2> [--min N] [--top N]")
     s.add_argument("cc")
-    s.add_argument("--min", type=float, default=0.0)
-    s.add_argument("--top", type=int, default=50)
+    s.add_argument("--min", type=float, default=0.0, help="least groomed km of an area (default 0)")
+    s.add_argument("--top", type=int, default=50, help="the largest N areas (default 50)")
     s.set_defaults(fn=cmd_country)
-    s = sub.add_parser("combine")
+    s = sub.add_parser("combine", help="sum groomed km across the areas of one lift-ticket domain")
     s.add_argument("area_ids", nargs="+")
     s.set_defaults(fn=cmd_combine)
-    s = sub.add_parser("lift")
+    s = sub.add_parser("lift", help='every alpinfans field of the matching lift(s): lift <area_id> "<lift-name>"')
     s.add_argument("area_id")
     s.add_argument("name")
     s.set_defaults(fn=cmd_lift)
-    s = sub.add_parser("lifts")
+    s = sub.add_parser(
+        "lifts", help="every lift: planner type, length, vertical, rise, capacity, occupancy, duration, speed"
+    )
     s.add_argument("area_id")
     s.set_defaults(fn=cmd_lifts)
-    s = sub.add_parser("runs")
+    s = sub.add_parser("runs", help="every run: class, length, drop, mean grade")
     s.add_argument("area_id")
     s.set_defaults(fn=cmd_runs)
-    s = sub.add_parser("liftstats")
+    s = sub.add_parser("liftstats", help="per-planner-type percentiles over many areas (+ implied tram dwell)")
     _add_selection(s)
     s.set_defaults(fn=cmd_liftstats)
-    s = sub.add_parser("runstats")
+    s = sub.add_parser("runstats", help="per-class percentiles of run length, drop and mean grade")
     _add_selection(s)
     s.set_defaults(fn=cmd_runstats)
     a = p.parse_args()
@@ -386,8 +471,11 @@ def main():
     except SkillError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         sys.exit(2)
-    except (json.JSONDecodeError, KeyError, IndexError) as e:
-        print(f"ERROR: unexpected data shape from the source ({e!r}); the upstream format may have changed", file=sys.stderr)
+    except (json.JSONDecodeError, KeyError, IndexError, TypeError) as e:
+        print(
+            f"ERROR: unexpected data shape from the source ({e!r}); the upstream format may have changed",
+            file=sys.stderr,
+        )
         sys.exit(2)
 
 

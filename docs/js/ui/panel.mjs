@@ -1,5 +1,5 @@
 // The right panel: the selected object's statistics, profile, warnings, notes and actions; the refusal sentence of the last action; and the per-mode content (node editor, route planner, extension proposals).
-import { CLASS_CHOICES, COLOUR_EMOJI, COLOUR_NAME, LIFT_EMOJI, lookup } from "../planner.mjs";
+import { CLASS_CHOICES, COLOUR_EMOJI, COLOUR_NAME, LIFT_EMOJI, ROUTE_CRITERIA, lookup } from "../planner.mjs";
 import {
   capacityBasis,
   canAccept,
@@ -15,9 +15,13 @@ import {
   nodeById,
   noteSentence,
   objectWarnings,
-  routeLegs,
+  segmentRows,
+  slopeWarnings,
+  routeBestFor,
+  routeLegText,
+  routeRgba,
 } from "../state.mjs";
-import { itemAt, present } from "../strict.mjs";
+import { itemAt, present, unreachable } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
 
 /**
@@ -38,14 +42,85 @@ import { liftProfile, slopeProfile } from "./profile.mjs";
  * @type {readonly RunClass[]}
  */
 export const ROUTE_CAPS = ["novice", "easy", "intermediate", "advanced"];
+
 /**
- * The route criteria in browsing order, with their label.
- * @type {readonly (readonly [string, string])[]}
+ * The shown one of the planned routes: the route of the chosen difficulty cap and criterion, null where none reaches the end.
+ * @param {Pick<App, "routeCap" | "routeCriterion">} app - the app
+ * @param {NonNullable<App["routes"]>} routes - the planned routes
+ * @returns {Route | null} the route
  */
-export const ROUTE_CRITERIA = [
-  ["fewest_lifts", "Fewest lifts"],
-  ["shortest_slope", "Shortest slope"],
-];
+export const shownRoute = (app, routes) => {
+  const [criterion] = itemAt(ROUTE_CRITERIA, app.routeCriterion);
+  return lookup(lookup(routes, app.routeCap, "route cap"), criterion, "route criterion");
+};
+
+/**
+ * Add the event handler an attribute under on… names.
+ * @param {HTMLElement} node - the element
+ * @param {string} key - the attribute
+ * @param {Attributes[string]} value - its value
+ */
+const setHandler = (node, key, value) => {
+  if (typeof value !== "function") {
+    throw new TypeError(`the handler ${key} is no function`);
+  } else if (typeof value === "function") {
+    node.addEventListener(key.slice(2), value);
+  } else {
+    throw unreachable(value);
+  }
+};
+
+/**
+ * Set the disabled flag of an element.
+ * @param {HTMLElement} node - the element
+ * @param {Attributes[string]} value - its value
+ */
+const setFlag = (node, value) => {
+  if (typeof value !== "boolean") {
+    throw new TypeError("disabled is no boolean");
+  } else if (typeof value === "boolean") {
+    node.toggleAttribute("disabled", value);
+  } else {
+    throw unreachable(value);
+  }
+};
+
+/**
+ * Set a plain attribute of an element.
+ * @param {HTMLElement} node - the element
+ * @param {string} key - the attribute
+ * @param {Attributes[string]} value - its value
+ */
+const setPlain = (node, key, value) => {
+  if (typeof value !== "string") {
+    throw new TypeError(`the attribute ${key} is no string`);
+  } else if (typeof value === "string") {
+    node.setAttribute(key, value);
+  } else {
+    throw unreachable(value);
+  }
+};
+
+/**
+ * Set one attribute of an element: an event handler under on…, the disabled flag, or a plain attribute.
+ * @param {HTMLElement} node - the element
+ * @param {string} key - the attribute
+ * @param {Attributes[string]} value - its value
+ */
+const setAttribute = (node, key, value) => {
+  const isHandler = key.startsWith("on");
+  const isFlag = key === "disabled";
+  const isPlain = !isHandler && !isFlag;
+  if (isHandler) {
+    setHandler(node, key, value);
+  } else if (isFlag) {
+    setFlag(node, value);
+  } else if (isPlain) {
+    setPlain(node, key, value);
+  } else {
+    throw new Error("unreachable: an attribute is a handler, the disabled flag or plain");
+  }
+};
 
 /**
  * One element with its attributes and children.
@@ -54,27 +129,11 @@ export const ROUTE_CRITERIA = [
  * @param {Attributes} attrs - event handlers under on…, the disabled flag and plain attributes
  * @param {...(Node | string)} children - the children
  * @returns {HTMLElementTagNameMap[K]} the element
- * @throws {TypeError} when an attribute's value does not fit its kind
  */
 const h = (tag, attrs, ...children) => {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
-    if (key.startsWith("on")) {
-      if (typeof value !== "function") {
-        throw new TypeError(`the handler ${key} is no function`);
-      }
-      node.addEventListener(key.slice(2), value);
-    } else if (key === "disabled") {
-      if (typeof value !== "boolean") {
-        throw new TypeError("disabled is no boolean");
-      }
-      node.toggleAttribute("disabled", value);
-    } else {
-      if (typeof value !== "string") {
-        throw new TypeError(`the attribute ${key} is no string`);
-      }
-      node.setAttribute(key, value);
-    }
+    setAttribute(node, key, value);
   }
   node.append(...children);
   return node;
@@ -88,6 +147,20 @@ const h = (tag, attrs, ...children) => {
  * @returns {HTMLButtonElement} the button
  */
 const button = (label, onclick, disabled) => h("button", { class: "pill", onclick, disabled }, label);
+
+/**
+ * The label of a difficulty colour.
+ * @param {import("../planner.mjs").Colour} colour - the colour
+ * @returns {string} its emoji and name
+ */
+const colourLabel = (colour) => `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]}`;
+
+/**
+ * The label of a lift type.
+ * @param {Lift["type"]} type - the type
+ * @returns {string} its emoji and name
+ */
+const liftLabel = (type) => `${LIFT_EMOJI[type]} ${liftTypeName(type)}`;
 
 /**
  * A statistics table.
@@ -106,6 +179,25 @@ const table = (rows) =>
  */
 const warningsBlock = (sentences, cls, icon) =>
   h("ul", { class: cls }, ...sentences.map((sentence) => h("li", {}, `${icon} ${sentence}`)));
+
+/**
+ * The warning sentences of a lift's own warnings.
+ * @param {Pick<Lift, "warnings" | "type">} lift - the lift or proposed lift
+ * @returns {string[]} the sentences
+ */
+const liftWarnings = (lift) => lift.warnings.map((warning) => liftWarningSentence(warning, lift.type));
+
+/**
+ * The notes of a lift.
+ * @param {Pick<Lift, "notes" | "type">} lift - the lift or proposed lift
+ * @returns {HTMLUListElement} the list
+ */
+const liftNotes = (lift) =>
+  warningsBlock(
+    lift.notes.map((note) => noteSentence(note, lift.type)),
+    "notes",
+    "ℹ️",
+  );
 
 /**
  * The head of the object panel.
@@ -199,9 +291,23 @@ const onEnter = (field, target) => {
 export const newDraft = (found) => ({
   id: found.obj.id,
   name: found.obj.name,
-  value: found.kind === "slope" ? found.obj.class : String(Math.round(found.obj.stats.capacity)),
+  value: draftValue(found),
   isValueEdited: false,
 });
+
+/**
+ * The value an edit starts with: a slope's difficulty or a lift's capacity.
+ * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
+ */
+function draftValue(found) {
+  if (found.kind === "slope") {
+    return found.obj.class;
+  } else if (found.kind === "lift") {
+    return String(found.obj.stats.capacity);
+  } else {
+    throw new Error("unreachable: an object is a slope or a lift");
+  }
+}
 
 /**
  * Whether a draft can be applied: an object needs a name.
@@ -209,6 +315,41 @@ export const newDraft = (found) => ({
  * @returns {boolean} true when Apply is offered
  */
 const isApplicable = (draft) => draft.name.trim() !== "";
+
+/**
+ * The value field of an edit and its label: a slope's difficulty choice or a lift's capacity field.
+ * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
+ * @param {EditDraft} draft - the open edit
+ * @returns {{extra: HTMLElement, label: string}} the field and its label
+ */
+const editField = (found, draft) => {
+  if (found.kind === "slope") {
+    return { extra: difficultyChoice(draft), label: "Difficulty" };
+  } else if (found.kind === "lift") {
+    return { extra: capacityField(draft), label: "Capacity (p/h)" };
+  } else {
+    throw new Error("unreachable: an object is a slope or a lift");
+  }
+};
+
+/**
+ * The difficulty and capacity an edit sets: the edited value of the object's kind, null for the other and for an untouched value.
+ * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
+ * @param {EditDraft} draft - the open edit
+ * @returns {{difficulty: string | null, capacity: number | null}} the values
+ */
+const editedValue = (found, draft) => {
+  const isUntouched = !draft.isValueEdited;
+  if (isUntouched) {
+    return { difficulty: null, capacity: null };
+  } else if (found.kind === "slope") {
+    return { difficulty: draft.value, capacity: null };
+  } else if (found.kind === "lift") {
+    return { difficulty: null, capacity: Number(draft.value) };
+  } else {
+    throw new Error("unreachable: an object is a slope or a lift");
+  }
+};
 
 /**
  * The one edit of an object's properties: its name, and a slope's difficulty or a lift's capacity. A difficulty or capacity is sent only once the user changed its field, so saving a new name never freezes the terrain's difficulty or the sized capacity, and re-entering the derived value shown sets it.
@@ -220,14 +361,9 @@ const isApplicable = (draft) => draft.name.trim() !== "";
  */
 const editBlock = (app, found, draft, busy) => {
   const name = h("input", { type: "text", class: "edit-name", value: draft.name, "aria-label": "Name" });
-  const extra = found.kind === "slope" ? difficultyChoice(draft) : capacityField(draft);
+  const { extra, label } = editField(found, draft);
   const save = () => {
-    app.actions.edit({
-      object_id: draft.id,
-      name: draft.name.trim(),
-      difficulty: found.kind === "slope" && draft.isValueEdited ? draft.value : null,
-      capacity: found.kind === "lift" && draft.isValueEdited ? Number(draft.value) : null,
-    });
+    app.actions.edit({ object_id: draft.id, name: draft.name.trim(), ...editedValue(found, draft) });
   };
   const apply = button("✔️ Apply", save, busy || !isApplicable(draft));
   name.addEventListener("input", () => {
@@ -242,13 +378,7 @@ const editBlock = (app, found, draft, busy) => {
       name.focus();
     });
   }
-  return h(
-    "div",
-    { class: "edit" },
-    h("label", {}, "Name", name),
-    h("label", {}, found.kind === "slope" ? "Difficulty" : "Capacity (p/h)", extra),
-    apply,
-  );
+  return h("div", { class: "edit" }, h("label", {}, "Name", name), h("label", {}, label, extra), apply);
 };
 
 /**
@@ -257,17 +387,18 @@ const editBlock = (app, found, draft, busy) => {
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLElement} the edit or the name line
- * @throws {Error} when the open edit belongs to another object
  */
 const nameOrEdit = (app, found, busy) => {
   const { draft } = app;
   if (draft === null) {
     return nameBlock(found.obj);
-  }
-  if (draft.id !== found.obj.id) {
+  } else if (draft.id !== found.obj.id) {
     throw new Error(`the open edit of ${draft.id} shows on ${found.obj.id}`);
+  } else if (draft.id === found.obj.id) {
+    return editBlock(app, found, draft, busy);
+  } else {
+    throw new Error("unreachable: the open edit belongs to the object or another");
   }
-  return editBlock(app, found, draft, busy);
 };
 
 /**
@@ -298,6 +429,54 @@ const actions = (app, obj, busy) =>
   );
 
 /**
+ * Where a slope's difficulty comes from.
+ * @param {Slope} slope - the slope
+ */
+const difficultyBasis = (slope) => {
+  const isOther = !slope.class_set;
+  if (slope.class_set) {
+    return "as mapped or edited";
+  } else if (isOther) {
+    return "from the terrain";
+  } else {
+    throw new Error("unreachable: a difficulty is set or not");
+  }
+};
+
+/**
+ * A lift's capacity, with its cabin size for a type with cabins.
+ * @param {Lift["stats"]} stats - the lift's statistics
+ */
+const capacityText = (stats) => {
+  if (stats.cabin === null) {
+    return `${stats.capacity} p/h`;
+  } else if (typeof stats.cabin === "number") {
+    return `${stats.capacity} p/h, cabin ${stats.cabin} persons`;
+  } else {
+    throw new Error("unreachable: a cabin size is a number or none");
+  }
+};
+
+/**
+ * A slope's segment details, collapsed until its title is clicked: one row per segment between consecutive chain nodes, top first, with its figures and its own warnings.
+ * @param {Slope} slope - the slope
+ * @returns {HTMLDetailsElement} the expander
+ */
+export const segmentDetails = (slope) =>
+  h(
+    "details",
+    { class: "segments", "data-segments": "" },
+    h("summary", {}, `📋 Segment details (${String(slope.segments.length)})`),
+    h(
+      "ol",
+      {},
+      ...segmentRows(slope).map((row) =>
+        h("li", {}, row.text, ...row.warnings.map((warning) => h("div", { class: "warning" }, `⚠️ ${warning}`))),
+      ),
+    ),
+  );
+
+/**
  * The panel of a slope.
  * @param {App} app - the app
  * @param {Slope} slope - the slope
@@ -309,7 +488,7 @@ const slopeView = (app, slope, busy) => {
   const { stats } = slope;
   const width = extremaOf(slope.width);
   const widths = `${Math.round(width.min)}–${Math.round(width.max)} m`;
-  const badge = h("span", { class: `badge ${colour}` }, `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]}`);
+  const badge = h("span", { class: `badge ${colour}` }, colourLabel(colour));
   return [
     header("⛷️ Slope", badge, app),
     nameOrEdit(app, { kind: "slope", obj: slope }, busy),
@@ -319,12 +498,13 @@ const slopeView = (app, slope, busy) => {
       ["Drop", fmtM(stats.drop)],
       ["Average gradient", fmtPct(stats.mean_grade)],
       ["Steepest section", `${fmtPct(stats.steep300)} over 300 m`],
-      ["Difficulty", slope.class_set ? "as mapped or edited" : "from the terrain"],
+      ["Difficulty", difficultyBasis(slope)],
       ["Cross-slope", fmtPct(stats.cross_slope)],
       ["Width", widths],
     ]),
     slopeProfile(slope),
-    warningsBlock(objectWarnings(slope), "warnings", "⚠️"),
+    warningsBlock(slopeWarnings(slope), "warnings", "⚠️"),
+    segmentDetails(slope),
     actions(app, slope, busy),
   ];
 };
@@ -333,15 +513,16 @@ const slopeView = (app, slope, busy) => {
  * The elevation of a station node.
  * @param {Map<string, import("../protocol.mjs").PlanNode>} nodes - the nodes by id
  * @param {string} id - the station node
- * @returns {number} its elevation
- * @throws {Error} when the state holds no such node
  */
 const stationZ = (nodes, id) => {
   const node = nodes.get(id);
   if (node === undefined) {
     throw new Error(`the state holds no station node ${id}`);
+  } else if (typeof node === "object") {
+    return node.z;
+  } else {
+    throw unreachable(node);
   }
-  return node.z;
 };
 
 /**
@@ -354,15 +535,9 @@ const stationZ = (nodes, id) => {
 const liftView = (app, lift, busy) => {
   const nodes = nodeById(present(app.state, "the state"));
   const { stats } = lift;
-  const capacity =
-    stats.cabin === null
-      ? `${Math.round(stats.capacity)} p/h`
-      : `${Math.round(stats.capacity)} p/h, cabin ${stats.cabin} persons`;
-  const badge = h("span", { class: "badge lift" }, `${LIFT_EMOJI[lift.type]} ${liftTypeName(lift.type)}`);
-  const warnings = [
-    ...lift.warnings.map((warning) => liftWarningSentence(warning, lift.type)),
-    ...objectWarnings(lift),
-  ];
+  const capacity = capacityText(stats);
+  const badge = h("span", { class: "badge lift" }, liftLabel(lift.type));
+  const warnings = [...liftWarnings(lift), ...objectWarnings(lift)];
   return [
     header("🚡 Lift", badge, app),
     nameOrEdit(app, { kind: "lift", obj: lift }, busy),
@@ -376,14 +551,60 @@ const liftView = (app, lift, busy) => {
       ["Capacity", `${capacity}, ${capacityBasis(lift)}`],
     ]),
     liftProfile(lift),
-    warningsBlock(
-      lift.notes.map((note) => noteSentence(note, lift.type)),
-      "notes",
-      "ℹ️",
-    ),
+    liftNotes(lift),
     warningsBlock(warnings, "warnings", "⚠️"),
     actions(app, lift, busy),
   ];
+};
+
+/**
+ * The number of selected nodes as a line.
+ * @param {number} count - the number
+ */
+const nodeCount = (count) => {
+  const isOne = count === 1;
+  const isMany = !isOne;
+  if (isOne) {
+    return "1 node selected";
+  } else if (isMany) {
+    return `${count} nodes selected`;
+  } else {
+    throw new Error("unreachable: a count is one or not");
+  }
+};
+
+/**
+ * The prompt of the route planner before its routes: the start first, then the end.
+ * @param {App} app - the app
+ */
+const routePrompt = (app) => {
+  const hasStart = app.routeEnds.length > 0;
+  const lacksStart = !hasStart;
+  if (lacksStart) {
+    return "Click a start node.";
+  } else if (hasStart) {
+    return "Click an end node.";
+  } else {
+    throw new Error("unreachable: a route has its start or not");
+  }
+};
+
+/**
+ * The lasso tool the panel shows: the tool of the open proposals, otherwise the active mode.
+ * @param {App} app - the app
+ * @param {number} proposals - the number of open proposals
+ * @returns {App["mode"] | App["proposalTool"]} the tool
+ */
+const lassoTool = (app, proposals) => {
+  const isOpen = proposals > 0;
+  const isNone = !isOpen;
+  if (isOpen) {
+    return app.proposalTool;
+  } else if (isNone) {
+    return app.mode;
+  } else {
+    throw new Error("unreachable: proposals are open or not");
+  }
 };
 
 /**
@@ -407,7 +628,7 @@ const nodesView = (app, busy) => {
   const out = [
     h("div", { class: "panel-head" }, h("h2", {}, "🔗 Node editor")),
     hint("Drag a node to move it. Click nodes to select them. Click a slope to add a node on it."),
-    h("p", {}, `${count} node${count === 1 ? "" : "s"} selected`),
+    h("p", {}, nodeCount(count)),
     h(
       "div",
       { class: "row" },
@@ -447,6 +668,34 @@ const nodesView = (app, busy) => {
 };
 
 /**
+ * A ◀ label ▶ row that browses the route criteria or the proposals.
+ * @param {string} label - what is shown
+ * @param {(step: number) => void} browse - shows the previous (-1) or next (1)
+ * @param {boolean} busy - whether an action is in flight
+ * @returns {HTMLDivElement} the row
+ */
+const browseRow = (label, browse, busy) =>
+  h(
+    "div",
+    { class: "row browse" },
+    button(
+      "◀",
+      () => {
+        browse(-1);
+      },
+      busy,
+    ),
+    h("span", {}, label),
+    button(
+      "▶",
+      () => {
+        browse(1);
+      },
+      busy,
+    ),
+  );
+
+/**
  * The difficulty-cap buttons of the route planner.
  * @param {App} app - the app
  * @param {boolean} busy - whether an action is in flight
@@ -472,25 +721,55 @@ const capButtons = (app, busy) =>
     }),
   );
 
-/**
- * The name of a route step of each kind the protocol defines; an unknown kind is a broken contract.
- * @type {Readonly<Record<import("../protocol.mjs").RouteStep["kind"], (app: App, step: import("../protocol.mjs").RouteStep) => string>>}
- */
-const STEP_NAME = Object.freeze({
-  slope: (app, step) => app.nameOf(step.id),
-  lift: (app, step) => app.nameOf(step.id),
-  lift_down: (app, step) => `${app.nameOf(step.id)} (down)`,
-  walk: () => "🚶 Walk",
-});
+// The largest value of a colour channel, the alpha of an opaque colour.
+const OPAQUE = 255;
 
 /**
- * The legs of a route by name, one per object ridden in a row (kind and id, never the name), a lift ridden downhill marked as such.
- * @param {App} app - the app
+ * The colour swatch of a route, matching its line on the map.
  * @param {Route} route - the route
- * @returns {string[]} the names of its slopes, lifts and walks
+ * @returns {HTMLSpanElement} the swatch
  */
-const stepNames = (app, route) =>
-  routeLegs(route.steps).map((step) => lookup(STEP_NAME, step.kind, "route step kind")(app, step));
+const routeSwatch = (route) => {
+  const swatch = h("span", { class: "swatch" }, "⬤");
+  const [red, green, blue, alpha] = routeRgba(route);
+  swatch.style.color = `rgb(${String(red)} ${String(green)} ${String(blue)} / ${String(alpha / OPAQUE)})`;
+  return swatch;
+};
+
+/**
+ * The route planner's content once routes are planned: the cap and criterion buttons and the shown route.
+ * @param {App} app - the app
+ * @param {NonNullable<App["routes"]>} routes - the planned routes
+ * @param {boolean} busy - whether an action is in flight
+ * @param {Element[]} out - the content so far, which this extends
+ * @returns {Element[]} its content
+ */
+const plannedRoute = (app, routes, busy, out) => {
+  const [, label] = itemAt(ROUTE_CRITERIA, app.routeCriterion);
+  const route = shownRoute(app, routes);
+  out.push(capButtons(app, busy), browseRow(label, app.actions.routeBrowse, busy));
+  if (route === null) {
+    out.push(h("p", { class: "info" }, "No route up to this difficulty."));
+    return out;
+  } else if (typeof route === "object") {
+    out.push(
+      h("p", { class: "best-for" }, routeSwatch(route), ` ${routeBestFor(route, app.routeCap)}`),
+      table([
+        ["Lift rides", String(route.n_lifts)],
+        ["Distance skied", fmtKm(route.slope_length)],
+      ]),
+      h(
+        "ol",
+        { class: "steps" },
+        ...route.legs.map((leg) => h("li", {}, routeLegText(leg, present(app.state, "the state")))),
+      ),
+      hint("Click a new start node to plan another route."),
+    );
+    return out;
+  } else {
+    throw unreachable(route);
+  }
+};
 
 /**
  * The route planner.
@@ -504,44 +783,13 @@ const routeView = (app, busy) => {
    */
   const out = [h("div", { class: "panel-head" }, h("h2", {}, "🧭 Route planner"))];
   if (app.routes === null) {
-    out.push(hint(app.routeEnds.length === 0 ? "Click a start node." : "Click an end node."));
+    out.push(hint(routePrompt(app)));
     return out;
+  } else if (typeof app.routes === "object") {
+    return plannedRoute(app, app.routes, busy, out);
+  } else {
+    throw unreachable(app.routes);
   }
-  const [key, label] = itemAt(ROUTE_CRITERIA, app.routeCriterion);
-  const route = lookup(lookup(app.routes, app.routeCap, "route cap"), key, "route criterion");
-  const browse = h(
-    "div",
-    { class: "row browse" },
-    button(
-      "◀",
-      () => {
-        app.actions.routeBrowse(-1);
-      },
-      busy,
-    ),
-    h("span", {}, label),
-    button(
-      "▶",
-      () => {
-        app.actions.routeBrowse(1);
-      },
-      busy,
-    ),
-  );
-  out.push(capButtons(app, busy), browse);
-  if (route === null) {
-    out.push(h("p", { class: "info" }, "No route up to this difficulty."));
-    return out;
-  }
-  out.push(
-    table([
-      ["Lift rides", String(route.n_lifts)],
-      ["Distance skied", fmtKm(route.slope_length)],
-    ]),
-    h("ol", { class: "steps" }, ...stepNames(app, route).map((name) => h("li", {}, name))),
-    hint("Click a new start node to plan another route."),
-  );
-  return out;
 };
 
 /**
@@ -564,30 +812,36 @@ const LASSO_VIEW = Object.freeze({
 const proposalItems = (proposal) => [
   ...proposal.slopes.map((slope) => {
     const colour = colourOf(slope.class);
-    return h(
-      "li",
-      {},
-      `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]} slope, ${fmtM(slope.stats.length)}, ${fmtM(slope.stats.drop)} drop`,
-    );
+    return h("li", {}, `${colourLabel(colour)} slope, ${fmtM(slope.stats.length)}, ${fmtM(slope.stats.drop)} drop`);
   }),
   ...proposal.lifts.map((lift) =>
     h(
       "li",
       {},
-      `${LIFT_EMOJI[lift.type]} ${liftTypeName(lift.type)}, ${fmtM(lift.stats.length)}, ${fmtM(lift.stats.rise)} rise`,
-      warningsBlock(
-        lift.warnings.map((warning) => liftWarningSentence(warning, lift.type)),
-        "warnings",
-        "⚠️",
-      ),
-      warningsBlock(
-        lift.notes.map((note) => noteSentence(note, lift.type)),
-        "notes",
-        "ℹ️",
-      ),
+      `${liftLabel(lift.type)}, ${fmtM(lift.stats.length)}, ${fmtM(lift.stats.rise)} rise`,
+      warningsBlock(liftWarnings(lift), "warnings", "⚠️"),
+      liftNotes(lift),
     ),
   ),
 ];
+
+/**
+ * The warning of a proposal whose lifts skiers also ride down, which Connect builds only where no lift with its own slope fits; none for any other proposal.
+ * @param {import("../protocol.mjs").Proposal} proposal - the proposal
+ * @returns {string[]} its warning sentences
+ */
+const ridingDown = (proposal) => {
+  const ridden = proposal.ridden_down;
+  if (ridden) {
+    return [
+      "No lift with its own slope fits between these resorts inside the lasso, so skiers ride this one down as well.",
+    ];
+  } else if (!ridden) {
+    return [];
+  } else {
+    throw new Error("unreachable: a proposal is ridden down or not");
+  }
+};
 
 /**
  * The Accept and Discard buttons of the proposals.
@@ -634,18 +888,33 @@ const proposalButtons = (app, proposal, busy) => {
 };
 
 /**
- * The lasso tools and their proposals.
+ * The shown proposal with its browse buttons, lines, warnings and accept and discard buttons.
  * @param {App} app - the app
+ * @param {readonly import("../protocol.mjs").Proposal[]} proposals - the open proposals, at least one
+ * @param {boolean} busy - whether an action is in flight
+ * @param {Element[]} out - the content so far, which this extends
+ * @returns {Element[]} its content
+ */
+const proposalContent = (app, proposals, busy, out) => {
+  const proposal = itemAt(proposals, app.proposal);
+  out.push(
+    browseRow(`Proposal ${app.proposal + 1} of ${proposals.length}`, app.actions.proposalBrowse, busy),
+    h("ul", { class: "steps" }, ...proposalItems(proposal)),
+    warningsBlock(ridingDown(proposal), "warnings", "⚠️"),
+    proposalButtons(app, proposal, busy),
+  );
+  return out;
+};
+
+/**
+ * The content of a lasso tool: its prompt while no proposal is open, else the shown proposal.
+ * @param {App} app - the app
+ * @param {readonly [string, string]} view - the tool's title and prompt
+ * @param {readonly import("../protocol.mjs").Proposal[]} proposals - the open proposals
  * @param {boolean} busy - whether an action is in flight
  * @returns {Element[]} its content
  */
-const extendView = (app, busy) => {
-  const { proposals } = present(app.state, "the state");
-  const tool = proposals.length > 0 ? app.proposalTool : app.mode;
-  if (tool !== "connect" && tool !== "extend") {
-    throw new Error(`the lasso panel shows for the mode ${String(tool)}`);
-  }
-  const [title, prompt] = LASSO_VIEW[tool];
+const lassoContent = (app, [title, prompt], proposals, busy) => {
   /**
    * @type {Element[]}
    */
@@ -655,32 +924,29 @@ const extendView = (app, busy) => {
       out.push(hint(prompt));
     }
     return out;
+  } else if (proposals.length > 0) {
+    return proposalContent(app, proposals, busy, out);
+  } else {
+    throw new Error("unreachable: a lasso tool has open proposals or none");
   }
-  const proposal = itemAt(proposals, app.proposal);
-  out.push(
-    h(
-      "div",
-      { class: "row browse" },
-      button(
-        "◀",
-        () => {
-          app.actions.proposalBrowse(-1);
-        },
-        busy,
-      ),
-      h("span", {}, `Proposal ${app.proposal + 1} of ${proposals.length}`),
-      button(
-        "▶",
-        () => {
-          app.actions.proposalBrowse(1);
-        },
-        busy,
-      ),
-    ),
-    h("ul", { class: "steps" }, ...proposalItems(proposal)),
-    proposalButtons(app, proposal, busy),
-  );
-  return out;
+};
+
+/**
+ * The lasso tools and their proposals.
+ * @param {App} app - the app
+ * @param {boolean} busy - whether an action is in flight
+ * @returns {Element[]} its content
+ */
+const extendView = (app, busy) => {
+  const { proposals } = present(app.state, "the state");
+  const tool = lassoTool(app, proposals.length);
+  if (tool !== "connect" && tool !== "extend") {
+    throw new Error(`the lasso panel shows for the mode ${String(tool)}`);
+  } else if (tool === "connect" || tool === "extend") {
+    return lassoContent(app, LASSO_VIEW[tool], proposals, busy);
+  } else {
+    throw unreachable(tool);
+  }
 };
 
 const MODE_HINTS = Object.freeze({
@@ -697,17 +963,17 @@ const MODE_HINTS = Object.freeze({
 const modeContent = (app, busy) => {
   if (app.mode === "nodes") {
     return nodesView(app, busy);
-  }
-  if (app.mode === "route") {
+  } else if (app.mode === "route") {
     return routeView(app, busy);
-  }
-  if (app.mode === "extend" || app.mode === "connect" || present(app.state, "the state").proposals.length > 0) {
+  } else if (app.mode === "extend" || app.mode === "connect" || present(app.state, "the state").proposals.length > 0) {
     return extendView(app, busy);
-  }
-  if (app.mode === "slope" || app.mode === "lift") {
+  } else if (app.mode === "slope" || app.mode === "lift") {
     return [hint(MODE_HINTS[app.mode])];
+  } else if (app.mode !== "slope" && app.mode !== "lift") {
+    return [];
+  } else {
+    throw new Error("unreachable: a mode has its content or none");
   }
-  return [];
 };
 
 /**
@@ -729,8 +995,10 @@ export const panelContent = (app, busy) => {
     const found = present(findObject(present(app.state, "the state"), app.selectedId), "the selected object");
     if (found.kind === "slope") {
       out.push(...slopeView(app, found.obj, busy));
-    } else {
+    } else if (found.kind === "lift") {
       out.push(...liftView(app, found.obj, busy));
+    } else {
+      throw new Error("unreachable: an object is a slope or a lift");
     }
   }
   return out;

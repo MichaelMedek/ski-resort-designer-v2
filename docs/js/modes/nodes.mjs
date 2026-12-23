@@ -1,5 +1,6 @@
 // 🔗 Node editor: drag a node with the left button to move it, click nodes to select them, click a slope to insert a node on it; a drag released outside the map moves nothing and puts the node back.
 import { lngLatOf, nodeAt, slopeAt, viewOf } from "./common.mjs";
+import { unreachable } from "../strict.mjs";
 
 // A press that moves less than this is a click.
 const DRAG_PX = 3;
@@ -18,10 +19,13 @@ const press = { drag: null };
  */
 const endDrag = () => {
   if (press.drag === null) {
-    return;
+    // No press is held, so there is nothing to end.
+  } else if (typeof press.drag === "object") {
+    press.drag.listeners.abort();
+    press.drag = null;
+  } else {
+    throw unreachable(press.drag);
   }
-  press.drag.listeners.abort();
-  press.drag = null;
 };
 
 /**
@@ -50,6 +54,78 @@ const listenOutside = (view) => {
 };
 
 /**
+ * The node a left-button press lands on, or null for another button or a press beside every node.
+ * @param {import("../main.mjs").App} app - the app
+ * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} event - the mouse event
+ * @returns {string | null} the pressed node
+ */
+const pressedNode = (app, event) => {
+  const isLeft = event.originalEvent.button === LEFT_BUTTON;
+  if (!isLeft) {
+    return null;
+  } else if (isLeft) {
+    return nodeAt(app, event);
+  } else {
+    throw new Error("unreachable: a press is of the left button or not");
+  }
+};
+
+/**
+ * A release without a drag selects or deselects the pressed node.
+ * @param {import("../main.mjs").App} app - the app
+ * @param {string} node - the pressed node
+ */
+const toggleSelection = (app, node) => {
+  void app.act(() => {
+    const isSelected = app.selectedNodes.has(node);
+    const isUnselected = !isSelected;
+    if (isSelected) {
+      app.selectedNodes.delete(node);
+    } else if (isUnselected) {
+      app.selectedNodes.add(node);
+    } else {
+      throw new Error("unreachable: a node is selected or not");
+    }
+  });
+};
+
+/**
+ * A release after a drag moves the dragged node there.
+ * @param {import("../main.mjs").App} app - the app
+ * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} event - the mouse event
+ * @param {string} node - the dragged node
+ */
+const moveNode = (app, event, node) => {
+  void app.act(async () => {
+    const result = await app.request("move_node", { node_id: node, to: lngLatOf(event) }, null);
+    if (result === null) {
+      app.detached = [];
+    } else if (typeof result === "object") {
+      app.detached = result.detached.map((id) => app.nameOf(id));
+    } else {
+      throw new Error("unreachable: a move is refused or applied");
+    }
+  });
+};
+
+/**
+ * The slope a click lands on, or null for a click on a node, which mousedown and mouseup handle, or beside every slope.
+ * @param {import("../main.mjs").App} app - the app
+ * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} event - the mouse event
+ * @returns {string | null} the clicked slope
+ */
+const clickedSlope = (app, event) => {
+  const isOnNode = nodeAt(app, event) !== null;
+  if (isOnNode) {
+    return null;
+  } else if (!isOnNode) {
+    return slopeAt(app, event);
+  } else {
+    throw new Error("unreachable: a click is on a node or not");
+  }
+};
+
+/**
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const nodesMode = {
@@ -59,16 +135,16 @@ export const nodesMode = {
    * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} event - the mouse event
    */
   mousedown: (app, event) => {
-    if (event.originalEvent.button !== LEFT_BUTTON) {
-      return;
-    }
-    const node = nodeAt(app, event);
+    const node = pressedNode(app, event);
     if (node === null) {
-      return;
+      // Another button, or a press beside every node, rotates or tilts the map as usual.
+    } else if (typeof node === "string") {
+      event.preventDefault();
+      endDrag();
+      press.drag = { node, start: event.point, moved: false, listeners: listenOutside(viewOf(app)) };
+    } else {
+      throw unreachable(node);
     }
-    event.preventDefault();
-    endDrag();
-    press.drag = { node, start: event.point, moved: false, listeners: listenOutside(viewOf(app)) };
   },
   /**
    * A dragged node follows the mouse once it moved far enough.
@@ -78,13 +154,16 @@ export const nodesMode = {
   mousemove: (app, event) => {
     const { drag } = press;
     if (drag === null) {
-      return;
-    }
-    if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX) {
-      drag.moved = true;
-    }
-    if (drag.moved) {
-      viewOf(app).previewNode(drag.node, lngLatOf(event));
+      // No node is pressed.
+    } else if (typeof drag === "object") {
+      if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX) {
+        drag.moved = true;
+      }
+      if (drag.moved) {
+        viewOf(app).previewNode(drag.node, lngLatOf(event));
+      }
+    } else {
+      throw unreachable(drag);
     }
   },
   /**
@@ -95,24 +174,20 @@ export const nodesMode = {
   mouseup: (app, event) => {
     const { drag } = press;
     if (drag === null) {
-      return;
+      // No node is pressed.
+    } else if (typeof drag === "object") {
+      const { node, moved } = drag;
+      endDrag();
+      if (!moved) {
+        toggleSelection(app, node);
+      } else if (moved) {
+        moveNode(app, event, node);
+      } else {
+        throw unreachable(moved);
+      }
+    } else {
+      throw unreachable(drag);
     }
-    const { node, moved } = drag;
-    endDrag();
-    if (!moved) {
-      void app.act(() => {
-        if (app.selectedNodes.has(node)) {
-          app.selectedNodes.delete(node);
-        } else {
-          app.selectedNodes.add(node);
-        }
-      });
-      return;
-    }
-    void app.act(async () => {
-      const result = await app.request("move_node", { node_id: node, to: lngLatOf(event) }, null);
-      app.detached = result === null ? [] : result.detached.map((id) => app.nameOf(id));
-    });
   },
   /**
    * A click on a slope inserts a node there.
@@ -120,22 +195,15 @@ export const nodesMode = {
    * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} event - the mouse event
    */
   click: (app, event) => {
-    // Presses on nodes are handled by mousedown and mouseup.
-    if (nodeAt(app, event) !== null) {
-      return;
-    }
-    const slope = slopeAt(app, event);
+    const slope = clickedSlope(app, event);
     if (slope === null) {
-      return;
+      // A click on a node or beside every slope inserts nothing.
+    } else if (typeof slope === "string") {
+      void app.act(async () => {
+        await app.request("insert_node", { object_id: slope, at: lngLatOf(event) }, null);
+      });
+    } else {
+      throw unreachable(slope);
     }
-    void app.act(async () => {
-      await app.request("insert_node", { object_id: slope, at: lngLatOf(event) }, null);
-    });
-  },
-  /**
-   * Each click of a double-click is a click of its own.
-   */
-  dblclick: () => {
-    // Each click of a double-click is a click of its own.
   },
 };

@@ -1,13 +1,13 @@
 /*
-MapLibre map: OpenTopoMap base, the always-on 3D terrain served from the planner's terrain window, and the draped layers for slopes, walk connections, nodes, proposals and the sketch.
-It draws only geometry the worker returned and terrain only where the window holds data; elsewhere the base map lies flat, and no wall drops to it.
+MapLibre map: OpenTopoMap base, the always-on 3D terrain served from the planner's terrain mosaic, and the draped layers for slopes, walk connections, nodes, proposals, the sketch and the clickable edges of the loaded terrain.
+It draws only geometry the worker returned and terrain only where the loaded terrain holds data; outside it the map shows nothing.
 */
 import * as maplibregl from "../vendor/maplibre-gl/maplibre-gl.mjs";
 import { hubLinkFeatures, lineFeature, nodeFeatures, pointFeatures, ribbonWidth, slopeSegments } from "./state.mjs";
 import { COLOUR_HEX } from "./planner.mjs";
-import { COVERAGE, sampledBox } from "./eurodem.mjs";
+import { COVERAGE, sampledBox, terrainEdges } from "./eurodem.mjs";
 import { TERRAIN_MAXZOOM, TILE_PX } from "./drape.mjs";
-import { itemAt } from "./strict.mjs";
+import { itemAt, unreachable } from "./strict.mjs";
 
 /**
  * @typedef {import("./protocol.mjs").Box} Box
@@ -15,8 +15,7 @@ import { itemAt } from "./strict.mjs";
  * @typedef {import("./state.mjs").NodeCollection} NodeCollection
  */
 /**
- * The drape of one topo tile as the terrain worker answers it: whole, or a mask of the pixels that show.
- * @typedef {{kind: "whole"} | {kind: "masked", mask: ImageBitmap}} Drape
+ * @typedef {import("./drape.mjs").DrapeImage} Drape
  */
 /**
  * What the map highlights: the selected object, the selected nodes and the current proposal.
@@ -31,7 +30,7 @@ import { itemAt } from "./strict.mjs";
  */
 
 export const LIFT_COLOUR = "#7b3fe4";
-const ACCENT = "#116149";
+export const ACCENT = "#116149";
 const INK = "#15251d";
 // The tile path of a raster source; a plain string, since the braces are MapLibre's placeholders.
 const TILE_XYZ = "/{z}/{x}/{y}";
@@ -66,13 +65,38 @@ const STYLE = {
   layers: [{ id: "topo", type: "raster", source: "topo" }],
 };
 
-const GEOJSON_SOURCES = ["hub-links", "proposal-slopes", "selection", "slopes", "nodes", "sketch", "sketch-points"];
+// The slopes source changes feature by feature, so its segments carry their own id, and an edge carries its key for its hover state.
+/** @type {Readonly<Record<string, {promoteId?: string}>>} */
+const GEOJSON_SOURCES = {
+  "terrain-edges": { promoteId: "key" },
+  "hub-links": {},
+  "proposal-slopes": {},
+  selection: {},
+  slopes: { promoteId: "fid" },
+  nodes: {},
+  sketch: {},
+  "sketch-points": {},
+};
+// An edge of the loaded terrain is a line that shows only under the mouse, so nothing is drawn beyond the terrain otherwise; its width is the target a click hits it in, besides the hit radius.
+const EDGE_PX = 6;
+const HOVERED_EDGE_OPACITY = 0.85;
 
 /** @type {maplibregl.FilterSpecification} */
 const STATIONS_AND_SELECTED = ["any", ["get", "station"], ["get", "selected"]];
 
 /** @type {maplibregl.LayerSpecification[]} */
 const LAYERS = [
+  {
+    id: "terrain-edges",
+    type: "line",
+    source: "terrain-edges",
+    layout: { "line-cap": "round" },
+    paint: {
+      "line-color": ACCENT,
+      "line-width": EDGE_PX,
+      "line-opacity": ["case", ["boolean", ["feature-state", "hover"], false], HOVERED_EDGE_OPACITY, 0],
+    },
+  },
   {
     id: "hub-links",
     type: "line",
@@ -135,19 +159,26 @@ const LAYERS = [
 ];
 
 /**
- * Replace the data of one of the map's GeoJSON sources.
+ * The key of an edge of the loaded terrain: its side, rectangle and line, since a side can end the terrain along several stretches.
+ * @param {import("./eurodem.mjs").TerrainEdge} edge - the edge
+ */
+const edgeKey = (edge) => `${edge.side}:${JSON.stringify(edge.rect)}:${JSON.stringify(edge.line)}`;
+
+/**
+ * One of the map's GeoJSON sources.
  * @param {maplibregl.Map} map - the map
  * @param {string} id - the source id
- * @param {Parameters<maplibregl.GeoJSONSource["setData"]>[0]} data - the new data
- * @returns {Promise<void>} resolves once the source holds the data
- * @throws {Error} when the map has no GeoJSON source of that id
+ * @returns {maplibregl.GeoJSONSource} the source
  */
-const setData = async (map, id, data) => {
+const geojsonSource = (map, id) => {
   const source = map.getSource(id);
   if (!(source instanceof maplibregl.GeoJSONSource)) {
     throw new TypeError(`map source ${id} is not a GeoJSON source`);
+  } else if (source instanceof maplibregl.GeoJSONSource) {
+    return source;
+  } else {
+    throw new Error("unreachable: a map source is a GeoJSON source or not");
   }
-  await source.setData(data);
 };
 
 /**
@@ -158,47 +189,58 @@ const setData = async (map, id, data) => {
  */
 const sourceLoaded = async (map, id) =>
   new Promise((resolve) => {
-    if (map.isSourceLoaded(id)) {
+    const isLoaded = map.isSourceLoaded(id);
+    if (isLoaded) {
       resolve();
-      return;
+    } else if (!isLoaded) {
+      const check = () => {
+        const isLoadedNow = map.isSourceLoaded(id);
+        if (!isLoadedNow) {
+          // The source still loads; the next frame checks again.
+        } else if (isLoadedNow) {
+          map.off("render", check);
+          resolve();
+        } else {
+          throw new Error("unreachable: a source is loaded or not");
+        }
+      };
+      map.on("render", check);
+      map.triggerRepaint();
+    } else {
+      throw new Error("unreachable: a source is loaded or not");
     }
-    const check = () => {
-      if (!map.isSourceLoaded(id)) {
-        return;
-      }
-      map.off("render", check);
-      resolve();
-    };
-    map.on("render", check);
-    map.triggerRepaint();
   });
 
 /**
  * The map's raster source of the topo tiles.
  * @param {maplibregl.Map} map - the map
  * @returns {maplibregl.RasterTileSource} the source
- * @throws {TypeError} when the topo source is no raster source
  */
 const topoSource = (map) => {
   const source = map.getSource("topo");
   if (!(source instanceof maplibregl.RasterTileSource)) {
     throw new TypeError("map source topo is not a raster source");
+  } else if (source instanceof maplibregl.RasterTileSource) {
+    return source;
+  } else {
+    throw new Error("unreachable: the topo source is a raster source or not");
   }
-  return source;
 };
 
 /**
  * The z/x/y of a tile URL of one of the map's protocols.
  * @param {string} url - the tile URL
  * @returns {{z: number, x: number, y: number}} the tile
- * @throws {Error} when the URL lacks z/x/y
  */
 const tileOf = (url) => {
   const [z, x, y] = url.split("/").slice(-TILE_PARTS).map(Number);
   if (z === undefined || x === undefined || y === undefined) {
     throw new Error(`tile URL ${url} lacks z/x/y`);
+  } else if (typeof z === "number" && typeof x === "number" && typeof y === "number") {
+    return { z, x, y };
+  } else {
+    throw new Error("unreachable: a tile URL has z/x/y or not");
   }
-  return { z, x, y };
 };
 
 /**
@@ -217,7 +259,6 @@ const addTerrainProtocol = (terrainTile) => {
  * @param {ArrayBuffer} bytes - the tile image
  * @param {ImageBitmap} mask - opaque where the tile shows, transparent where it is cleared
  * @returns {Promise<ImageBitmap>} the masked tile
- * @throws {Error} when no 2D canvas is available
  */
 const maskTile = async (bytes, mask) => {
   const image = await createImageBitmap(new Blob([bytes]));
@@ -225,13 +266,17 @@ const maskTile = async (bytes, mask) => {
   const context = canvas.getContext("2d");
   if (context === null) {
     throw new Error("no 2D canvas for the topo tiles");
+  } else if (typeof context === "object") {
+    // A tile image of another size is scaled to the tile, as MapLibre draws an unmasked one.
+    context.drawImage(image, 0, 0, TILE_PX, TILE_PX);
+    context.globalCompositeOperation = "destination-in";
+    context.drawImage(mask, 0, 0);
+    image.close();
+    mask.close();
+    return canvas.transferToImageBitmap();
+  } else {
+    throw unreachable(context);
   }
-  context.drawImage(image, 0, 0);
-  context.globalCompositeOperation = "destination-in";
-  context.drawImage(mask, 0, 0);
-  image.close();
-  mask.close();
-  return canvas.transferToImageBitmap();
 };
 
 /**
@@ -239,27 +284,44 @@ const maskTile = async (bytes, mask) => {
  * @param {{z: number, x: number, y: number}} tile - the tile
  * @param {AbortSignal} signal - aborts the download when MapLibre no longer needs the tile
  * @returns {Promise<ArrayBuffer>} the tile image
- * @throws {Error} when the server answers with an error status
  */
 const fetchTopo = async ({ z, x, y }, signal) => {
   const sub = itemAt(TOPO_SUBDOMAINS, (x + y) % TOPO_SUBDOMAINS.length);
   const url = `https://${sub}.tile.opentopomap.org/${String(z)}/${String(x)}/${String(y)}.png`;
-  const response = await fetch(url, { signal });
+  // The app stores nothing persistently, so no tile is kept in the browser's HTTP cache either.
+  const response = await fetch(url, { signal, cache: "no-store" });
   if (!response.ok) {
     throw new Error(`OpenTopoMap tile ${url} answered ${String(response.status)}`);
+  } else if (response.ok) {
+    return response.arrayBuffer();
+  } else {
+    throw new Error("unreachable: a tile response is ok or not");
   }
-  return response.arrayBuffer();
 };
 
 /**
- * Serve OpenTopoMap tiles through the topo:// protocol, draped as the terrain worker says: MapLibre lays its 3D terrain over the whole map, at 0 m wherever the window holds no data, so the topo tile shows flat where the mesh rests on no data, draped where it rests on data, and is cleared over the wall the mesh draws between the two.
+ * Serve OpenTopoMap tiles through the topo:// protocol, draped as the terrain worker says: MapLibre lays its 3D terrain over the whole map, at 0 m wherever the loaded terrain holds no data, so the topo tile shows only where the mesh rests on data; outside the loaded terrain the map shows nothing, and a tile wholly outside it is never downloaded.
  * @param {(z: number, x: number, y: number) => Promise<Drape>} drape - the drape of one topo tile
  */
 const addTopoProtocol = (drape) => {
   maplibregl.addProtocol("topo", async (parameters, abortController) => {
     const tile = tileOf(parameters.url);
-    const [bytes, found] = await Promise.all([fetchTopo(tile, abortController.signal), drape(tile.z, tile.x, tile.y)]);
-    return { data: found.kind === "whole" ? bytes : await maskTile(bytes, found.mask) };
+    const found = await drape(tile.z, tile.x, tile.y);
+    switch (found.kind) {
+      case "none": {
+        // An empty answer leaves the tile without an image, so MapLibre draws nothing there, and nothing is downloaded.
+        return { data: new ArrayBuffer(0) };
+      }
+      case "whole": {
+        return { data: await fetchTopo(tile, abortController.signal) };
+      }
+      case "masked": {
+        return { data: await maskTile(await fetchTopo(tile, abortController.signal), found.mask) };
+      }
+      default: {
+        throw unreachable(found);
+      }
+    }
   });
 };
 
@@ -284,12 +346,14 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     attributionControl: false,
     doubleClickZoom: false,
     fadeDuration: 0,
+    // Tile skirts hang the edge texels of a tile straight down; where the terrain window ends they would stand as a striped wall over the flat base map.
+    terrainSkirtLength: "none",
   });
   await new Promise((resolve) => {
     map.once("load", resolve);
   });
-  for (const id of GEOJSON_SOURCES) {
-    map.addSource(id, { type: "geojson", data: EMPTY });
+  for (const [id, promoted] of Object.entries(GEOJSON_SOURCES)) {
+    map.addSource(id, { type: "geojson", data: EMPTY, ...promoted });
   }
   for (const layer of LAYERS) {
     map.addLayer(layer);
@@ -305,11 +369,14 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     selectedId: null,
     /** @type {ReadonlySet<string>} */
     selectedNodes: new Set(),
-    nodeSelection: "",
     currentProposal: 0,
     // A dragged node shows its preview position until the next render puts it back where the state has it.
     isPreviewed: false,
     sketch: "",
+    /** @type {Map<string, import("./eurodem.mjs").TerrainEdge>} */
+    edges: new Map(),
+    /** @type {string | null} */
+    hoveredEdge: null,
   };
   /**
    * The source updates the map has not applied yet; an action completes once it has applied them.
@@ -317,17 +384,77 @@ export const createMap = async ({ container, terrainTile, drape }) => {
    */
   const pending = new Set();
   /**
-   * Replace the data of a source and keep the update pending until the map has applied it.
-   * @param {string} id - the source id
-   * @param {Parameters<maplibregl.GeoJSONSource["setData"]>[0]} data - the new data
+   * Keep a source update pending until the map has applied it.
+   * @param {Promise<void>} applied - the update
    */
-  const update = (id, data) => {
-    const applied = setData(map, id, data);
+  const track = (applied) => {
     pending.add(applied);
     // A rejected update reaches the crash screen as an unhandled rejection.
     void applied.then(() => {
       pending.delete(applied);
     });
+  };
+  /**
+   * Replace the data of a source and keep the update pending until the map has applied it.
+   * @param {string} id - the source id
+   * @param {Parameters<maplibregl.GeoJSONSource["setData"]>[0]} data - the new data
+   */
+  const update = (id, data) => {
+    track(geojsonSource(map, id).setData(data));
+  };
+  /**
+   * The drawn segments of each slope and the inputs they were drawn from, so a new state resends only the slopes it changed.
+   * @type {Map<string, {key: string, fids: string[]}>}
+   */
+  const drawnSlopes = new Map();
+  /**
+   * List the segments of a slope that is new or changed for removal and addition, and record them as drawn; an unchanged slope keeps its segments.
+   * @param {import("./protocol.mjs").Slope} slope - a slope of the new state
+   * @param {string[]} remove - the segment ids to remove, which this extends
+   * @param {import("./state.mjs").SegmentCollection["features"]} add - the segments to add, which this extends
+   */
+  const redrawSlope = (slope, remove, add) => {
+    const key = JSON.stringify([slope.class, slope.coords, slope.width]);
+    const before = drawnSlopes.get(slope.id);
+    if (before !== undefined && before.key === key) {
+      // An unchanged slope keeps its segments.
+    } else if (before === undefined || before.key !== key) {
+      if (before !== undefined) {
+        remove.push(...before.fids);
+      }
+      const { features } = slopeSegments([slope], {});
+      add.push(...features);
+      drawnSlopes.set(slope.id, { key, fids: features.map((feature) => feature.properties.fid) });
+    } else {
+      throw new Error("unreachable: a slope is drawn unchanged or not");
+    }
+  };
+  /**
+   * Send the slopes source only the segments of the slopes that are new, changed or gone: a full resend of every segment costs the main thread most of a state change.
+   * @param {import("./protocol.mjs").Slope[]} slopes - the slopes of the new state
+   */
+  const updateSlopes = (slopes) => {
+    /** @type {string[]} */
+    const remove = [];
+    /** @type {import("./state.mjs").SegmentCollection["features"]} */
+    const add = [];
+    const kept = new Set(slopes.map((slope) => slope.id));
+    const gone = [...drawnSlopes].filter(([drawnId]) => !kept.has(drawnId));
+    for (const [id, before] of gone) {
+      remove.push(...before.fids);
+      drawnSlopes.delete(id);
+    }
+    for (const slope of slopes) {
+      redrawSlope(slope, remove, add);
+    }
+    const isUnchanged = remove.length === 0 && add.length === 0;
+    if (isUnchanged) {
+      // Nothing changed, so the source keeps its data.
+    } else if (!isUnchanged) {
+      track(geojsonSource(map, "slopes").updateData({ remove, add }));
+    } else {
+      throw new Error("unreachable: the slopes changed or not");
+    }
   };
   /**
    * Draw the nodes of the drawn state at the positions it has, with the selected ones marked.
@@ -343,8 +470,85 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     drawn.isPreviewed = false;
   };
   /**
-   * Show the terrain of the window whose sampled box is given, or none; new version strings reload every terrain and topo tile.
-   * @param {Box | null} box - the window's sampled box, null for no terrain
+   * Draw the clickable edges of the loaded terrain.
+   * @param {import("./eurodem.mjs").TerrainEdge[]} edges - the edges, none without terrain
+   */
+  const drawEdges = (edges) => {
+    drawn.edges = new Map(edges.map((edge) => [edgeKey(edge), edge]));
+    drawn.hoveredEdge = null;
+    map.getCanvas().style.cursor = "grab";
+    update("terrain-edges", {
+      type: "FeatureCollection",
+      features: [...drawn.edges].map(([key, edge]) => ({
+        type: "Feature",
+        properties: { key },
+        geometry: { type: "LineString", coordinates: edge.line },
+      })),
+    });
+  };
+  /**
+   * Highlight one edge, or none, with the pointer cursor over it.
+   * @param {string | null} key - the edge's key, null for none
+   */
+  const hoverKey = (key) => {
+    if (key === drawn.hoveredEdge) {
+      // The edge is highlighted already.
+    } else if (key !== drawn.hoveredEdge) {
+      if (drawn.hoveredEdge !== null) {
+        map.setFeatureState({ source: "terrain-edges", id: drawn.hoveredEdge }, { hover: false });
+      }
+      drawn.hoveredEdge = key;
+      if (key === null) {
+        map.getCanvas().style.cursor = "grab";
+      } else if (typeof key === "string") {
+        map.setFeatureState({ source: "terrain-edges", id: key }, { hover: true });
+        map.getCanvas().style.cursor = "pointer";
+      } else {
+        throw unreachable(key);
+      }
+    } else {
+      throw new Error("unreachable: the edge is highlighted or not");
+    }
+  };
+  /**
+   * Rendered features under a screen point, nearest layer first.
+   * @param {{x: number, y: number}} point - the screen point
+   * @param {string[]} layers - the layers to query
+   */
+  const hit = (point, layers) =>
+    map.queryRenderedFeatures(
+      [
+        [point.x - HIT_RADIUS_PX, point.y - HIT_RADIUS_PX],
+        [point.x + HIT_RADIUS_PX, point.y + HIT_RADIUS_PX],
+      ],
+      { layers },
+    );
+  /**
+   * The edge of the loaded terrain under a screen point.
+   * @param {{x: number, y: number}} point - the screen point
+   * @returns {import("./eurodem.mjs").TerrainEdge | null} the edge, null for none
+   */
+  const edgeAt = (point) => {
+    const [feature] = hit(point, ["terrain-edges"]);
+    if (feature === undefined) {
+      return null;
+    } else if (typeof feature === "object") {
+      const key = String(feature.properties["key"]);
+      const edge = drawn.edges.get(key);
+      if (edge === undefined) {
+        throw new Error(`the map shows an unknown terrain edge ${key}`);
+      } else if (typeof edge === "object") {
+        return edge;
+      } else {
+        throw unreachable(edge);
+      }
+    } else {
+      throw unreachable(feature);
+    }
+  };
+  /**
+   * Show the terrain of the mosaic whose sampled box is given, or none; new version strings reload every terrain and topo tile.
+   * @param {Box | null} box - the sampled box of the mosaic's bounding rectangle, null for no terrain
    */
   const showMesh = (box) => {
     drawn.terrainVersion += 1;
@@ -354,33 +558,69 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     }
     topoSource(map).setTiles([`topo://v${String(drawn.terrainVersion)}${TILE_XYZ}`]);
     if (box === null) {
-      return;
+      // No terrain: the map shows no mesh.
+    } else if (typeof box === "object") {
+      map.addSource("dem", {
+        type: "raster-dem",
+        tiles: [`eurodem://v${String(drawn.terrainVersion)}${TILE_XYZ}`],
+        tileSize: 256,
+        maxzoom: TERRAIN_MAXZOOM,
+        encoding: "terrarium",
+        bounds: [box.west, box.south, box.east, box.north],
+      });
+      map.setTerrain({ source: "dem", exaggeration: 1 });
+    } else {
+      throw unreachable(box);
     }
-    map.addSource("dem", {
-      type: "raster-dem",
-      tiles: [`eurodem://v${String(drawn.terrainVersion)}${TILE_XYZ}`],
-      tileSize: 256,
-      maxzoom: TERRAIN_MAXZOOM,
-      encoding: "terrarium",
-      bounds: [box.west, box.south, box.east, box.north],
-    });
-    map.setTerrain({ source: "dem", exaggeration: 1 });
   };
 
   return {
     map,
     /**
-     * The terrain mesh of the planner's window, which replaces any earlier one.
-     * @param {Box} bounds - the window's bounds
+     * The terrain mesh of the planner's mosaic, which replaces any earlier one, and the edges of its rectangles.
+     * @param {Box} bounds - the bounds of the mosaic's bounding rectangle
+     * @param {import("./eurodem.mjs").WindowMeta[]} rects - the rectangles of the mosaic
      */
-    setTerrain(bounds) {
+    setTerrain(bounds, rects) {
       showMesh(sampledBox(bounds));
+      drawEdges(terrainEdges(rects));
     },
     /**
-     * No terrain mesh, once the planner holds no window.
+     * No terrain mesh and no edges, once the planner holds no terrain.
      */
     clearTerrain() {
       showMesh(null);
+      drawEdges([]);
+    },
+    edgeAt,
+    /**
+     * The cursor over the map: a pointer over a highlighted edge of the loaded terrain, otherwise the map's grab hand.
+     * @param {{isDragging: boolean}} state - whether the map is being dragged
+     */
+    cursor({ isDragging }) {
+      if (drawn.hoveredEdge !== null) {
+        return "pointer";
+      } else if (isDragging) {
+        return "grabbing";
+      } else if (!isDragging) {
+        return "grab";
+      } else {
+        throw unreachable(isDragging);
+      }
+    },
+    /**
+     * Highlight the edge of the loaded terrain under the mouse, with a pointer cursor, as the sign that a click there loads more terrain.
+     * @param {{x: number, y: number}} point - the mouse position
+     */
+    hoverEdge(point) {
+      const edge = edgeAt(point);
+      if (edge === null) {
+        hoverKey(null);
+      } else if (typeof edge === "object") {
+        hoverKey(edgeKey(edge));
+      } else {
+        throw unreachable(edge);
+      }
     },
     /**
      * Resolves once the map has applied every source update sent so far, loaded the tiles of every geometry source and drawn a frame of them, so picking and rendered-feature queries see the drawn state. It waits on these sources alone: topo and terrain tiles, and camera moves, do not delay it.
@@ -388,7 +628,7 @@ export const createMap = async ({ container, terrainTile, drape }) => {
      */
     async settled() {
       await Promise.all(pending);
-      await Promise.all(GEOJSON_SOURCES.map(async (id) => sourceLoaded(map, id)));
+      await Promise.all(Object.keys(GEOJSON_SOURCES).map(async (id) => sourceLoaded(map, id)));
       const rendered = new Promise((resolve) => {
         map.once("render", resolve);
       });
@@ -402,12 +642,12 @@ export const createMap = async ({ container, terrainTile, drape }) => {
      */
     render(state, { selectedId, selectedNodes, currentProposal }) {
       const isNewState = state !== drawn.state;
-      const nodeSelection = [...selectedNodes].join("\n");
+      const isNewNodeSelection = [...selectedNodes].join("\n") !== [...drawn.selectedNodes].join("\n");
       if (isNewState) {
-        update("slopes", slopeSegments(state.slopes, {}));
+        updateSlopes(state.slopes);
         update("hub-links", hubLinkFeatures(state));
       }
-      if (isNewState || drawn.isPreviewed || nodeSelection !== drawn.nodeSelection) {
+      if (isNewState || isNewNodeSelection || drawn.isPreviewed) {
         drawNodes(state, selectedNodes);
       }
       if (isNewState || selectedId !== drawn.selectedId) {
@@ -423,43 +663,52 @@ export const createMap = async ({ container, terrainTile, drape }) => {
       drawn.state = state;
       drawn.selectedId = selectedId;
       drawn.selectedNodes = new Set(selectedNodes);
-      drawn.nodeSelection = nodeSelection;
       drawn.currentProposal = currentProposal;
     },
     /**
      * A dragged node follows the mouse until the worker answers the move.
      * @param {string} id - the node id
      * @param {LonLat} lngLat - the mouse position
-     * @throws {Error} when the map shows no node of that id
      */
     previewNode(id, lngLat) {
       const feature = drawn.nodes.features.find((node) => node.properties.id === id);
       if (feature === undefined) {
         throw new Error(`the map shows no node ${id}`);
+      } else if (typeof feature === "object") {
+        feature.geometry.coordinates = lngLat;
+        drawn.isPreviewed = true;
+        update("nodes", drawn.nodes);
+      } else {
+        throw unreachable(feature);
       }
-      feature.geometry.coordinates = lngLat;
-      drawn.isPreviewed = true;
-      update("nodes", drawn.nodes);
     },
     /**
      * A drag that ends without a move puts its node back where the drawn state has it.
-     * @throws {Error} when no state was drawn yet
      */
     endPreview() {
       if (!drawn.isPreviewed) {
-        return;
-      }
-      if (drawn.state === null) {
+        // No node is previewed, so none is put back.
+      } else if (drawn.state === null) {
         throw new Error("a node was previewed before any state was drawn");
+      } else if (typeof drawn.state === "object") {
+        drawNodes(drawn.state, drawn.selectedNodes);
+      } else {
+        throw unreachable(drawn.state);
       }
-      drawNodes(drawn.state, drawn.selectedNodes);
     },
     /**
      * Every node in the node editor and the route planner; otherwise only stations and selected nodes.
      * @param {boolean} all - whether every node shows
      */
     showAllNodes(all) {
-      map.setFilter("nodes", all ? null : STATIONS_AND_SELECTED);
+      const isSome = !all;
+      if (all) {
+        map.setFilter("nodes", null);
+      } else if (isSome) {
+        map.setFilter("nodes", STATIONS_AND_SELECTED);
+      } else {
+        throw new Error("unreachable: every node shows or not");
+      }
     },
     /**
      * Draw the sketch or the lasso.
@@ -469,26 +718,24 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     setSketch(points, closed) {
       const sketch = JSON.stringify([points, closed]);
       if (sketch === drawn.sketch) {
-        return;
+        // The sketch is drawn already.
+      } else if (sketch !== drawn.sketch) {
+        drawn.sketch = sketch;
+        const isRing = closed && points.length > 2;
+        const isOpen = !isRing;
+        if (isRing) {
+          update("sketch", lineFeature([...points, itemAt(points, 0)]));
+        } else if (isOpen) {
+          update("sketch", lineFeature(points));
+        } else {
+          throw new Error("unreachable: a sketch is a closed ring or not");
+        }
+        update("sketch-points", pointFeatures(points));
+      } else {
+        throw new Error("unreachable: the sketch is drawn or not");
       }
-      drawn.sketch = sketch;
-      const line = closed && points.length > 2 ? [...points, itemAt(points, 0)] : points;
-      update("sketch", lineFeature(line));
-      update("sketch-points", pointFeatures(points));
     },
-    /**
-     * Rendered features under a screen point, nearest layer first.
-     * @param {{x: number, y: number}} point - the screen point
-     * @param {string[]} layers - the layers to query
-     */
-    hit: (point, layers) =>
-      map.queryRenderedFeatures(
-        [
-          [point.x - HIT_RADIUS_PX, point.y - HIT_RADIUS_PX],
-          [point.x + HIT_RADIUS_PX, point.y + HIT_RADIUS_PX],
-        ],
-        { layers },
-      ),
+    hit,
     /**
      * Fly the camera to a box.
      * @param {Box} bounds - the box

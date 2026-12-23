@@ -1,7 +1,9 @@
 # Copyright (c) 2026 Michael Medek
 """Closed sets of the planner as reload-safe StrEnums, with import-time bijection checks."""
 
+from collections.abc import Iterable
 from enum import StrEnum
+from itertools import combinations
 
 
 class Kind(StrEnum):
@@ -14,6 +16,14 @@ class Kind(StrEnum):
     PROPOSAL = "proposal"
 
 
+class Reach(StrEnum):
+    """How an object stands to the core areas: inside one, a dead end with no way back into one, or disconnected."""
+
+    CORE = "core"
+    DEAD_END = "dead_end"
+    DISCONNECTED = "disconnected"
+
+
 class RunClass(StrEnum):
     """The five run classes, novice to expert."""
 
@@ -24,18 +34,53 @@ class RunClass(StrEnum):
     EXPERT = "expert"
 
 
-RUN_CLASS_ORDER: tuple[RunClass, ...] = (
-    RunClass.NOVICE,
-    RunClass.EASY,
-    RunClass.INTERMEDIATE,
-    RunClass.ADVANCED,
-    RunClass.EXPERT,
-)
-assert set(RUN_CLASS_ORDER) == set(RunClass)
-assert len(RUN_CLASS_ORDER) == len(RunClass)
+RUN_CLASS_ORDER: tuple[RunClass, ...] = tuple(RunClass)
 
 # The classes automatic extension generates: blue, red and black.
 EXTENSION_CLASSES: tuple[RunClass, ...] = (RunClass.EASY, RunClass.INTERMEDIATE, RunClass.ADVANCED)
+
+# The classes a skier who skis no black run uses: novice, blue and red.
+NON_BLACK: frozenset[RunClass] = frozenset({RunClass.NOVICE, RunClass.EASY, RunClass.INTERMEDIATE})
+assert set(RunClass) > NON_BLACK
+
+
+class Purpose(StrEnum):
+    """What a lift is for: a learned design pattern of real lifts, any number of which one lift holds."""
+
+    REPEAT = "repeat"  # its top serves runs of several classes back to its own bottom
+    CONNECT = "connect"  # its top reaches another lift's bottom on skis
+    SUMMIT = "summit"  # its top is a local terrain maximum
+    VALLEY = "valley"  # its bottom is a local terrain minimum, a valley-floor station
+
+
+# Every set of purposes a lift can hold, by its key: the purposes in enum order joined by "+", "none" for no purpose.
+NO_PURPOSE = "none"
+
+
+def profile_key(*, purposes: Iterable[Purpose]) -> str:
+    """The key of a set of purposes.
+
+    Args:
+        purposes: The purposes a lift holds.
+
+    Returns:
+        The purposes in enum order joined by "+", or "none".
+    """
+    held = set(purposes)
+    keys = [p.value for p in Purpose if p in held]
+    if keys:
+        return "+".join(keys)
+    elif not keys:
+        return NO_PURPOSE
+    else:
+        msg = "unreachable: a profile holds purposes or none"
+        raise ValueError(msg)
+
+
+PROFILES: tuple[str, ...] = tuple(
+    profile_key(purposes=c) for k in range(len(Purpose) + 1) for c in combinations(tuple(Purpose), k)
+)
+assert len(set(PROFILES)) == 2 ** len(Purpose)
 
 
 class LiftType(StrEnum):
@@ -53,6 +98,22 @@ BIDIRECTIONAL: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIA
 TRACKED: frozenset[LiftType] = frozenset({LiftType.FUNICULAR})
 # Generated lift types, in the typing order of the extension's lift rule.
 GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM)
+
+
+class LiftMeasure(StrEnum):
+    """The measures of a lift line whose learned distribution ranks how common a generated line is."""
+
+    LENGTH = "length"  # horizontal, m
+    INCLINATION = "inclination"  # rise over length, %
+    VERTICAL = "vertical"  # rise, m
+    TOP_SLOPE = "top_slope"  # terrain steepness at the top station, %
+    BOTTOM_SLOPE = "bottom_slope"  # terrain steepness at the bottom station, %
+    TOP_ELEV = "top_elev"  # top-station elevation, m
+    SAG = "sag"  # the largest depth of the ground below the chord, as a share of the rise
+
+
+# Length, inclination and vertical are rare at both ends; every other measure only where it is large.
+RANGE_MEASURES: tuple[LiftMeasure, ...] = (LiftMeasure.LENGTH, LiftMeasure.INCLINATION, LiftMeasure.VERTICAL)
 
 
 class Carrier(StrEnum):
@@ -87,18 +148,6 @@ class LiftOrigin(StrEnum):
     PLACED = "placed"
     GENERATED = "generated"
     REAL = "real"
-
-
-class Rung(StrEnum):
-    """The pylon feasibility ladder, strict first."""
-
-    STRICT = "strict"
-    REDUCED_CLEARANCE = "reduced_clearance"
-    DOUBLED_SPAN = "doubled_span"
-
-
-RUNG_ORDER: tuple[Rung, ...] = (Rung.STRICT, Rung.REDUCED_CLEARANCE, Rung.DOUBLED_SPAN)
-assert set(RUNG_ORDER) == set(Rung)
 
 
 class Pattern(StrEnum):
@@ -157,7 +206,6 @@ class RefusalReason(StrEnum):
     MERGE_CLOSES_LOOP = "merge_closes_loop"
     NODE_NOT_DELETABLE = "node_not_deletable"
     NOT_ADJACENT = "not_adjacent"
-    INSERT_TOO_CLOSE = "insert_too_close"
     NO_ROUTE = "no_route"
     NO_VALID_EXTENSION = "no_valid_extension"
     PROPOSAL_DEPENDS = "proposal_depends"
@@ -165,7 +213,7 @@ class RefusalReason(StrEnum):
     INVALID_CAPACITY = "invalid_capacity"
     LINE_PROFILE = "line_profile"
     NOTHING_TO_CONNECT = "nothing_to_connect"
-    NO_CONNECTION = "no_connection"
+    NO_LIFT_FITS = "no_lift_fits"
     MERGE_LIFT_STATIONS = "merge_lift_stations"
     MERGE_NO_DESCENT = "merge_no_descent"
     SKETCH_LOOP = "sketch_loop"
@@ -173,16 +221,45 @@ class RefusalReason(StrEnum):
     SAME_NODE = "same_node"
     TOO_STEEP = "too_steep"
     SKETCH_TOO_LARGE = "sketch_too_large"
-
-
-class Ordinal(StrEnum):
-    """How real names number objects that share a name: Arabic ("Combes 2") or Roman ("Combes II") numerals."""
-
-    ARABIC = "arabic"
-    ROMAN = "roman"
+    DESIGN_CHANGED = "design_changed"
+    DROP_NOT_FOLLOWED = "drop_not_followed"
 
 
 # The kinds a name statistic tells apart: every lift type, and the slope.
 NAME_KINDS: tuple[str, ...] = (*(t.value for t in LiftType), Kind.SLOPE.value)
 # The groups a facility suffix belongs to: a lift of any type, or a slope.
 NAME_GROUPS: tuple[str, ...] = (Kind.LIFT.value, Kind.SLOPE.value)
+
+
+class PlaceKind(StrEnum):
+    """The kinds of named terrain point the dataset's place layer holds, each read from its own OpenStreetMap tag."""
+
+    PEAK = "peak"
+    SADDLE = "saddle"
+    COL = "col"  # a mountain pass
+    RIDGE = "ridge"
+    VALLEY = "valley"
+    HUT = "hut"
+    LAKE = "lake"
+    LOCALITY = "locality"
+
+
+class StationRole(StrEnum):
+    """Which end of a lift a station is."""
+
+    BOTTOM = "bottom"
+    TOP = "top"
+
+
+class SiteMeasure(StrEnum):
+    """The measures of a station's site whose learned support gates a proposed station and whose tails rank it."""
+
+    STEEPEST = "steepest"  # the steepest grade of the ground within the link distance, %
+    RELIEF = "relief"  # the highest ground within the link distance above the station, m
+    ROCK = "rock"  # the share of that ground steeper than any real run crosses
+
+
+# The steepest ground ranks where it is large and the relief at both ends (a col over a summit); rock only gates.
+SITE_RANKED: tuple[SiteMeasure, ...] = (SiteMeasure.STEEPEST, SiteMeasure.RELIEF)
+SITE_TWO_SIDED: frozenset[SiteMeasure] = frozenset({SiteMeasure.RELIEF})
+assert set(SITE_RANKED) >= SITE_TWO_SIDED

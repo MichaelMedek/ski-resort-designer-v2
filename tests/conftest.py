@@ -5,6 +5,7 @@ import json
 import sys
 from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import assert_never
 
 import numpy as np
 import pytest
@@ -14,14 +15,14 @@ from skicore.api import Session, dispatch, new_session
 from skicore.geo import F64
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
 from skicore.rules import Rules, load_rules
-from skicore.terrain import DemWindow
+from skicore.terrain import DemRect, DemWindow
 from skicore.terrain_file import cache_path
 
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures"
-# The search index of the committed dataset fixture the web tests serve, read whole at boot like the app does.
-INDEX = ROOT / "tests" / "web" / "fixtures" / "hf" / "index.json"
 HF_DATA = ROOT / "data" / "hf"
+# The search index of the local alpinfans dataset, read whole at boot like the app does: it lists every loaded resort.
+INDEX = HF_DATA / "index.json"
 DEM_DOWNLOAD = ".venv/bin/python -c 'from skicore.terrain_file import ensure_cached; ensure_cached()'"
 HF_DOWNLOAD = (
     '.venv/bin/python -c "from huggingface_hub import snapshot_download; '
@@ -60,7 +61,10 @@ class J:
     def __getitem__(self, key: str | int) -> "J":
         if isinstance(key, str):
             return J(value=json_obj(value=self.value, where=self.where)[key], where=f"{self.where}.{key}")
-        return J(value=json_arr(value=self.value, where=self.where)[key], where=f"{self.where}[{key}]")
+        elif isinstance(key, int):
+            return J(value=json_arr(value=self.value, where=self.where)[key], where=f"{self.where}[{key}]")
+        else:
+            assert_never(key)
 
     def __contains__(self, key: str) -> bool:
         return key in json_obj(value=self.value, where=self.where)
@@ -68,7 +72,10 @@ class J:
     def __len__(self) -> int:
         if isinstance(self.value, dict):
             return len(self.value)
-        return len(json_arr(value=self.value, where=self.where))
+        elif not isinstance(self.value, dict):
+            return len(json_arr(value=self.value, where=self.where))
+        else:
+            assert_never(self.value)
 
     def __iter__(self) -> Iterator["J"]:
         return iter(self.items)
@@ -128,7 +135,7 @@ def load_window(*, name: str) -> DemWindow:
     values: NDArray[np.float32] = d["values"].astype(np.float32)
     row0: NDArray[np.int64] = d["row0"]
     col0: NDArray[np.int64] = d["col0"]
-    return DemWindow(values=values, row0=int(row0), col0=int(col0))
+    return DemWindow(rects=(DemRect(values=values, row0=int(row0), col0=int(col0)),))
 
 
 def load_area(*, name: str) -> dict[str, Json]:
@@ -138,6 +145,15 @@ def load_area(*, name: str) -> dict[str, Json]:
 
 def load_index() -> list[Json]:
     return json_arr(value=load_json(text=INDEX.read_text(encoding="utf-8")), where=INDEX.name)
+
+
+def spare_resort_ids() -> tuple[str, str]:
+    """Two resorts of the search index no fixture loads: a test's extra loaded areas, as a search only loads resorts."""
+    rows = load_index()
+    return (
+        json_str(value=json_arr(value=rows[-1], where="index row")[0], where="index id"),
+        json_str(value=json_arr(value=rows[-2], where="index row")[0], where="index id"),
+    )
 
 
 def booted_session(*, rules_text: str) -> Session:
@@ -163,9 +179,7 @@ def no_progress(stage: str, pct: float) -> None:
 
 def loaded_session(*, rules_text: str, areas: list[dict[str, Json]], win: DemWindow) -> Session:
     s = booted_session(rules_text=rules_text)
-    out = call(
-        session=s, method="load_areas", args={"areas": areas, "dem_meta": meta_of(win=win)}, buf=win.values.ravel()
-    )
+    out = call(session=s, method="load_areas", args={"areas": areas, "dem_meta": meta_of(win=win)}, buf=win.buffer())
     assert "state" in out, out.value
     return s
 

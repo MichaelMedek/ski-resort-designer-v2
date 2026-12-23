@@ -6,7 +6,7 @@ Requests {id, method, args, buf} answer {id, result} or {id, error}; progress is
 // Requests whose terrain buffer the planner keeps as its window, so route workers receive the same window.
 export const WITH_BUFFER = new Set(["load_areas", "set_dem", "load_project"]);
 // Requests that read the design without changing it answer without a state.
-export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
+export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"]);
 
 /**
  * A geographic bounding box in degrees.
@@ -65,8 +65,27 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {number[]} width - width at each vertex
  * @property {LonLatZ[]} sketch - the sketch polyline
  * @property {SlopeStats} stats - statistics
- * @property {boolean | null} in_core - core membership, null while no core exists
- * @property {boolean | null} one_way - whether no way leads back, null while no core exists
+ * @property {Reach | null} reach - how it stands to the core areas, null while no core exists
+ * @property {number | null} push - metres of head a skier pushes on a slope that is not real, null where it glides
+ * @property {SideCut | null} earthwork - the side cut of a slope off its mapped line that needs heavy earthwork, null where none
+ * @property {SlopeSegment[]} segments - one per pair of consecutive chain nodes, top first
+ */
+/**
+ * One segment of a slope between consecutive chain nodes, with its own figures and warnings.
+ * @typedef {object} SlopeSegment
+ * @property {number} length - its length, m
+ * @property {number} drop - its drop, m
+ * @property {number} mean_grade - its mean grade, %
+ * @property {number} steep100 - its steepest 100 m grade, %
+ * @property {string} class - the run class its own terrain gives
+ * @property {number | null} push - metres of head a skier pushes on it, null where it glides
+ * @property {SideCut | null} earthwork - the side cut it needs where its earthwork is heavy, null where none
+ */
+/**
+ * The vertical side cut a slope's heavy earthwork needs.
+ * @typedef {object} SideCut
+ * @property {number} height - the deepest edge cut where the earthwork is heavy, m
+ * @property {number} length - the length of the slope where it is, m
  */
 /**
  * A comparison of a lift with real lifts of its type.
@@ -107,8 +126,7 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {LiftNote[]} notes - typical-band comparisons
  * @property {LiftNote[]} warnings - extreme-band comparisons and pylon fallbacks
  * @property {boolean} strict - whether the pylons meet the full clearance
- * @property {boolean | null} in_core - core membership, null while no core exists
- * @property {boolean | null} one_way - whether no way leads back, null while no core exists
+ * @property {Reach | null} reach - how it stands to the core areas, null while no core exists
  */
 /**
  * A slope of an extension proposal.
@@ -137,6 +155,7 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {string[]} depends_on - the proposals it builds on
  * @property {ProposalSlope[]} slopes - its slopes
  * @property {ProposalLift[]} lifts - its lifts
+ * @property {boolean} ridden_down - whether its lifts run both ways and skiers ride them down, Connect's join where no lift with its own slope fits
  */
 /**
  * A walk connection between two network points.
@@ -148,14 +167,12 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {boolean} both_ways - whether it is walkable both ways
  */
 /**
- * The resort summary.
- * @typedef {object} Summary
+ * The figures of some slopes and lifts.
+ * @typedef {object} Figures
  * @property {number} n_slopes - number of slopes
  * @property {number} n_lifts - number of lifts
- * @property {number} n_disconnected - objects outside the core
- * @property {number} n_one_way - one-way objects
- * @property {number | null} z_min - lowest node, null without nodes
- * @property {number | null} z_max - highest node, null without nodes
+ * @property {number | null} z_min - lowest node, null without objects
+ * @property {number | null} z_max - highest node, null without objects
  * @property {Readonly<Record<string, number>>} km_by_class - slope km per run class
  * @property {number} total_drop - summed drop
  * @property {number} total_slope_length - summed slope length
@@ -163,6 +180,41 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {Readonly<Record<string, number>>} lifts_by_type - number of lifts per type
  * @property {number} total_lift_length - summed lift length
  * @property {number} total_rise - summed rise
+ */
+/**
+ * How an object stands to the core areas: inside one, a dead end a skier reaches from one but cannot leave back into one, or disconnected, which no way from a core reaches.
+ * @typedef {"core" | "dead_end" | "disconnected"} Reach
+ */
+/**
+ * How many of some objects are disconnected, and how many are dead ends.
+ * @typedef {object} Flags
+ * @property {number} n_disconnected - objects no way from a core reaches
+ * @property {number} n_dead_end - objects reached from a core with no way back into one
+ */
+/**
+ * A loose object of a core area: disconnected or a dead end, and no nearer to another core.
+ * @typedef {object} LooseObject
+ * @property {"slope" | "lift"} kind - its kind
+ * @property {string} id - its id
+ * @property {string} name - its name
+ */
+/**
+ * The loose objects of a core area of one kind of reach: their figures and list.
+ * @typedef {Figures & {objects: LooseObject[]}} LooseList
+ */
+/**
+ * One core area of the summary: its own figures, and the loose objects nearest it.
+ * @typedef {object} CoreSummary
+ * @property {string} id - its id, kept while its lowest lift stays in it
+ * @property {string} name - its unique name
+ * @property {Figures} figures - the figures of its own objects
+ * @property {Figures & Flags & {disconnected: LooseList, dead_ends: LooseList}} loose - the figures of its loose objects, and its disconnected objects and dead ends
+ */
+/**
+ * The resort summary: the whole design, and every core area, the largest by lift length first.
+ * @typedef {object} Summary
+ * @property {Figures & Flags} whole - the figures of the whole design
+ * @property {CoreSummary[]} cores - the core areas, none while the design holds no lift circuit
  */
 /**
  * The planner's state of the design.
@@ -175,9 +227,9 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {HubLink[]} hub_links - walk connections
  * @property {Proposal[]} proposals - open extension proposals
  * @property {Summary | null} summary - resort summary, null before any terrain
- * @property {Box | null} dem_window - the planner's terrain window
+ * @property {{rects: import("./eurodem.mjs").WindowMeta[]} | null} dem_window - the rectangles of the planner's terrain mosaic, null without terrain
  * @property {number} undo_depth - number of undoable steps
- * @property {string[]} area_ids - every loaded area and unassigned cell
+ * @property {string[]} area_ids - every loaded resort area
  */
 
 /**
@@ -194,10 +246,26 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {LonLatZ[]} [coords] - the walked line, only on a walk step; the route's own line already holds it
  */
 /**
+ * One part of a ski leg: a slope, or a walk, which has no id.
+ * @typedef {object} RoutePart
+ * @property {"slope" | "walk"} kind - what the part is
+ * @property {string} id - the slope id, empty for a walk
+ */
+/**
+ * One leg of a planned route as the skier reads it: a lift ride, or the slopes and walks between two rides.
+ * @typedef {{kind: "lift" | "lift_down", id: string} | {kind: "ski", parts: RoutePart[]}} RouteLeg
+ */
+/**
+ * A route criterion.
+ * @typedef {"fewest_lifts" | "shortest_slope"} Criterion
+ */
+/**
  * A planned route.
  * @typedef {object} Route
  * @property {LonLatZ[]} coords - the ridden line
  * @property {RouteStep[]} steps - its steps
+ * @property {RouteLeg[]} legs - its legs: each lift ride, and each run of slopes and walks between two rides
+ * @property {Criterion[]} criteria - every criterion of its cap it wins, in criterion order, at least one
  * @property {number} n_lifts - lift rides
  * @property {number} slope_length - distance skied
  */
@@ -223,19 +291,33 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @typedef {{project_json: string}} SaveReply
  */
 /**
+ * The reply of a design summary: what the app needs of a design file, which the planner checks in full, before any of its terrain loads.
+ * @typedef {object} DesignSummary
+ * @property {string[]} resort_ids - the resorts it was designed on
+ * @property {LonLat[][]} lines - every node as a line of one point, every slope's line and sketch, every lift's current line from bottom to top, and the imported line of every real or deleted object
+ */
+/**
  * The reply of a refused action: the state is unchanged.
  * @typedef {{refused: Refusal}} RefusedReply
  */
 /**
- * The reply of a request that needs terrain beyond the loaded window.
- * @typedef {{needs_window: Box}} WindowReply
+ * The reply of an edit that would discard open proposals: it waits, unapplied, until confirm_edit applies it.
+ * @typedef {{confirm: {discards: number}}} ConfirmReply
+ */
+/**
+ * The reply of an edit applied in part: the new name is set and the state carries it, the capacity is refused.
+ * @typedef {{state: State, refused: Refusal}} PartReply
+ */
+/**
+ * The reply of a discard: the new state and how many proposals that built on the discarded ones went with them.
+ * @typedef {{state: State, dependants: number}} DiscardReply
  */
 /**
  * The successful reply of each planner method.
  * @typedef {object} Replies
  * @property {StateReply} boot - boot
  * @property {StateReply} load_areas - load resorts
- * @property {StateReply} set_dem - replace the terrain window
+ * @property {StateReply} set_dem - grow the terrain mosaic
  * @property {StateReply} load_project - load a design file
  * @property {StateReply} route_slope - build a slope
  * @property {StateReply} place_lift - build a lift
@@ -250,10 +332,13 @@ export const READ_ONLY_METHODS = new Set(["save", "route_plan"]);
  * @property {StateReply} extend - automatic extension
  * @property {StateReply} connect - resort connection
  * @property {StateReply} accept - accept proposals
- * @property {StateReply} discard_proposals - discard proposals
+ * @property {StateReply} name_objects - rename every object holding a placeholder after its place
+ * @property {DiscardReply} discard_proposals - discard proposals
  * @property {RoutesReply} route_plan - plan a route
+ * @property {StateReply} confirm_edit - apply the edit the user confirmed, with the reply of that edit
  * @property {StateReply} undo - undo
  * @property {SaveReply} save - save the design
+ * @property {DesignSummary} design_summary - the resorts and stored lines of a design file
  */
 /**
  * A planner method name.

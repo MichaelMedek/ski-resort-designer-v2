@@ -35,7 +35,6 @@
                 "ref": "5",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 2,
@@ -44,7 +43,8 @@
                 "sections": 1,
                 "length": 934,
                 "ele_min": 2024,
-                "ele_max": 2370
+                "ele_max": 2370,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -73,7 +73,6 @@
                 "ref": "4",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 3200,
                 "duration": 300,
                 "occupancy": 8,
@@ -82,7 +81,8 @@
                 "sections": 1,
                 "length": 1215,
                 "ele_min": 1980,
-                "ele_max": 2483
+                "ele_max": 2483,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -107,7 +107,6 @@
                 "ref": "",
                 "type": "platter",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -116,7 +115,8 @@
                 "sections": 1,
                 "length": 241,
                 "ele_min": 1468,
-                "ele_max": 1522
+                "ele_max": 1522,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -141,7 +141,6 @@
                 "ref": "3",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 2400,
                 "duration": 0,
                 "occupancy": 6,
@@ -150,7 +149,8 @@
                 "sections": 1,
                 "length": 955,
                 "ele_min": 1959,
-                "ele_max": 2390
+                "ele_max": 2390,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -175,7 +175,6 @@
                 "ref": "6",
                 "type": "platter",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -184,7 +183,8 @@
                 "sections": 1,
                 "length": 199,
                 "ele_min": 2024,
-                "ele_max": 2062
+                "ele_max": 2062,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -213,7 +213,6 @@
                 "ref": "",
                 "type": "gondola",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 8,
@@ -222,7 +221,8 @@
                 "sections": 1,
                 "length": 1660,
                 "ele_min": 1467,
-                "ele_max": 2023
+                "ele_max": 2023,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -247,7 +247,6 @@
                 "ref": "",
                 "type": "platter",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -256,7 +255,8 @@
                 "sections": 1,
                 "length": 396,
                 "ele_min": 1470,
-                "ele_max": 1575
+                "ele_max": 1575,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -285,7 +285,6 @@
                 "ref": "6",
                 "type": "t-bar",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 0,
@@ -294,7 +293,8 @@
                 "sections": 1,
                 "length": 673,
                 "ele_min": 1994,
-                "ele_max": 2229
+                "ele_max": 2229,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -323,7 +323,6 @@
                 "ref": "2",
                 "type": "chair_lift",
                 "status": "operating",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "capacity": 0,
                 "duration": 0,
                 "occupancy": 6,
@@ -332,7 +331,8 @@
                 "sections": 1,
                 "length": 1306,
                 "ele_min": 1802,
-                "ele_max": 2371
+                "ele_max": 2371,
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -383,10 +383,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -425,10 +425,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -495,10 +495,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -525,10 +525,10 @@
                 "use": "snow_park",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 0
+                "oneway": 0,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -563,10 +563,10 @@
                 "use": "downhill",
                 "groom": "backcountry",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -609,10 +609,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -679,10 +679,10 @@
                 "use": "downhill",
                 "groom": "backcountry",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -749,10 +749,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -807,10 +807,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -873,10 +873,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -915,10 +915,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1013,10 +1013,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1063,10 +1063,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1113,10 +1113,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1247,10 +1247,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1297,10 +1297,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1467,10 +1467,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1513,10 +1513,10 @@
                 "use": "downhill",
                 "groom": "backcountry",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1691,10 +1691,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1733,10 +1733,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1767,10 +1767,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1885,10 +1885,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1963,10 +1963,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -1997,10 +1997,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2071,10 +2071,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2137,10 +2137,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2203,10 +2203,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2285,10 +2285,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2319,10 +2319,10 @@
                 "use": "downhill",
                 "groom": "backcountry",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2365,10 +2365,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2411,10 +2411,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2453,10 +2453,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2603,10 +2603,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2665,10 +2665,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2863,10 +2863,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2901,10 +2901,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -2943,10 +2943,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3053,10 +3053,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3127,10 +3127,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3229,10 +3229,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3267,10 +3267,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3309,10 +3309,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3383,10 +3383,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3461,10 +3461,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3503,10 +3503,10 @@
                 "use": "downhill",
                 "groom": "backcountry",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3533,10 +3533,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3567,10 +3567,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3609,10 +3609,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 1,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3639,10 +3639,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3701,10 +3701,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3747,10 +3747,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3829,10 +3829,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -3975,10 +3975,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4017,10 +4017,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4071,10 +4071,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4145,10 +4145,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4439,10 +4439,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4473,10 +4473,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4515,10 +4515,10 @@
                 "use": "downhill",
                 "groom": "classic",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4589,10 +4589,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4619,10 +4619,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4657,10 +4657,10 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         },
         {
@@ -4711,11 +4711,916 @@
                 "use": "downhill",
                 "groom": "",
                 "status": "operating",
-                "conv": "europe",
-                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a",
                 "lit": 0,
-                "oneway": 1
+                "oneway": 1,
+                "conv": "europe",
+                "area": "f3b4e79c767462bfb7b253fd94d2840cc52d7e1a"
             }
         }
+    ],
+    "places": [
+        [
+            "Hochasten",
+            "locality",
+            10.731282,
+            47.18515,
+            1330.1
+        ],
+        [
+            "Blons",
+            "locality",
+            10.749833,
+            47.18695,
+            925.6
+        ],
+        [
+            "Roppen",
+            "locality",
+            10.814676,
+            47.218329,
+            700.3
+        ],
+        [
+            "Ried",
+            "locality",
+            10.760456,
+            47.188177,
+            926.9
+        ],
+        [
+            "Karres",
+            "locality",
+            10.779077,
+            47.218746,
+            823.0
+        ],
+        [
+            "Timls",
+            "locality",
+            10.749951,
+            47.194244,
+            1057.3
+        ],
+        [
+            "Wald",
+            "locality",
+            10.776648,
+            47.206056,
+            870.3
+        ],
+        [
+            "Jerzens",
+            "locality",
+            10.746915,
+            47.151209,
+            1135.9
+        ],
+        [
+            "Zaunhof",
+            "locality",
+            10.809328,
+            47.111272,
+            1269.2
+        ],
+        [
+            "Hairlach",
+            "locality",
+            10.820118,
+            47.100452,
+            1281.7
+        ],
+        [
+            "Wiese",
+            "locality",
+            10.797058,
+            47.114,
+            1182.0
+        ],
+        [
+            "Schwendtkopf",
+            "peak",
+            10.809661,
+            47.141285,
+            2554.3
+        ],
+        [
+            "Kreuzjöchel",
+            "peak",
+            10.731169,
+            47.11397,
+            2567.2
+        ],
+        [
+            "Weiter Karkopf",
+            "peak",
+            10.836638,
+            47.162385,
+            2743.4
+        ],
+        [
+            "Riegelkopf",
+            "peak",
+            10.826494,
+            47.135291,
+            2892.6
+        ],
+        [
+            "Südscharte",
+            "saddle",
+            10.825702,
+            47.137878,
+            2801.8
+        ],
+        [
+            "Brechkogel",
+            "peak",
+            10.832668,
+            47.148032,
+            2891.5
+        ],
+        [
+            "Murmentenkarspitze",
+            "peak",
+            10.829941,
+            47.152256,
+            2742.9
+        ],
+        [
+            "Zollberg",
+            "peak",
+            10.775411,
+            47.143038,
+            2198.6
+        ],
+        [
+            "Mutzeiger",
+            "peak",
+            10.826853,
+            47.181103,
+            2243.8
+        ],
+        [
+            "Innerer Hoher Kogel",
+            "peak",
+            10.839213,
+            47.147887,
+            2792.2
+        ],
+        [
+            "Hochzeiger",
+            "peak",
+            10.795257,
+            47.145582,
+            2524.3
+        ],
+        [
+            "Sechszeiger",
+            "peak",
+            10.783748,
+            47.16595,
+            2374.5
+        ],
+        [
+            "Kleine Aifnerspitze",
+            "peak",
+            10.720852,
+            47.107405,
+            2543.0
+        ],
+        [
+            "Hohe Aifnerspitze",
+            "peak",
+            10.73137,
+            47.104343,
+            2751.4
+        ],
+        [
+            "Arzl im Pitztal",
+            "locality",
+            10.760621,
+            47.206159,
+            874.4
+        ],
+        [
+            "Oberleins",
+            "locality",
+            10.7617,
+            47.18233,
+            1119.7
+        ],
+        [
+            "Unterleins",
+            "locality",
+            10.755837,
+            47.178552,
+            1069.8
+        ],
+        [
+            "Hochasteralm",
+            "hut",
+            10.724998,
+            47.193157,
+            1755.8
+        ],
+        [
+            "Wenns",
+            "locality",
+            10.729817,
+            47.169044,
+            1019.0
+        ],
+        [
+            "Köpfle",
+            "peak",
+            10.746324,
+            47.093453,
+            2784.2
+        ],
+        [
+            "Graslehn",
+            "locality",
+            10.752474,
+            47.132014,
+            1235.9
+        ],
+        [
+            "Osterstein",
+            "locality",
+            10.760915,
+            47.214304,
+            878.7
+        ],
+        [
+            "Neudegg",
+            "locality",
+            10.73354,
+            47.183632,
+            1245.8
+        ],
+        [
+            "Arzlair",
+            "locality",
+            10.747327,
+            47.19879,
+            1157.3
+        ],
+        [
+            "Seekopf",
+            "peak",
+            10.75489,
+            47.10156,
+            2522.1
+        ],
+        [
+            "Trankhütte",
+            "locality",
+            10.812663,
+            47.222331,
+            759.9
+        ],
+        [
+            "Obbruck",
+            "locality",
+            10.811512,
+            47.21237,
+            739.5
+        ],
+        [
+            "Mairhof",
+            "locality",
+            10.82014,
+            47.217197,
+            716.3
+        ],
+        [
+            "Löckpuit",
+            "locality",
+            10.821696,
+            47.2195,
+            719.5
+        ],
+        [
+            "Oberängern",
+            "locality",
+            10.824934,
+            47.214128,
+            793.2
+        ],
+        [
+            "Waldele",
+            "locality",
+            10.800682,
+            47.209185,
+            734.1
+        ],
+        [
+            "Schönlarch",
+            "locality",
+            10.751275,
+            47.136688,
+            1009.3
+        ],
+        [
+            "Schön",
+            "locality",
+            10.756486,
+            47.134263,
+            1061.2
+        ],
+        [
+            "Wiesle",
+            "locality",
+            10.774455,
+            47.126438,
+            1070.4
+        ],
+        [
+            "Ritzenried",
+            "locality",
+            10.780708,
+            47.121894,
+            1103.8
+        ],
+        [
+            "Rablesau",
+            "locality",
+            10.788377,
+            47.120093,
+            1132.5
+        ],
+        [
+            "Schußlehn",
+            "locality",
+            10.794825,
+            47.117031,
+            1197.1
+        ],
+        [
+            "Außerlehn",
+            "locality",
+            10.802982,
+            47.116344,
+            1447.0
+        ],
+        [
+            "Rehwald",
+            "locality",
+            10.805654,
+            47.107564,
+            1436.6
+        ],
+        [
+            "Oberlehn",
+            "locality",
+            10.806582,
+            47.115736,
+            1488.2
+        ],
+        [
+            "Egg",
+            "locality",
+            10.807377,
+            47.114221,
+            1402.6
+        ],
+        [
+            "Hoher Gemeindekopf",
+            "peak",
+            10.816711,
+            47.130809,
+            2750.7
+        ],
+        [
+            "Schafhimmel",
+            "peak",
+            10.836727,
+            47.126931,
+            2794.1
+        ],
+        [
+            "Edelrautenkopf",
+            "peak",
+            10.841068,
+            47.125167,
+            2698.4
+        ],
+        [
+            "Lehnerjoch",
+            "col",
+            10.84391,
+            47.119763,
+            2499.6
+        ],
+        [
+            "Farmie",
+            "locality",
+            10.72691,
+            47.168988,
+            1108.4
+        ],
+        [
+            "Auders",
+            "locality",
+            10.723417,
+            47.172934,
+            1200.5
+        ],
+        [
+            "Brennwald",
+            "locality",
+            10.735888,
+            47.17598,
+            985.2
+        ],
+        [
+            "Greith",
+            "locality",
+            10.726201,
+            47.155674,
+            1093.5
+        ],
+        [
+            "Walder Gipfelkreuz",
+            "peak",
+            10.810183,
+            47.169481,
+            2253.4
+        ],
+        [
+            "Gschnallenhöfe",
+            "locality",
+            10.720735,
+            47.218009,
+            762.6
+        ],
+        [
+            "Boden",
+            "locality",
+            10.81797,
+            47.099866,
+            1277.1
+        ],
+        [
+            "Umgangkopf",
+            "peak",
+            10.82031,
+            47.145359,
+            2660.7
+        ],
+        [
+            "Holzberg",
+            "peak",
+            10.837635,
+            47.202016,
+            1540.2
+        ],
+        [
+            "Wald Niederried",
+            "locality",
+            10.78003,
+            47.2093,
+            830.5
+        ],
+        [
+            "Eggles",
+            "locality",
+            10.765241,
+            47.207119,
+            844.3
+        ],
+        [
+            "Pitzenebene",
+            "locality",
+            10.766407,
+            47.206368,
+            810.4
+        ],
+        [
+            "Lange Bank",
+            "locality",
+            10.782906,
+            47.099292,
+            2150.4
+        ],
+        [
+            "Lehnerjoch",
+            "saddle",
+            10.843909,
+            47.11976,
+            2499.6
+        ],
+        [
+            "Wald Bichl",
+            "locality",
+            10.775206,
+            47.201125,
+            936.2
+        ],
+        [
+            "Pitzschlucht",
+            "locality",
+            10.803719,
+            47.112373,
+            1238.7
+        ],
+        [
+            "Wirtsboden",
+            "locality",
+            10.81351,
+            47.201525,
+            1207.6
+        ],
+        [
+            "Burg",
+            "locality",
+            10.812065,
+            47.10557,
+            1265.0
+        ],
+        [
+            "Moosbrücke",
+            "locality",
+            10.813716,
+            47.103277,
+            1289.7
+        ],
+        [
+            "Schild",
+            "peak",
+            10.734899,
+            47.117307,
+            2472.0
+        ],
+        [
+            "Schlafboden",
+            "locality",
+            10.728826,
+            47.093663,
+            2185.8
+        ],
+        [
+            "Kreuzjöchlspitze",
+            "peak",
+            10.824968,
+            47.131635,
+            2875.7
+        ],
+        [
+            "Wildgrat",
+            "peak",
+            10.826711,
+            47.140628,
+            2928.1
+        ],
+        [
+            "Joch",
+            "peak",
+            10.809708,
+            47.176943,
+            2084.6
+        ],
+        [
+            "Klapf",
+            "locality",
+            10.733092,
+            47.146424,
+            1343.2
+        ],
+        [
+            "Plonerstua",
+            "locality",
+            10.750094,
+            47.179262,
+            917.0
+        ],
+        [
+            "Zischgeleit",
+            "locality",
+            10.839596,
+            47.220393,
+            790.0
+        ],
+        [
+            "Krabichl",
+            "locality",
+            10.768061,
+            47.187279,
+            1196.9
+        ],
+        [
+            "Kienberg",
+            "locality",
+            10.743922,
+            47.140853,
+            1008.7
+        ],
+        [
+            "Stein",
+            "locality",
+            10.7406,
+            47.140497,
+            1164.4
+        ],
+        [
+            "Hinterkienberg",
+            "locality",
+            10.747919,
+            47.136944,
+            1028.8
+        ],
+        [
+            "Grüble",
+            "locality",
+            10.814216,
+            47.1094,
+            1318.6
+        ],
+        [
+            "Enzenstall",
+            "locality",
+            10.816248,
+            47.106106,
+            1321.1
+        ],
+        [
+            "Schweizerhof",
+            "locality",
+            10.708976,
+            47.144684,
+            1230.1
+        ],
+        [
+            "Langegerte",
+            "locality",
+            10.717654,
+            47.150226,
+            1172.4
+        ],
+        [
+            "Eggmahd",
+            "locality",
+            10.723684,
+            47.163184,
+            1164.0
+        ],
+        [
+            "St. Margareten",
+            "locality",
+            10.731155,
+            47.162633,
+            981.3
+        ],
+        [
+            "Obermühlbach",
+            "locality",
+            10.72671,
+            47.163163,
+            1090.4
+        ],
+        [
+            "Winkl",
+            "locality",
+            10.718234,
+            47.164071,
+            1283.3
+        ],
+        [
+            "Audershof",
+            "locality",
+            10.720173,
+            47.17456,
+            1292.6
+        ],
+        [
+            "Amishaufen",
+            "locality",
+            10.722397,
+            47.178692,
+            1293.4
+        ],
+        [
+            "Tränk",
+            "locality",
+            10.725256,
+            47.17723,
+            1228.0
+        ],
+        [
+            "Äußerer Ölgrubenkopf",
+            "peak",
+            10.758491,
+            47.094017,
+            2847.9
+        ],
+        [
+            "Falderkopf",
+            "peak",
+            10.726235,
+            47.122879,
+            2324.1
+        ],
+        [
+            "Kieleberg",
+            "peak",
+            10.728651,
+            47.122972,
+            2342.0
+        ],
+        [
+            "Halsl",
+            "saddle",
+            10.731218,
+            47.110343,
+            2504.5
+        ],
+        [
+            "Jöchle",
+            "locality",
+            10.715778,
+            47.203921,
+            1327.1
+        ],
+        [
+            "Verbrennten",
+            "locality",
+            10.712787,
+            47.186245,
+            1863.6
+        ],
+        [
+            "Tötegiftle",
+            "locality",
+            10.711377,
+            47.188014,
+            1849.5
+        ],
+        [
+            "Bärenfalle",
+            "locality",
+            10.719794,
+            47.190007,
+            1840.2
+        ],
+        [
+            "Aster Alble",
+            "locality",
+            10.725364,
+            47.194142,
+            1738.0
+        ],
+        [
+            "Jöchle",
+            "locality",
+            10.726568,
+            47.196407,
+            1717.4
+        ],
+        [
+            "Tiimmler Alpe",
+            "locality",
+            10.726081,
+            47.19949,
+            1646.2
+        ],
+        [
+            "Plattenrain",
+            "locality",
+            10.735302,
+            47.199459,
+            1492.8
+        ],
+        [
+            "Oberkogel",
+            "locality",
+            10.729207,
+            47.202293,
+            1644.3
+        ],
+        [
+            "Unterkogel",
+            "locality",
+            10.721927,
+            47.201733,
+            1627.9
+        ],
+        [
+            "Burgstall",
+            "locality",
+            10.744066,
+            47.146175,
+            1034.7
+        ],
+        [
+            "Straßberger See",
+            "lake",
+            10.748676,
+            47.104611,
+            2135.9
+        ],
+        [
+            "Ritzenrieder See",
+            "lake",
+            10.769148,
+            47.099961,
+            2378.5
+        ],
+        [
+            "Brechsee",
+            "lake",
+            10.792392,
+            47.093974,
+            2150.7
+        ],
+        [
+            "Steinhof",
+            "locality",
+            10.743365,
+            47.185909,
+            1091.9
+        ],
+        [
+            "Maisalm",
+            "hut",
+            10.825838,
+            47.194949,
+            1659.2
+        ],
+        [
+            "Kugleter See",
+            "lake",
+            10.818666,
+            47.134951,
+            2587.6
+        ],
+        [
+            "Ludwigsburger Hütte",
+            "hut",
+            10.823506,
+            47.114742,
+            1941.2
+        ],
+        [
+            "Grosssee",
+            "lake",
+            10.810979,
+            47.138069,
+            2418.8
+        ],
+        [
+            "Hinterer See",
+            "lake",
+            10.814501,
+            47.150861,
+            2217.9
+        ],
+        [
+            "Hohenegg",
+            "locality",
+            10.790421,
+            47.205049,
+            922.3
+        ],
+        [
+            "Selber Haus",
+            "hut",
+            10.762637,
+            47.207163,
+            850.6
+        ],
+        [
+            "Bahnhof Imst-Pitztal",
+            "locality",
+            10.762508,
+            47.218757,
+            734.4
+        ],
+        [
+            "Arzler Pitzeklamm",
+            "valley",
+            10.772075,
+            47.209603,
+            750.9
+        ],
+        [
+            "Imster Schlucht",
+            "valley",
+            10.787158,
+            47.211304,
+            705.5
+        ],
+        [
+            "Bergrettungshütte Jerzens Riegetal",
+            "hut",
+            10.808007,
+            47.137715,
+            2385.9
+        ],
+        [
+            "Speicherteich Sechszeiger",
+            "lake",
+            10.784811,
+            47.162542,
+            2353.5
+        ]
     ]
 }

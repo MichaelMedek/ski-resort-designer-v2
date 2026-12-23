@@ -2,18 +2,25 @@
 Pure view-model helpers: everything the UI derives from the worker's state for display, and nothing that plans.
 No DOM access, so node --test covers them directly.
 */
-import { CLASS_COLOUR, COLOUR_HEX, LIFT_NAME, LIFT_PLURAL, LIFT_TYPES, lookup } from "./planner.mjs";
-import { COVERAGE } from "./eurodem.mjs";
-import { ContractError } from "./hf.mjs";
-import { itemAt } from "./strict.mjs";
+import {
+  CLASS_COLOUR,
+  COLOUR_EMOJI,
+  COLOUR_HEX,
+  LIFT_EMOJI,
+  LIFT_NAME,
+  LIFT_PLURAL,
+  LIFT_TYPES,
+  ROUTE_CRITERIA,
+  ROUTE_PREVIEW,
+  ROUTE_ALPHA,
+  ROUTE_HEX,
+  lookup,
+} from "./planner.mjs";
+import { itemAt, unreachable } from "./strict.mjs";
 
 /**
  * A row of the search index: [id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km].
  * @typedef {[string, string, string, number, number, [number, number, number, number], number, number]} IndexRow
- */
-/**
- * A row of the unassigned-cell list: [cell, [w, s, e, n]].
- * @typedef {[string, [number, number, number, number]]} CellRow
  */
 /**
  * The geometry of an area feature: a line, or a lift drawn as several parts.
@@ -24,8 +31,12 @@ import { itemAt } from "./strict.mjs";
  * @typedef {{type: "Feature", properties: {kind: string, id: string}, geometry: AreaGeometry}} AreaFeature
  */
 /**
- * An area or unassigned-cell file.
- * @typedef {{type: "FeatureCollection", id: string, name: string, bbox: [number, number, number, number], features: AreaFeature[]}} Area
+ * A named terrain point of an area's place layer: name, kind, lon, lat and EuroDEM elevation.
+ * @typedef {[string, string, number, number, number]} AreaPlace
+ */
+/**
+ * An area file: its lift and run features and its place layer.
+ * @typedef {{type: "FeatureCollection", id: string, name: string, bbox: [number, number, number, number], features: AreaFeature[], places: AreaPlace[]}} Area
  */
 /**
  * @typedef {import("./protocol.mjs").Box} Box
@@ -55,7 +66,7 @@ import { itemAt } from "./strict.mjs";
  */
 /**
  * The properties of a slope segment: its object id, colour, zoom-0 width `k` and, for proposals, whether it is current.
- * @typedef {{id: string, colour: string, k: number, current?: boolean}} SegmentProperties
+ * @typedef {{id: string, fid: string, colour: string, k: number, current?: boolean}} SegmentProperties
  */
 /**
  * The properties of a node: its id, whether it is a station and whether it is selected.
@@ -89,23 +100,17 @@ const WORLD_PX = 512;
 const DEGREES_PER_HALF_TURN = 180;
 // Index row fields.
 const ROW_NAME = 1;
-const ROW_BBOX = 5;
-const ROW_LIFTS = 6;
-const ROW_KM = 7;
 
 /**
  * The difficulty colour of a run class.
  * @param {string} runClass - the run class
  * @returns {Colour} its colour
- * @throws {Error} for an unknown run class
  */
 export const colourOf = (runClass) => lookup(CLASS_COLOUR, runClass, "run class");
 
 /**
  * The display name of a lift type.
  * @param {string} type - the lift type
- * @returns {string} its name
- * @throws {Error} for an unknown lift type
  */
 export const liftTypeName = (type) => lookup(LIFT_NAME, type, "lift type");
 
@@ -120,6 +125,14 @@ const SECONDS_PER_MINUTE = 60;
  * @returns {string} e.g. "1,234 m"
  */
 export const fmtM = (metres) => `${Math.round(metres).toLocaleString("en-GB")} m`;
+
+/**
+ * The heavy-earthwork warning: the deepest vertical side cut to the decimetre and the length that needs it.
+ * @param {import("./protocol.mjs").SideCut} cut - the side cut
+ * @returns {string} e.g. "🚜 Heavy earthwork: up to 4.8 m vertical side cut over 120 m"
+ */
+export const fmtCut = (cut) =>
+  `🚜 Heavy earthwork: up to ${cut.height.toFixed(1)} m vertical side cut over ${fmtM(cut.length)}`;
 
 /**
  * Kilometres with one decimal.
@@ -163,15 +176,16 @@ const NO_ROUTE = Object.freeze({
  * A number of a refusal's detail.
  * @param {import("./protocol.mjs").Refusal["detail"]} detail - the detail
  * @param {string} key - the field
- * @returns {number} its value
- * @throws {Error} when the field is not a number
  */
 const numberOf = (detail, key) => {
   const value = detail[key];
   if (typeof value !== "number") {
     throw new TypeError(`refusal detail ${key} is not a number`);
+  } else if (typeof value === "number") {
+    return value;
+  } else {
+    throw new Error("unreachable: a refusal detail is a number or not");
   }
-  return value;
 };
 
 /**
@@ -180,23 +194,32 @@ const numberOf = (detail, key) => {
  */
 export const REFUSALS = Object.freeze({
   // The certificate is present once some difficulty got a route at all; a sketch without any corridor has none.
-  no_feasible_class: (detail) =>
-    "best" in detail
-      ? `No realistic slope can follow this sketch: the least steep 300 m section found is ${numberOf(detail, "best").toFixed(1)} %, cap ${numberOf(detail, "cap").toFixed(1)} %.`
-      : "No realistic slope can follow this sketch: the terrain along it offers no descending line.",
+  no_feasible_class: (detail) => {
+    const hasCertificate = "best" in detail;
+    const hasNoCertificate = !hasCertificate;
+    if (hasCertificate) {
+      return `No realistic slope can follow this sketch: the least steep 300 m section found is ${numberOf(detail, "best").toFixed(1)} %, cap ${numberOf(detail, "cap").toFixed(1)} %.`;
+    } else if (hasNoCertificate) {
+      return "No realistic slope can follow this sketch: the terrain along it offers no descending line.";
+    } else {
+      throw new Error("unreachable: a refusal carries the certificate or not");
+    }
+  },
   sketch_too_short: () => "A slope needs at least two distinct sketch points.",
   sketch_too_large: () => "This sketch is too long to route in the browser; draw a shorter one.",
   sketch_loop: () => "Both ends of this sketch snap to the same node; a slope must end elsewhere than it starts.",
   nothing_to_connect: () => "Draw the lasso over at least one station or slope end of two resorts to connect them.",
   lasso_too_large: () => "The lasso is too large to plan in the browser; draw a smaller one.",
-  no_connection: () => "No chain of lifts with their own slopes joins these resorts inside the lasso; draw it wider.",
+  no_lift_fits: () =>
+    "Not even a gondola or aerial tram that skiers also ride down fits between these resorts inside the lasso; draw it wider.",
   line_profile: () =>
     "Real lifts climb all the way: the ground under this line rises above the top station or dips too far on the way up.",
   lift_too_short: (detail) =>
     `This lift is ${fmtM(numberOf(detail, "length"))} long; its type needs at least ${fmtM(numberOf(detail, "minimum"))}.`,
   same_station: () => "Both clicks hit the same station; a lift needs two different stations.",
   no_pylon_solution: () => "No pylon layout exists for this lift line, so the lift is not built.",
-  outside_terrain: () => "This point lies outside the terrain data, so it has no elevation.",
+  outside_terrain: () =>
+    "This lies outside the loaded terrain, so it has no elevation; click an edge of the terrain to load the range beyond it.",
   merge_span_too_large: (detail) =>
     `These nodes are ${fmtM(numberOf(detail, "span"))} apart; only nodes within ${fmtM(numberOf(detail, "limit"))} can be merged.`,
   merge_lift_stations: () => "A lift's two stations cannot become one node.",
@@ -205,8 +228,6 @@ export const REFUSALS = Object.freeze({
     "These nodes belong to one path with other nodes between them; merging them would turn the path into a loop.",
   node_not_deletable: (detail) => lookup(NODE_NOT_DELETABLE, String(detail["why"]), "node_not_deletable reason"),
   not_adjacent: () => "Cut needs two neighbouring nodes joined by one segment.",
-  insert_too_close: (detail) =>
-    `Too close to an existing node: ${fmtM(numberOf(detail, "distance"))}, at least ${fmtM(numberOf(detail, "limit"))} needed.`,
   no_route: (detail) => lookup(NO_ROUTE, String(detail["why"]), "no_route reason"),
   same_node: () => "The start and the end of a route are the same node.",
   too_steep: (detail) =>
@@ -214,14 +235,14 @@ export const REFUSALS = Object.freeze({
   no_valid_extension: () => "No valid extension in this area",
   proposal_depends: () => "This proposal builds on another one; accept that one first.",
   nothing_to_undo: () => "Nothing to undo.",
-  invalid_capacity: () => "A capacity is a positive number of persons per hour.",
+  invalid_capacity: () => "The name is saved; a capacity is a whole positive number of persons per hour.",
+  design_changed: () => "The design changed while you were asked, so the edit was not applied; repeat it.",
+  drop_not_followed: () => "No slope at this node can follow it to where it was dropped, so it is not connected there.",
 });
 
 /**
  * The sentence the right panel shows for a refused action.
  * @param {import("./protocol.mjs").Refusal} refused - the refusal
- * @returns {string} the sentence
- * @throws {Error} for an unknown reason
  */
 export const refusalSentence = (refused) => lookup(REFUSALS, refused.reason, "refusal reason")(refused.detail);
 
@@ -237,23 +258,23 @@ const COMPARE = Object.freeze({
  * @param {string} field - the compared quantity
  * @param {string} band - high or low
  * @returns {[string, string]} the comparison and the size
- * @throws {Error} for an unknown field or band
  */
 const compareWords = (field, band) => {
   const words = lookup(COMPARE, field, "lift comparison field");
   if (band === "high") {
     return [words.high, words.bigHigh];
-  }
-  if (band === "low") {
+  } else if (band === "low") {
     return [words.low, words.bigLow];
+  } else if (band !== "high" && band !== "low") {
+    throw new Error(`unknown lift comparison band ${band}`);
+  } else {
+    throw new Error("unreachable: a lift comparison band is high, low or unknown");
   }
-  throw new Error(`unknown lift comparison band ${band}`);
 };
 
 /**
  * A text with its first letter in upper case.
  * @param {string} text - the text
- * @returns {string} the capitalised text
  */
 const capitalise = (text) => text.slice(0, 1).toUpperCase() + text.slice(1);
 
@@ -261,29 +282,29 @@ const capitalise = (text) => text.slice(0, 1).toUpperCase() + text.slice(1);
  * A lift note or warning exactly as the planner writes it, {field, band} with two strings; any other shape is a broken contract.
  * @param {LiftNote} entry - the entry
  * @returns {LiftNote} the entry
- * @throws {TypeError} when the entry holds other keys or a value that is no string
  */
 const checkedNote = (entry) => {
   if (Object.keys(entry).length !== 2 || typeof entry.field !== "string" || typeof entry.band !== "string") {
     throw new TypeError(`a lift note or warning is not {field, band}: ${JSON.stringify(entry)}`);
+  } else if (Object.keys(entry).length === 2 && typeof entry.field === "string" && typeof entry.band === "string") {
+    return entry;
+  } else {
+    throw new Error("unreachable: a lift note is {field, band} or not");
   }
-  return entry;
 };
 
 /**
  * The sentence of a typical-band note.
  * @param {LiftNote} note - the note
  * @param {LiftType} type - the lift's type
- * @returns {string} the sentence
  */
 export const noteSentence = (note, type) => {
   const [words, size] = compareWords(checkedNote(note).field, note.band);
   return `${capitalise(words)} 90 % of real ${LIFT_PLURAL[type]}: fine, just ${size}.`;
 };
 
+// Every lift gets a strict pylon layout; only a real lift shorter than three minimum pylon spacings may keep its straight cable.
 const PYLON_WARNINGS = Object.freeze({
-  reduced_clearance: "No pylon layout meets the type's full clearance: built with reduced clearance.",
-  doubled_span: "No pylon layout meets the type's spacing: built with doubled spans.",
   none: "No pylon layout exists for this real lift: drawn between its stations without pylons.",
 });
 
@@ -291,14 +312,17 @@ const PYLON_WARNINGS = Object.freeze({
  * The sentence of an extreme-band warning or a pylon fallback.
  * @param {LiftNote} warning - the warning
  * @param {LiftType} type - the lift's type
- * @returns {string} the sentence
  */
 export const liftWarningSentence = (warning, type) => {
-  if (checkedNote(warning).field === "pylons") {
+  const isPylons = checkedNote(warning).field === "pylons";
+  if (isPylons) {
     return lookup(PYLON_WARNINGS, warning.band, "pylon warning");
+  } else if (!isPylons) {
+    const [words] = compareWords(warning.field, warning.band);
+    return `${capitalise(words)} 99 % of real ${LIFT_PLURAL[type]}.`;
+  } else {
+    throw new Error("unreachable: a warning is about pylons or not");
   }
-  const [words] = compareWords(warning.field, warning.band);
-  return `${capitalise(words)} 99 % of real ${LIFT_PLURAL[type]}.`;
 };
 
 /**
@@ -322,26 +346,66 @@ const CAPACITY_BASIS = Object.freeze({
 /**
  * The basis of a lift's capacity as its panel names it.
  * @param {Readonly<{source_id: string | null, capacity_basis: string}>} lift - the lift
- * @returns {string} the words
- * @throws {Error} for a basis outside the planner's set
  */
 export const capacityBasis = (lift) => lookup(CAPACITY_BASIS, lift.capacity_basis, "capacity basis")(lift);
 
 /**
- * The connectivity warnings of a slope or lift, exactly as the object panel lists them.
- * @param {Readonly<{in_core: boolean | null, one_way: boolean | null}>} object - the slope or lift
+ * The connectivity warning of a slope or lift, exactly as the object panel lists it: a disconnected object is disconnected from the core area, and a dead end a one-way trip.
+ * @param {Readonly<{reach: import("./protocol.mjs").Reach | null}>} object - the slope or lift
  * @returns {string[]} the warnings
  */
 export const objectWarnings = (object) => {
-  const out = [];
-  if (object.in_core === false) {
-    out.push("Disconnected from the core area");
+  switch (object.reach) {
+    case "disconnected": {
+      return ["Disconnected from the core area"];
+    }
+    case "dead_end": {
+      return ["One-way trip"];
+    }
+    case "core":
+    case null: {
+      return [];
+    }
+    default: {
+      throw unreachable(object.reach);
+    }
   }
-  if (object.one_way === true) {
-    out.push("One-way trip");
+};
+
+/**
+ * The warnings of a stretch of a slope, the whole slope or one segment: the push it needs and the vertical side cut its heavy earthwork needs.
+ * @param {Readonly<{push: number | null, earthwork: import("./protocol.mjs").SideCut | null}>} stretch - the stretch
+ * @returns {string[]} the warnings
+ */
+export const stretchWarnings = (stretch) => {
+  const out = [];
+  if (stretch.push !== null) {
+    out.push(`Needs pushing: ${fmtM(stretch.push)}`);
+  }
+  if (stretch.earthwork !== null) {
+    out.push(fmtCut(stretch.earthwork));
   }
   return out;
 };
+
+/**
+ * The warnings of a slope, exactly as its panel lists them: the connectivity warnings, the push it needs and the
+ * vertical side cut its heavy earthwork needs.
+ * @param {Readonly<{reach: import("./protocol.mjs").Reach | null, push: number | null, earthwork: import("./protocol.mjs").SideCut | null}>} slope - the slope
+ * @returns {string[]} the warnings
+ */
+export const slopeWarnings = (slope) => [...objectWarnings(slope), ...stretchWarnings(slope)];
+
+/**
+ * The rows of a slope's segment details, one per segment top first: its figures with the colour its own terrain gives, and its warnings.
+ * @param {Readonly<{segments: readonly import("./protocol.mjs").SlopeSegment[]}>} slope - the slope
+ * @returns {{text: string, warnings: string[]}[]} the rows
+ */
+export const segmentRows = (slope) =>
+  slope.segments.map((segment, position) => ({
+    text: `${String(position + 1)}. ${COLOUR_EMOJI[colourOf(segment.class)]} ${fmtM(segment.length)} · drop ${fmtM(segment.drop)} · ${fmtPct(segment.mean_grade)} · steepest 100 m ${fmtPct(segment.steep100)}`,
+    warnings: stretchWarnings(segment),
+  }));
 
 // --- lookups ---------------------------------------------------------------------------------------------------
 
@@ -355,9 +419,18 @@ export const findObject = (state, id) => {
   const slope = state.slopes.find((candidate) => candidate.id === id);
   if (slope !== undefined) {
     return { kind: "slope", obj: slope };
+  } else if (slope === undefined) {
+    const lift = state.lifts.find((candidate) => candidate.id === id);
+    if (lift === undefined) {
+      return null;
+    } else if (lift !== undefined) {
+      return { kind: "lift", obj: lift };
+    } else {
+      throw new Error("unreachable: a lift has the id or none");
+    }
+  } else {
+    throw new Error("unreachable: a slope has the id or none");
   }
-  const lift = state.lifts.find((candidate) => candidate.id === id);
-  return lift === undefined ? null : { kind: "lift", obj: lift };
 };
 
 /**
@@ -382,7 +455,6 @@ export const canAccept = (proposal, proposals) => {
  * Kilometres per difficulty colour, for the resort summary.
  * @param {Readonly<Record<string, number>>} kmByClass - kilometres per run class
  * @returns {Record<Colour, number>} kilometres per colour
- * @throws {Error} for an unknown run class
  */
 export const kmByColour = (kmByClass) => {
   /** @type {Record<Colour, number>} */
@@ -397,7 +469,6 @@ export const kmByColour = (kmByClass) => {
  * Lifts per type in the fixed display order, types without lifts left out.
  * @param {Readonly<Record<string, number>>} byType - number of lifts per type
  * @returns {[LiftType, number][]} the summary rows
- * @throws {Error} for an unknown lift type
  */
 export const liftsByType = (byType) => {
   for (const type of Object.keys(byType)) {
@@ -413,7 +484,6 @@ export const liftsByType = (byType) => {
 /**
  * Pixels per metre at zoom 0 and the given latitude.
  * @param {number} lat - latitude in degrees
- * @returns {number} the scale
  */
 export const pxPerMetreZ0 = (lat) =>
   WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.cos((lat * Math.PI) / DEGREES_PER_HALF_TURN));
@@ -434,7 +504,13 @@ export const slopeSegments = (slopes, extra) => {
       const width = (itemAt(slope.width, index) + itemAt(slope.width, index + 1)) / 2;
       features.push({
         type: "Feature",
-        properties: { id: slope.id, colour, k: width * pxPerMetreZ0((start[1] + end[1]) / 2), ...extra },
+        properties: {
+          id: slope.id,
+          fid: `${slope.id}/${String(index)}`,
+          colour,
+          k: width * pxPerMetreZ0((start[1] + end[1]) / 2),
+          ...extra,
+        },
         geometry: { type: "LineString", coordinates: [start.slice(0, 2), end.slice(0, 2)] },
       });
     }
@@ -495,13 +571,20 @@ export const nodeFeatures = (nodes) => ({
  * @param {import("./protocol.mjs").LonLat[]} points - the polyline
  * @returns {Collection<Feature<object, LineGeometry>>} the line
  */
-export const lineFeature = (points) => ({
-  type: "FeatureCollection",
-  features:
-    points.length > 1
-      ? [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: points } }]
-      : [],
-});
+export const lineFeature = (points) => {
+  const isLine = points.length > 1;
+  const isPoint = !isLine;
+  if (isLine) {
+    return {
+      type: "FeatureCollection",
+      features: [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: points } }],
+    };
+  } else if (isPoint) {
+    return { type: "FeatureCollection", features: [] };
+  } else {
+    throw new Error("unreachable: a polyline has several points or fewer");
+  }
+};
 
 /**
  * Points as point features.
@@ -525,24 +608,6 @@ export const pointFeatures = (points) => ({
  * @returns {import("./protocol.mjs").Box} the box
  */
 export const bboxOf = ([west, south, east, north]) => ({ west, south, east, north });
-
-/**
- * Whether two boxes overlap with a positive area.
- * @param {import("./protocol.mjs").Box} first - one box
- * @param {import("./protocol.mjs").Box} second - the other box
- * @returns {boolean} true when they overlap
- */
-export const intersects = (first, second) =>
-  first.west < second.east && first.east > second.west && first.south < second.north && first.north > second.south;
-
-/**
- * Whether two boxes share at least one point, edges included.
- * @param {import("./protocol.mjs").Box} first - one box
- * @param {import("./protocol.mjs").Box} second - the other box
- * @returns {boolean} true when they touch or overlap
- */
-export const touches = (first, second) =>
-  first.west <= second.east && first.east >= second.west && first.south <= second.north && first.north >= second.south;
 
 /**
  * Whether one box lies inside another, edges included.
@@ -570,7 +635,6 @@ export const pad = (box, margin) => ({
  * The least and greatest of the values in one streaming pass: a spread argument list would tie a valid input's size to the engine's argument limit.
  * @param {Iterable<number>} values - the values, at least one
  * @returns {{min: number, max: number}} their extrema
- * @throws {Error} when there is no value
  */
 export const extremaOf = (values) => {
   const extrema = { min: Infinity, max: -Infinity, count: 0 };
@@ -581,15 +645,17 @@ export const extremaOf = (values) => {
   }
   if (extrema.count === 0) {
     throw new Error("the extrema of no values are undefined");
+  } else if (extrema.count > 0) {
+    return { min: extrema.min, max: extrema.max };
+  } else {
+    throw new Error("unreachable: a count is zero or positive");
   }
-  return { min: extrema.min, max: extrema.max };
 };
 
 /**
  * The smallest box holding every given box, at least one; each box spans west to east and south to north.
  * @param {readonly import("./protocol.mjs").Box[]} boxes - the boxes
  * @returns {import("./protocol.mjs").Box} their union
- * @throws {Error} when there is no box
  */
 export const union = (boxes) => {
   const lon = extremaOf(boxes.flatMap((box) => [box.west, box.east]));
@@ -600,7 +666,6 @@ export const union = (boxes) => {
 /**
  * A name folded for matching: decomposed, without diacritics, lower case.
  * @param {string} text - the name
- * @returns {string} the folded name
  */
 const fold = (text) =>
   text
@@ -609,8 +674,7 @@ const fold = (text) =>
     .toLowerCase();
 
 /**
- * Index rows whose name contains the text (case- and accent-insensitive) and whose bbox lies inside the terrain.
- * Areas with neither a lift nor a downhill kilometre (nordic-only or empty alpinfans entries) give nothing to design with, so the search lists only areas with lifts or downhill slopes.
+ * Index rows whose name contains the text (case- and accent-insensitive); every row is a designable area inside the terrain.
  * @param {readonly IndexRow[]} index - the search index
  * @param {string} text - the search text
  * @param {number} limit - the maximum number of matches
@@ -618,16 +682,13 @@ const fold = (text) =>
  */
 export const searchIndex = (index, text, limit) => {
   const needle = fold(text.trim());
-  return needle === ""
-    ? []
-    : index
-        .filter(
-          (row) =>
-            (row[ROW_LIFTS] > 0 || row[ROW_KM] > 0) &&
-            fold(row[ROW_NAME]).includes(needle) &&
-            contains(COVERAGE, bboxOf(row[ROW_BBOX])),
-        )
-        .slice(0, limit);
+  if (needle === "") {
+    return [];
+  } else if (needle !== "") {
+    return index.filter((row) => fold(row[ROW_NAME]).includes(needle)).slice(0, limit);
+  } else {
+    throw new Error("unreachable: a search text is empty or not");
+  }
 };
 
 /**
@@ -636,196 +697,144 @@ export const searchIndex = (index, text, limit) => {
  * @param {ReadonlySet<string>} loadedIds - the loaded area ids
  * @returns {string[]} the area ids to fetch
  */
-export const areasToFetch = (chosen, loadedIds) => (loadedIds.has(chosen[0]) ? [] : [chosen[0]]);
+export const areasToFetch = (chosen, loadedIds) => [chosen[0]].filter((id) => !loadedIds.has(id));
 
 /**
- * A feature's lines: one for a line, one per part for a lift drawn as several parts.
- * @param {AreaFeature} feature - the feature
- * @returns {LonLat[][]} its lines
+ * The box of each line of the given lines.
+ * @param {readonly (readonly LonLat[])[]} lines - the lines, each of at least one point
+ * @returns {Box[]} one box per line
  */
-const linesOf = (feature) =>
-  feature.geometry.type === "MultiLineString" ? feature.geometry.coordinates : [feature.geometry.coordinates];
+export const lineBoxes = (lines) => lines.map((line) => union(line.map(([lon, lat]) => bboxOf([lon, lat, lon, lat]))));
 
 /**
- * A feature's vertices, whether it is a line or a lift drawn as several parts.
- * @param {AreaFeature} feature - the feature
- * @returns {LonLat[]} its vertices
+ * A colour's red, green and blue channels.
+ * @typedef {[number, number, number]} Rgb
  */
-const verticesOf = (feature) => linesOf(feature).flat();
+// Where the red, green and blue channels sit in a #rrggbb colour.
+const RED_AT = 1;
+const GREEN_AT = 3;
+const BLUE_AT = 5;
+const HEX = 16;
 
 /**
- * Whether a segment meets a box, edges included: the segment clipped to the box's slabs (Liang-Barsky) keeps a point.
- * @param {LonLat} start - one end
- * @param {LonLat} end - the other end
- * @param {Box} box - the box
- * @returns {boolean} true when some point of the segment lies in the box
+ * The channels of a #rrggbb colour.
+ * @param {string} hex - the colour
+ * @returns {Rgb} its red, green and blue
  */
-export const segmentMeetsBox = ([lon0, lat0], [lon1, lat1], box) => {
-  const range = { enter: 0, leave: 1 };
+export const rgbOf = (hex) => {
   /**
-   * Narrow the parameter range to one slab low <= p0 + t (p1 - p0) <= high.
-   * @param {number} p0 - the coordinate at the start
-   * @param {number} p1 - the coordinate at the end
-   * @param {number} low - the slab's lower edge
-   * @param {number} high - the slab's upper edge
-   * @returns {boolean} true while some parameter remains
+   * One channel.
+   * @param {number} at - where it starts in the string
    */
-  const clip = (p0, p1, low, high) => {
-    const delta = p1 - p0;
-    if (delta === 0) {
-      return p0 >= low && p0 <= high;
-    }
-    const [first, second] = [(low - p0) / delta, (high - p0) / delta];
-    range.enter = Math.max(range.enter, Math.min(first, second));
-    range.leave = Math.min(range.leave, Math.max(first, second));
-    return range.enter <= range.leave;
-  };
-  return clip(lon0, lon1, box.west, box.east) && clip(lat0, lat1, box.south, box.north);
+  const channel = (at) => Number.parseInt(hex.slice(at, at + 2), HEX);
+  return [channel(RED_AT), channel(GREEN_AT), channel(BLUE_AT)];
 };
 
 /**
- * Whether a line meets a box, edges included: a single point counts as a degenerate segment.
- * @param {readonly LonLat[]} line - the line
- * @param {Box} box - the box
- * @returns {boolean} true when some point of the line lies in the box
+ * The overlay colour of a route: that of the first criterion it wins, so a colour always means the same criterion.
+ * @param {import("./protocol.mjs").Route} route - the route
+ * @returns {[number, number, number, number]} its red, green, blue and alpha
  */
-const lineMeetsBox = (line, box) =>
-  line.length === 1
-    ? segmentMeetsBox(itemAt(line, 0), itemAt(line, 0), box)
-    : line.slice(1).some((end, index) => segmentMeetsBox(itemAt(line, index), end, box));
+export const routeRgba = (route) => [...rgbOf(ROUTE_HEX[itemAt(route.criteria, 0)]), ROUTE_ALPHA];
 
 /**
- * The features of unassigned cells that reach into a loaded resort's box plus the margin.
- * A cell is a quarter degree wide, and only what lies at the resorts belongs to the load; a line counts when any of its segments crosses a box, even with every vertex outside it.
- * @template {Readonly<{features: AreaFeature[]}>} C
- * @param {readonly C[]} cells - the cells
- * @param {readonly Box[]} boxes - the resorts' boxes
- * @param {number} margin - the margin in degrees
- * @returns {C[]} the cells with only their near features
+ * What a route is best for, under the difficulty cap it was planned with: every criterion it wins and the cap's colour.
+ * @param {import("./protocol.mjs").Route} route - the route
+ * @param {string} cap - the run class of its cap
+ * @returns {string} the sentence
  */
-export const clipCells = (cells, boxes, margin) => {
-  const padded = boxes.map((box) => pad(box, margin));
-  /**
-   * Whether a feature reaches into one of the padded boxes.
-   * @param {AreaFeature} feature - the feature
-   * @returns {boolean} true when it is near a resort
-   */
-  const isNear = (feature) => linesOf(feature).some((line) => padded.some((box) => lineMeetsBox(line, box)));
-  return cells.map((cell) => ({
-    ...cell,
-    features: cell.features.filter((feature) => isNear(feature)),
-  }));
+export const routeBestFor = (route, cap) => {
+  const labels = Object.fromEntries(ROUTE_CRITERIA);
+  const won = route.criteria.map((criterion) => lookup(labels, criterion, "route criterion").toLowerCase());
+  return `Best for: ${won.join(", ")} · max ${colourOf(cap)}`;
 };
 
 /**
- * The bounding box of every feature of the given collections, or null when they hold none.
- * @param {readonly Readonly<{features: readonly AreaFeature[]}>[]} collections - the collections
- * @returns {Box | null} their box
+ * The object of a route leg, which the state holds: a route names only objects of the state it was planned on.
+ * @template T
+ * @param {readonly (T & {id: string})[]} objects - the slopes or the lifts of the state
+ * @param {string} id - the object id
+ * @returns {T} the object
  */
-export const featuresBox = (collections) => {
-  const points = collections.flatMap((collection) => collection.features.flatMap((feature) => verticesOf(feature)));
-  if (points.length === 0) {
-    return null;
-  }
-  const lon = extremaOf(points.map((point) => point[0]));
-  const lat = extremaOf(points.map((point) => point[1]));
-  return { west: lon.min, south: lat.min, east: lon.max, north: lat.max };
-};
-
-/**
- * Unassigned cells whose bbox touches one of the resorts' own bboxes, a shared edge or corner included.
- * A cell loaded before is read again: only its features near the new resorts come with them, and the planner never imports a feature twice.
- * @param {readonly CellRow[]} unassigned - the cell list
- * @param {readonly Box[]} boxes - the resorts' boxes
- * @returns {string[]} the cell keys
- */
-export const cellsTouching = (unassigned, boxes) =>
-  unassigned.filter(([, cellBox]) => boxes.some((box) => touches(box, bboxOf(cellBox)))).map(([key]) => key);
-
-/**
- * What the app needs of a design file before the planner reads it: its resort ids and the position of every node, to fetch its areas and terrain.
- * @typedef {object} DesignSummary
- * @property {string[]} resort_ids - the resorts it was designed on
- * @property {LonLat[]} nodes - the position of every node
- */
-
-/**
- * Whether a parsed value is a JSON object.
- * @param {unknown} value - the parsed value
- * @returns {value is Readonly<Record<string, unknown>>} true for an object
- */
-const isJsonObject = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
-
-/**
- * The position of one node of a design file.
- * @param {unknown} node - the parsed node
- * @param {string} id - its id
- * @returns {LonLat} its longitude and latitude
- * @throws {ContractError} when the node has no finite lon and lat
- */
-const nodePosition = (node, id) => {
-  const isPlaced =
-    isJsonObject(node) &&
-    typeof node["lon"] === "number" &&
-    typeof node["lat"] === "number" &&
-    Number.isFinite(node["lon"]) &&
-    Number.isFinite(node["lat"]);
-  const isUnplaced = !isPlaced;
-  if (isPlaced) {
-    return [Number(node["lon"]), Number(node["lat"])];
-  } else if (isUnplaced) {
-    throw new ContractError(`the design file's node ${id} has no finite lon and lat`);
+const legObject = (objects, id) => {
+  const found = objects.find((object) => object.id === id);
+  if (found === undefined) {
+    throw new Error(`a route leg names ${id}, which the state does not hold`);
+  } else if (found !== undefined) {
+    return found;
   } else {
-    throw new Error("unreachable: a node is placed or not");
+    throw new Error("unreachable: the state holds the object or not");
   }
 };
 
 /**
- * The resort ids and node positions of a design file, read off the main thread; the planner checks the whole file again when it loads it.
- * @param {string} text - the design file
- * @returns {DesignSummary} its summary
- * @throws {ContractError} when the file is no JSON object with a resort_ids list of strings and a nodes object of placed nodes
+ * The text of one part of a ski leg: a slope after its difficulty's dot, or a walk.
+ * @param {import("./protocol.mjs").RoutePart} part - the part
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {string} its text
  */
-export const designSummary = (text) => {
-  /**
-   * @type {unknown}
-   */
-  const project = JSON.parse(text);
-  const hasShape =
-    isJsonObject(project) &&
-    Array.isArray(project["resort_ids"]) &&
-    project["resort_ids"].every((id) => typeof id === "string") &&
-    isJsonObject(project["nodes"]);
-  const lacksShape = !hasShape;
-  if (hasShape) {
-    return {
-      resort_ids: /** @type {string[]} */ (project["resort_ids"]),
-      nodes: Object.entries(/** @type {Readonly<Record<string, unknown>>} */ (project["nodes"])).map(([id, node]) =>
-        nodePosition(node, id),
-      ),
-    };
-  } else if (lacksShape) {
-    throw new ContractError("the design file is no object with a resort_ids list of strings and a nodes object");
+const partText = (part, state) => {
+  if (part.kind === "slope") {
+    const slope = legObject(state.slopes, part.id);
+    return `${COLOUR_EMOJI[colourOf(slope.class)]} ${slope.name}`;
+  } else if (part.kind === "walk") {
+    return "🚶 Walk";
   } else {
-    throw new Error("unreachable: a design file has its shape or not");
+    throw unreachable(part.kind);
   }
 };
 
 /**
- * The legs of a route for the skier: consecutive steps on one object (a slope ridden across several of its sections, adjacent walks) are one leg. Steps are the same object only when their kind and id agree, never by display name: names are not unique, and a lift ridden down is another leg than its ride up.
- * @param {readonly import("./protocol.mjs").RouteStep[]} steps - the steps of the route
- * @returns {import("./protocol.mjs").RouteStep[]} the first step of each leg
+ * The text of a ski leg: its first slopes and walks, then "…" when it has more.
+ * @param {import("./protocol.mjs").RoutePart[]} parts - its parts, at least one
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {string} its text
  */
-export const routeLegs = (steps) =>
-  steps.filter((step, index) => {
-    const isFirst = index === 0;
-    const hasPrevious = !isFirst;
-    if (isFirst) {
-      return true;
-    } else if (hasPrevious) {
-      const previous = itemAt(steps, index - 1);
-      return previous.kind !== step.kind || previous.id !== step.id;
-    } else {
-      throw new Error("unreachable: a step is the first or has a previous one");
-    }
-  });
+const skiLegText = (parts, state) => {
+  const named = `⛷️ ${parts
+    .slice(0, ROUTE_PREVIEW)
+    .map((part) => partText(part, state))
+    .join(" · ")}`;
+  const hasMore = parts.length > ROUTE_PREVIEW;
+  const isWhole = !hasMore;
+  if (hasMore) {
+    return `${named} …`;
+  } else if (isWhole) {
+    return named;
+  } else {
+    throw new Error("unreachable: a ski leg has more parts than it names or not");
+  }
+};
+
+/**
+ * The text of a lift ride: the lift's type icon and name, marked when it is ridden downhill.
+ * @param {"lift" | "lift_down"} kind - up or down
+ * @param {import("./protocol.mjs").Lift} lift - the lift
+ * @returns {string} its text
+ */
+const rideText = (kind, lift) => {
+  const named = `${LIFT_EMOJI[lift.type]} ${lift.name}`;
+  if (kind === "lift") {
+    return named;
+  } else if (kind === "lift_down") {
+    return `${named} (down)`;
+  } else {
+    throw unreachable(kind);
+  }
+};
+
+/**
+ * The line of a route leg in the route planner: a lift ride its type's icon and name, marked when ridden downhill; the slopes and walks between two rides their first names, each slope after its difficulty's dot.
+ * @param {import("./protocol.mjs").RouteLeg} leg - the leg
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {string} its text
+ */
+export const routeLegText = (leg, state) => {
+  if (leg.kind === "ski") {
+    return skiLegText(leg.parts, state);
+  } else if (leg.kind === "lift" || leg.kind === "lift_down") {
+    return rideText(leg.kind, legObject(state.lifts, leg.id));
+  } else {
+    throw unreachable(leg.kind);
+  }
+};

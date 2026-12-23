@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """Vendor the pinned browser runtime into docs/vendor/ and write docs/vendor/VERSIONS.json.
 
-Pyodide core plus numpy, scipy and their dependency closure from the official lock file, MapLibre GL JS, deck.gl,
-and the skicore wheel built from this repo. Every download is verified against its published hash, every file must
-stay below GitHub's 100 MiB limit, and re-running with unchanged pins and sources rewrites no byte.
+Pyodide core with the numpy and scipy lock-file closure, MapLibre GL JS, deck.gl and this repo's skicore wheel; each
+download is hash-verified and under GitHub's 100 MiB limit, and unchanged pins and sources rewrite no byte.
 """
 
 import argparse
@@ -17,7 +16,7 @@ import tempfile
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import cast
+from typing import assert_never, cast
 
 import pyproject_hooks
 import requests
@@ -48,9 +47,6 @@ def get(*, url: str) -> bytes:
 
     Args:
         url: What to download.
-
-    Returns:
-        The response body.
     """
     r = requests.get(url, timeout=TIMEOUT_S)
     r.raise_for_status()
@@ -64,9 +60,6 @@ def npm_tarball(*, package: str, version: str) -> tarfile.TarFile:
         package: The npm package name.
         version: Its pinned version.
 
-    Returns:
-        The opened tarball.
-
     Raises:
         SystemExit: The tarball does not match its integrity.
     """
@@ -77,10 +70,14 @@ def npm_tarball(*, package: str, version: str) -> tarfile.TarFile:
     )
     blob = get(url=json_str(value=dist["tarball"], where=where))
     algo, digest = json_str(value=dist["integrity"], where=where).split("-", 1)
-    if algo != "sha512" or base64.b64encode(hashlib.sha512(blob).digest()).decode() != digest:
+    intact = algo == "sha512" and base64.b64encode(hashlib.sha512(blob).digest()).decode() == digest
+    if not intact:
         msg = f"{where}: tarball integrity mismatch"
         raise SystemExit(msg)
-    return tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz")
+    elif intact:
+        return tarfile.open(fileobj=io.BytesIO(blob), mode="r:gz")
+    else:
+        assert_never(intact)
 
 
 def member(*, tar: tarfile.TarFile, name: str) -> bytes:
@@ -90,17 +87,17 @@ def member(*, tar: tarfile.TarFile, name: str) -> bytes:
         tar: The tarball.
         name: The path below the tarball's package folder.
 
-    Returns:
-        The file's bytes.
-
     Raises:
         SystemExit: The tarball lacks the file.
     """
     f = tar.extractfile(f"package/{name}")
-    if f is None:
+    if f is not None:
+        return f.read()
+    elif f is None:
         msg = f"tarball lacks {name}"
         raise SystemExit(msg)
-    return f.read()
+    else:
+        assert_never(f)
 
 
 def write(*, path: Path, data: bytes) -> None:
@@ -116,10 +113,18 @@ def write(*, path: Path, data: bytes) -> None:
     if len(data) >= MAX_FILE_BYTES:
         msg = f"{path} is {len(data)} bytes, above GitHub's 100 MiB limit"
         raise SystemExit(msg)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.read_bytes() == data:
-        return
-    path.write_bytes(data)
+    elif len(data) < MAX_FILE_BYTES:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        same = path.exists() and path.read_bytes() == data
+        if not same:
+            path.write_bytes(data)
+        elif same:
+            return
+        else:
+            assert_never(same)
+    else:
+        msg = "unreachable: a file reaches the limit or not"
+        raise ValueError(msg)
 
 
 def closure(*, lock: dict[str, Json], roots: tuple[str, ...]) -> list[str]:
@@ -136,11 +141,15 @@ def closure(*, lock: dict[str, Json], roots: tuple[str, ...]) -> list[str]:
     todo = list(roots)
     while todo:
         name = todo.pop()
-        if name in seen:
+        if name not in seen:
+            seen.append(name)
+            depends = json_arr(value=json_obj(value=lock[name], where=name)["depends"], where=f"{name}.depends")
+            todo.extend(json_str(value=d, where=f"{name}.depends") for d in depends)
+        elif name in seen:
             continue
-        seen.append(name)
-        depends = json_arr(value=json_obj(value=lock[name], where=name)["depends"], where=f"{name}.depends")
-        todo.extend(json_str(value=d, where=f"{name}.depends") for d in depends)
+        else:
+            msg = "unreachable: a package is seen or not"
+            raise ValueError(msg)
     return sorted(seen)
 
 
@@ -156,6 +165,13 @@ def pinned_versions() -> dict[str, str]:
     deps = json_arr(value=project["dependencies"], where="pyproject.toml dependencies")
     pairs = (json_str(value=d, where="pyproject.toml dependencies").split("==") for d in deps)
     return dict(pairs)
+
+
+def _remove_stale(*, out: Path, wanted: set[str]) -> None:
+    """Delete every file of the folder that is not wanted."""
+    for stale in out.iterdir():
+        if stale.name not in wanted:
+            stale.unlink()
 
 
 def vendor_pyodide() -> dict[str, str]:
@@ -186,19 +202,27 @@ def vendor_pyodide() -> dict[str, str]:
         if field(name=pkg, key="version") != pins[pkg]:
             msg = f"Pyodide {PYODIDE_VERSION} ships {pkg} {field(name=pkg, key='version')}, pyproject pins {pins[pkg]}"
             raise SystemExit(msg)
+        elif field(name=pkg, key="version") == pins[pkg]:
+            continue
+        else:
+            msg = "unreachable: a package matches its pin or not"
+            raise ValueError(msg)
     keep = closure(lock=packages, roots=PACKAGES)
     for name in keep:
         wheel = get(url=PYODIDE_CDN + field(name=name, key="file_name"))
-        if hashlib.sha256(wheel).hexdigest() != field(name=name, key="sha256"):
+        locked = hashlib.sha256(wheel).hexdigest() == field(name=name, key="sha256")
+        if not locked:
             msg = f"{field(name=name, key='file_name')}: sha256 differs from the lock file"
             raise SystemExit(msg)
-        write(path=out / field(name=name, key="file_name"), data=wheel)
+        elif locked:
+            write(path=out / field(name=name, key="file_name"), data=wheel)
+        else:
+            assert_never(locked)
     trimmed = {"info": info, "packages": {name: packages[name] for name in keep}}
     write(path=out / "pyodide-lock.json", data=(json.dumps(trimmed, indent=4, sort_keys=True) + "\n").encode())
-    wanted = set(PYODIDE_CORE) | {"pyodide-lock.json"} | {field(name=n, key="file_name") for n in keep}
-    for stale in out.iterdir():
-        if stale.name not in wanted:
-            stale.unlink()
+    _remove_stale(
+        out=out, wanted=set(PYODIDE_CORE) | {"pyodide-lock.json"} | {field(name=n, key="file_name") for n in keep}
+    )
     versions = {"pyodide": PYODIDE_VERSION, "python": json_str(value=info["python"], where="pyodide-lock info.python")}
     versions.update({name: field(name=name, key="version") for name in keep})
     return versions
@@ -241,9 +265,6 @@ def _reproducible_runner(
 def vendor_skicore() -> str:
     """Build the pure-Python wheel from a clean copy of the sources, so the repo tree gains no build artefacts.
 
-    Returns:
-        The wheel's version.
-
     Raises:
         SystemExit: The build backend's requirements are not installed.
     """
@@ -259,15 +280,24 @@ def vendor_skicore() -> str:
         if missing:
             msg = f"missing build dependencies: {sorted(missing)}"
             raise SystemExit(msg)
-        builder.build("wheel", dist)
-        (wheel,) = dist.glob("skicore-*.whl")
-        out = VENDOR / "skicore"
-        out.mkdir(parents=True, exist_ok=True)
-        for stale in out.iterdir():
-            if stale.name != wheel.name:
-                stale.unlink()
-        write(path=out / wheel.name, data=wheel.read_bytes())
-        return wheel.name.split("-")[1]
+        elif not missing:
+            return _build_and_vendor(builder=builder, dist=dist)
+        else:
+            msg = "unreachable: build dependencies are missing or not"
+            raise ValueError(msg)
+
+
+def _build_and_vendor(*, builder: ProjectBuilder, dist: Path) -> str:
+    """Build the wheel into the dist folder and make it the one vendored skicore wheel; its version."""
+    builder.build("wheel", dist)
+    (wheel,) = dist.glob("skicore-*.whl")
+    out = VENDOR / "skicore"
+    out.mkdir(parents=True, exist_ok=True)
+    for stale in out.iterdir():
+        if stale.name != wheel.name:
+            stale.unlink()
+    write(path=out / wheel.name, data=wheel.read_bytes())
+    return wheel.name.split("-")[1]
 
 
 def copy_rules() -> None:

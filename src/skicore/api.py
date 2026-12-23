@@ -1,23 +1,24 @@
 # Copyright (c) 2026 Michael Medek
 """The Session behind the worker protocol: the one public entry point of the planner.
 
-Every method returns a JSON-ready result: {"state", ...}, {"refused": {reason, detail}} with the session unchanged,
-or {"needs_window": bbox} with the session unchanged; a ContractError propagates to the crash screen.
+Every method returns a JSON-ready result: {"state", ...} or {"refused": {reason, detail}} with the session
+unchanged; a ContractError propagates to the crash screen.
 """
 
+import itertools
 import json
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, replace
 from typing import ParamSpec, TypeVar, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
 
-from skicore import edits, extension, project
+from skicore import edits, extension, landing, project
 from skicore.areas import AreaData, validate
-from skicore.constants import SNAP_M, UNASSIGNED_ID_PREFIX
+from skicore.cores import NameInputs, core_names
 from skicore.derive import DeriveCache, Derived, derive, new_cache, renamed, with_names
-from skicore.errors import ContractError, NeedsWindowError, Refusal
+from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind
 from skicore.jsonvalue import (
@@ -26,23 +27,30 @@ from skicore.jsonvalue import (
     json_num,
     json_nums,
     json_obj,
+    json_opt_run_class,
     json_rows,
     json_str,
     json_strs,
     load_json,
 )
 from skicore.junctions import slope_arc
-from skicore.kinds import EXTENSION_CLASSES, LiftType, RefusalReason, RunClass
-from skicore.loading import AreaLoad, import_areas, merged_area
-from skicore.model import Model, empty_model
-from skicore.places import Place, index_places, object_names
+from skicore.kinds import EXTENSION_CLASSES, Kind, LiftType, Outcome, RefusalReason, RunClass
+from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
+from skicore.model import Model, empty_model, frozen_map
+from skicore.placeholders import is_placeholder, placeholders
+from skicore.places import (
+    IndexPlaces,
+    ObjectNames,
+    index_places,
+    object_names,
+)
 from skicore.progress import CallbackProgress, Progress
 from skicore.propose import Proposal, RouteBatch, accept, proposal_json
-from skicore.route_plan import Route, plan, walk_leg
+from skicore.route_plan import Criterion, Route, plan, walk_leg
 from skicore.router import class_path
 from skicore.rules import Rules, load_rules
 from skicore.state import StateMeta, ll, state_json
-from skicore.terrain import DemWindow, coverage, window_from_meta
+from skicore.terrain import DemWindow, window_from_meta
 
 Response = dict[str, object]
 P = ParamSpec("P")
@@ -58,13 +66,15 @@ class Session:
     window: DemWindow | None
     model: Model
     derived: Derived | None
-    undo_stack: list[tuple[Model, dict[str, AreaData]]]  # each with the areas loaded at that point
+    undo_stack: "list[UndoStep]"
     proposals: list[Proposal]
     accepted: dict[str, str]  # proposal-local node id -> accepted model node id, within one proposal set
-    areas: dict[str, AreaData]  # every loaded area and unassigned cell, by id
+    areas: dict[str, AreaData]  # every loaded resort area, by id
     cache: DeriveCache
     version: int
-    index: tuple[Place, ...]  # the places the search index names, kept from boot
+    index: IndexPlaces  # the places the search index names, kept from boot
+    core_memo: "CoreMemo | None"  # the core names of the last derivation and loaded areas they were given for
+    pending: "PendingEdit | None"  # the edit that waits for the user to confirm the proposals it discards
 
     # --- internals ------------------------------------------------------------------------------------------------
 
@@ -73,43 +83,61 @@ class Session:
         if self.window is None:
             msg = "no terrain window is loaded"
             raise ContractError(msg)
-        return self.window
-
-    def _win_at(self, *, lonlat: list[list[float]]) -> DemWindow | Refusal:
-        """The window, or, while none is loaded yet, NeedsWindowError for the action's covered points.
-
-        Work on a blank map loads its terrain exactly like work beyond the window; points wholly beyond the coverage
-        have no terrain.
-        """
-        if self.window is not None:
+        elif isinstance(self.window, DemWindow):
             return self.window
-        pts = np.asarray(lonlat, dtype=np.float64).reshape(-1, 2)
-        cov = coverage()
-        lo = np.maximum(np.amin(pts, axis=0), (cov.west, cov.south))
-        hi = np.minimum(np.amax(pts, axis=0), (cov.east, cov.north))
-        if np.any(lo > hi):
+        else:
+            assert_never(self.window)
+
+    def _win_at(self) -> Done[DemWindow] | Refusal:
+        """The loaded terrain, or the refusal of an action before any terrain is loaded: it has no ground to plan on."""
+        if self.window is None:
             return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
-        raise NeedsWindowError(west=lo.item(0), south=lo.item(1), east=hi.item(0), north=hi.item(1))
+        elif isinstance(self.window, DemWindow):
+            return Done(value=self.window)
+        else:
+            assert_never(self.window)
 
     def der(self) -> Derived:
         """The derived design; reading it before the first derive is a contract violation."""
         if self.derived is None:
             msg = "the design has not been derived yet"
             raise ContractError(msg)
-        return self.derived
+        elif isinstance(self.derived, Derived):
+            return self.derived
+        else:
+            assert_never(self.derived)
 
-    def _derive_named(self, *, model: Model) -> tuple[Model, Derived]:
+    def _crossed(self, *, model: Model) -> Model:
+        """The design with every lift station beside a slope line on it, and one shared node at every slope crossing.
+
+        Owner rules: a station near a slope stands on it, and crossing slopes share a node, whoever drew, imported or
+        proposed them; both are nodes of the slopes' chains, so every slope stays one slope with its name.
+        """
+        stations = sorted({n for x in model.lifts.values() for n in (x.bottom, x.top)})
+        on = landed_on_lines(model=model, nodes=stations, window=self.win(), rules=self.rules)
+        return landing.shared_crossings(model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m)
+
+    def _derive_named(self, *, model: Model, areas: Mapping[str, AreaData]) -> tuple[Model, Derived]:
         """Name every unnamed object after its nearest place, then derive; the name is the object's from then on.
 
-        The same object thus always keeps its name, through type changes, drags, save and load.
+        The same object thus always keeps its name, through type changes, drags, save and load. The places come from
+        the areas the design is loaded with, so a load names its objects after the data it brings.
         """
-        named = with_names(model=model, names=object_names(model=model, index=self.index, rules=self.rules.names))
+        crossed = self._crossed(model=model)
+        names = object_names(
+            model=crossed, areas=list(areas.values()), rules=self.rules.names, tol=same_object_tol(rules=self.rules)
+        )
+        named = with_names(model=crossed, names=names)
         derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
         return named, derived
 
-    def _commit(self, *, model: Model, undoable: bool) -> None:
-        named, derived = self._derive_named(model=model)
-        self._keep(model=named, derived=derived, undoable=undoable)
+    def _commit(self, *, model: Model, undoable: bool, areas: Mapping[str, AreaData]) -> None:
+        """Make a model, named after the places of the areas it is loaded with, the session's design.
+
+        A load adds objects and moves none, so the open proposals it touches nothing of stay open.
+        """
+        named, derived = self._derive_named(model=model, areas=areas)
+        self._keep(model=named, derived=derived, undoable=undoable, proposals=self._untouched(after=named))
 
     def _commit_edit(self, *, model: Model, then: "Callable[[], Response]") -> Response:
         """Commit a user's edit and answer with `then`, or refuse it when it leaves a slope no piste may be.
@@ -117,25 +145,128 @@ class Session:
         A slope steeper over 300 m than the expert cap is no safe piste, so no edit builds one; the session stays
         unchanged. Slopes the edit did not change keep their mapped or set difficulty and are not judged here.
         """
-        named, derived = self._derive_named(model=model)
+        named, derived = self._derive_named(model=model, areas=self.areas)
         steep = edits.beyond_expert(
             before=self.model,
             after=named,
             steep300={k: v.m.steep300 for k, v in derived.slopes.items()},
             rules=self.rules,
         )
-        if steep is not None:
+        if isinstance(steep, Refusal):
             return self._refused(r=steep)
-        self._keep(model=named, derived=derived, undoable=True)
-        return then()
+        elif steep is None:
+            return self._unless_discarding(model=named, derived=derived, then=then)
+        else:
+            assert_never(steep)
 
-    def _keep(self, *, model: Model, derived: Derived, undoable: bool) -> None:
-        """Make a named model and its derivation the session's design."""
+    def _unless_discarding(self, *, model: Model, derived: Derived, then: "Callable[[], Response]") -> Response:
+        """Keep an edit that leaves every open proposal as it was; one that discards some first asks the user.
+
+        Discarding proposals is destructive, so the edit waits, unapplied, until confirm_edit applies it.
+        """
+        kept = self._untouched(after=model)
+        discards = len(self.proposals) - len(kept)
+        asks = discards > 0
+        if asks:
+            self.pending = PendingEdit(model=model, derived=derived, kept=kept, then=then, version=self.version)
+            return {"confirm": {"discards": discards}}
+        elif not asks:
+            self._keep(model=model, derived=derived, undoable=True, proposals=kept)
+            return then()
+        else:
+            assert_never(asks)
+
+    def _untouched(self, *, after: Model) -> list[Proposal]:
+        """The open proposals an edit leaves as they were, with none of the proposals they build on discarded.
+
+        A proposal attaches to design nodes; an edit touches it where it moves or removes one of them, or changes or
+        removes a slope or lift at one of them.
+        """
+        disturbed = disturbed_nodes(before=self.model, after=after)
+        hit = {p.id for p in self.proposals if attachments(proposal=p, accepted=self.accepted) & disturbed}
+        gone = with_dependants(proposals=self.proposals, ids=hit)
+        return [p for p in self.proposals if p.id not in gone]
+
+    def _keep(self, *, model: Model, derived: Derived, undoable: bool, proposals: list[Proposal]) -> None:
+        """Make a named model and its derivation the session's design, with the proposals that stay open."""
         if undoable:
-            self.undo_stack.append((self.model, dict(self.areas)))
+            self.undo_stack.append(
+                UndoStep(model=self.model, areas=dict(self.areas), proposals=self.proposals, accepted=self.accepted)
+            )
         self.model, self.derived = model, derived
-        self.proposals, self.accepted = [], {}
+        self._open(proposals=proposals, accepted=self.accepted)
+        self.pending = None
         self.version += 1
+
+    def _open(self, *, proposals: list[Proposal], accepted: dict[str, str]) -> None:
+        """The open proposals and the accepted nodes they build on; with none open, nothing builds on an accept."""
+        some = bool(proposals)
+        if some:
+            self.proposals, self.accepted = list(proposals), dict(accepted)
+        elif not some:
+            self.proposals, self.accepted = [], {}
+        else:
+            assert_never(some)
+
+    def _core_names(self) -> tuple[str, ...]:
+        """The names of the derivation's core areas; none before any terrain is loaded.
+
+        They follow from the derivation and the loaded areas alone, so a state that changes neither, such as the
+        answer of Connect or Extend, reuses them and names nothing.
+        """
+        if self.derived is None:
+            return ()
+        elif isinstance(self.derived, Derived):
+            memo = self.core_memo
+            areas = tuple(sorted(self.areas))
+            if memo is None or memo.derived is not self.derived or memo.areas != areas:
+                inputs = NameInputs(
+                    model=self.model,
+                    areas=self.areas.values(),
+                    index=self.index,
+                    rules=self.rules.names,
+                    tol=same_object_tol(rules=self.rules),
+                )
+                memo = CoreMemo(
+                    derived=self.derived, areas=areas, names=core_names(groups=self.derived.cores, inputs=inputs)
+                )
+                self.core_memo = memo
+            return memo.names
+        else:
+            assert_never(self.derived)
+
+    def _placeholder_ids(self) -> list[str]:
+        """The objects that hold a placeholder: accepted ones the place rule has not named yet."""
+        slopes = [k for k, s in self.model.slopes.items() if s.name is not None and is_placeholder(name=s.name)]
+        return slopes + [k for k, x in self.model.lifts.items() if x.name is not None and is_placeholder(name=x.name)]
+
+    def _rename(self) -> None:
+        """Give every object that holds a placeholder its place name; the derivation keeps all but the names."""
+        pending = self._placeholder_ids()
+        if pending:
+            slopes, lifts = dict(self.model.slopes), dict(self.model.lifts)
+            for k in (k for k in pending if k in slopes):
+                slopes[k] = replace(slopes[k], name=None)
+            for k in (k for k in pending if k in lifts):
+                lifts[k] = replace(lifts[k], name=None)
+            unnamed = replace(self.model, slopes=frozen_map(d=slopes), lifts=frozen_map(d=lifts))
+            names = object_names(
+                model=unnamed,
+                areas=list(self.areas.values()),
+                rules=self.rules.names,
+                tol=same_object_tol(rules=self.rules),
+            )
+            given = {**names.slopes, **names.lifts}
+            derived = self.der()
+            for k in pending:
+                derived = renamed(derived=derived, object_id=k, name=given[k])
+            self.model, self.derived = with_names(model=unnamed, names=names), derived
+            self.version += 1
+        elif not pending:
+            return
+        else:
+            msg = "unreachable: some object holds a placeholder or none does"
+            raise ValueError(msg)
 
     def state(self) -> Response:
         """The state message; before any terrain is loaded, an empty design without derivation or window."""
@@ -148,6 +279,7 @@ class Session:
                 undo_depth=len(self.undo_stack),
                 area_ids=sorted(self.areas),
                 proposals=[proposal_json(p=p, rules=self.rules) for p in self.proposals],
+                core_names=self._core_names(),
             ),
         )
 
@@ -161,14 +293,37 @@ class Session:
     def _refused(*, r: Refusal) -> Response:
         return {"refused": {"reason": r.reason.value, "detail": r.detail}}
 
+    def _commit_model(self, *, res: Done[Model] | Refusal) -> Response:
+        """Commit an edit that returns the edited model, or answer its refusal."""
+        if res.kind == Outcome.REFUSED:
+            return self._refused(r=res)
+        elif res.kind == Outcome.DONE:
+            return self._commit_edit(model=res.value, then=self._ok)
+        else:
+            assert_never(res)
+
+    def _commit_result(
+        self, *, res: Done[landing.EditResult] | Refusal, then: "Callable[[landing.EditResult], Response]"
+    ) -> Response:
+        """Commit an edit that creates or moves an object and answer with `then` of it, or answer its refusal."""
+        if res.kind == Outcome.REFUSED:
+            return self._refused(r=res)
+        elif res.kind == Outcome.DONE:
+            done = res.value
+            return self._commit_edit(model=done.model, then=lambda: then(done))
+        else:
+            assert_never(res)
+
     def _set_window(self, *, dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> None:
         w = window_from_meta(meta=dem_meta, values=np.asarray(buf, dtype=np.float32))
-        if self.window is not None:
-            old, new = self.window.bounds(), w.bounds()
-            if new.west > old.west or new.south > old.south or new.east < old.east or new.north < old.north:
-                msg = "a new terrain window must contain the loaded one"
-                raise ContractError(msg)
-        self.window = w
+        grows = self.window is None or w.covers(other=self.window)
+        if not grows:
+            msg = "a new terrain mosaic must hold every cell of the loaded one"
+            raise ContractError(msg)
+        elif grows:
+            self.window = w
+        else:
+            assert_never(grows)
 
     # --- protocol methods -----------------------------------------------------------------------------------------
 
@@ -178,8 +333,20 @@ class Session:
         return self._ok()
 
     def load_areas(self, *, areas: list[Json], dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
-        """Import resorts or unassigned cells onto the design so far, on the grown terrain window."""
+        """Import resorts onto the design so far, on the grown terrain window: only the features of their areas."""
         data = [validate(geojson=a) for a in areas]
+        foreign = sorted({a.id for a in data} - set(self.index.own))
+        if foreign:
+            msg = f"load_areas: {foreign} are no resorts of the search index, the only areas a search loads"
+            raise ContractError(msg)
+        elif not foreign:
+            return self._import(data=data, dem_meta=dem_meta, buf=buf)
+        else:
+            msg = f"unreachable: foreign areas {foreign}"
+            raise ValueError(msg)
+
+    def _import(self, *, data: list[AreaData], dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
+        """Import resorts of the search index onto the design so far, on the grown terrain window."""
         self._set_window(dem_meta=dem_meta, buf=buf)
         # The design so far is kept, whether it started on a blank map or not; the loaded data names the version.
         base = replace(
@@ -188,15 +355,9 @@ class Session:
         )
         load = AreaLoad(areas=data, loaded=list(self.areas.values()))
         model = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
-        self._commit(model=model, undoable=bool(self.model.resort_ids) or bool(self.model.nodes))
-        for a in data:
-            known = a.id in self.areas
-            if known:
-                self.areas[a.id] = merged_area(old=self.areas[a.id], new=a)
-            elif not known:
-                self.areas[a.id] = a
-            else:
-                assert_never(known)
+        loaded = {**self.areas, **{a.id: a for a in data}}  # import_areas refuses a resort loaded already
+        self._commit(model=model, undoable=bool(self.model.resort_ids) or bool(self.model.nodes), areas=loaded)
+        self.areas = loaded  # after the commit, so its undo step keeps the areas loaded before
         return self._ok(excluded=sorted({x for a in data for x in a.excluded}))
 
     def set_dem(self, *, dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
@@ -208,35 +369,47 @@ class Session:
         return self._ok()
 
     def route_slope(self, *, sketch: list[list[float]]) -> Response:
-        """Route a sketch into a new slope."""
-        win = self._win_at(lonlat=sketch)
-        if isinstance(win, Refusal):
+        """Route a sketch into a new slope; an end drawn beside a slope line lands on it, split there by a new node."""
+        win = self._win_at()
+        if win.kind == Outcome.REFUSED:
             return self._refused(r=win)
-        res = edits.route_slope(
-            model=self.model,
-            sketch=np.asarray(sketch, dtype=np.float64),
-            window=win,
-            rules=self.rules,
-        )
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res.model, then=lambda: self._ok(slope_id=res.new_id))
+        elif win.kind == Outcome.DONE:
+            pts = np.asarray(sketch, dtype=np.float64).reshape(-1, 2)
+            drawn = bool(len(pts))
+            if drawn:
+                first, _, at_a = self._landing(model=self.model, at=pts[0], besides=frozenset())
+                model, _, at_b = self._landing(model=first, at=pts[-1], besides=frozenset())
+                pts = np.vstack((at_a, pts[1:-1], at_b))
+            elif not drawn:
+                model = self.model
+            else:
+                assert_never(drawn)
+            res = edits.route_slope(model=model, sketch=pts, window=win.value, rules=self.rules)
+            return self._commit_result(res=res, then=lambda done: self._ok(slope_id=done.new_id))
+        else:
+            assert_never(win)
 
     def place_lift(self, *, a: list[float], b: list[float], lift_type: str) -> Response:
-        """Place a lift of the given type between two clicked stations."""
-        win = self._win_at(lonlat=[a, b])
-        if isinstance(win, Refusal):
+        """Place a lift of the given type between two clicked stations.
+
+        A station clicked beside a slope's line lands on it, split there by a new node, so the slope reaches it.
+        """
+        win = self._win_at()
+        if win.kind == Outcome.REFUSED:
             return self._refused(r=win)
-        res = edits.place_lift(
-            model=self.model,
-            a=np.asarray(a, dtype=np.float64),
-            b=np.asarray(b, dtype=np.float64),
-            lift_type=LiftType(lift_type),
-            ctx=self._edit_ctx(window=win),
-        )
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res.model, then=lambda: self._ok(lift_id=res.new_id))
+        elif win.kind == Outcome.DONE:
+            first, _, at_a = self._landing(model=self.model, at=np.asarray(a, dtype=np.float64), besides=frozenset())
+            model, _, at_b = self._landing(model=first, at=np.asarray(b, dtype=np.float64), besides=frozenset())
+            res = edits.place_lift(
+                model=model,
+                a=at_a,
+                b=at_b,
+                lift_type=LiftType(lift_type),
+                ctx=self._edit_ctx(window=win.value),
+            )
+            return self._commit_result(res=res, then=lambda done: self._ok(lift_id=done.new_id))
+        else:
+            assert_never(win)
 
     def change_lift_type(self, *, lift_id: str, lift_type: str) -> Response:
         """Rebuild a lift as another type between the same stations."""
@@ -246,98 +419,186 @@ class Session:
             lift_type=LiftType(lift_type),
             ctx=self._edit_ctx(window=self.win()),
         )
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res, then=self._ok)
+        return self._commit_model(res=res)
 
     def edit(self, *, object_id: str, name: str, difficulty: RunClass | None, capacity: float | None) -> Response:
         """Set an object's name, and a slope's difficulty or a lift's capacity."""
         if not name.strip():
             msg = "an empty name never reaches the planner"
             raise ContractError(msg)
-        res = edits.edit(
-            model=self.model,
-            object_id=object_id,
-            name=name.strip(),
-            difficulty=difficulty,
-            capacity=capacity,
-        )
-        if isinstance(res, Refusal):
+        elif name.strip():
+            res = edits.edit(
+                model=self.model,
+                object_id=object_id,
+                name=name.strip(),
+                difficulty=difficulty,
+                capacity=capacity,
+            )
+            if res.kind == Outcome.REFUSED:
+                return self._renamed_despite(refused=res, object_id=object_id, name=name.strip())
+            elif res.kind == Outcome.DONE:
+                return self._commit_named(res=res, object_id=object_id, name=name.strip())
+            else:
+                assert_never(res)
+        else:
+            msg = f"unreachable: name {name!r} is blank or not"
+            raise ValueError(msg)
+
+    def _renamed_despite(self, *, refused: Refusal, object_id: str, name: str) -> Response:
+        """An invalid capacity is refused with its reason, while the typed name is set on its own all the same."""
+        named = edits.edit(model=self.model, object_id=object_id, name=name, difficulty=None, capacity=None)
+        return {**self._commit_named(res=named, object_id=object_id, name=name), **self._refused(r=refused)}
+
+    def _commit_named(self, *, res: Done[Model] | Refusal, object_id: str, name: str) -> Response:
+        """Commit an edit of an object's properties, keeping the derivation where only its name changed."""
+        if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
-        if self._name_only(edited=res, object_id=object_id):
-            # A name feeds no other derived quantity, so the derivation is kept and only the name changes.
-            derived = renamed(derived=self.der(), object_id=object_id, name=name.strip())
-            self._keep(model=res, derived=derived, undoable=True)
-            return self._ok()
-        return self._commit_edit(model=res, then=self._ok)
+        elif res.kind == Outcome.DONE:
+            name_only = self._name_only(edited=res.value, object_id=object_id)
+            if name_only:
+                # A name feeds no other derived quantity, so the derivation is kept and only the name changes.
+                derived = renamed(derived=self.der(), object_id=object_id, name=name)
+                self._keep(model=res.value, derived=derived, undoable=True, proposals=self.proposals)
+                return self._ok()
+            elif not name_only:
+                return self._commit_edit(model=res.value, then=self._ok)
+            else:
+                assert_never(name_only)
+        else:
+            assert_never(res)
 
     def _name_only(self, *, edited: Model, object_id: str) -> bool:
         """Whether an edit changed nothing of the object but its name."""
         if object_id in edited.slopes:
             return edited.slopes[object_id].difficulty == self.model.slopes[object_id].difficulty
-        if object_id in edited.lifts:
+        elif object_id in edited.lifts:
             return edited.lifts[object_id].capacity == self.model.lifts[object_id].capacity
-        msg = f"unknown object {object_id}"
-        raise ContractError(msg)
+        elif object_id not in edited.lifts:
+            msg = f"unknown object {object_id}"
+            raise ContractError(msg)
+        else:
+            msg = f"unreachable: {object_id} is a lift or not"
+            raise ValueError(msg)
 
     def delete_object(self, *, object_id: str) -> Response:
         """Delete a slope or a lift."""
         return self._commit_edit(model=edits.delete_object(model=self.model, object_id=object_id), then=self._ok)
 
     def move_node(self, *, node_id: str, to: list[float]) -> Response:
-        """Move a node; dropped within the snap distance of another node, it lands exactly on it.
+        """Move a node; dropped within the merge distance of another node or of a slope's line, it lands on it.
 
-        The other node is a slope end or a lift station; the two become one node, so the dragged objects connect there.
+        A slope end or lift station and the dropped node become one node; a drop beside a slope's line splits it there
+        at the dropped node, so skiers reach it, or at its chain node within the merge distance along its line.
         """
-        target = np.asarray(to, dtype=np.float64)
-        near = edits.nearest_node(model=self.model, lonlat=target, within=SNAP_M, besides=frozenset({node_id}))
-        if near is not None:
-            target = self.model.nodes[near].lonlat
+        base, near, target = self._landing(
+            model=self.model, at=np.asarray(to, dtype=np.float64), besides=frozenset({node_id})
+        )
         res = edits.move_node(
-            model=self.model,
+            model=base,
             graph=self.der().graph,
             node_id=node_id,
             to=target,
             ctx=self._edit_ctx(window=self.win()),
         )
-        if isinstance(res, Refusal):
+        if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
-        model = res.model
-        # Every slope at the dragged node may have detached, which leaves no node to connect at the drop.
-        if near is not None and node_id in model.nodes and near in model.nodes:
-            merged = edits.merge_nodes(model=model, node_ids=[near, node_id], ctx=self._edit_ctx(window=self.win()))
-            if isinstance(merged, Refusal):
+        elif res.kind == Outcome.DONE:
+            moved = res.value
+            merged = self._merge_drop(model=moved.model, node_id=node_id, near=near)
+            if merged.kind == Outcome.REFUSED:
                 return self._refused(r=merged)  # the drop would stack two nodes that cannot become one
-            model = merged
-        return self._commit_edit(model=model, then=lambda: self._ok(detached=list(res.detached)))
+            elif merged.kind == Outcome.DONE:
+                return self._commit_edit(model=merged.value, then=lambda: self._ok(detached=list(moved.detached)))
+            else:
+                assert_never(merged)
+        else:
+            assert_never(res)
+
+    def _merge_drop(self, *, model: Model, node_id: str, near: str | None) -> Done[Model] | Refusal:
+        """The moved design with the dragged node merged into the node it was dropped on.
+
+        A drop onto a node or a slope's line is a connection. Where every slope at the dragged node detached, nothing
+        is left to connect there, so the whole drag is refused rather than applied without the connection; where the
+        slope ending at the node dropped on followed the dragged node as a walk partner, that node is gone and the two
+        are already joined.
+        """
+        if near is None:
+            return Done(value=model)
+        elif node_id not in model.nodes:
+            return Refusal(reason=RefusalReason.DROP_NOT_FOLLOWED, detail={})
+        elif near not in model.nodes:
+            return Done(value=model)
+        elif isinstance(near, str):
+            return edits.merge_nodes(model=model, node_ids=[near, node_id], ctx=self._edit_ctx(window=self.win()))
+        else:
+            assert_never(near)
+
+    def _landing(self, *, model: Model, at: F64, besides: frozenset[str]) -> tuple[Model, str | None, F64]:
+        """Where a dragged node or a placed station lands, and the design it lands in.
+
+        On the nearest node within the merge distance, else on the nearest slope's line within it, split there by a
+        new node or, within the merge distance along the line of one of its chain nodes, on that node; else where it
+        was dropped or clicked.
+
+        Args:
+            model: The design.
+            at: The drop or the click, lon and lat.
+            besides: The nodes it never lands on, nor on their slopes (a dragged node runs along its own slopes).
+
+        Returns:
+            The design to edit, the node it lands on (None for none) and its place.
+        """
+        merge_m = self.rules.hubs.merge_m
+        near = edits.nearest_node(model=model, lonlat=at, within=merge_m, besides=besides)
+        if isinstance(near, str):
+            return model, near, model.nodes[near].lonlat
+        elif near is None:
+            on = landing.nearest_slope(model=model, lonlat=at, within=merge_m, besides=besides)
+            return self._onto_slope(model=model, slope_id=on, at=at)
+        else:
+            assert_never(near)
+
+    def _onto_slope(self, *, model: Model, slope_id: str | None, at: F64) -> tuple[Model, str | None, F64]:
+        """A point beside a slope's line: the node of the slope it lands on, new or a chain node; else no node."""
+        if slope_id is None:
+            return model, None, at
+        elif isinstance(slope_id, str):
+            on = landing.insert_node(
+                model=model, slope_id=slope_id, at=at, merge_m=self.rules.hubs.merge_m, window=self.win()
+            )
+            return on.model, on.new_id, on.model.nodes[on.new_id].lonlat
+        else:
+            assert_never(slope_id)
 
     def merge_nodes(self, *, node_ids: list[str]) -> Response:
         """Merge nodes into one."""
         res = edits.merge_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res, then=self._ok)
+        return self._commit_model(res=res)
 
     def delete_nodes(self, *, node_ids: list[str]) -> Response:
         """Delete nodes from their paths."""
-        res = edits.delete_nodes(model=self.model, node_ids=list(node_ids))
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res, then=self._ok)
+        return self._commit_model(res=edits.delete_nodes(model=self.model, node_ids=list(node_ids)))
 
     def cut_connection(self, *, a: str, b: str) -> Response:
         """Cut the segment joining two adjacent nodes."""
-        res = edits.cut_connection(model=self.model, a=a, b_node=b)
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res, then=self._ok)
+        return self._commit_model(res=edits.cut_connection(model=self.model, a=a, b_node=b))
 
     def insert_node(self, *, object_id: str, at: list[float]) -> Response:
-        """Split a slope with a new node at a point."""
-        res = edits.insert_node(model=self.model, slope_id=object_id, at=np.asarray(at, dtype=np.float64))
-        if isinstance(res, Refusal):
-            return self._refused(r=res)
-        return self._commit_edit(model=res.model, then=lambda: self._ok(node_id=res.new_id))
+        """Split a slope with a new node at a point; within the merge distance of a chain node it is that node."""
+        on = landing.insert_node(
+            model=self.model,
+            slope_id=object_id,
+            at=np.asarray(at, dtype=np.float64),
+            merge_m=self.rules.hubs.merge_m,
+            window=self.win(),
+        )
+        created = on.new_id not in self.model.nodes
+        if created:
+            return self._commit_edit(model=on.model, then=lambda: self._ok(node_id=on.new_id))
+        elif not created:  # the existing node: the design stays as it is, so no undo step records nothing
+            return self._ok(node_id=on.new_id)
+        else:
+            assert_never(created)
 
     def extend(self, *, lasso: list[list[float]]) -> Generator[RouteBatch, list[F64 | None], Response]:
         """Propose every valid new system inside the lasso."""
@@ -350,51 +611,84 @@ class Session:
     def _lasso_tool(
         self, *, lasso: list[list[float]], connecting: bool
     ) -> Generator[RouteBatch, list[F64 | None], Response]:
-        """One lasso tool's proposals replace the open ones."""
-        win = self._win_at(lonlat=lasso)
-        if isinstance(win, Refusal):
-            return self._refused(r=win)
-        inputs = extension.LassoInputs(
-            model=self.model, lasso=np.asarray(lasso, dtype=np.float64), window=win, rules=self.rules, cache=self.cache
+        """One lasso tool's proposals replace the open ones; the lasso is admitted on its shape and size first."""
+        admitted = extension.admit_lasso(
+            model=self.model, lasso=np.asarray(lasso, dtype=np.float64), rules=self.rules, connecting=connecting
         )
+        if admitted.kind == Outcome.REFUSED:
+            return self._refused(r=admitted)
+        elif admitted.kind == Outcome.DONE:
+            win = self._win_at()
+            if win.kind == Outcome.REFUSED:
+                return self._refused(r=win)
+            elif win.kind == Outcome.DONE:
+                inputs = extension.LassoInputs(
+                    model=self.model, lasso=admitted.value, window=win.value, rules=self.rules, cache=self.cache
+                )
+                return (yield from self._propose(inputs=inputs, connecting=connecting))
+            else:
+                assert_never(win)
+        else:
+            assert_never(admitted)
+
+    def _propose(
+        self, *, inputs: extension.LassoInputs, connecting: bool
+    ) -> Generator[RouteBatch, list[F64 | None], Response]:
+        """One lasso tool's proposals on the admitted lasso, which replace the open ones."""
         if connecting:
             res = yield from extension.connect(inputs=inputs, progress=self.progress)
         elif not connecting:
             res = yield from extension.extend(inputs=inputs, progress=self.progress)
         else:
             assert_never(connecting)
-        if isinstance(res, Refusal):
+        if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
-        self.proposals, self.accepted = res, {}
-        self.version += 1
-        return self._ok()
+        elif res.kind == Outcome.DONE:
+            self.proposals, self.accepted = res.value, {}
+            self.version += 1
+            return self._ok()
+        else:
+            assert_never(res)
 
     def route_path(self, *, frame: list[float], sketch: list[list[float]], run_class: str) -> Response:
         """One route job of an extension's batch, on this session's terrain window."""
-        if run_class not in {c.value for c in EXTENSION_CLASSES}:
+        known = run_class in {c.value for c in EXTENSION_CLASSES}
+        if not known:
             msg = f"route_path: unknown run class {run_class!r}"
             raise ContractError(msg)
-        path = class_path(
-            window=self.win(),
-            frame=LocalFrame(lon0=float(frame[0]), lat0=float(frame[1])),
-            sketch_xy=np.asarray(sketch, dtype=np.float64).reshape(-1, 2),
-            run_class=RunClass(run_class),
-            rules=self.rules,
-        )
-        if path is None:
-            return {"path": None}
-        rows: list[list[float]] = path.tolist()
-        return {"path": rows}
+        elif known:
+            path = class_path(
+                window=self.win(),
+                frame=LocalFrame(lon0=float(frame[0]), lat0=float(frame[1])),
+                sketch_xy=np.asarray(sketch, dtype=np.float64).reshape(-1, 2),
+                run_class=RunClass(run_class),
+                rules=self.rules,
+            )
+            return {"path": _rows(path=path)}
+        else:
+            assert_never(known)
 
     def accept(self, *, proposal_ids: list[str]) -> Response:
         """Turn proposals into normal objects."""
         res = accept(model=self.model, proposals=self.proposals, ids=list(proposal_ids), accepted=self.accepted)
-        if isinstance(res, Refusal):
+        if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
-        model, mapping = res
-        remaining = [p for p in self.proposals if p.id not in proposal_ids]
-        self._commit(model=model, undoable=True)
-        self.proposals, self.accepted = remaining, mapping  # later proposals stay acceptable after their basis
+        elif res.kind == Outcome.DONE:
+            model, mapping = res.value
+            remaining = [p for p in self.proposals if p.id not in proposal_ids]
+            # Each accepted object holds a placeholder at once; name_objects names it after this answer, never before.
+            crossed = self._crossed(model=model)
+            named = with_names(model=crossed, names=_placeholder_names(model=crossed))
+            derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
+            self._keep(model=named, derived=derived, undoable=True, proposals=remaining)
+            self._open(proposals=remaining, accepted=mapping)  # later proposals stay acceptable after their basis
+            return self._ok()
+        else:
+            assert_never(res)
+
+    def name_objects(self) -> Response:
+        """Rename every object that holds a placeholder after its nearest free place: the step after every accept."""
+        self._rename()
         return self._ok()
 
     def discard_proposals(self, *, proposal_ids: list[str]) -> Response:
@@ -403,50 +697,103 @@ class Session:
         if not set(proposal_ids) <= known:
             msg = f"unknown proposals {sorted(set(proposal_ids) - known)}"
             raise ContractError(msg)
-        gone = set(proposal_ids)
-        grew = True
-        while grew:
-            more = {p.id for p in self.proposals if p.id not in gone and gone & set(p.depends_on)}
-            grew = bool(more)
-            gone |= more
-        self.proposals = [p for p in self.proposals if p.id not in gone]
-        if not self.proposals:
-            self.accepted = {}
-        self.version += 1
-        return self._ok()
+        elif set(proposal_ids) <= known:
+            gone = with_dependants(proposals=self.proposals, ids=set(proposal_ids))
+            self._open(proposals=[p for p in self.proposals if p.id not in gone], accepted=self.accepted)
+            self.version += 1
+            return self._ok(dependants=len(gone) - len(set(proposal_ids)))
+        else:
+            msg = f"unreachable: proposals {sorted(proposal_ids)} are known or not"
+            raise ValueError(msg)
 
     def route_plan(self, *, start: str, end: str) -> Response:
         """The best routes between two nodes, per difficulty cap and criterion."""
         d = self.der()
         classes = {sid: info.run_class for sid, info in d.slopes.items()}
         res = plan(graph=d.graph, classes=classes, start=start, end=end)
-        if isinstance(res, Refusal):
+        if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
+        elif res.kind == Outcome.DONE:
+            return {"routes": self._routes_json(derived=d, plans=res.value)}
+        else:
+            assert_never(res)
+
+    def _routes_json(
+        self, *, derived: Derived, plans: dict[RunClass, dict[Criterion, Route | None]]
+    ) -> dict[str, dict[str, object]]:
+        """Every planned route as the map draws it, per cap and criterion; None where a cap has none.
+
+        Each route names every criterion of its cap it wins, in criterion order: the same edges are the same route.
+        """
+        d = derived
         routes: dict[str, dict[str, object]] = {}
-        for cap, by in res.items():
+        for cap, by in plans.items():
             routes[cap.value] = {}
             for crit, route in by.items():
                 if route is None:
                     routes[cap.value][crit.value] = None
                 elif isinstance(route, Route):
-                    routes[cap.value][crit.value] = _route_json(model=self.model, derived=d, route=route)
+                    wins = [
+                        c.value for c, other in by.items() if isinstance(other, Route) and other.edges == route.edges
+                    ]
+                    routes[cap.value][crit.value] = _route_json(model=self.model, derived=d, route=route, criteria=wins)
                 else:
                     assert_never(route)
-        return {"routes": routes}
+        return routes
+
+    def confirm_edit(self) -> Response:
+        """Apply the edit the user confirmed, discarding the proposals it touches; refused if the design moved on.
+
+        The background naming may change the design while the user is asked; the edit was planned on the design
+        before, so it is refused and the user repeats it.
+        """
+        pending = self.pending
+        if pending is None:
+            msg = "confirm_edit: no edit waits for confirmation"
+            raise ContractError(msg)
+        elif isinstance(pending, PendingEdit):
+            return self._apply_pending(pending=pending)
+        else:
+            assert_never(pending)
+
+    def _apply_pending(self, *, pending: "PendingEdit") -> Response:
+        """The confirmed edit applied on the design it was planned on, or refused on a design that changed since."""
+        current = pending.version == self.version
+        if current:
+            self._keep(model=pending.model, derived=pending.derived, undoable=True, proposals=pending.kept)
+            return pending.then()
+        elif not current:
+            self.pending = None
+            return self._refused(r=Refusal(reason=RefusalReason.DESIGN_CHANGED, detail={}))
+        else:
+            assert_never(current)
 
     def undo(self) -> Response:
         """Restore the design before the last undoable action."""
         if not self.undo_stack:
             return self._refused(r=Refusal(reason=RefusalReason.NOTHING_TO_UNDO, detail={}))
-        model, areas = self.undo_stack.pop()
-        self.areas = areas  # an undone load forgets its areas, so loading them again imports them
-        derived = derive(model=model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
-        self._keep(model=model, derived=derived, undoable=False)
-        return self._ok()
+        elif self.undo_stack:
+            step = self.undo_stack.pop()
+            self.areas = step.areas  # an undone load forgets its areas, so loading them again imports them
+            derived = derive(
+                model=step.model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress
+            )
+            self._keep(model=step.model, derived=derived, undoable=False, proposals=step.proposals)
+            self._open(proposals=step.proposals, accepted=step.accepted)  # the proposals open before the action
+            return self._ok()
+        else:
+            msg = "unreachable: the undo stack is empty or not"
+            raise ValueError(msg)
 
     def save(self) -> Response:
-        """The design's project file."""
+        """The design's project file; an object saved with its placeholder is named again after the load."""
         return {"project_json": project.save(model=self.model)}
+
+    @staticmethod
+    def design_summary(*, project_json: str) -> Response:
+        """A design file's resorts and every stored line, checked in full and read before any of its terrain loads."""
+        stored = project.parse(text=project_json)
+        return {"resort_ids": list(stored.resort_ids), "lines": [ll(a=a) for a in project.stored_lines(model=stored)]}
 
     def load_project(
         self,
@@ -459,23 +806,44 @@ class Session:
         """Replace the session by a saved design, re-matched to the loaded data."""
         data = [validate(geojson=a) for a in areas]
         stored = project.parse(text=project_json)
-        if {a.id for a in data if not a.id.startswith(UNASSIGNED_ID_PREFIX)} != set(stored.resort_ids):
+        foreign = sorted(set(stored.resort_ids) - set(self.index.own))
+        if {a.id for a in data} != set(stored.resort_ids):
             msg = "the project's resorts and the loaded areas differ"
             raise ContractError(msg)
-        if dem_meta is None:
-            # A design without any resort or object needs no terrain: the session starts empty.
-            if stored.nodes or stored.resort_ids:
-                msg = "a design with objects needs its terrain window"
-                raise ContractError(msg)
-            self.window, self.model, self.derived = None, stored, None
-            self.areas, self.undo_stack, self.proposals, self.accepted = {}, [], [], {}
-            self.version += 1
-            return self._ok()
-        if buf is None:
+        elif foreign:
+            msg = f"load_project: {foreign} are no resorts of the search index, the only areas a design loads"
+            raise ContractError(msg)
+        elif dem_meta is None:
+            return self._load_empty(stored=stored)
+        elif buf is None:
             msg = "load_project: needs the terrain buffer"
             raise ContractError(msg)
+        elif isinstance(buf, np.ndarray):
+            return self._load_on(stored=stored, data=data, dem_meta=dem_meta, buf=buf)
+        else:
+            assert_never(buf)
+
+    def _load_empty(self, *, stored: Model) -> Response:
+        """A saved design without terrain: only one without any resort or object, which starts the session empty."""
+        filled = bool(stored.nodes) or bool(stored.resort_ids)
+        if filled:
+            msg = "a design with objects needs its terrain window"
+            raise ContractError(msg)
+        elif not filled:
+            self.window, self.model, self.derived = None, stored, None
+            self.areas, self.undo_stack, self.proposals, self.accepted, self.pending = {}, [], [], {}, None
+            self.version += 1
+            return self._ok()
+        else:
+            assert_never(filled)
+
+    def _load_on(
+        self, *, stored: Model, data: list[AreaData], dem_meta: dict[str, Json], buf: NDArray[np.float32]
+    ) -> Response:
+        """A saved design on its terrain window, re-matched to the loaded data."""
         self.window = None
         self._set_window(dem_meta=dem_meta, buf=buf)
+        project.check_heights(model=stored, window=self.win())
         model = project.rematch(
             stored=stored,
             areas=data,
@@ -483,13 +851,47 @@ class Session:
             alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
         )
         self.areas = {a.id: a for a in data}
-        self.undo_stack = []
-        self._commit(model=model, undoable=False)
+        self.undo_stack, self.proposals, self.accepted = [], [], {}  # a loaded design replaces the open proposals too
+        self._commit(model=model, undoable=False, areas=self.areas)
         return self._ok()
 
 
-def _route_json(*, model: Model, derived: Derived, route: Route) -> dict[str, object]:
-    """One planned route as the map draws it: its 3D line and its steps."""
+def _rows(*, path: F64 | None) -> list[list[float]] | None:
+    """A routed path as JSON rows, or null where no route exists."""
+    if path is None:
+        return None
+    elif isinstance(path, np.ndarray):
+        rows: list[list[float]] = path.tolist()
+        return rows
+    else:
+        assert_never(path)
+
+
+# The step kinds that ride a lift: each ride is a leg of its own, every other step is skied or walked.
+_RIDES = frozenset({EdgeKind.LIFT.value, EdgeKind.LIFT_DOWN.value})
+
+
+def _route_legs(*, steps: list[dict[str, str | list[list[float]]]]) -> list[dict[str, object]]:
+    """The legs a skier reads: each lift ride on its own, and the slopes and walks between two rides as one ski leg.
+
+    Consecutive steps on one object are one part of a ski leg, joined by kind and id and never by name: names are not
+    unique, so two adjacent slopes of one name stay two parts.
+    """
+    legs: list[dict[str, object]] = []
+    for is_ride, run in itertools.groupby(steps, key=lambda step: step["kind"] in _RIDES):
+        group = list(run)
+        if is_ride:
+            legs.extend({"kind": step["kind"], "id": step["id"]} for step in group)
+        elif not is_ride:
+            parts = [part for part, _ in itertools.groupby((step["kind"], step["id"]) for step in group)]
+            legs.append({"kind": "ski", "parts": [{"kind": kind, "id": oid} for kind, oid in parts]})
+        else:
+            assert_never(is_ride)
+    return legs
+
+
+def _route_json(*, model: Model, derived: Derived, route: Route, criteria: list[str]) -> dict[str, object]:
+    """One planned route as the map draws it: its 3D line, its steps, its legs and the criteria it wins."""
     g = derived.graph
     steps: list[dict[str, str | list[list[float]]]] = []
     coords: list[list[float]] = []
@@ -521,6 +923,8 @@ def _route_json(*, model: Model, derived: Derived, route: Route) -> dict[str, ob
     return {
         "coords": coords,
         "steps": steps,
+        "legs": _route_legs(steps=steps),
+        "criteria": criteria,
         "n_lifts": route.n_lifts,
         "slope_length": round(route.slope_length),
     }
@@ -542,8 +946,12 @@ class Args:
         if key not in self.raw:
             msg = f"{self.method}: arguments {sorted(self.raw)} lack {key!r}"
             raise ContractError(msg)
-        self.read.add(key)
-        return self.raw[key]
+        elif key in self.raw:
+            self.read.add(key)
+            return self.raw[key]
+        else:
+            msg = f"unreachable: {key!r} is an argument or not"
+            raise ValueError(msg)
 
     def _where(self, *, key: str) -> str:
         return f"{self.method}.{key}"
@@ -554,14 +962,17 @@ class Args:
 
     def opt_run_class(self, *, key: str) -> RunClass | None:
         """A run class name or null."""
-        return project.json_opt_run_class(value=self._get(key=key), where=self._where(key=key))
+        return json_opt_run_class(value=self._get(key=key), where=self._where(key=key))
 
     def opt_number(self, *, key: str) -> float | None:
         """A number argument or null."""
         v = self._get(key=key)
         if v is None:
             return None
-        return json_num(value=v, where=self._where(key=key))
+        elif isinstance(v, bool | int | float | str | list | dict):
+            return json_num(value=v, where=self._where(key=key))
+        else:
+            assert_never(v)
 
     def texts(self, *, key: str) -> list[str]:
         """A list of text, such as ids."""
@@ -588,14 +999,20 @@ class Args:
         v = self._get(key=key)
         if v is None:
             return None
-        return json_obj(value=v, where=self._where(key=key))
+        elif isinstance(v, bool | int | float | str | list | dict):
+            return json_obj(value=v, where=self._where(key=key))
+        else:
+            assert_never(v)
 
     def buffer(self) -> NDArray[np.float32]:
         """The terrain buffer the request carries beside its JSON arguments."""
         if self.buf is None:
             msg = f"{self.method}: needs the terrain buffer"
             raise ContractError(msg)
-        return self.buf
+        elif isinstance(self.buf, np.ndarray):
+            return self.buf
+        else:
+            assert_never(self.buf)
 
     def opt_buffer(self) -> NDArray[np.float32] | None:
         """The terrain buffer, where a request needs it only with terrain metadata."""
@@ -606,7 +1023,11 @@ class Args:
         if self.read != set(self.raw):
             msg = f"{self.method}: arguments {sorted(self.raw)} do not match {sorted(self.read)}"
             raise ContractError(msg)
-        return fn(*args, **kwargs)
+        elif self.read == set(self.raw):
+            return fn(*args, **kwargs)
+        else:
+            msg = f"unreachable: {self.method} read its arguments or not"
+            raise ValueError(msg)
 
 
 METHODS: dict[str, Callable[[Session, Args], Response]] = {
@@ -639,10 +1060,13 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
         s.route_path, frame=q.point(key="frame"), sketch=q.points(key="sketch"), run_class=q.text(key="run_class")
     ),
     "accept": lambda s, q: q.call(s.accept, proposal_ids=q.texts(key="proposal_ids")),
+    "name_objects": lambda s, q: q.call(s.name_objects),
     "discard_proposals": lambda s, q: q.call(s.discard_proposals, proposal_ids=q.texts(key="proposal_ids")),
     "route_plan": lambda s, q: q.call(s.route_plan, start=q.text(key="start"), end=q.text(key="end")),
+    "confirm_edit": lambda s, q: q.call(s.confirm_edit),
     "undo": lambda s, q: q.call(s.undo),
     "save": lambda s, q: q.call(s.save),
+    "design_summary": lambda s, q: q.call(s.design_summary, project_json=q.text(key="project_json")),
     "load_project": lambda s, q: q.call(
         s.load_project,
         project_json=q.text(key="project_json"),
@@ -674,8 +1098,97 @@ def new_session(*, rules_json: str, progress: Callable[[str, float], None]) -> S
         areas={},
         cache=new_cache(),
         version=0,
-        index=(),
+        index=IndexPlaces(places=(), own={}),
+        core_memo=None,
+        pending=None,
     )
+
+
+def _placeholder_names(*, model: Model) -> ObjectNames:
+    """A placeholder for every unnamed object of an accepted model, unique among the names the model holds."""
+    kinds = {k: Kind.SLOPE.value for k, s in model.slopes.items() if s.name is None}
+    kinds.update({k: x.lift_type.value for k, x in model.lifts.items() if x.name is None})
+    held = [s.name for s in model.slopes.values() if s.name is not None]
+    held += [x.name for x in model.lifts.values() if x.name is not None]
+    given = placeholders(kinds=kinds, held=held)
+    return ObjectNames(
+        slopes={k: n for k, n in given.items() if k in model.slopes},
+        lifts={k: n for k, n in given.items() if k in model.lifts},
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class UndoStep:
+    """The session before an undoable action: its design, the areas loaded then and the proposals open then."""
+
+    model: Model
+    areas: dict[str, AreaData]
+    proposals: list[Proposal]
+    accepted: dict[str, str]
+
+
+@dataclass(frozen=True, eq=False)
+class PendingEdit:
+    """An edit that discards open proposals, planned on the design of one version and held until the user confirms."""
+
+    model: Model
+    derived: Derived
+    kept: list[Proposal]  # the open proposals the edit leaves as they were
+    then: Callable[[], Response]
+    version: int
+
+
+def attachments(*, proposal: Proposal, accepted: Mapping[str, str]) -> set[str]:
+    """The design nodes a proposal attaches to: those it names, and the accepted nodes of proposals it builds on.
+
+    A node of a proposal not accepted yet is no design node; the dependency on that proposal guards it.
+    """
+    refs = {r.start for r in proposal.runs} | {r.end for r in proposal.runs}
+    refs |= {x.bottom for x in proposal.lifts} | {x.top for x in proposal.lifts}
+    return {ref for ref in refs if ":" not in ref} | {accepted[ref] for ref in refs if ref in accepted}
+
+
+def disturbed_nodes(*, before: Model, after: Model) -> set[str]:
+    """The design nodes an edit moves or removes, and every node of a slope or lift it changes or removes."""
+    moved = {
+        k
+        for k, n in before.nodes.items()
+        if k not in after.nodes or (n.lon, n.lat, n.z) != (after.nodes[k].lon, after.nodes[k].lat, after.nodes[k].z)
+    }
+    slopes = [
+        s
+        for k, s in before.slopes.items()
+        if k not in after.slopes
+        or s.nodes != after.slopes[k].nodes
+        or not np.array_equal(s.coords, after.slopes[k].coords)
+    ]
+    lifts = [
+        x
+        for k, x in before.lifts.items()
+        if k not in after.lifts
+        or (x.bottom, x.top, x.lift_type) != (after.lifts[k].bottom, after.lifts[k].top, after.lifts[k].lift_type)
+    ]
+    return moved | {n for s in slopes for n in s.nodes} | {n for x in lifts for n in (x.bottom, x.top)}
+
+
+def with_dependants(*, proposals: list[Proposal], ids: set[str]) -> set[str]:
+    """The given proposals and every proposal built on one of them, which could no longer be accepted."""
+    gone = set(ids)
+    grew = True
+    while grew:
+        more = {p.id for p in proposals if p.id not in gone and gone & set(p.depends_on)}
+        grew = bool(more)
+        gone |= more
+    return gone
+
+
+@dataclass(frozen=True, eq=False)
+class CoreMemo:
+    """The core names given for one derivation and the loaded areas."""
+
+    derived: Derived
+    areas: tuple[str, ...]
+    names: tuple[str, ...]
 
 
 @dataclass(frozen=True, eq=False)
@@ -705,31 +1218,34 @@ def _paths(*, answers_json: str, n: int) -> list[F64 | None]:
     if len(answers) != n:
         msg = "a route batch needs one route_path result per job"
         raise ContractError(msg)
-    paths: list[F64 | None] = []
-    for a in answers:
-        answer = json_obj(value=a, where="route_path")
-        if "needs_window" in answer:
-            # A corridor reaches past the loaded terrain: the whole lasso request asks for it, like any other action.
-            box = json_obj(value=answer["needs_window"], where="route_path needs_window")
-            where = "route_path needs_window"
-            raise NeedsWindowError(
-                west=json_num(value=box["west"], where=where),
-                south=json_num(value=box["south"], where=where),
-                east=json_num(value=box["east"], where=where),
-                north=json_num(value=box["north"], where=where),
-            )
-        if "path" not in answer:
-            msg = f"route_path: an answer holds a path or needs_window, not {sorted(answer)}"
-            raise ContractError(msg)
-        paths.append(_opt_path(value=answer["path"]))
-    return paths
+    elif len(answers) == n:
+        return [_answer_path(value=a) for a in answers]
+    else:
+        msg = f"unreachable: {len(answers)} answers to {n} jobs"
+        raise ValueError(msg)
+
+
+def _answer_path(*, value: Json) -> F64 | None:
+    """The path one route_path result holds."""
+    answer = json_obj(value=value, where="route_path")
+    if "path" not in answer:
+        msg = f"route_path: an answer holds a path, not {sorted(answer)}"
+        raise ContractError(msg)
+    elif "path" in answer:
+        return _opt_path(value=answer["path"])
+    else:
+        msg = f"unreachable: an answer holds a path or not, {sorted(answer)}"
+        raise ValueError(msg)
 
 
 def _opt_path(*, value: Json) -> F64 | None:
     """One route_path result's path: its rows, or null where no route exists."""
     if value is None:
         return None
-    return np.asarray(json_rows(value=value, where="route_path"), dtype=np.float64)
+    elif isinstance(value, bool | int | float | str | list | dict):
+        return np.asarray(json_rows(value=value, where="route_path"), dtype=np.float64)
+    else:
+        assert_never(value)
 
 
 def _batches(*, inner: Generator[RouteBatch, list[F64 | None], Response]) -> Generator[Batch, str, Response]:
@@ -746,42 +1262,14 @@ def _batches(*, inner: Generator[RouteBatch, list[F64 | None], Response]) -> Gen
         return cast("Response", stop.value)
 
 
-@dataclass(frozen=True)
-class _Snapshot:
-    """Everything a request may change, so terrain beyond the window leaves the session exactly as before."""
-
-    model: Model
-    derived: Derived | None
-    window: DemWindow | None
-    undo_stack: list[tuple[Model, dict[str, AreaData]]]
-    proposals: list[Proposal]
-    accepted: dict[str, str]
-    areas: dict[str, AreaData]
-    version: int
-
-    @staticmethod
-    def of(*, session: Session) -> "_Snapshot":
-        return _Snapshot(
-            model=session.model,
-            derived=session.derived,
-            window=session.window,
-            undo_stack=list(session.undo_stack),
-            proposals=session.proposals,
-            accepted=dict(session.accepted),
-            areas=dict(session.areas),
-            version=session.version,
-        )
-
-    def restore(self, *, session: Session) -> None:
-        session.model, session.derived, session.window = self.model, self.derived, self.window
-        session.undo_stack, session.proposals, session.accepted = self.undo_stack, self.proposals, self.accepted
-        session.areas, session.version = self.areas, self.version
-
-
 def _run(*, session: Session, method: str, args: Args) -> Generator[Batch, str, Response]:
     if method in STEPPED:
         return (yield from _batches(inner=STEPPED[method](session, args)))
-    return METHODS[method](session, args)
+    elif method not in STEPPED:
+        return METHODS[method](session, args)
+    else:
+        msg = f"unreachable: {method!r} is stepped or not"
+        raise ValueError(msg)
 
 
 def steps(
@@ -791,20 +1279,17 @@ def steps(
 
     A broken message raises a ContractError. The worker's one entry point.
     """
-    if method not in METHODS and method not in STEPPED:
+    known = method in METHODS or method in STEPPED
+    if not known:
         msg = f"unknown method {method!r}"
         raise ContractError(msg)
-    raw = json_obj(value=load_json(text=args_json), where=f"{method} arguments")
-    args = Args(method=method, raw=raw, buf=buf, read=set())
-    snapshot = _Snapshot.of(session=session)
-    try:
+    elif known:
+        raw = json_obj(value=load_json(text=args_json), where=f"{method} arguments")
+        args = Args(method=method, raw=raw, buf=buf, read=set())
         result = yield from _run(session=session, method=method, args=args)
-    except NeedsWindowError as nw:
-        # Terrain beyond the window: the session is exactly as before and the main thread grows the window.
-        snapshot.restore(session=session)
-        w, s, e, n = nw.bbox
-        result = {"needs_window": {"west": w, "south": s, "east": e, "north": n}}
-    return json.dumps(result, allow_nan=False)
+        return json.dumps(result, allow_nan=False)
+    else:
+        assert_never(known)
 
 
 def _answer(*, session: Session, batch: Batch) -> str:

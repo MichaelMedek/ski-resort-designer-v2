@@ -1,7 +1,7 @@
 # Copyright (c) 2026 Michael Medek
 """Terrain: the published grid mapping and bilinear sampling that never clamps.
 
-A window request (NeedsWindowError) comes from inside the coverage only, and the TIFF-LZW reader is bit-exact against
+Terrain outside every loaded rectangle is NaN like no-data, and the TIFF-LZW reader is bit-exact against
 an independent decoder.
 """
 
@@ -12,9 +12,9 @@ import pytest
 from conftest import FIX, load_window
 
 from skicore.constants import DEM_CELL_ARCSEC, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, DEM_WIDTH
-from skicore.errors import ContractError, NeedsWindowError
+from skicore.errors import ContractError
 from skicore.geo import LocalFrame, points_in_polygon, polygon_mask, segment_inside_polygon
-from skicore.terrain import DemWindow, coverage, elevation, grid, to_cell
+from skicore.terrain import DemRect, DemWindow, along_cross, coverage, elevation, grid, to_cell
 from skicore.terrain_file import lzw_decode, read_header
 
 
@@ -26,12 +26,15 @@ def test_the_tie_point_is_the_corner_of_cell_zero() -> None:
 
 def _plane(*, row0: int, col0: int, n: int) -> DemWindow:
     rows, cols = np.mgrid[0:n, 0:n]
-    return DemWindow(values=(1000.0 + 3.0 * cols - 2.0 * rows).astype(np.float32), row0=row0, col0=col0)
+    return DemWindow(
+        rects=(DemRect(values=(1000.0 + 3.0 * cols - 2.0 * rows).astype(np.float32), row0=row0, col0=col0),)
+    )
 
 
 def _centre(*, win: DemWindow, i: int, j: int) -> tuple[float, float]:
-    lon = (DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (win.col0 + j + 0.5)) / 3600.0
-    lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (win.row0 + i + 0.5)) / 3600.0
+    r = win.rects[0]
+    lon = (DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (r.col0 + j + 0.5)) / 3600.0
+    lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (r.row0 + i + 0.5)) / 3600.0
     return lon, lat
 
 
@@ -39,20 +42,40 @@ def test_bilinear_sampling_reproduces_cell_centres_and_never_clamps() -> None:
     win = _plane(row0=5000, col0=10000, n=8)
     lon, lat = _centre(win=win, i=3, j=4)
     assert float(elevation(window=win, lon=np.asarray([lon]), lat=np.asarray([lat]))[0]) == pytest.approx(1000 + 12 - 6)
-    vals = win.values.copy()
+    vals = win.rects[0].values.copy()
     vals[3, 5] = np.nan
-    holed = DemWindow(values=vals, row0=win.row0, col0=win.col0)
+    holed = DemWindow(rects=(DemRect(values=vals, row0=5000, col0=10000),))
     lon2, lat2 = _centre(win=win, i=3, j=4)
     assert np.isnan(
         elevation(window=holed, lon=np.asarray([lon2 + 0.5 * DEM_CELL_ARCSEC / 3600]), lat=np.asarray([lat2]))[0]
     )
 
 
-def test_outside_the_window_inside_the_coverage_raises_needs_window_once() -> None:
-    win = _plane(row0=5000, col0=10000, n=8)
-    lon, lat = _centre(win=win, i=3, j=40)
-    with pytest.raises(NeedsWindowError):
-        elevation(window=win, lon=np.asarray([lon]), lat=np.asarray([lat]))
+def _mosaic() -> DemWindow:
+    """Two rectangles of one plane with a gap of three columns between them."""
+    rows, cols = np.mgrid[0:8, 0:20]
+    z = (1000.0 + 3.0 * cols - 2.0 * rows).astype(np.float32)
+    return DemWindow(
+        rects=(
+            DemRect(values=np.ascontiguousarray(z[:, :8]), row0=5000, col0=10000),
+            DemRect(values=np.ascontiguousarray(z[:, 11:]), row0=5000, col0=10011),
+        )
+    )
+
+
+def test_terrain_between_and_beyond_loaded_rectangles_is_nan_and_inside_each_one_is_its_plane() -> None:
+    # Terrain that must exist is only what the mosaic holds: between its rectangles every height is NaN, never an
+    # interpolation across the gap, and each rectangle samples its own cells exactly.
+    win = _mosaic()
+    lon_a, lat = _centre(win=win, i=3, j=4)
+    lon_b, _ = _centre(win=win, i=3, j=15)
+    gap = [_centre(win=win, i=3, j=j)[0] for j in (7, 8, 9, 10)]
+    z = elevation(window=win, lon=np.asarray([lon_a, lon_b, *gap]), lat=np.full(6, lat))
+    assert z[0] == pytest.approx(1000 + 12 - 6)
+    assert z[1] == pytest.approx(1000 + 45 - 6)
+    assert np.isnan(z[2:]).all()
+    far_lon, _ = _centre(win=win, i=3, j=40)
+    assert np.isnan(elevation(window=win, lon=np.asarray([far_lon]), lat=np.asarray([lat]))[0])
     cov = coverage()
     beyond = elevation(window=win, lon=np.asarray([cov.west - 0.1]), lat=np.asarray([lat]))
     assert np.isnan(beyond[0])
@@ -64,7 +87,7 @@ def test_the_gradient_of_a_plane_gives_its_steepness_and_the_traverse_identity()
     b = win.bounds()
     fr = LocalFrame(lon0=(b.west + b.east) / 2, lat0=(b.south + b.north) / 2)
     t = grid(window=win, frame=fr, bbox_xy=(-200.0, -200.0, 200.0, 200.0), step=10.0)
-    g, c = t.along_cross(ux=np.ones_like(t.z), uy=np.zeros_like(t.z))
+    g, c = along_cross(gx=t.dzdx, gy=t.dzdy, ux=np.ones_like(t.z), uy=np.zeros_like(t.z))
     ok = np.isfinite(g)
     assert np.allclose(g[ok] ** 2 + c[ok] ** 2, t.steepness[ok] ** 2, atol=1e-6)
     del frame

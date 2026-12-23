@@ -5,23 +5,26 @@ On the reversed graph a field gives the cost to ski from a cell into the network
 the cost to ski from the network down to a cell (a new valley station). Predecessors are the slopelines.
 """
 
-from collections.abc import Mapping
+import itertools
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, assert_never
+from typing import Final, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.ndimage import label, maximum_filter
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
-from skicore.constants import PLAN_ARRAY_BYTES
+from skicore.constants import M2_PER_KM2, PERCENT, PLAN_ARRAY_BYTES
 from skicore.errors import ContractError
 from skicore.geo import F64, Arr, LocalFrame, polygon_mask
 from skicore.kinds import EXTENSION_CLASSES, RunClass
 from skicore.router import cross_penalty, grade_penalty
 from skicore.rules import Rules
-from skicore.terrain import DemWindow, TerrainGrid, grid
+from skicore.terrain import DemWindow, TerrainGrid, along_cross, grid
 
 # The 8 king steps: the fields need distances and slopelines, not headings.
 STEPS: NDArray[np.intp] = np.asarray(
@@ -37,10 +40,10 @@ class PlanGrid:
 
     frame: LocalFrame
     terrain: TerrainGrid
-    inside: Arr  # (ny, nx) inside the lasso with known terrain
     cy: NDArray[np.intp]  # row of each active cell
     cx: NDArray[np.intp]
     index: NDArray[np.intp]  # (ny, nx) -> active cell or -1
+    centres: cKDTree  # the active cells' centres, searched by distance
     # Per admitted class: skiing edges, and the same reversed.
     ski: Mapping[RunClass, tuple[csr_array[np.float64, tuple[int, int]], csr_array[np.float64, tuple[int, int]]]]
 
@@ -66,9 +69,6 @@ class PlanGrid:
 
         Args:
             cells: Active cell indices.
-
-        Returns:
-            The heights in metres.
         """
         return np.asarray(self.terrain.z[self.cy[cells], self.cx[cells]])
 
@@ -140,15 +140,21 @@ def plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Rul
         lasso_xy: Lasso vertices in the frame.
         rules: The planner rules.
 
-    Returns:
-        The planning grid.
-
     Raises:
         ContractError: The lasso does not fit the planning memory budget; both lasso tools refuse such a lasso first.
     """
-    if not lasso_fits(lasso_xy=lasso_xy, rules=rules):
+    fits = lasso_fits(lasso_xy=lasso_xy, rules=rules)
+    if not fits:
         msg = "a lasso beyond the planning memory budget reached the planning grid"
         raise ContractError(msg)
+    elif fits:
+        return _plan_grid(window=window, frame=frame, lasso_xy=lasso_xy, rules=rules)
+    else:
+        assert_never(fits)
+
+
+def _plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Rules) -> PlanGrid:
+    """The planning grid of a lasso that fits the planning memory budget."""
     step = rules.calibration.grid_plan_m
     lo: F64 = np.minimum.reduce(lasso_xy, axis=0)
     hi: F64 = np.maximum.reduce(lasso_xy, axis=0)
@@ -157,7 +163,16 @@ def plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Rul
     cy, cx = np.nonzero(inside)
     index = np.full(terrain.shape, -1, dtype=np.intp)
     index[cy, cx] = np.arange(cy.size)
-    pg = PlanGrid(frame=frame, terrain=terrain, inside=inside, cy=cy, cx=cx, index=index, ski=MappingProxyType({}))
+    centres = cKDTree(np.column_stack((terrain.x0 + cx * step, terrain.y0 + cy * step)))
+    pg = PlanGrid(
+        frame=frame,
+        terrain=terrain,
+        cy=cy,
+        cx=cx,
+        index=index,
+        centres=centres,
+        ski=MappingProxyType({}),
+    )
     ski: dict[RunClass, tuple[csr_array[np.float64, tuple[int, int]], csr_array[np.float64, tuple[int, int]]]] = {}
     for cls in EXTENSION_CLASSES:  # built once per lasso: every field and every joining run searches them
         u, v, w = ski_edges(pg=pg, run_class=cls, rules=rules)
@@ -201,9 +216,6 @@ def _king_edges(*, pg: PlanGrid) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
 
     Args:
         pg: The planning grid.
-
-    Returns:
-        The edge sources and targets.
     """
     t = pg.terrain
     src: list[NDArray[np.intp]] = []
@@ -234,12 +246,11 @@ def _edge_slopes(*, pg: PlanGrid, u: NDArray[np.intp], v: NDArray[np.intp]) -> t
     t = pg.terrain
     d = pg.xy(cells=v) - pg.xy(cells=u)
     ds = np.hypot(d[:, 0], d[:, 1])
-    g = 100.0 * (pg.z(cells=u) - pg.z(cells=v)) / ds
+    g = PERCENT * (pg.z(cells=u) - pg.z(cells=v)) / ds
     ux, uy = d[:, 0] / ds, d[:, 1] / ds
     gx = 0.5 * (t.dzdx[pg.cy[u], pg.cx[u]] + t.dzdx[pg.cy[v], pg.cx[v]])
     gy = 0.5 * (t.dzdy[pg.cy[u], pg.cx[u]] + t.dzdy[pg.cy[v], pg.cx[v]])
-    steep = 100.0 * np.hypot(gx, gy)
-    c = np.sqrt(np.maximum(steep**2 - (-100.0 * (gx * ux + gy * uy)) ** 2, 0.0))
+    _, c = along_cross(gx=gx, gy=gy, ux=ux, uy=uy)
     return ds, g, c
 
 
@@ -261,6 +272,70 @@ def ski_edges(*, pg: PlanGrid, run_class: RunClass, rules: Rules) -> tuple[NDArr
     cost = ds * (1.0 + grade_penalty(g=g, run=rr, rules=rules) + cal.router_w_cross * cross_penalty(c=c, run=rr))
     keep = np.isfinite(cost)
     return u[keep], v[keep], cost[keep]
+
+
+@dataclass(frozen=True, eq=False)
+class Search:
+    """One bounded least-cost search from a cell: its settled cells and predecessors, and whether it proves the rest.
+
+    Only the settled cells are kept, so a search retains what it reached, never the whole grid.
+    """
+
+    cells: NDArray[np.int32]  # the settled cells, ascending
+    pred: NDArray[np.int32]  # the position in `cells` of each settled cell's predecessor towards the start, -1 at it
+    complete: bool  # every cell it left unreached is unreachable
+
+    @property
+    def nbytes(self) -> int:
+        """The bytes the search retains."""
+        return self.cells.nbytes + self.pred.nbytes
+
+    def settled(self, *, at: NDArray[np.intp]) -> NDArray[np.bool_]:
+        """Which of the cells the search settled."""
+        pos = np.minimum(np.searchsorted(self.cells, at), self.cells.size - 1)
+        return np.asarray(self.cells[pos] == at, dtype=np.bool_)
+
+    def positions(self, *, at: NDArray[np.intp]) -> NDArray[np.intp]:
+        """The position in `cells` of each of the cells, every one settled."""
+        return np.asarray(np.searchsorted(self.cells, at), dtype=np.intp)
+
+
+# The searches already run per class and start cell; the skiing graphs are fixed for a lasso, so they stay valid.
+Searches = dict[tuple[RunClass, int], Search]
+# CHOICE architecture: the most bytes the searches of one lasso retain, one planning array, so the memo never holds
+# more than one skiing graph of an admitted lasso; the oldest searches give way and run again when asked.
+SEARCH_MEMO_BYTES: Final = PLAN_ARRAY_BYTES
+
+
+def _search(*, pg: PlanGrid, run_class: RunClass, source: int, targets: NDArray[np.intp]) -> Search:
+    """The doubling bounded search from one cell until it reaches the targets or proves the rest unreachable.
+
+    Args:
+        pg: The planning grid with its skiing graphs.
+        run_class: The class whose graph is searched.
+        source: The start cell.
+        targets: The end cells.
+    """
+    graph = pg.ski[run_class][0]
+    heaviest = float(np.max(graph.data, initial=0.0))
+    span = pg.xy(cells=targets) - pg.xy(cells=np.asarray([source], dtype=np.intp))
+    limit = max(float(np.max(np.hypot(span[:, 0], span[:, 1]), initial=0.0)), pg.terrain.step)
+    reached = -1
+    while True:
+        dist, pred = dijkstra(graph, directed=True, indices=source, limit=limit, return_predecessors=True)
+        settled = int(np.count_nonzero(np.isfinite(dist)))
+        complete = settled == reached and limit / 2.0 >= heaviest
+        done = bool(np.isfinite(dist[targets]).all() or complete)
+        if done:
+            cells = np.flatnonzero(np.isfinite(dist)).astype(np.int32)
+            before = pred[cells]
+            at = np.where(before >= 0, np.searchsorted(cells, before), -1).astype(np.int32)
+            return Search(cells=cells, pred=at, complete=complete)
+        elif not done:
+            reached = settled
+            limit *= 2.0
+        else:
+            assert_never(done)
 
 
 def run_field(*, pg: PlanGrid, sources: NDArray[np.intp], run_class: RunClass, reverse: bool) -> RunField:
@@ -291,3 +366,159 @@ def run_field(*, pg: PlanGrid, sources: NDArray[np.intp], run_class: RunClass, r
         pred=np.asarray(pred, dtype=np.intp),
         source=np.asarray(src, dtype=np.intp),
     )
+
+
+def local_maxima(*, grid: F64, radius: int) -> Arr:
+    """The cells highest within a disc of the radius, one cell for each plateau of equal maxima.
+
+    Neighbouring maxima lie within each other's disc and so are equal; each connected group of them is one plateau, a
+    lake or a flat summit, and keeps its first cell in row order, so a plateau is one station, not one per cell.
+
+    Args:
+        grid: Values per grid cell, -inf where there is none.
+        radius: The disc radius in cells, at least one.
+
+    Returns:
+        Per grid cell whether it is the kept cell of a local maximum.
+    """
+    offsets: NDArray[np.intp] = np.mgrid[-radius : radius + 1, -radius : radius + 1]
+    footprint: NDArray[np.bool_] = offsets[0] ** 2 + offsets[1] ** 2 <= radius * radius
+    top: Arr = (grid == maximum_filter(grid, footprint=footprint)) & np.isfinite(grid)
+    labels, _ = label(top, structure=np.ones((3, 3), dtype=np.bool_))
+    flat = np.asarray(labels, dtype=np.intp).ravel()
+    _, first = np.unique(flat, return_index=True)
+    out = np.zeros(flat.size, dtype=np.bool_)
+    out[first[flat[first] > 0]] = True
+    kept: Arr = out.reshape(grid.shape)
+    return kept
+
+
+def skiable_cells(*, pg: PlanGrid, fields: Iterable[RunField]) -> Arr:
+    """The skiable cells of the planning grid: those a run field of an admitted class reaches, in either direction.
+
+    Args:
+        pg: The planning grid.
+        fields: The run fields of every admitted class in both directions from the network's sources.
+
+    Returns:
+        Per active cell whether it is skiable.
+    """
+    out = np.zeros(pg.n, dtype=np.bool_)
+    for f in fields:
+        out |= np.isfinite(f.dist)
+    return out
+
+
+def cells_near(*, pg: PlanGrid, xy: F64, radius: float) -> Arr:
+    """The active cells whose centre lies within a distance of any of the points.
+
+    Args:
+        pg: The planning grid.
+        xy: Points as (x, y) rows in metres.
+        radius: The distance, m.
+
+    Returns:
+        Per active cell whether it is near a point.
+    """
+    near = np.zeros(pg.n, dtype=np.bool_)
+    per_point = cast("list[list[int]]", pg.centres.query_ball_point(xy, r=radius))  # one list per point
+    near[np.fromiter(itertools.chain.from_iterable(per_point), dtype=np.intp)] = True
+    return near
+
+
+def in_strip(*, cells_xy: F64, runs_xy: list[F64], radius: float) -> Arr:
+    """Whether each point lies within a distance of a run and nearest to a vertex of it that is not one of its ends.
+
+    This is the strip a run serves on both sides, 2r per metre of run in open terrain: the half discs beyond its ends
+    are left out, so a short run in fresh terrain serves no more per metre than a long one.
+
+    Args:
+        cells_xy: The points (x, y), m.
+        runs_xy: Each run's vertices (x, y), m, in order.
+        radius: The distance, m.
+
+    Returns:
+        Per point whether it lies in the strip of a run.
+    """
+    out = np.zeros(len(cells_xy), dtype=np.bool_)
+    for xy in runs_xy:
+        d, i = cKDTree(xy).query(cells_xy, distance_upper_bound=radius)
+        out |= np.isfinite(d) & (i > 0) & (i < len(xy) - 1)
+    return out
+
+
+def cell_km2(*, pg: PlanGrid) -> float:
+    """The area of one planning cell, km2."""
+    return pg.terrain.step**2 / M2_PER_KM2
+
+
+def bounded_slopelines(
+    *, pg: PlanGrid, run_class: RunClass, source: int, targets: NDArray[np.intp], searches: Searches
+) -> list[NDArray[np.intp] | None]:
+    """The cheapest slopelines of a class from one cell down to each of some cells, searching no farther than needed.
+
+    The bound starts at the farthest target's plane distance, a floor, and doubles until all are reached or a doubling
+    adds no cell while half the bound covers the costliest step, proving the rest unreachable; memo SEARCH_MEMO_BYTES.
+
+    Args:
+        pg: The planning grid with its skiing graphs.
+        run_class: The class whose graph is searched.
+        source: The start cell.
+        targets: The end cells.
+        searches: The searches run so far on this grid, extended in place.
+
+    Returns:
+        Per target its cells from the source down to it, or None when the class cannot ski there.
+    """
+    key = (run_class, source)
+    if key not in searches or not (searches[key].complete or searches[key].settled(at=targets).all()):
+        fresh = _search(pg=pg, run_class=run_class, source=source, targets=targets)
+        _remember(searches=searches, key=key, search=fresh)
+    search = searches[key]
+    reached = search.settled(at=targets)
+    ok = reached.copy()
+    ok[reached] = search.pred[search.positions(at=targets[reached])] >= 0  # the start itself has no slopeline
+    steps = _walk_back(search=search, starts=targets[ok], source=source)
+    lengths = np.count_nonzero(steps != source, axis=0) + 1  # each walk holds the source once, at its end
+    paths = iter(steps[: lengths.item(k), k][::-1].astype(np.intp) for k in range(lengths.size))
+    out: list[NDArray[np.intp] | None] = []
+    for reached in ok.tolist():
+        if reached:
+            out.append(next(paths))
+        elif not reached:
+            out.append(None)
+        else:
+            assert_never(reached)
+    return out
+
+
+def _remember(*, searches: Searches, key: tuple[RunClass, int], search: Search) -> None:
+    """Keep a search in the memo, letting the oldest ones go until every kept search fits SEARCH_MEMO_BYTES."""
+    if key in searches:
+        del searches[key]
+    held = sum(x.nbytes for x in searches.values()) + search.nbytes
+    while held > SEARCH_MEMO_BYTES and searches:
+        held -= searches.pop(next(iter(searches))).nbytes
+    searches[key] = search
+
+
+def _walk_back(*, search: Search, starts: NDArray[np.intp], source: int) -> NDArray[np.intp]:
+    """The predecessor walks from every start back to the source, one column each, padded with the source.
+
+    Args:
+        search: The search, every start reached.
+        starts: The cells to walk back from.
+        source: The search's start cell.
+
+    Returns:
+        (L, n) cells, row 0 the starts, each column ending in the source and holding it from there on.
+    """
+    home = search.positions(at=np.asarray([source], dtype=np.intp)).item(0)
+    # The source alone has no predecessor (-1); as its own, a walk that reached it stays there.
+    pred = search.pred.astype(np.intp)
+    pred[home] = home
+    rows = [search.positions(at=starts)]
+    while (rows[-1] != home).any():
+        rows.append(pred[rows[-1]])
+    walks = np.vstack([np.zeros((0, starts.size), dtype=np.intp), *(r[None, :] for r in rows)])
+    return np.asarray(search.cells[walks], dtype=np.intp)

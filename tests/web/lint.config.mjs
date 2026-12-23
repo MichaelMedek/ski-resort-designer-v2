@@ -3,6 +3,7 @@ The one lint gate for every JavaScript module: all core rules plus the strictest
 A rule is off only where it contradicts another enabled rule or a binding rule of CLAUDE.md, or where it enforces pure taste that prevents no defect; each has its reason.
 */
 import { buildPrograms } from "./tsprograms.mjs";
+import { FETCH_RULE, GUARD_RULES } from "./guard_rules.mjs";
 import globals from "globals";
 import js from "@eslint/js";
 import jsdoc from "eslint-plugin-jsdoc";
@@ -19,10 +20,26 @@ const MAX_STATEMENTS = 50;
 const MAX_PARAMS = 5;
 const MAX_DEPTH = 5;
 const typed = [...tseslint.configs.strictTypeChecked, ...tseslint.configs.stylisticTypeChecked];
+
+/**
+ * The names of the rules a typed config sets.
+ * @param {(typeof typed)[number]} config - one typescript-eslint config
+ * @returns {string[]} its rule names
+ */
+const ruleNames = (config) => {
+  if (config.rules === undefined) {
+    return [];
+  } else if (config.rules !== undefined) {
+    return Object.keys(config.rules);
+  } else {
+    throw new Error("unreachable: a config sets rules or not");
+  }
+};
+
 // A typescript-eslint extension rule replaces the core rule of the same name; running both reports every finding twice.
 const replacedCore = Object.fromEntries(
   typed
-    .flatMap((config) => ("rules" in config ? Object.keys(config.rules) : []))
+    .flatMap((config) => ruleNames(config))
     .filter((name) => name.startsWith(TS_PREFIX) && Object.hasOwn(js.configs.all.rules, name.slice(TS_PREFIX.length)))
     .map((name) => [name.slice(TS_PREFIX.length), "off"]),
 );
@@ -58,6 +75,37 @@ const TASTE_ONLY = [
   "unicorn/prefer-query-selector",
 ];
 
+// The restricted syntax of every module; the app modules add the fetch rule, which a list of its own would replace.
+const RESTRICTED = [
+  {
+    selector: "ChainExpression",
+    message: "No optional chaining: access strictly and let a broken invariant throw.",
+  },
+  {
+    selector: "LogicalExpression[operator='??']",
+    message: "No `??` default: access strictly and let a broken invariant throw.",
+  },
+  {
+    selector: "AssignmentExpression[operator='??=']",
+    message: "No `??=` default: access strictly and let a broken invariant throw.",
+  },
+  // CLAUDE.md core principle 6: every case is an explicit if or else-if, and the final else only throws the unreachable error: `throw unreachable(subject);` where the type checker narrows the subject to never, else `throw new Error("unreachable: ...");`.
+  {
+    selector: "IfStatement > BlockStatement.alternate:not([body.length=1]:has(> ThrowStatement))",
+    message: "An else that does work: name the case with else-if; the final else only throws the unreachable error.",
+  },
+  {
+    selector: "IfStatement > :not(BlockStatement, IfStatement).alternate",
+    message: "A bare else: the final else is a block that only throws the unreachable error.",
+  },
+  {
+    selector: "IfStatement > IfStatement.alternate:not([alternate])",
+    message:
+      "An else-if chain without a final else: the chain names every case, and its final else throws the unreachable error.",
+  },
+  ...GUARD_RULES,
+];
+
 export default [
   {
     ignores: [
@@ -85,32 +133,7 @@ export default [
       ...replacedCore,
       ...Object.fromEntries(TASTE_ONLY.map((name) => [name, "off"])),
       // CLAUDE.md: no `?.` or `??` around the code's own data; invariants use strict access and fail loudly.
-      "no-restricted-syntax": [
-        "error",
-        {
-          selector: "ChainExpression",
-          message: "No optional chaining: access strictly and let a broken invariant throw.",
-        },
-        {
-          selector: "LogicalExpression[operator='??']",
-          message: "No `??` default: access strictly and let a broken invariant throw.",
-        },
-        {
-          selector: "AssignmentExpression[operator='??=']",
-          message: "No `??=` default: access strictly and let a broken invariant throw.",
-        },
-        // CLAUDE.md core principle 6: every case is an explicit if or else-if, and the final else is only the unreachable error: `unreachable(subject);` where the type checker narrows the subject to never, else a thrown error.
-        {
-          selector:
-            "IfStatement > BlockStatement.alternate:not([body.length=1]:has(> ThrowStatement), [body.length=1]:has(> ExpressionStatement > CallExpression.expression[callee.type='Identifier'][callee.name='unreachable']))",
-          message:
-            "An else that does work: name the case with else-if; the final else only raises the unreachable error.",
-        },
-        {
-          selector: "IfStatement > :not(BlockStatement, IfStatement).alternate",
-          message: "A bare else: the final else is a block that only raises the unreachable error.",
-        },
-      ],
+      "no-restricted-syntax": ["error", ...RESTRICTED],
       // Both push towards `?.` and `??`, which the rule above forbids.
       "@typescript-eslint/prefer-nullish-coalescing": "off",
       "@typescript-eslint/prefer-optional-chain": "off",
@@ -228,7 +251,12 @@ export default [
       "jsdoc/sort-tags": "error",
     },
   },
-  { files: ["docs/js/**/*.mjs"], languageOptions: { globals: { ...globals.browser } } },
+  {
+    files: ["docs/js/**/*.mjs"],
+    languageOptions: { globals: { ...globals.browser } },
+    // CLAUDE.md: the browser stores nothing persistently, so every download of the app bypasses the HTTP cache.
+    rules: { "no-restricted-syntax": ["error", ...RESTRICTED, FETCH_RULE] },
+  },
   {
     files: ["docs/js/worker.mjs", "docs/js/terrain_worker.mjs"],
     languageOptions: { globals: { ...globals.worker } },

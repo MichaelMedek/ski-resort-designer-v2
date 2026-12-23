@@ -32,13 +32,32 @@ export const lngLatOf = (event) => [event.lngLat.lng, event.lngLat.lat];
  */
 export const addPoint = (app, points, event) => {
   const last = points.at(-1);
-  if (last !== undefined) {
+  if (last === undefined) {
+    points.push(lngLatOf(event));
+  } else if (last !== undefined) {
     const screen = viewOf(app).map.project(last);
-    if (Math.hypot(screen.x - event.point.x, screen.y - event.point.y) < SAME_POINT_PX) {
-      return;
+    const isRepeat = Math.hypot(screen.x - event.point.x, screen.y - event.point.y) < SAME_POINT_PX;
+    if (isRepeat) {
+      // A point that repeats the previous one on screen is not appended.
+    } else if (!isRepeat) {
+      points.push(lngLatOf(event));
+    } else {
+      throw new Error("unreachable: a point repeats the previous one or not");
     }
+  } else {
+    throw new Error("unreachable: the points have a last one or none");
   }
-  points.push(lngLatOf(event));
+};
+
+/**
+ * A click of the slope sketch or a lasso: one action that adds its point.
+ * @param {App} app - the app
+ * @param {MapMouseEvent} event - the click
+ */
+export const sketchClick = (app, event) => {
+  void app.act(() => {
+    addPoint(app, app.sketch, event);
+  });
 };
 
 /**
@@ -47,18 +66,23 @@ export const addPoint = (app, points, event) => {
  * @param {MapMouseEvent} event - the mouse event
  * @param {string} layer - the layer
  * @returns {string | null} the feature id
- * @throws {TypeError} when a drawn feature carries no string id
  */
 const featureAt = (app, event, layer) => {
   const [hit] = viewOf(app).hit(event.point, [layer]);
   if (hit === undefined) {
     return null;
+  } else if (hit !== undefined) {
+    const { id } = hit.properties;
+    if (typeof id !== "string") {
+      throw new TypeError(`a ${layer} feature carries no string id`);
+    } else if (typeof id === "string") {
+      return id;
+    } else {
+      throw new Error("unreachable: a feature id is a string or not");
+    }
+  } else {
+    throw new Error("unreachable: a feature is under the mouse or none");
   }
-  const { id } = hit.properties;
-  if (typeof id !== "string") {
-    throw new TypeError(`a ${layer} feature carries no string id`);
-  }
-  return id;
 };
 
 /**

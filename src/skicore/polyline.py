@@ -1,16 +1,18 @@
 # Copyright (c) 2026 Michael Medek
-"""Polyline geometry: resampling, draping, the steepest window, sinuosity, Chaikin smoothing and distances."""
+"""Polyline geometry: resampling, draping, the steepest window, Chaikin smoothing and distances."""
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Final, assert_never
 
 import numpy as np
 from scipy.spatial import cKDTree
 
-from skicore.constants import STEEP_LONG_M, STEEP_SHORT_M
+from skicore.constants import PERCENT, STEEP_LONG_M, STEEP_SHORT_M
 from skicore.errors import ContractError
-from skicore.geo import F64, LocalFrame, project_onto_segments
-from skicore.terrain import DemWindow, elevation, gradient_at
+from skicore.geo import F64, LocalFrame, project_onto_segments, row_blocks
+from skicore.terrain import DemWindow, along_cross, elevation, fall_bearing, gradient_at
+
+PROJECTION_ARRAYS: Final = 8  # point-by-segment float64 values one projected point holds: offsets, projections, results
 
 
 def cumulative_length(*, xy: F64) -> F64:
@@ -25,14 +27,25 @@ def cumulative_length(*, xy: F64) -> F64:
     return np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
 
 
+def distinct_points(*, lonlat: F64) -> F64:
+    """The (lon, lat) rows of a drawn line without its consecutive repeats, as a click held still leaves them."""
+    raw: F64 = np.asarray(lonlat, dtype=np.float64).reshape(-1, 2)
+    out: F64 = raw[np.concatenate([[True], np.any(np.diff(raw, axis=0) != 0, axis=1)])]
+    return out
+
+
 def resample(*, xy: F64, step: float) -> F64:
     """Points every `step` along the line, keeping both endpoints."""
     s = cumulative_length(xy=xy)
     if s[-1] <= 0:
         return xy[[0, -1]].copy()
-    n = max(int(np.ceil(s[-1] / step)), 1)
-    t = np.linspace(0.0, s[-1], n + 1)
-    return np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
+    elif not s[-1] <= 0:
+        n = max(int(np.ceil(s[-1] / step)), 1)
+        t = np.linspace(0.0, s[-1], n + 1)
+        return np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
+    else:
+        msg = "unreachable: a line has length or not"
+        raise ValueError(msg)
 
 
 def resample_n(*, xy: F64, n: int) -> F64:
@@ -65,31 +78,15 @@ def steepest_window(*, s: F64, z: F64, w: float) -> float:
     """
     if s[-1] <= 0:
         return 0.0
-    if s[-1] <= w:
-        return float(100.0 * (z[0] - z[-1]) / s[-1])
-    starts = np.concatenate([s, s - w])
-    starts = starts[(starts >= 0) & (starts <= s[-1] - w)]
-    return float(np.max(100.0 * (np.interp(starts, s, z) - np.interp(starts + w, s, z)) / w))
-
-
-def sinuosity(*, xy: F64) -> float:
-    """Length over chord; infinite for a closed line.
-
-    Args:
-        xy: Polyline vertices as (x, y) rows.
-
-    Returns:
-        The sinuosity.
-    """
-    chord = float(np.hypot(*(xy[-1] - xy[0])))
-    length = float(cumulative_length(xy=xy)[-1])
-    open_line = chord > 0
-    if open_line:
-        return length / chord
-    elif not open_line:
-        return float("inf")
+    elif s[-1] <= w:
+        return float(PERCENT * (z[0] - z[-1]) / s[-1])
+    elif not s[-1] <= w:
+        starts = np.concatenate([s, s - w])
+        starts = starts[(starts >= 0) & (starts <= s[-1] - w)]
+        return float(np.max(PERCENT * (np.interp(starts, s, z) - np.interp(starts + w, s, z)) / w))
     else:
-        assert_never(open_line)
+        msg = "unreachable: a line is longer than the window or not"
+        raise ValueError(msg)
 
 
 def chaikin(*, xy: F64, passes: int) -> F64:
@@ -105,12 +102,22 @@ def chaikin(*, xy: F64, passes: int) -> F64:
 
 
 def points_to_polyline(*, points_xy: F64, line_xy: F64) -> tuple[F64, F64]:
-    """Distance from each point to the polyline and the arc length of its nearest point on it."""
-    d, t, seg_len = project_onto_segments(points_xy=points_xy[:, None, :], a=line_xy[None, :-1], b=line_xy[None, 1:])
-    k = np.argmin(d, axis=1)
+    """Distance from each point to the polyline and the arc length of its nearest point on it.
+
+    The points are projected in blocks, so the point-by-segment arrays stay within the planning array bound.
+    """
     s0 = cumulative_length(xy=line_xy)
-    rows = np.arange(len(points_xy))
-    return d[rows, k], s0[k] + t[rows, k] * seg_len[0, k]
+    a, b = line_xy[None, :-1], line_xy[None, 1:]
+    dist = np.empty(len(points_xy))
+    arc = np.empty(len(points_xy))
+    # One block holds about this many point-by-segment arrays at once: the offsets, projections and the results.
+    for blk in row_blocks(rows=len(points_xy), values_per_row=PROJECTION_ARRAYS * (len(line_xy) - 1)):
+        d, t, seg_len = project_onto_segments(points_xy=points_xy[blk, None, :], a=a, b=b)
+        k = np.argmin(d, axis=1)
+        rows = np.arange(len(k))
+        dist[blk] = d[rows, k]
+        arc[blk] = s0[k] + t[rows, k] * seg_len[0, k]
+    return dist, arc
 
 
 def mean_deviation(*, line_xy: F64, ref_xy: F64) -> float:
@@ -126,12 +133,6 @@ def hausdorff(*, a: F64, b: F64) -> float:
     return float(max(np.max(da), np.max(db)))
 
 
-def project_point(*, xy: F64, p: F64) -> tuple[float, float]:
-    """(distance, arc length) of the nearest point on the polyline to p."""
-    d, s = points_to_polyline(points_xy=p[None, :], line_xy=xy)
-    return float(d[0]), float(s[0])
-
-
 @dataclass(frozen=True, eq=False)
 class LineMeasure:
     """A draped line with its along-grade, cross-slope and the windowed statistics."""
@@ -145,24 +146,59 @@ class LineMeasure:
     fall_bearing: F64  # per vertex, degrees
     length: float
     drop: float
-    uphill: float  # cumulative climb, m
     steep100: float
     steep300: float
-    sinuosity: float
+
+
+def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
+    """The measure of the stretch of a measured line between two of its vertices, from the same draped values.
+
+    Args:
+        m: The measured line.
+        start: The stretch's first vertex.
+        end: Its last vertex, after the first.
+
+    Returns:
+        The stretch's measure, its distance along it counted from its first vertex.
+    """
+    s = m.s[start : end + 1] - m.s[start]
+    z = m.z[start : end + 1]
+    return LineMeasure(
+        xy=m.xy[start : end + 1],
+        z=z,
+        s=s,
+        grade=m.grade[start:end],
+        steepness=m.steepness[start : end + 1],
+        cross=m.cross[start : end + 1],
+        fall_bearing=m.fall_bearing[start : end + 1],
+        length=float(s[-1]),
+        drop=float(z[0] - z[-1]),
+        steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
+        steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
+    )
 
 
 def measure(*, window: DemWindow, frame: LocalFrame, xy: F64, gradient_h: float) -> LineMeasure:
     """Measure a planar line on the terrain (NaN terrain is a contract violation for a line that must exist)."""
     z = drape(frame=frame, window=window, xy=xy)
     gx, gy = gradient_at(window=window, frame=frame, xy=xy, h=gradient_h)
-    if not (np.isfinite(z).all() and np.isfinite(gx).all() and np.isfinite(gy).all()):
+    known = bool(np.isfinite(z).all() and np.isfinite(gx).all() and np.isfinite(gy).all())
+    if not known:
         msg = "terrain is missing under a line that must lie on known terrain"
         raise ContractError(msg)
+    elif known:
+        return _measured(xy=xy, z=z, gx=gx, gy=gy)
+    else:
+        assert_never(known)
+
+
+def _measured(*, xy: F64, z: F64, gx: F64, gy: F64) -> LineMeasure:
+    """The measures of a line draped on known terrain, from its elevations and terrain gradients."""
     s = cumulative_length(xy=xy)
     ds = np.diff(s)
     dz = np.diff(z)
     with np.errstate(divide="ignore", invalid="ignore"):
-        grade = np.where(ds > 0, -100.0 * dz / ds, 0.0)
+        grade = np.where(ds > 0, -PERCENT * dz / ds, 0.0)
     d = np.diff(xy, axis=0)
     seg = np.hypot(d[:, 0], d[:, 1])
     u = np.where(seg[:, None] > 0, d / np.maximum(seg, 1e-12)[:, None], 0.0)
@@ -173,20 +209,17 @@ def measure(*, window: DemWindow, frame: LocalFrame, xy: F64, gradient_h: float)
     else:
         msg = "unreachable: a line has segments or not"
         raise ValueError(msg)
-    steep = 100.0 * np.hypot(gx, gy)
-    g_v = -100.0 * (gx * uv[:, 0] + gy * uv[:, 1])
+    _, cross = along_cross(gx=gx, gy=gy, ux=uv[:, 0], uy=uv[:, 1])
     return LineMeasure(
         xy=xy,
         z=z,
         s=s,
         grade=np.asarray(grade),
-        steepness=np.asarray(steep),
-        cross=np.asarray(np.sqrt(np.maximum(steep**2 - g_v**2, 0.0))),
-        fall_bearing=np.asarray(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0)),
+        steepness=np.asarray(PERCENT * np.hypot(gx, gy)),
+        cross=cross,
+        fall_bearing=fall_bearing(gx=gx, gy=gy),
         length=float(s[-1]),
         drop=float(z[0] - z[-1]),
-        uphill=float(np.sum(np.maximum(dz, 0.0))),
         steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
         steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
-        sinuosity=sinuosity(xy=xy),
     )

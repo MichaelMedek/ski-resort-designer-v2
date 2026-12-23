@@ -11,7 +11,7 @@ from collections.abc import Callable
 import numpy as np
 import pytest
 from build_data import TileStats, attributes, tile_lines
-from conftest import call, load_area, load_window, loaded_session, meta_of
+from conftest import call, load_area, load_window, loaded_session, meta_of, spare_resort_ids
 from sets import index_row
 
 from skicore.api import Session
@@ -20,7 +20,7 @@ from skicore.constants import METRES_PER_DEG
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
 from skicore.loading import lift_stations, same_object_tol, same_objects
-from skicore.model import Source
+from skicore.model import Lift, Source
 
 Area = dict[str, Json]
 
@@ -71,6 +71,14 @@ def _missing_bbox(a: Area) -> None:
     a.pop("bbox")
 
 
+def _negative_capacity(a: Area) -> None:
+    _props(feat=_first(area=a, kind="lift"))["capacity"] = -1200
+
+
+def _negative_occupancy(a: Area) -> None:
+    _props(feat=_first(area=a, kind="lift"))["occupancy"] = -4
+
+
 def _duplicate_feature(a: Area) -> None:
     feats = _features(area=a)
     feats.append(copy.deepcopy(feats[0]))
@@ -85,7 +93,16 @@ def test_every_fixture_area_validates(name: str) -> None:
 
 @pytest.mark.parametrize(
     "mutate",
-    [_unknown_kind, _missing_id, _non_finite_coordinate, _unknown_lift_type, _missing_bbox, _duplicate_feature],
+    [
+        _unknown_kind,
+        _missing_id,
+        _non_finite_coordinate,
+        _unknown_lift_type,
+        _missing_bbox,
+        _duplicate_feature,
+        _negative_capacity,
+        _negative_occupancy,
+    ],
     ids=[
         "unknown kind",
         "missing id",
@@ -93,6 +110,8 @@ def test_every_fixture_area_validates(name: str) -> None:
         "unknown lift type",
         "missing bbox",
         "duplicate feature",
+        "negative capacity",  # regression: learning read a negative published value as unpublished
+        "negative occupancy",
     ],
 )
 def test_a_broken_contract_is_a_contract_error(mutate: Callable[[Area], None]) -> None:
@@ -111,6 +130,31 @@ def test_railways_and_childrens_lifts_are_the_listed_exclusions(af_type: str) ->
     data = validate(geojson=area)
     assert props["id"] in data.excluded
     assert props["id"] not in {x.source_id for x in data.lifts}
+
+
+@pytest.mark.parametrize("af_type", ["goods", "zip_line"])
+def test_a_material_ropeway_or_zip_line_type_is_a_contract_error(af_type: str) -> None:
+    """Material ropeways and zip lines have no type in OpenSkiMap's closed set; one arriving is a contract change."""
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    _props(feat=_first(area=area, kind="lift"))["type"] = af_type
+    with pytest.raises(ContractError, match="outside the lift-type table"):
+        validate(geojson=area)
+
+
+def test_a_feature_carries_every_source_attribute_and_null_where_the_source_omits_one() -> None:
+    """Regression: the build copied a fixed key list and wrote an invented 0 or "" for an omitted attribute."""
+    stats = TileStats()
+    props: dict[str, Json] = {"id": "l", "ref": 7, "ele_max": 2100, "operator": "Bergbahnen"}
+    out = attributes(props=props, kind="lift", keys=("id", "ref", "ele_min", "ele_max"), stats=stats)
+    assert out == {"id": "l", "ref": "7", "ele_max": 2100, "operator": "Bergbahnen", "ele_min": None}
+    assert stats.omitted == {"lift.ele_min": 1}
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    lift = _props(feat=_first(area=area, kind="lift"))
+    lift |= {"ele_min": None, "operator": "Bergbahnen"}
+    assert lift["id"] in {x.source_id for x in validate(geojson=area).lifts}
+    lift["capacity"] = None  # a number the planner reads: alpinfans publishes 0 for an unpublished one, never null
+    with pytest.raises(ContractError, match="capacity"):
+        validate(geojson=area)
 
 
 def test_a_repeated_id_with_other_geometry_is_a_distinct_feature() -> None:
@@ -161,7 +205,7 @@ def _load(*, session: Session, areas: list[Area]) -> None:
         session=session,
         method="load_areas",
         args={"areas": areas, "dem_meta": meta_of(win=win)},
-        buf=win.values.ravel(),
+        buf=win.buffer(),
     )
     assert "state" in out, out.value
 
@@ -192,8 +236,10 @@ def test_a_distinct_run_beside_a_deleted_one_is_imported_on_every_later_load(hoc
     beside = Source(id="near", line=np.asarray([_point(value=p) for p in _coords(feat=near)]))
     tol = same_object_tol(rules=hochzeiger.rules)
     assert same_objects(stored=[gone.source], fresh=[beside], tol=tol) == {0: 0}  # alone, it would be taken for it
-    _load(session=hochzeiger, areas=[_area_of(aid="other", features=[near])])
-    _load(session=hochzeiger, areas=[_area_of(aid="third", features=[_shifted(feat=feat, east_m=-6.0, fid="far")])])
+    other, third = spare_resort_ids()  # extra loaded resorts, as a search loads only resorts of the index
+    _load(session=hochzeiger, areas=[_area_of(aid=other, features=[near])])
+    far = _shifted(feat=feat, east_m=-6.0, fid="far")
+    _load(session=hochzeiger, areas=[_area_of(aid=third, features=[far])])
     ids = {x.source_id for x in hochzeiger.model.slopes.values()}
     assert {"near", "far"} <= ids
     assert slope.source_id not in ids
@@ -214,14 +260,17 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
     hochzeiger: Session, rules_text: str
 ) -> None:
     """Regression: a real object is re-matched by the line it was imported with, never by its edited geometry."""
-    moved = None
-    for lift in [x for x in hochzeiger.model.lifts.values() if x.source is not None]:
+
+    def lengthened(*, lift: Lift) -> bool:
+        """Move the lift's top 40 m on along its line; whether the session took the move."""
         bottom, top = hochzeiger.model.nodes[lift.bottom].lonlat, hochzeiger.model.nodes[lift.top].lonlat
         to = top + (top - bottom) * 40.0 / float(np.hypot(*((top - bottom) * (METRES_PER_DEG, METRES_PER_DEG))))
         out = call(session=hochzeiger, method="move_node", args={"node_id": lift.top, "to": to.tolist()}, buf=None)
-        if "state" in out:
-            moved = hochzeiger.model.lifts[lift.id]
-            break
+        return "state" in out
+
+    # Lazily, lift by lift, so the moves stop at the first one taken, as the loop's break did.
+    real = [x for x in hochzeiger.model.lifts.values() if x.source is not None]
+    moved = next((hochzeiger.model.lifts[lift.id] for lift in real if lengthened(lift=lift)), None)
     assert moved is not None
     assert moved.source is not None
     stations = np.vstack([hochzeiger.model.nodes[moved.bottom].lonlat, hochzeiger.model.nodes[moved.top].lonlat])
@@ -237,7 +286,7 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
         session=s,
         method="load_project",
         args={"project_json": text, "areas": [area], "dem_meta": meta_of(win=win)},
-        buf=win.values.ravel(),
+        buf=win.buffer(),
     )
     assert "state" in out, out.value
     again = s.model.lifts[moved.id]

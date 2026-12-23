@@ -1,31 +1,37 @@
-// The sidebar: search, build-mode buttons, Undo, Reset view, Save and Load, and the resort summary.
+// The sidebar: search, build-mode buttons, Undo, Save and Load, and the resort summary.
 import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI } from "../planner.mjs";
 import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
-import { itemAt, present } from "../strict.mjs";
+import { itemAt, present, unreachable } from "../strict.mjs";
 import { requireElement } from "../crash.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
  * @typedef {import("../state.mjs").IndexRow} IndexRow
  * @typedef {import("../protocol.mjs").State} State
- * @typedef {import("../protocol.mjs").Summary} Summary
+ * @typedef {import("../protocol.mjs").Figures} Figures
+ * @typedef {import("../protocol.mjs").CoreSummary} CoreSummary
+ * @typedef {Pick<Figures, "total_slope_length" | "total_lift_length">} Lengths
  */
 
 const MATCH_LIMIT = 8;
+const PERCENT = 100;
+// The mark of a loose object's kind in the summary's list.
+const KIND_EMOJI = { slope: "⛷️", lift: "🚡" };
 
 /**
  * A data attribute every element of its kind carries.
  * @param {HTMLElement} element - the element
  * @param {string} key - the data key
- * @returns {string} its value
- * @throws {Error} when the element lacks it
  */
 const dataOf = (element, key) => {
   const value = element.dataset[key];
   if (value === undefined) {
     throw new Error(`a sidebar button lacks data-${key}`);
+  } else if (typeof value === "string") {
+    return value;
+  } else {
+    throw unreachable(value);
   }
-  return value;
 };
 
 /**
@@ -36,6 +42,22 @@ const dataOf = (element, key) => {
  */
 const buttons = (root, selector) =>
   [...root.querySelectorAll(selector)].filter((node) => node instanceof HTMLButtonElement);
+
+/**
+ * How far an arrow key moves the highlighted match, forward with ArrowDown and back with ArrowUp, cycling.
+ * @param {string} key - the arrow key
+ * @param {number} count - the number of matches
+ * @returns {number} the step, as a forward step modulo the matches
+ */
+const highlightStep = (key, count) => {
+  if (key === "ArrowDown") {
+    return 1;
+  } else if (key === "ArrowUp") {
+    return count - 1;
+  } else {
+    throw new Error(`unreachable: ${key} is no arrow key`);
+  }
+};
 
 /**
  * The search with its matches: typing lists them, the arrow keys move the highlight, Enter or a click loads one.
@@ -74,12 +96,15 @@ const wireSearch = (app, root) => {
    */
   function choose(row) {
     if (app.busy) {
-      return;
+      // A choice while an action is in flight loads nothing.
+    } else if (!app.busy) {
+      shown.matches = [];
+      search.value = "";
+      showMatches();
+      app.actions.loadResort(row);
+    } else {
+      throw new Error("unreachable: an action is in flight or not");
     }
-    shown.matches = [];
-    search.value = "";
-    showMatches();
-    app.actions.loadResort(row);
   }
   search.addEventListener("input", () => {
     shown.matches = searchIndex(present(app.index, "the index"), search.value, MATCH_LIMIT);
@@ -87,21 +112,29 @@ const wireSearch = (app, root) => {
     showMatches();
   });
   search.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+    const isArrow = event.key === "ArrowDown" || event.key === "ArrowUp";
+    const isEnter = event.key === "Enter";
+    const isTyping = !isArrow && !isEnter;
+    if (isArrow) {
       event.preventDefault();
       if (shown.matches.length > 0) {
-        shown.highlight =
-          (shown.highlight + (event.key === "ArrowDown" ? 1 : shown.matches.length - 1)) % shown.matches.length;
+        shown.highlight = (shown.highlight + highlightStep(event.key, shown.matches.length)) % shown.matches.length;
       }
       showMatches();
-    } else if (event.key === "Enter" && shown.matches.length > 0) {
-      choose(itemAt(shown.matches, shown.highlight));
+    } else if (isEnter) {
+      if (shown.matches.length > 0) {
+        choose(itemAt(shown.matches, shown.highlight));
+      }
+    } else if (isTyping) {
+      // Any other key types into the search, which its input event answers.
+    } else {
+      throw new Error("unreachable: a key moves the highlight, chooses or types");
     }
   });
 };
 
 /**
- * Wire the mode, lift, Undo, Reset view, Save and Load buttons.
+ * Wire the mode, lift, Undo, Save and Load buttons.
  * @param {App} app - the app
  * @param {HTMLElement} root - the sidebar
  */
@@ -120,9 +153,6 @@ const wireButtons = (app, root) => {
   requireElement(root, "#undo", HTMLButtonElement).addEventListener("click", () => {
     app.actions.undo();
   });
-  requireElement(root, "#reset-view", HTMLButtonElement).addEventListener("click", () => {
-    app.actions.resetView();
-  });
   requireElement(root, "#save", HTMLButtonElement).addEventListener("click", () => {
     app.actions.save();
   });
@@ -137,43 +167,201 @@ const wireButtons = (app, root) => {
 };
 
 /**
- * The resort summary.
+ * A summary block that appends its lines to one element.
+ * @param {HTMLElement} div - the element
+ * @returns {(text: string, cls?: string) => void} appends one line, with its class where given
+ */
+const linesInto = (div) => (text, cls) => {
+  const paragraph = document.createElement("p");
+  paragraph.textContent = text;
+  if (cls !== undefined) {
+    paragraph.className = cls;
+  }
+  div.append(paragraph);
+};
+
+/**
+ * The figures of some objects: their counts, then their elevation, slope and lift lines where there are any.
+ * @param {Figures} figures - the figures
+ * @param {(text: string, cls?: string) => void} line - appends one line
+ */
+function figureLines(figures, line) {
+  line(`${figures.n_slopes} slopes · ${figures.n_lifts} lifts`);
+  if (figures.n_slopes + figures.n_lifts > 0) {
+    designLines(figures, line);
+  }
+}
+
+/**
+ * A core's entry in the picker: its name and the share of its slope and lift length that is unconnected, its loose objects' length of its own and theirs together.
+ * @param {{name: string, figures: Lengths, loose: Lengths}} core - the core's name and the lengths of its own and its loose objects
+ * @returns {string} the entry's text
+ */
+export const coreEntry = (core) => {
+  const loose = core.loose.total_slope_length + core.loose.total_lift_length;
+  const own = core.figures.total_slope_length + core.figures.total_lift_length;
+  return `${core.name} · ${String(Math.round((PERCENT * loose) / (own + loose)))} % unconnected`;
+};
+
+/**
+ * The core picker: the chosen core's name, opening the list of every core with its unconnected share, the largest first; choosing one shows its summary.
+ * @param {readonly CoreSummary[]} cores - the cores
+ * @param {CoreSummary} chosen - the shown core
+ * @param {{busy: boolean, choose: (id: string) => void}} picking - whether an action is in flight, and the choice
+ * @returns {HTMLDetailsElement} the picker
+ */
+function corePicker(cores, chosen, picking) {
+  const picker = document.createElement("details");
+  picker.className = "core-picker";
+  picker.dataset["corePicker"] = "";
+  const head = document.createElement("summary");
+  head.className = "pill";
+  head.textContent = `🏔️ ${chosen.name}`;
+  const list = document.createElement("div");
+  list.className = "core-list";
+  for (const core of cores) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "pill";
+    option.classList.toggle("active", core.id === chosen.id);
+    option.dataset["core"] = core.id;
+    option.textContent = coreEntry(core);
+    option.disabled = picking.busy;
+    option.addEventListener("click", () => {
+      picking.choose(core.id);
+    });
+    list.append(option);
+  }
+  picker.append(head, list);
+  return picker;
+}
+
+/**
+ * One list of a core's loose objects, collapsed until its title is clicked: its title with their count and length, then their names.
+ * @param {string} title - the list's title
+ * @param {import("../protocol.mjs").LooseList} list - the objects and their figures
+ * @param {string} key - the list's data key
+ * @returns {HTMLDetailsElement} the list
+ */
+function looseList(title, list, key) {
+  const details = document.createElement("details");
+  details.className = "loose";
+  details.dataset["loose"] = key;
+  const head = document.createElement("summary");
+  head.textContent = `${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
+  const names = document.createElement("ul");
+  for (const object of list.objects) {
+    const item = document.createElement("li");
+    item.textContent = `${KIND_EMOJI[object.kind]} ${object.name}`;
+    names.append(item);
+  }
+  details.append(head, names);
+  return details;
+}
+
+/**
+ * One core's summary: its own figures, then the loose objects nearest it, counted and named in two collapsed lists, the disconnected ones and the dead ends.
+ * @param {CoreSummary} core - the core
+ * @param {(text: string, cls?: string) => void} line - appends one line
+ * @param {HTMLElement} div - the element the lines go into
+ */
+function coreLines(core, line, div) {
+  figureLines(core.figures, line);
+  const { loose } = core;
+  line(`⚠️ ${loose.n_disconnected} disconnected · ${loose.n_dead_end} dead ends`, "badges");
+  div.append(
+    looseList("Disconnected", loose.disconnected, "disconnected"),
+    looseList("Dead ends", loose.dead_ends, "dead_ends"),
+  );
+}
+
+/**
+ * The core the summary shows: the chosen one, else the first, the largest; none chosen yet, or one an edit merged into another or removed, leaves the first.
+ * @param {readonly CoreSummary[]} cores - the cores, at least one
+ * @param {string | null} id - the chosen core id
+ * @returns {CoreSummary} the shown core
+ */
+const chosenCore = (cores, id) => {
+  const found = cores.find((core) => core.id === id);
+  if (found === undefined) {
+    return itemAt(cores, 0);
+  } else if (typeof found === "object") {
+    return found;
+  } else {
+    throw unreachable(found);
+  }
+};
+
+/**
+ * The chosen core id while the design still holds that core, else null: a core an edit, an undo or a loaded project removed is forgotten, so it never comes back as the choice when a later state holds a core of that id again.
  * @param {State} state - the planner state
+ * @param {string | null} id - the chosen core id
+ * @returns {string | null} the id still chosen
+ */
+const keptCore = (state, id) => {
+  const totals = state.summary;
+  if (totals === null) {
+    return null;
+  } else if (typeof totals === "object") {
+    const held = totals.cores.some((core) => core.id === id);
+    if (held) {
+      return id;
+    } else if (!held) {
+      return null;
+    } else {
+      throw new Error("unreachable: a core is held or not");
+    }
+  } else {
+    throw unreachable(totals);
+  }
+};
+
+/**
+ * The resort summary: the chosen core area's, or the whole design's while it holds no core.
+ * @param {State} state - the planner state
+ * @param {{busy: boolean, core: string | null, choose: (id: string) => void}} picking - whether an action is in flight, the chosen core id, and the choice
  * @returns {HTMLElement} the summary
  */
-function summary(state) {
+function summary(state, picking) {
   const totals = state.summary;
   if (totals === null) {
     const prompt = document.createElement("p");
     prompt.textContent = "Search a resort to start.";
     return prompt;
+  } else if (typeof totals === "object") {
+    return summaryOf(totals, picking);
+  } else {
+    throw unreachable(totals);
   }
+}
+
+/**
+ * The summary of a design with objects: the chosen core area's, or the whole design's while it holds no core.
+ * @param {NonNullable<State["summary"]>} totals - the design's summary
+ * @param {{busy: boolean, core: string | null, choose: (id: string) => void}} picking - whether an action is in flight, the chosen core id, and the choice
+ * @returns {HTMLElement} the summary
+ */
+function summaryOf(totals, picking) {
   const div = document.createElement("div");
-  /**
-   * One summary line.
-   * @param {string} text - its text
-   * @param {string} [cls] - its class
-   */
-  const line = (text, cls) => {
-    const paragraph = document.createElement("p");
-    paragraph.textContent = text;
-    if (cls !== undefined) {
-      paragraph.className = cls;
-    }
-    div.append(paragraph);
-  };
-  line(`${totals.n_slopes} slopes · ${totals.n_lifts} lifts`);
-  line(`⚠️ ${totals.n_disconnected} disconnected · ${totals.n_one_way} one-way`, "badges");
-  if (totals.n_slopes + totals.n_lifts === 0) {
-    return div;
+  const line = linesInto(div);
+  const hasCores = totals.cores.length > 0;
+  const hasNoCore = !hasCores;
+  if (hasCores) {
+    const chosen = chosenCore(totals.cores, picking.core);
+    div.append(corePicker(totals.cores, chosen, picking));
+    coreLines(chosen, line, div);
+  } else if (hasNoCore) {
+    figureLines(totals.whole, line);
+    line(`⚠️ ${totals.whole.n_disconnected} disconnected · ${totals.whole.n_dead_end} dead ends`, "badges");
+  } else {
+    throw new Error("unreachable: a design holds a core or none");
   }
-  designLines(totals, line);
   return div;
 }
 
 /**
  * The elevation, slope and lift lines of a summary of a design with objects.
- * @param {Summary} totals - the summary
+ * @param {Figures} totals - the figures
  * @param {(text: string) => void} line - appends one line
  */
 function designLines(totals, line) {
@@ -196,11 +384,32 @@ function designLines(totals, line) {
 /**
  * The sidebar of the app.
  * @param {App} app - the app
- * @returns {{render: (busy: boolean) => void}} its rendering
+ * @returns {{render: (busy: boolean) => void, forgetCore: () => void}} its rendering, and forgetting the chosen core when a loaded design replaces the current one
  */
 export const createSidebar = (app) => {
   const root = requireElement(document, "#sidebar", HTMLElement);
   const search = requireElement(root, "#search", HTMLInputElement);
+  const box = requireElement(root, "[data-summary]", HTMLElement);
+  /**
+   * The core the summary shows, null for the first.
+   * @type {{core: string | null, busy: boolean}}
+   */
+  const shown = { core: null, busy: false };
+  /**
+   * Show the summary of the shown core.
+   */
+  const showSummary = () => {
+    box.replaceChildren(
+      summary(present(app.state, "the state"), {
+        busy: shown.busy,
+        core: shown.core,
+        choose: (id) => {
+          shown.core = id;
+          showSummary();
+        },
+      }),
+    );
+  };
   wireSearch(app, root);
   wireButtons(app, root);
 
@@ -218,7 +427,13 @@ export const createSidebar = (app) => {
         modeButton.classList.toggle("active", app.mode === dataOf(modeButton, "mode"));
       }
       const state = present(app.state, "the state");
-      const selected = app.selectedId === null ? null : findObject(state, app.selectedId);
+      /**
+       * @type {ReturnType<typeof findObject>}
+       */
+      let selected = null;
+      if (app.selectedId !== null) {
+        selected = findObject(state, app.selectedId);
+      }
       for (const liftButton of buttons(root, "[data-lift]")) {
         const type = dataOf(liftButton, "lift");
         liftButton.classList.toggle("active", app.mode === "lift" && app.liftType === type);
@@ -227,7 +442,15 @@ export const createSidebar = (app) => {
           selected !== null && selected.kind === "lift" && selected.obj.type === type,
         );
       }
-      requireElement(root, "[data-summary]", HTMLElement).replaceChildren(summary(state));
+      shown.busy = busy;
+      shown.core = keptCore(state, shown.core);
+      showSummary();
+    },
+    /**
+     * Forget the chosen core: a loaded design starts with its largest core shown, even where it holds a core of the same id.
+     */
+    forgetCore() {
+      shown.core = null;
     },
   };
 };

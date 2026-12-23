@@ -1,23 +1,21 @@
 # Copyright (c) 2026 Michael Medek
-"""The DEM window: bilinear elevation on cell centres, the local terrain grid, gradient and along/cross grades.
+"""The loaded terrain: bilinear elevation on cell centres, the local terrain grid, gradient and along/cross grades.
 
-Elevation is defined only where all four cells are known; it is never clamped. A request for cells outside the
-loaded window but inside the DEM coverage raises NeedsWindowError (the session grows the window and repeats); cells
-beyond the coverage or on no-data are simply undefined (NaN).
+The terrain is a mosaic of disjoint rectangles of DEM cells. Elevation is defined only where all four cells are known;
+it is never clamped: a cell outside every loaded rectangle, beyond the coverage or on no-data is undefined (NaN).
 """
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, cast
+from typing import Final, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.ndimage import map_coordinates
 
-from skicore.constants import DEM_CELL_ARCSEC, DEM_HEIGHT, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, DEM_WIDTH
-from skicore.errors import ContractError, NeedsWindowError
+from skicore.constants import DEM_CELL_ARCSEC, DEM_HEIGHT, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, DEM_WIDTH, PERCENT
+from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame
-from skicore.jsonvalue import Json, json_int
+from skicore.jsonvalue import Json, json_arr, json_int, json_obj
 
 ARCSEC_PER_DEG: Final = 3600.0
 GRID_NDIM: Final = 2  # a DEM window and a terrain grid are 2-D
@@ -82,14 +80,18 @@ def cell_range(*, bounds: Bounds) -> tuple[int, int, int, int]:
     col0 = max(0, int(np.floor(float(c0) - 0.5)))
     row1 = min(DEM_HEIGHT, int(np.floor(float(r1) - 0.5)) + 2)
     col1 = min(DEM_WIDTH, int(np.floor(float(c1) - 0.5)) + 2)
-    if row0 >= row1 or col0 >= col1:
+    outside = row0 >= row1 or col0 >= col1
+    if outside:
         msg = f"window {bounds} lies outside the DEM coverage"
         raise ContractError(msg)
-    return row0, row1, col0, col1
+    elif not outside:
+        return row0, row1, col0, col1
+    else:
+        assert_never(outside)
 
 
 @dataclass(frozen=True, eq=False)
-class DemWindow:
+class DemRect:
     """A rectangle of DEM cells: values (rows, cols) float32 with NaN for no-data, starting at (row0, col0)."""
 
     values: NDArray[np.float32]
@@ -102,20 +104,25 @@ class DemWindow:
         Raises:
             ContractError: The values are not a 2-D float32 array or exceed the coverage.
         """
-        if self.values.ndim != GRID_NDIM or self.values.dtype != np.dtype(np.float32):
-            msg = "a DEM window is a 2-D float32 array"
+        grid = self.values.ndim == GRID_NDIM and self.values.dtype == np.dtype(np.float32)
+        if not grid:
+            msg = "a DEM rectangle is a 2-D float32 array"
             raise ContractError(msg)
-        r, c = np.size(self.values, 0), np.size(self.values, 1)
-        if self.row0 < 0 or self.col0 < 0 or self.row0 + r > DEM_HEIGHT or self.col0 + c > DEM_WIDTH:
-            msg = f"DEM window rows {self.row0}+{r}, cols {self.col0}+{c} exceed the coverage"
-            raise ContractError(msg)
+        elif grid:
+            r, c = np.size(self.values, 0), np.size(self.values, 1)
+            exceeds = self.row0 < 0 or self.col0 < 0 or self.row0 + r > DEM_HEIGHT or self.col0 + c > DEM_WIDTH
+            if exceeds:
+                msg = f"DEM window rows {self.row0}+{r}, cols {self.col0}+{c} exceed the coverage"
+                raise ContractError(msg)
+            elif not exceeds:
+                return
+            else:
+                assert_never(exceeds)
+        else:
+            assert_never(grid)
 
     def bounds(self) -> Bounds:
-        """The geographic extent of the window's cells.
-
-        Returns:
-            The window bounds.
-        """
+        """The geographic extent of the window's cells."""
         r, c = np.size(self.values, 0), np.size(self.values, 1)
         return Bounds(
             west=(DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * self.col0) / ARCSEC_PER_DEG,
@@ -124,84 +131,159 @@ class DemWindow:
             north=(DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * self.row0) / ARCSEC_PER_DEG,
         )
 
+    @property
+    def rows(self) -> int:
+        """The number of rows."""
+        return int(np.size(self.values, 0))
+
+    @property
+    def cols(self) -> int:
+        """The number of columns."""
+        return int(np.size(self.values, 1))
+
     def meta(self) -> dict[str, int]:
-        """The window's placement, as the worker sends it.
+        """The rectangle's placement, as the worker sends it.
 
         Returns:
             {row0, col0, rows, cols}.
         """
-        r, c = np.size(self.values, 0), np.size(self.values, 1)
-        return {"row0": self.row0, "col0": self.col0, "rows": r, "cols": c}
+        return {"row0": self.row0, "col0": self.col0, "rows": self.rows, "cols": self.cols}
+
+    def overlap(self, *, other: "DemRect") -> int:
+        """The number of cells this rectangle shares with another."""
+        r = min(self.row0 + self.rows, other.row0 + other.rows) - max(self.row0, other.row0)
+        c = min(self.col0 + self.cols, other.col0 + other.cols) - max(self.col0, other.col0)
+        return max(r, 0) * max(c, 0)
+
+
+@dataclass(frozen=True, eq=False)
+class DemWindow:
+    """The loaded terrain: disjoint rectangles of DEM cells; elevation outside every one of them is NaN."""
+
+    rects: tuple[DemRect, ...]
+
+    def __post_init__(self) -> None:
+        """Check the mosaic: at least one rectangle, no two sharing a cell.
+
+        Raises:
+            ContractError: The mosaic is empty or two rectangles overlap.
+        """
+        if not self.rects:
+            msg = "a terrain mosaic holds at least one rectangle"
+            raise ContractError(msg)
+        elif isinstance(
+            pair := next(
+                ((a, b) for k, a in enumerate(self.rects) for b in self.rects[k + 1 :] if a.overlap(other=b)), None
+            ),
+            tuple,
+        ):
+            msg = f"terrain rectangles {pair[0].meta()} and {pair[1].meta()} overlap"
+            raise ContractError(msg)
+        elif pair is None:
+            return
+        else:
+            assert_never(pair)
+
+    def bounds(self) -> Bounds:
+        """The geographic bounding box of every loaded rectangle."""
+        b = [r.bounds() for r in self.rects]
+        return Bounds(
+            west=min(x.west for x in b),
+            south=min(x.south for x in b),
+            east=max(x.east for x in b),
+            north=max(x.north for x in b),
+        )
+
+    def meta(self) -> dict[str, list[dict[str, int]]]:
+        """The mosaic's placement, as the worker sends it: {rects: [{row0, col0, rows, cols}, ...]}."""
+        return {"rects": [r.meta() for r in self.rects]}
+
+    def buffer(self) -> NDArray[np.float32]:
+        """Every rectangle's values, row-major, concatenated in rectangle order, as the worker sends them."""
+        return np.concatenate([r.values.ravel() for r in self.rects])
+
+    def covers(self, *, other: "DemWindow") -> bool:
+        """Whether every cell of another mosaic is a cell of this one (its rectangles are disjoint, so counts add)."""
+        return all(sum(b.overlap(other=a) for b in self.rects) == a.rows * a.cols for a in other.rects)
+
+    def cells(self, *, i: NDArray[np.intp], j: NDArray[np.intp]) -> F64:
+        """The value of each cell (row i, column j); NaN outside every rectangle or on no-data."""
+        out = np.full(np.shape(i), np.nan, dtype=np.float64)
+        for r in self.rects:
+            rows, cols = r.values.shape
+            di, dj = i - r.row0, j - r.col0
+            # A negative offset wraps to an unsigned value beyond every size; a flat gather beats boolean indexing.
+            m = (di.astype(np.uintp) < rows) & (dj.astype(np.uintp) < cols)
+            np.copyto(out, r.values.take(np.where(m, di * cols + dj, 0)), where=m)
+        return out
 
 
 def window_from_meta(*, meta: Mapping[str, Json], values: NDArray[np.float32]) -> DemWindow:
-    """Build the worker's window.
+    """Build the worker's terrain mosaic.
 
     Args:
-        meta: {row0, col0, rows, cols}.
-        values: The flat Float32Array, NaN for no-data.
-
-    Returns:
-        The DEM window.
+        meta: {rects: [{row0, col0, rows, cols}, ...]}.
+        values: The flat Float32Array of every rectangle's values in rectangle order, NaN for no-data.
 
     Raises:
-        ContractError: A meta entry is not an integer or the value count disagrees with it.
+        ContractError: An entry is not an integer, or the value count disagrees with the rectangles.
     """
-    row0, col0, rows, cols = (json_int(value=meta[k], where=f"DEM meta {k}") for k in ("row0", "col0", "rows", "cols"))
     flat = np.asarray(values, dtype=np.float32)
-    if flat.size != rows * cols:
-        msg = f"DEM window holds {flat.size} values, meta says {rows} x {cols}"
+    rects: list[DemRect] = []
+    at = 0
+    for k, raw in enumerate(json_arr(value=meta["rects"], where="DEM meta rects")):
+        r = json_obj(value=raw, where=f"DEM meta rects[{k}]")
+        row0, col0, rows, cols = (
+            json_int(value=r[key], where=f"DEM meta rects[{k}].{key}") for key in ("row0", "col0", "rows", "cols")
+        )
+        fits = rows > 0 and cols > 0 and at + rows * cols <= flat.size
+        if not fits:
+            msg = f"DEM meta rects[{k}] of {rows} x {cols} does not fit the {flat.size} values"
+            raise ContractError(msg)
+        elif fits:
+            rects.append(DemRect(values=flat[at : at + rows * cols].reshape(rows, cols), row0=row0, col0=col0))
+            at += rows * cols
+        else:
+            assert_never(fits)
+    if at != flat.size:
+        msg = f"the terrain holds {flat.size} values, its rectangles {at}"
         raise ContractError(msg)
-    return DemWindow(values=flat.reshape(rows, cols), row0=row0, col0=col0)
-
-
-def _cell_masks(*, window: DemWindow, u: F64, v: F64) -> tuple[NDArray[np.bool_], NDArray[np.bool_]]:
-    """Mark the samples whose four cells lie inside the coverage, and those inside the window.
-
-    Returns:
-        (covered, in_window) masks.
-    """
-    j, i = np.asarray(np.floor(u), dtype=np.float64), np.asarray(np.floor(v), dtype=np.float64)
-    covered = (i >= 0) & (j >= 0) & (i + 1 <= DEM_HEIGHT - 1) & (j + 1 <= DEM_WIDTH - 1)
-    rows, cols = np.size(window.values, 0), np.size(window.values, 1)
-    li, lj = i - window.row0, j - window.col0
-    in_window = (li >= 0) & (lj >= 0) & (li + 1 <= rows - 1) & (lj + 1 <= cols - 1)
-    return covered, in_window
+    elif at == flat.size:
+        return DemWindow(rects=tuple(rects))
+    else:
+        msg = "unreachable: the rectangles hold every value or not"
+        raise ValueError(msg)
 
 
 def elevation(*, window: DemWindow, lon: F64, lat: F64) -> F64:
-    """Bilinear elevation on cell centres; NaN where any of the four cells is unknown or beyond the coverage.
+    """Bilinear elevation on cell centres; NaN where any of the four cells is unloaded, no-data or beyond coverage.
 
     Args:
-        window: The loaded DEM window.
+        window: The loaded terrain.
         lon: Longitudes in degrees.
         lat: Latitudes in degrees.
 
     Returns:
         The elevation of each point, at least 1-D.
-
-    Raises:
-        NeedsWindowError: A point needs cells outside the window that the coverage holds.
     """
     lon, lat = np.atleast_1d(np.asarray(lon, dtype=np.float64)), np.atleast_1d(np.asarray(lat, dtype=np.float64))
     col, row = to_cell(lon=lon, lat=lat)
-    u, v = col - 0.5, row - 0.5
-    covered, in_window = _cell_masks(window=window, u=u, v=v)
-    missing = covered & ~in_window & np.isfinite(u) & np.isfinite(v)
-    if np.any(missing):
-        raise NeedsWindowError(
-            west=float(np.amin(lon[missing])),
-            south=float(np.amin(lat[missing])),
-            east=float(np.amax(lon[missing])),
-            north=float(np.amax(lat[missing])),
-        )
     out = np.full(np.shape(lon), np.nan, dtype=np.float64)
-    ok = covered & in_window
-    if np.any(ok):
-        coords = np.vstack((v[ok] - window.row0, u[ok] - window.col0))
-        # Interpolated in double precision straight from the float32 window: no per-call copy of the whole window.
-        out[ok] = map_coordinates(window.values, coords, order=1, mode="constant", cval=np.nan, output=np.float64)
+    ok = np.isfinite(col) & np.isfinite(row)
+    out[ok] = _bilinear(window=window, u=col[ok] - 0.5, v=row[ok] - 0.5)
     return out
+
+
+def _bilinear(*, window: DemWindow, u: F64, v: F64) -> F64:
+    """Bilinear interpolation at fractional (column, row) positions of the cell centres; NaN where a corner is."""
+    j0, i0 = np.floor(u), np.floor(v)
+    fu, fv = u - j0, v - i0
+    j, i = j0.astype(np.intp), i0.astype(np.intp)
+    corner = window.cells(i=np.concatenate((i, i, i + 1, i + 1)), j=np.concatenate((j, j + 1, j, j + 1)))
+    z00, z01, z10, z11 = corner.reshape(4, -1)  # the four corners in one lookup
+    top = (1.0 - fu) * z00 + fu * z01
+    bottom = (1.0 - fu) * z10 + fu * z11
+    return np.asarray((1.0 - fv) * top + fv * bottom)
 
 
 def patch_edges(*, a: F64, b: F64) -> tuple[NDArray[np.intp], F64]:
@@ -251,29 +333,31 @@ class TerrainGrid:
     @property
     def steepness(self) -> F64:
         """Steepness in percent."""
-        return np.asarray(100.0 * np.hypot(self.dzdx, self.dzdy))
+        return np.asarray(PERCENT * np.hypot(self.dzdx, self.dzdy))
 
     @property
     def fall_bearing(self) -> F64:
         """Fall-line bearing in degrees clockwise from north."""
-        deg: F64 = np.degrees(np.arctan2(-self.dzdx, -self.dzdy))
-        bearing: F64 = np.mod(deg, 360.0)
-        return bearing
+        return fall_bearing(gx=self.dzdx, gy=self.dzdy)
 
-    def along_cross(self, *, ux: F64, uy: F64) -> tuple[F64, F64]:
-        """Along-grade g (positive downhill) and cross-slope c for travel along unit vectors (ux, uy).
 
-        Args:
-            ux: East components of the travel directions.
-            uy: North components of the travel directions.
+def fall_bearing(*, gx: F64, gy: F64) -> F64:
+    """The fall-line bearing of terrain gradients, degrees clockwise from north."""
+    return np.asarray(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0))
 
-        Returns:
-            (g, c) in percent.
-        """
-        g = -100.0 * (self.dzdx * ux + self.dzdy * uy)
-        s = self.steepness
-        c: F64 = np.sqrt(np.maximum(s * s - g * g, 0.0))
-        return g, c
+
+def along_cross(*, gx: F64, gy: F64, ux: F64, uy: F64) -> tuple[F64, F64]:
+    """Along-grade g (positive downhill) and cross-slope c, both %, of travel along unit vectors on terrain gradients.
+
+    Args:
+        gx: dz/dx of the terrain.
+        gy: dz/dy of the terrain.
+        ux: East components of the travel directions.
+        uy: North components of the travel directions.
+    """
+    g = -PERCENT * (gx * ux + gy * uy)
+    steep = PERCENT * np.hypot(gx, gy)
+    return np.asarray(g), np.asarray(np.sqrt(np.maximum(steep**2 - g**2, 0.0)))
 
 
 def grid(
@@ -326,15 +410,3 @@ def gradient_at(*, window: DemWindow, frame: LocalFrame, xy: F64, h: float) -> t
     lon, lat = frame.to_lonlat(x=pts[:, 0], y=pts[:, 1])
     z = elevation(window=window, lon=lon, lat=lat).reshape(-1, 4)
     return np.asarray((z[:, 0] - z[:, 1]) / (2 * h)), np.asarray((z[:, 2] - z[:, 3]) / (2 * h))
-
-
-def finite(*, values: F64) -> NDArray[np.bool_]:
-    """Mark the known terrain.
-
-    Args:
-        values: Elevations or derived values.
-
-    Returns:
-        True where finite.
-    """
-    return np.isfinite(values)

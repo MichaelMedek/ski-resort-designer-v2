@@ -3,35 +3,45 @@
 Design your dream ski resort on real Alpine terrain, right in your browser.
 Pick a real resort, sketch a slope with a few clicks, drop in a lift, or let the planner extend the resort into new terrain for you.
 
-![Full resort in 3D](documentation/images/00-hero.png)
+![Ischgl extended into the Fimbatal by 🪄 Extend](documentation/images/extend-fimbatal.jpg)
+
+*Ischgl/Samnaun – Silvretta Arena extended by 🪄 Extend over the whole Fimbatal, from the Gampenalp to the Fuorcla Tasna: 14 lifts (7 gondolas, 6 chairlifts, 1 aerial tram) and 33 slopes, planned in 37 s.*
 
 ## Open the app
 
 No install, no account: open **https://michaelmedek.github.io/ski-resort-designer-v2/** in a desktop browser (Chrome, Edge, Firefox or Safari).
 
-The first visit takes about 10 seconds behind a loading screen while the planner (about 30 MB) downloads, and each resort you choose then loads its data and terrain. Later visits are faster because the planner is cached.
+## What it can do
+
+Each example is one lasso drawn in the app on real resorts and real terrain; the planner proposes the lifts and slopes, and accepting them gives the design shown.
+
+| | |
+|---|---|
+| ![Flumserberg extended onto the Spitzmeilen plateau](documentation/images/extend-flumserberg.jpg) | ![Ischgl and Scuol joined](documentation/images/connect-ischgl-scuol.jpg) |
+| **🪄 Flumserberg onto the Spitzmeilen plateau:** from the Leist and the Maschgenkamm, 7 lifts (4 gondolas, 2 chairlifts, 1 aerial tram) and 14 slopes, planned in 19 s. | **🤝 Ischgl to Scuol:** Ischgl/Samnaun – Silvretta Arena and Scuol Motta Naluns joined by 4 gondolas and 4 slopes, skiable both ways, planned in 19 s. |
+| ![Ski Arlberg and Kappl joined](documentation/images/connect-arlberg-kappl.jpg) | ![See and Serfaus Fiss Ladis joined](documentation/images/connect-see-serfaus.jpg) |
+| **🤝 Ski Arlberg to Kappl:** joined by 3 gondolas and 4 slopes, skiable both ways, planned in 19 s. | **🤝 See to Serfaus Fiss Ladis:** joined by 2 gondolas and 6 slopes, skiable both ways, planned in 11 s. |
 
 ## What you can do
 
 | | |
 |---|---|
-| 🏔️ **Start from a real resort** | Search any resort in the Alps and load as many as you like. Their real lifts and slopes load onto a 3D terrain map. |
+| 🏔️ **Start from a real resort** | Search any resort in the Alps and load as many as you like. Exactly the lifts and slopes alpinfans assigns to each resort load onto a 3D terrain map; click an edge of the terrain to load the next stretch beyond it. |
+| 📊 **See each resort's figures** | The resort summary shows one connected resort at a time, picked from a list of every connected resort and its unconnected share, with its slopes, lifts and the unconnected objects nearest it. |
 | ⛷️ **Sketch a slope** | Click two or more points along the line you like. The planner routes a realistic run near your sketch, then works out its difficulty and width from the terrain. You set a different difficulty afterwards with ✏️ Edit if you like. |
 | 🚡 **Build a lift** | Choose a lift type and click the two stations. Pylons, the hanging cable (a straight track for a funicular) and the capacity are computed for you. |
-| 🤝 **Connect resorts** | Draw a lasso over two or more resorts. The planner proposes a chain of as few lifts as it finds inside the lasso, each with its own slope back down, that joins them so you ski between them both ways. |
-| 🪄 **Extend the resort** | Draw a lasso around new terrain. The planner proposes slopes and the lifts that serve them, strictly inside your lasso, and every proposal keeps the resort fully connected. |
+| 🤝 **Connect resorts** | Draw a lasso over two or more resorts. The planner proposes as few lifts as it finds inside the lasso, each with its own slope back down, plus the slopes that save a lift, joining them so you ski between them both ways; only where no such lift fits, a gondola or aerial tram you also ride down joins them. |
+| 🪄 **Extend the resort** | Draw a lasso around new terrain. The planner proposes slopes and the lifts that serve them, strictly inside your lasso; every lift leads somewhere, every station stands where real stations stand and reaches the slopes beside it, and every proposal keeps the resort fully connected. |
 | 🔗 **Edit everything** | Drag a station and every lift and slope attached to it follows and re-routes. Merge or delete nodes, cut a connection or add a node on a slope. Undo anything. |
 | 🧭 **Plan a route** | Pick two nodes and see the route between them with the fewest lifts or the shortest skiing, for each difficulty level. |
 | 💾 **Keep your work** | Save your design as a file on your computer and load it again any time; nothing is stored online and there is no autosave. |
 
 ## Get started in one minute
 
-1. Type a resort name, for example *Serfaus*, into 🔍 and press **Enter**.
+1. Type a resort name, for example *Ischgl*, into 🔍 and press **Enter**.
 2. Click **⛷️ Slope**, then click two or more points along the line you want. Double-click the last point.
 3. Click **💺 Chairlift**, click near the bottom of your new slope, then near its top.
 4. Click any slope or lift to see its statistics, profile and warnings in the right panel.
-
-The full walkthrough with screenshots is in the **[User Guide](documentation/DETAILS_UI.md)**.
 
 ## Documentation
 
@@ -43,22 +53,15 @@ The full walkthrough with screenshots is in the **[User Guide](documentation/DET
 ## Where the data comes from
 
 - **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) is the one and only source. Its lift and slope geometry, names and lift attributes (type, capacity, occupancy) are extracted per ski area and republished on Hugging Face as [`MichaelMedek/alpinfans_ski_areas`](https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas) under the ODbL licence of the original data, rebuilt by hand whenever the owner refreshes the data. No other lift or slope source is used.
+- **Place names:** the named peaks, saddles, cols, ridges, valleys, huts, lakes and localities of [OpenStreetMap](https://www.openstreetmap.org/copyright), extracted at build time from the [Geofabrik](https://download.geofabrik.de) extracts of the Alpine countries and their neighbouring regions, ship in the same dataset next to each area's slopes and lifts: every area file holds its place layer, each named point within the area's bounding box plus 0.05° with its kind and its EuroDEM elevation, so the dataset is the alpinfans data plus the extracted OSM place names; generated slopes and lifts are named after them, and the app never asks any other service.
 - **Terrain:** [EuroDEM](https://www.mapsforeurope.org/datasets/euro-dem) © EuroGeographics (about 60 m resolution), cropped to the Alps and hosted on Hugging Face as [`MichaelMedek/alps_eurodem`](https://huggingface.co/datasets/MichaelMedek/alps_eurodem). It is the one and only terrain source.
-- **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA), as the background picture only.
+- **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA) tiles, draped over the loaded terrain only.
 
-**Attribution:** the alpinfans data is built from [OpenSkiMap](https://openskimap.org), which in turn is built from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, and it is licensed under the [ODbL](https://opendatacommons.org/licenses/odbl/).
-
-The 3D terrain you see is exactly the terrain the planner computes on.
+**Attribution:** the alpinfans data is built from [OpenSkiMap](https://openskimap.org), which in turn is built from [OpenStreetMap](https://www.openstreetmap.org/copyright) contributors, and the place layer comes from OpenStreetMap directly; both are licensed under the [ODbL](https://opendatacommons.org/licenses/odbl/).
 
 ## Predecessor
 
-[ski-resort-designer](https://github.com/MichaelMedek/ski-resort-designer) (*Alpin Architect*) is the original Streamlit and desktop app. Version 2 keeps its workflow and engineering rules, and adds:
-
-- a faster static 3D map;
-- real resorts as the starting point instead of a blank map;
-- sketch-to-slope routing with automatic difficulty;
-- lift capacity;
-- automatic resort extension.
+[ski-resort-designer](https://github.com/MichaelMedek/ski-resort-designer) (*Alpin Architect*) is the original Streamlit and desktop app; version 2 keeps its workflow and engineering rules and adds a static 3D map, real resorts, sketch-to-slope routing with automatic difficulty, lift capacity and automatic resort extension.
 
 ---
 
@@ -91,12 +94,13 @@ npm run preview                          # opens the app in Chrome with the loca
 cd ../.. && python3 -m http.server 8000 --directory docs  # the static app as GitHub Pages serves it
 ```
 
-Rebuild the data on your own machine (nothing runs on a schedule):
+Rebuild the data on your own machine (nothing runs on a schedule). The place layer reads the 18 Geofabrik extracts the build lists, 7.3 GB, from `data/src/osm`; a build that misses one stops and prints the `curl` command of every extract and its polygon, for example `curl -L -o data/src/osm/austria-latest.osm.pbf https://download.geofabrik.de/europe/austria-latest.osm.pbf` and `curl -L -o data/src/osm/austria.poly https://download.geofabrik.de/europe/austria.poly`.
 
 ```bash
-python scripts/build_data.py             # alpinfans PMTiles → data/hf, with the quality figures
+pip install -e '.[data]'                  # the laptop-only build tools, pyosmium among them
+python scripts/build_data.py             # alpinfans PMTiles + OSM extracts → data/hf, with the quality figures
 python scripts/build_data.py --upload    # publish data/hf to the Hugging Face dataset (needs `hf auth login`)
-cd scripts && python learn.py --calibrate  # learn rules.json from the 60 learning resorts
+cd scripts && python learn.py  # learn rules.json from the learning resorts
 python backtest.py                       # held-out validation report and regression thresholds
 python make_fixtures.py                  # the small committed test fixtures
 cd .. && python scripts/vendor_runtime.py  # pinned runtime and skicore wheel into docs/vendor, rules.json into docs

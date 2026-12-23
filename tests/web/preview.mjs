@@ -32,11 +32,15 @@ const isServerUp = async () => {
  * @returns {Promise<void>} resolves when the server is up
  */
 const waitForServer = async () => {
-  if (await isServerUp()) {
-    return;
+  const up = await isServerUp();
+  if (!up) {
+    await sleep(POLL_MS);
+    await waitForServer();
+  } else if (up) {
+    // The server answers: the preview opens.
+  } else {
+    throw new Error("unreachable: the server is up or not");
   }
-  await sleep(POLL_MS);
-  await waitForServer();
 };
 
 await waitForServer();

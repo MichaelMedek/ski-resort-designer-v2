@@ -46,13 +46,11 @@ const frame = (dMax, zMin, zMax) => {
   /**
    * The horizontal position of a distance.
    * @param {number} d - the distance
-   * @returns {number} the position
    */
   const x = (d) => PAD.left + ((W - PAD.left - PAD.right) * d) / Math.max(dMax, 1);
   /**
    * The vertical position of a height.
    * @param {number} z - the height
-   * @returns {number} the position
    */
   const y = (z) => H - PAD.bottom - ((H - PAD.top - PAD.bottom) * (z - zMin)) / span;
   const svg = el("svg", { viewBox: `0 0 ${W} ${H}`, class: "profile", role: "img" });
@@ -79,11 +77,28 @@ const frame = (dMax, zMin, zMax) => {
 /**
  * Steepness relative to the profile's own steepest segment, so the ramp needs no grade thresholds.
  * @param {number} t - 0 for the gentlest, 1 for the steepest
- * @returns {string} the colour
  */
 const rampColour = (t) => {
   const c = CHANNELS.map((channel) => Math.round(FLAT_RGB[channel] + (STEEP_RGB[channel] - FLAT_RGB[channel]) * t));
   return `rgb(${c.join(",")})`;
+};
+
+/**
+ * A segment's grade as a share of the steepest one, 0 on a slope without any grade.
+ * @param {number} grade - the segment's grade
+ * @param {number} steepest - the steepest grade
+ * @returns {number} the share, from 0 to 1
+ */
+const steepnessShare = (grade, steepest) => {
+  const isSloped = steepest > 0;
+  const isFlat = !isSloped;
+  if (isSloped) {
+    return grade / steepest;
+  } else if (isFlat) {
+    return 0;
+  } else {
+    throw new Error("unreachable: a slope has a grade or not");
+  }
 };
 
 /**
@@ -99,7 +114,7 @@ export const slopeProfile = (slope) => {
   const grades = slope.grade.map((grade) => Math.abs(grade));
   const steepest = extremaOf(grades).max;
   for (const [i, g] of grades.entries()) {
-    const stroke = rampColour(steepest > 0 ? g / steepest : 0);
+    const stroke = rampColour(steepnessShare(g, steepest));
     svg.append(
       el("line", {
         x1: x(itemAt(d, i)),
@@ -128,7 +143,6 @@ export const liftProfile = (lift) => {
    * A polyline's points attribute.
    * @param {readonly number[]} ds - the distances
    * @param {readonly number[]} hs - the heights
-   * @returns {string} the points
    */
   const pts = (ds, hs) => ds.map((d, i) => `${x(d).toFixed(1)},${y(itemAt(hs, i)).toFixed(1)}`).join(" ");
   svg.append(

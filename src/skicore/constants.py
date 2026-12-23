@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """The single constants module: non-learned engineering values and protocol constants.
 
-Every value carries its provenance tag (ENG, W, MEAS, CHOICE) as documented in the algorithm theory; learned and
-calibrated values live in rules.json instead.
+Every value carries its provenance tag (ENG, W, MEAS, owner rule, or CHOICE architecture and CHOICE protocol outside
+the planning math) as documented in the algorithm theory; learned and calibrated values live in rules.json instead.
 """
 
 import math
@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
-from skicore.kinds import LiftType, RunClass
+from skicore.kinds import LiftType, PlaceKind, RunClass
 
 # --- terrain: the published EuroDEM file, used exactly as it is (MEAS) -----------------------------------------
 DEM_URL: Final = "https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif"
@@ -27,6 +27,8 @@ DEM_PREDICTOR_NONE: Final = 1  # MEAS
 DEM_DOWNLOAD_CHUNK: Final = 8192  # CHOICE architecture: streamed in 8 KB chunks
 DEM_DOWNLOAD_TIMEOUT_S: Final = 180.0  # CHOICE architecture
 METRES_PER_DEG: Final = 111320.0  # W equirectangular approximation
+PERCENT: Final = 100.0  # ENG a grade, an inclination or a share in percent is 100 per unit
+M2_PER_KM2: Final = 1.0e6  # ENG square metres per square kilometre
 # Terrain windows: initial window margin and the margin of work beyond it, in degrees (CHOICE architecture).
 WINDOW_MARGIN_DEG: Final = 0.05
 EXTENSION_MARGIN_DEG: Final = 0.025
@@ -37,31 +39,29 @@ PROFILE_MATRIX_BYTES: Final = 32 * 2**20
 # --- geometry windows and snapping ------------------------------------------------------------------------------
 STEEP_LONG_M: Final = 300.0  # ENG steep300 window
 STEEP_SHORT_M: Final = 100.0  # ENG steep100 window
-SNAP_M: Final = 30.0  # ENG new and generated ends snap to existing nodes within this distance
 CHAIKIN_PASSES: Final = 3  # W Chaikin smoothing passes
-CUT_LIMIT_M: Final = 2.5  # ENG grading cut/fill limit at a piste edge
-RESAMPLE_SKETCH_POINTS: Final = 6  # ENG a moved run is re-routed from its previous line resampled to 6 points
-CORE_LIFT_MIN: Final = 5  # CHOICE core-warning threshold
-MERGE_SPAN_MAX_M: Final = 500.0  # CHOICE node-merge span
+# CHOICE protocol: the points of the sketches the router is fitted and its corridor learned on; a sketch the
+# planner builds itself (a moved run, a slopeline) has the same, so the fitted weights hold for it.
+RESAMPLE_SKETCH_POINTS: Final = 6
 # CHOICE architecture: the largest array one vectorised planning step holds, bytes. A step holds a few such arrays at
 # once, so this keeps a lasso tool well inside the 4 GiB address space of the 32-bit WebAssembly runtime.
 PLAN_ARRAY_BYTES: Final = 16 * 2**20
 
 
 class WidthBand(NamedTuple):
-    """The engineering width range of a run class, m."""
+    """The width bounds of a run class, m: its widest piste, and the narrowest piste it is built at."""
 
-    w_min: float
-    w_max: float
+    w_max: float  # owner rule, approved on a visual review of real results; no norm or mapped run gives a width
+    w_min: float  # W the original app's minimum belt width
 
 
 WIDTH_BAND: Final[Mapping[RunClass, WidthBand]] = MappingProxyType(
-    {  # ENG
-        RunClass.NOVICE: WidthBand(10.0, 25.0),
-        RunClass.EASY: WidthBand(20.0, 35.0),
-        RunClass.INTERMEDIATE: WidthBand(25.0, 40.0),
-        RunClass.ADVANCED: WidthBand(20.0, 35.0),
-        RunClass.EXPERT: WidthBand(20.0, 35.0),
+    {
+        RunClass.NOVICE: WidthBand(w_max=25.0, w_min=10.0),
+        RunClass.EASY: WidthBand(w_max=35.0, w_min=20.0),
+        RunClass.INTERMEDIATE: WidthBand(w_max=40.0, w_min=25.0),
+        RunClass.ADVANCED: WidthBand(w_max=35.0, w_min=20.0),
+        RunClass.EXPERT: WidthBand(w_max=35.0, w_min=20.0),
     }
 )
 assert set(WIDTH_BAND) == set(RunClass)
@@ -76,23 +76,27 @@ class LiftParams(NamedTuple):
     span_max: float  # s_max, m (infinite for the aerial tram)
     clearance: float  # h_min, m
     sag: float  # sag factor
-    speed: float  # m/s
 
 
+# The line speed is no parameter here: each type's mean speed is learned from the published ride times (rules.json).
+# W de.wikipedia Schlepplift: a surface lift's haul rope runs at about 6 to 7 m, so its pylons hold it at 7 m, its
+# stations at 6 m and it keeps 6 m where a pylon could stand; every other value is an owner rule without a cited
+# source, approved on a visual review of the pylons, clearances and sag it gives real lifts.
 LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
-    {  # ENG pylons and cable; W Leitner and Wikipedia line speeds
-        LiftType.SURFACE_LIFT: LiftParams(15.0, 5.0, 30.0, 100.0, 10.0, 0.05, 3.0),
-        LiftType.CHAIRLIFT: LiftParams(25.0, 6.0, 50.0, 200.0, 15.0, 0.06, 5.0),
-        LiftType.GONDOLA: LiftParams(35.0, 6.0, 75.0, 300.0, 20.0, 0.06, 6.0),
-        LiftType.AERIAL_TRAM: LiftParams(60.0, 10.0, 100.0, float("inf"), 30.0, 0.06, 10.0),
-        # A funicular has no pylons, spans or sag; its stations sit at the terrain and its cars run at 10 m/s (W).
-        LiftType.FUNICULAR: LiftParams(0.0, 0.0, 100.0, float("inf"), 0.0, 0.0, 10.0),
+    {  # owner rule pylons and cable, but for the W surface-lift heights above
+        LiftType.SURFACE_LIFT: LiftParams(7.0, 6.0, 30.0, 100.0, 6.0, 0.05),
+        LiftType.CHAIRLIFT: LiftParams(25.0, 6.0, 50.0, 200.0, 15.0, 0.06),
+        LiftType.GONDOLA: LiftParams(35.0, 6.0, 75.0, 300.0, 20.0, 0.06),
+        LiftType.AERIAL_TRAM: LiftParams(60.0, 10.0, 100.0, float("inf"), 30.0, 0.06),
+        # A funicular has no pylons, spans or sag; its stations sit at the terrain.
+        LiftType.FUNICULAR: LiftParams(0.0, 0.0, 100.0, float("inf"), 0.0, 0.0),
     }
 )
 assert set(LIFT_PARAMS) == set(LiftType)
-MIN_LIFT_LENGTH_SPANS: Final = 3.0  # ENG minimum lift length = 3 s_min for placed and generated lifts
-LADDER_CLEARANCE_SHARE: Final = 0.5  # ENG second ladder rung: 50 % clearance
-LADDER_SPAN_FACTOR: Final = 2.0  # ENG third ladder rung: 2x span
+MIN_LIFT_LENGTH_SPANS: Final = 3.0  # owner rule: minimum lift length = 3 s_min for placed and generated lifts
+# Owner rule: every capacity the planner derives is rounded to the nearest 100 persons per hour, and never below one
+# such step; a published or user-set capacity stays exactly as given.
+CAPACITY_STEP_PPH: Final = 100.0
 
 # alpinfans lift type -> lift type (ENG). Railways and children's lifts (rope tows, moving carpets) are excluded.
 ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
@@ -110,6 +114,8 @@ ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
 )
 assert set(ALPINFANS_LIFT_TYPE.values()) == set(LiftType)
 # The documented exclusions: railways are no ropeway, and the planner never designs with children's lifts (owner).
+# Material ropeways (OSM aerialway=goods) and zip lines never reach alpinfans: OpenSkiMap's closed lift-type set, which
+# this table and these exclusions cover exactly, has no type for them, so one would be an unknown type, a crash.
 ALPINFANS_EXCLUDED_LIFT_TYPES: Final = frozenset({"railway", "rope_tow", "magic_carpet"})
 # alpinfans piste grade -> run class (ENG).
 ALPINFANS_DIFFICULTY: Final[Mapping[str, RunClass]] = MappingProxyType(
@@ -142,7 +148,7 @@ COORD_DECIMALS: Final = 6  # the dataset's coordinate precision
 # and heights no finer than the positions they come from.
 COORD_STEP_M: Final = 10.0**-COORD_DECIMALS * METRES_PER_DEG
 STITCH_TOL_M: Final = 3.0  # ENG endpoint chaining tolerance of the data build
-UNASSIGNED_CELL_DEG: Final = 0.25  # CHOICE grid cell of the features alpinfans assigns to no area
+UNASSIGNED_CELL_DEG: Final = 0.25  # CHOICE architecture: dataset grid of the features alpinfans assigns to no area
 BUILD_LIFT_LENGTH_MIN: Final = 0.99  # MEAS data-build gate: median stitched length / alpinfans length
 BUILD_FRAGMENTED_MAX: Final = 0.02  # MEAS data-build gate: share of lifts with more than one part
 
@@ -155,11 +161,6 @@ LEARN_MIN_KM: Final = 25.0
 LEARN_BBOX: Final = (4.6, 42.8, 16.9, 48.4)
 LEARN_UNTAKEN_MIN: Final = 0.6
 LEARN_UMBRELLA_NAMES: Final = frozenset({"Dolomiti Superski", "Ski amadé"})
-LEARN_MIN_RUN_M: Final = 300.0
-LEARN_MIN_RUN_DROP_M: Final = 50.0
-LEARN_MIN_RUN_GRADE: Final = 5.0
-LEARN_MAX_RUN_SINUOSITY: Final = 2.0
-LEARN_TOP_RADIUS_M: Final = 150.0  # runs starting within this distance of a lift top
 # The use alpinfans gives a mapped connection way, a walk between lifts and runs.
 LEARN_CONNECTION_USE: Final = "connection"
 LEARN_CONNECTOR_WORDS: Final = (
@@ -185,21 +186,149 @@ VALID_ROUTER_MIN_DROP_M: Final = 60.0
 VALID_SKETCH_JITTER_M: Final = 40.0
 VALID_RECALL_M: Final = 400.0
 VALID_COVERAGE_M: Final = 150.0
-# CHOICE free parameter: two lift lines within this angle of antiparallel that overlap along their direction run side
-# by side in opposite directions.
-OPPOSITE_ANGLE_DEG: Final = 25.0
+# A connect case is also joined on lassos whose sides each shift by up to this share of its padding, one per seed.
+VALID_CONNECT_JITTER: Final = 0.1
+VALID_CONNECT_SEEDS: Final = 6
+# W statistical convention: the learned commonness tables hold every whole percentile, and a tail beyond the extreme
+# percentile decays as the data do from the tail percentile to the extreme one.
+COMMON_PERCENTILES: Final = 101
+COMMON_TAIL_PCT: Final = 95
+COMMON_EXTREME_PCT: Final = 99
+# W Scott (1992), Multivariate Density Estimation: a d-variate Gaussian kernel density estimate of n points takes the
+# sample covariance times n^(-2 / (d + 4)) as its kernel covariance. The type posterior's joint density has d = 2
+# measures, the log length and the vertical of a line.
+JOINT_MEASURES: Final = 2
+# W statistical convention: a lift's typical range is p10-p90 of its type, its extreme range p1-p99; both are read
+# off the commonness table of the same measure.
+TYPICAL_PCT: Final = 90
+# Definition, no free parameter: the serving radius is the median distance from a real skiable cell to its nearest
+# run.
+SERVE_RADIUS_PCT: Final = 50
 ROUTER_SEARCH_RUNS: Final = 150
 PROTOCOL_SEED: Final = 20260101
 
 # --- real place names -----------------------------------------------------------------------------------------------
-# ENG: the significance of every name statistic, a one-sided binomial test at the 1 % level.
+# W statistical convention: the significance of every name statistic, a one-sided binomial test at the 1 % level.
 NAME_TEST_ALPHA: Final = 0.01
-# Definition: a word has at least two letters; a single letter is a label or an initial.
-NAME_WORD_MIN_LETTERS: Final = 2
-# W derived: the sphere radius whose degree of arc is METRES_PER_DEG, so place distances agree with every frame.
+# Derived from the frame's metres per degree (W equirectangular): the sphere radius whose degree of arc is
+# METRES_PER_DEG, so place distances agree with every frame.
 SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
 PROJECT_VERSION: Final = 4  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
 # 4: real lifts keep their published occupancy
+
+# --- glide: a skier on a run never comes to a stop --------------------------------------------------------------
+GRAVITY_M_S2: Final = 9.81  # ENG standard gravity
+KMH_PER_M_S: Final = 3.6  # ENG kilometres per hour in one metre per second
+# W Wolfsperger, Meyer & Gilgien (2021), The snow-friction of freestyle skis and snowboards predicted from snow
+# physical quantities, Front. Mech. Eng. 7:728722: alpine skis on winter snow (-1 to -20 C) glide at 0.04-0.06; the
+# high end, so a run that glides at it glides on every groomed winter piste.
+GLIDE_FRICTION: Final = 0.06
+GLIDE_DRAG_AREA_M2: Final = 0.529  # W same study: the representative wind-tunnel drag area of its skiers
+GLIDE_AIR_DENSITY_KG_M3: Final = 1.0  # W same study: the representative air density at ski-area altitude
+GLIDE_MASS_KG: Final = 80.0  # W same study: the representative skier mass
+# W Shealy, Ettlinger & Johnson (2005), How fast do winter sports participants travel on alpine slopes?, J. ASTM Int.
+# 2(7): the mean speed of skiers on alpine slopes in 2003; skiers brake to it, so it caps the speed carried onwards.
+GLIDE_CRUISE_KMH: Final = 44.5
+
+
+# --- names: the place layer and the placeholders ----------------------------------------------------------------
+# The OpenStreetMap tags that make a named feature a place of each kind, in priority order: a feature takes the kind
+# of the first that matches (ENG: the OSM tagging of peaks, saddles, passes, ridges, valleys, huts, lakes and
+# settlements; a water mapped as a fountain, river or basin is no lake).
+PLACE_TAGS: Final[tuple[tuple[str, frozenset[str], PlaceKind], ...]] = (
+    ("natural", frozenset({"peak"}), PlaceKind.PEAK),
+    ("natural", frozenset({"saddle"}), PlaceKind.SADDLE),
+    ("mountain_pass", frozenset({"yes"}), PlaceKind.COL),
+    ("natural", frozenset({"ridge", "arete"}), PlaceKind.RIDGE),
+    ("natural", frozenset({"valley"}), PlaceKind.VALLEY),
+    ("tourism", frozenset({"alpine_hut", "wilderness_hut"}), PlaceKind.HUT),
+    ("water", frozenset({"lake", "pond", "reservoir"}), PlaceKind.LAKE),
+    (
+        "place",
+        frozenset(
+            {
+                "city",
+                "town",
+                "village",
+                "hamlet",
+                "isolated_dwelling",
+                "farm",
+                "locality",
+                "suburb",
+                "neighbourhood",
+                "quarter",
+            }
+        ),
+        PlaceKind.LOCALITY,
+    ),
+)
+assert {k for _, _, k in PLACE_TAGS} == set(PlaceKind)
+# Owner decision (architecture, no planning value): the placeholder an accepted object shows until it is named, "New
+# <adjective> <noun> <type>", drawn from the combinations no object holds; a short and friendly vocabulary.
+PLACEHOLDER_PREFIX: Final = "New"
+PLACEHOLDER_ADJECTIVES: Final = (
+    "brave",
+    "bright",
+    "calm",
+    "cheerful",
+    "clever",
+    "cosy",
+    "curious",
+    "eager",
+    "fluffy",
+    "friendly",
+    "funny",
+    "gentle",
+    "happy",
+    "jolly",
+    "kind",
+    "lively",
+    "lucky",
+    "merry",
+    "nimble",
+    "patient",
+    "playful",
+    "proud",
+    "quiet",
+    "sunny",
+    "swift",
+    "tidy",
+    "witty",
+    "zesty",
+)
+PLACEHOLDER_NOUNS: Final = (
+    "badger",
+    "bear",
+    "beaver",
+    "chamois",
+    "eagle",
+    "falcon",
+    "finch",
+    "fox",
+    "hare",
+    "hedgehog",
+    "ibex",
+    "lynx",
+    "marmot",
+    "marten",
+    "otter",
+    "owl",
+    "pika",
+    "raven",
+    "robin",
+    "squirrel",
+    "stoat",
+    "swallow",
+    "wolf",
+    "wren",
+)
+assert len(set(PLACEHOLDER_ADJECTIVES)) == len(PLACEHOLDER_ADJECTIVES)
+assert len(set(PLACEHOLDER_NOUNS)) == len(PLACEHOLDER_NOUNS)
+# Owner rule: the one pattern of a generated name and of a placeholder, a place (or "New <adjective> <noun>") followed
+# by a neutral noun of the object's kind, as a type change keeps the name and a run's name holds no difficulty:
+# "Furgler Lift", "Furgler Run", "New funny bear Lift".
+NAME_TYPE_NOUNS: Final[Mapping[str, str]] = MappingProxyType({**{t.value: "Lift" for t in LiftType}, "slope": "Run"})
+assert set(NAME_TYPE_NOUNS) == {*(t.value for t in LiftType), "slope"}

@@ -6,7 +6,7 @@ Any other kind, a missing key or a non-finite coordinate is a ContractError, nev
 
 import json
 from dataclasses import dataclass, replace
-from typing import Final
+from typing import Final, assert_never
 
 import numpy as np
 
@@ -20,14 +20,30 @@ from skicore.constants import (
 )
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.jsonvalue import Json, json_arr, json_keys, json_num, json_nums, json_obj, json_rows, json_str
-from skicore.kinds import LiftType
+from skicore.jsonvalue import (
+    Json,
+    json_arr,
+    json_keys,
+    json_line,
+    json_num,
+    json_nums,
+    json_obj,
+    json_opt_num,
+    json_str,
+    json_with_keys,
+)
+from skicore.kinds import LiftType, PlaceKind
 
-AREA_KEYS = frozenset({"type", "id", "name", "bbox", "features"})
+AREA_KEYS = frozenset({"type", "id", "name", "bbox", "features", "places"})
 FEATURE_KEYS = frozenset({"type", "geometry", "properties"})
 # The one definition of every feature attribute besides its kind, texts then numbers, for the build and the import.
 LIFT_TEXTS = ("id", "name", "ref", "type", "status", "area")
 LIFT_NUMBERS = ("capacity", "duration", "occupancy", "bubble", "heating", "sections", "length", "ele_min", "ele_max")
+# The published counts and measures of a lift the planner reads: always a number, 0 means unpublished, a negative value
+# is none of them. Every other number is null where the source omits it; a feature carries every source attribute.
+LIFT_PUBLISHED = ("capacity", "duration", "occupancy", "length")
+assert set(LIFT_PUBLISHED) <= set(LIFT_NUMBERS)
+LIFT_NULLABLE = tuple(k for k in LIFT_NUMBERS if k not in LIFT_PUBLISHED)
 RUN_TEXTS = ("id", "name", "ref", "diff", "use", "groom", "status", "conv", "area")
 RUN_NUMBERS = ("lit", "oneway")
 LIFT_FIELDS = LIFT_TEXTS + LIFT_NUMBERS
@@ -35,10 +51,11 @@ RUN_FIELDS = RUN_TEXTS + RUN_NUMBERS
 NUMBER_FIELDS = frozenset(LIFT_NUMBERS + RUN_NUMBERS)
 LIFT_KEYS = frozenset({"kind", *LIFT_FIELDS})
 RUN_KEYS = frozenset({"kind", *RUN_FIELDS})
-LINE_MIN_POSITIONS: Final = 2  # a line has at least two positions
 POSITION_SIZE: Final = 2  # [lon, lat]
 MULTI_MIN_PARTS: Final = 2  # a MultiLineString has at least two parts
 BBOX_SIZE: Final = 4  # [w, s, e, n]
+# The one definition of a row of the place layer, for the build and the import.
+PLACE_ROW: Final = ("name", "kind", "lon", "lat", "ele")
 
 
 @dataclass(frozen=True, eq=False)
@@ -71,8 +88,18 @@ class RealRun:
 
 
 @dataclass(frozen=True, eq=False)
+class RealPlace:
+    """One named terrain point of the place layer: a peak, saddle, pass, ridge, hut, lake or locality."""
+
+    name: str
+    kind: PlaceKind
+    lonlat: F64  # (2,) lon, lat
+    ele: float  # m, the EuroDEM elevation at the point
+
+
+@dataclass(frozen=True, eq=False)
 class AreaData:
-    """One validated area or unassigned cell."""
+    """One validated resort area."""
 
     id: str
     name: str
@@ -80,6 +107,7 @@ class AreaData:
     lifts: tuple[RealLift, ...]
     runs: tuple[RealRun, ...]
     excluded: tuple[str, ...]  # source ids of the lifts outside the lift-type table, listed to the user
+    places: tuple[RealPlace, ...]  # the named terrain points within the area's terrain window
 
 
 def base_id(*, source_id: str) -> str:
@@ -102,30 +130,26 @@ def _num(*, obj: dict[str, Json], key: str, where: str) -> float:
     return json_num(value=obj[key], where=f"{where}.{key}")
 
 
-def _line(*, coords: Json, where: str) -> F64:
-    """A line of at least two [lon, lat] positions."""
-    points = json_rows(value=coords, where=where)
-    if len(points) < LINE_MIN_POSITIONS:
-        msg = f"{where}: a line needs at least two positions"
-        raise ContractError(msg)
-    if any(len(p) != POSITION_SIZE for p in points):
-        msg = f"{where}: positions are [lon, lat]"
-        raise ContractError(msg)
-    return np.asarray(points, dtype=np.float64)
-
-
 def _parts(*, geometry: Json, where: str, multi: bool) -> tuple[F64, ...]:
     g = json_keys(value=geometry, keys=frozenset({"type", "coordinates"}), where=f"{where}.geometry")
     if g["type"] == "LineString":
-        return (_line(coords=g["coordinates"], where=where),)
-    if g["type"] == "MultiLineString" and multi:
+        return (json_line(value=g["coordinates"], cols=POSITION_SIZE, where=where),)
+    elif g["type"] == "MultiLineString" and multi:
         parts = json_arr(value=g["coordinates"], where=where)
         if len(parts) < MULTI_MIN_PARTS:
             msg = f"{where}: a MultiLineString holds at least two parts"
             raise ContractError(msg)
-        return tuple(_line(coords=c, where=f"{where}[{k}]") for k, c in enumerate(parts))
-    msg = f"{where}: geometry {g['type']!r} is not allowed here"
-    raise ContractError(msg)
+        elif len(parts) >= MULTI_MIN_PARTS:
+            return tuple(json_line(value=c, cols=POSITION_SIZE, where=f"{where}[{k}]") for k, c in enumerate(parts))
+        else:
+            msg = "unreachable: a MultiLineString holds two parts or fewer"
+            raise ValueError(msg)
+    elif g["type"] != "MultiLineString" or not multi:
+        msg = f"{where}: geometry {g['type']!r} is not allowed here"
+        raise ContractError(msg)
+    else:
+        msg = f"unreachable: geometry {g['type']!r} is a line, an allowed multi-line or not allowed"
+        raise ValueError(msg)
 
 
 @dataclass
@@ -138,8 +162,20 @@ class _Collect:
 
 
 def _lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: _Collect) -> str:
-    for key in LIFT_NUMBERS:
-        _num(obj=p, key=key, where=where)
+    for key in LIFT_NULLABLE:
+        json_opt_num(value=p[key], where=f"{where}.{key}")
+    negative = next((key for key in LIFT_PUBLISHED if _num(obj=p, key=key, where=where) < 0), None)
+    if isinstance(negative, str):
+        msg = f"{where}.{negative}: a published value is never negative (0 means unpublished)"
+        raise ContractError(msg)
+    elif negative is None:
+        return _typed_lift(p=p, parts=parts, where=where, out=out)
+    else:
+        assert_never(negative)
+
+
+def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: _Collect) -> str:
+    """Collect a lift with valid published values by its alpinfans type: excluded, in the lift-type table or neither."""
     for key in LIFT_TEXTS:
         _str(obj=p, key=key, where=where)
     sid = _str(obj=p, key="id", where=where)
@@ -172,7 +208,7 @@ def _lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: _Colle
 
 def _run(*, p: dict[str, Json], line: F64, where: str) -> RealRun:
     for key in RUN_NUMBERS:
-        _num(obj=p, key=key, where=where)
+        json_opt_num(value=p[key], where=f"{where}.{key}")
     for key in RUN_TEXTS:
         _str(obj=p, key=key, where=where)
     return RealRun(
@@ -191,16 +227,24 @@ def _feature(*, feat: Json, where: str, out: _Collect) -> None:
     if f["type"] != "Feature":
         msg = f"{where}: type {f['type']!r} is not Feature"
         raise ContractError(msg)
-    props = json_obj(value=f["properties"], where=f"{where}.properties")
-    if "kind" not in props:
+    elif "kind" not in (props := json_obj(value=f["properties"], where=f"{where}.properties")):
         msg = f"{where}: properties without kind"
         raise ContractError(msg)
+    elif "kind" in props:
+        _kind_feature(f=f, props=props, where=where, out=out)
+    else:
+        msg = "unreachable: the properties hold a kind or not"
+        raise ValueError(msg)
+
+
+def _kind_feature(*, f: dict[str, Json], props: dict[str, Json], where: str, out: _Collect) -> None:
+    """Collect a feature of a known type with a kind: a lift or a run, never a duplicate."""
     kind = json_str(value=props["kind"], where=f"{where}.properties.kind")
     if kind == "lift":
-        p = json_keys(value=props, keys=LIFT_KEYS, where=f"{where}.properties")
+        p = json_with_keys(value=props, keys=LIFT_KEYS, where=f"{where}.properties")
         sid = _lift(p=p, parts=_parts(geometry=f["geometry"], where=where, multi=True), where=where, out=out)
     elif kind == "run":
-        p = json_keys(value=props, keys=RUN_KEYS, where=f"{where}.properties")
+        p = json_with_keys(value=props, keys=RUN_KEYS, where=f"{where}.properties")
         (line,) = _parts(geometry=f["geometry"], where=where, multi=False)
         run = _run(p=p, line=line, where=where)
         out.runs.append(run)
@@ -215,17 +259,18 @@ def _feature(*, feat: Json, where: str, out: _Collect) -> None:
     if key in out.seen:
         msg = f"{where}: duplicate {kind} {sid}"
         raise ContractError(msg)
-    out.seen.add(key)
+    elif key not in out.seen:
+        out.seen.add(key)
+    else:
+        msg = "unreachable: the feature is a duplicate or not"
+        raise ValueError(msg)
 
 
 def validate(*, geojson: Json) -> AreaData:
-    """Validate one HF area or unassigned-cell file exactly.
+    """Validate one HF area file exactly.
 
     Args:
         geojson: The parsed file.
-
-    Returns:
-        The validated area.
 
     Raises:
         ContractError: Any deviation from the area contract.
@@ -234,27 +279,66 @@ def validate(*, geojson: Json) -> AreaData:
     if area["type"] != "FeatureCollection":
         msg = f"area: type {area['type']!r} is not FeatureCollection"
         raise ContractError(msg)
+    elif area["type"] == "FeatureCollection":
+        return _collection(area=area)
+    else:
+        msg = "unreachable: the area is a FeatureCollection or not"
+        raise ValueError(msg)
+
+
+def _collection(*, area: dict[str, Json]) -> AreaData:
+    """Validate an area FeatureCollection: its id, its bounding box and every feature."""
     area_id = _str(obj=area, key="id", where="area")
     where0 = f"area {area_id}"
     box = json_nums(value=area["bbox"], where=f"{where0}.bbox")
     if len(box) != BBOX_SIZE:
         msg = f"{where0}.bbox: expected [w, s, e, n]"
         raise ContractError(msg)
-    if not (box[0] <= box[2] and box[1] <= box[3]):
+    elif not (ordered := box[0] <= box[2] and box[1] <= box[3]):
         msg = f"{where0}.bbox: west <= east and south <= north required"
         raise ContractError(msg)
-    features = json_arr(value=area["features"], where=f"{where0}.features")
-    out = _Collect(lifts=[], runs=[], excluded=[], seen=set())
-    for i, feat in enumerate(features):
-        _feature(feat=feat, where=f"{where0}.features[{i}]", out=out)
-    return AreaData(
-        id=area_id,
-        name=_str(obj=area, key="name", where="area"),
-        bbox=(box[0], box[1], box[2], box[3]),
-        lifts=tuple(out.lifts),
-        runs=tuple(out.runs),
-        excluded=tuple(out.excluded),
-    )
+    elif ordered:
+        features = json_arr(value=area["features"], where=f"{where0}.features")
+        out = _Collect(lifts=[], runs=[], excluded=[], seen=set())
+        for i, feat in enumerate(features):
+            _feature(feat=feat, where=f"{where0}.features[{i}]", out=out)
+        return AreaData(
+            id=area_id,
+            name=_str(obj=area, key="name", where="area"),
+            bbox=(box[0], box[1], box[2], box[3]),
+            lifts=tuple(out.lifts),
+            runs=tuple(out.runs),
+            excluded=tuple(out.excluded),
+            places=_places(value=area["places"], where=f"{where0}.places"),
+        )
+    else:
+        assert_never(ordered)
+
+
+def _places(*, value: Json, where: str) -> tuple[RealPlace, ...]:
+    """The place layer of a collection: every row [name, kind, lon, lat, ele]."""
+    return tuple(_place(value=row, where=f"{where}[{k}]") for k, row in enumerate(json_arr(value=value, where=where)))
+
+
+def _place(*, value: Json, where: str) -> RealPlace:
+    """One place row; a blank name, an unknown kind or a non-finite number breaks the contract."""
+    row = json_arr(value=value, where=where)
+    if len(row) != len(PLACE_ROW):
+        msg = f"{where}: a place row holds {list(PLACE_ROW)}, got {len(row)} fields"
+        raise ContractError(msg)
+    elif not (name := json_str(value=row[0], where=f"{where}.name")).strip():
+        msg = f"{where}: a place has a name"
+        raise ContractError(msg)
+    elif (kind := json_str(value=row[1], where=f"{where}.kind")) not in set(PlaceKind):
+        msg = f"{where}: unknown place kind {kind!r}"
+        raise ContractError(msg)
+    elif kind in set(PlaceKind):
+        lon, lat = json_num(value=row[2], where=f"{where}.lon"), json_num(value=row[3], where=f"{where}.lat")
+        ele = json_num(value=row[4], where=f"{where}.ele")
+        return RealPlace(name=name, kind=PlaceKind(kind), lonlat=np.asarray([lon, lat], dtype=np.float64), ele=ele)
+    else:
+        msg = f"unreachable: place kind {kind!r} is known or not"
+        raise ValueError(msg)
 
 
 def importable(*, area: AreaData) -> AreaData:

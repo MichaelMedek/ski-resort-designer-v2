@@ -7,19 +7,31 @@ with every valid system that grows the networks it touches.
 
 from collections.abc import Generator
 from dataclasses import dataclass
+from typing import assert_never
 
 import numpy as np
 
+from skicore.classify import classify
 from skicore.connect import MIN_NETWORKS, components, connect_networks
-from skicore.derive import DeriveCache
-from skicore.edits import distinct_points, points_z
-from skicore.errors import Refusal
-from skicore.fields import lasso_fits, plan_grid
-from skicore.geo import F64, frame_for
-from skicore.kinds import GENERATABLE, RefusalReason
+from skicore.derive import DeriveCache, measure_slope
+from skicore.errors import Done, Refusal
+from skicore.fields import PlanGrid, lasso_fits, plan_grid
+from skicore.geo import F64, LocalFrame, frame_for
+from skicore.kinds import GENERATABLE, Outcome, RefusalReason, RunClass
+from skicore.landing import points_z
 from skicore.model import Model
+from skicore.patterns import is_black
+from skicore.polyline import distinct_points
 from skicore.progress import Progress
-from skicore.propose import Ctx, Proposal, RouteBatch, build_loop, design_networks, lasso_networks, working_model
+from skicore.propose import (
+    Ctx,
+    Proposal,
+    RouteBatch,
+    build_loop,
+    design_networks,
+    lasso_networks,
+    runs_serve,
+)
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
 
@@ -29,66 +41,187 @@ _MIN_CLOSABLE_VERTICES = 2
 
 
 @dataclass(frozen=True, eq=False)
+class Lasso:
+    """An admitted lasso: a polygon whose planning grid fits the memory budget, in its own frame."""
+
+    ll: F64  # distinct vertices as (lon, lat) rows, without a closing vertex
+    frame: LocalFrame
+    xy: F64  # the vertices in the frame
+
+
+@dataclass(frozen=True, eq=False)
 class LassoInputs:
-    """What both lasso tools plan from: the design, the lasso and the session's terrain, rules and cache."""
+    """What both lasso tools plan from: the design, the admitted lasso and the session's terrain, rules and cache."""
 
     model: Model  # the current design
-    lasso: F64  # lasso vertices as (lon, lat) rows
+    lasso: Lasso
     window: DemWindow  # the terrain window holding the lasso
     rules: Rules
     cache: DeriveCache
 
 
-def _context(*, inputs: LassoInputs, empty: RefusalReason) -> Ctx | Refusal:
-    """The planning context of a lasso.
+def empty_reason(*, connecting: bool) -> RefusalReason:
+    """The refusal of a lasso tool itself for a lasso with nothing to work on."""
+    if connecting:
+        return RefusalReason.NOTHING_TO_CONNECT
+    elif not connecting:
+        return RefusalReason.NO_VALID_EXTENSION
+    else:
+        assert_never(connecting)
+
+
+def admit_lasso(*, model: Model, lasso: F64, rules: Rules, connecting: bool) -> Done[Lasso] | Refusal:
+    """Admit a lasso on what needs no terrain: its shape, a design with lifts and its planning grid's size.
 
     Args:
-        inputs: The design, the lasso and the session's terrain, rules and cache.
-        empty: The refusal of the tool itself for a lasso with nothing to work on.
+        model: The current design.
+        lasso: Lasso vertices as (lon, lat) rows.
+        rules: The planner rules.
+        connecting: Whether the lasso is for Connect rather than Extend.
 
     Returns:
-        The context, or the refusal of a lasso that is no polygon, leaves the terrain, exceeds the planning memory
-        budget, or touches no network.
+        The lasso, or the refusal of one that is no polygon, of a design without lifts, or of a lasso whose planning
+        grid exceeds the memory budget.
     """
-    model, window, rules = inputs.model, inputs.window, inputs.rules
-    ll = distinct_points(lonlat=inputs.lasso)
+    ll = distinct_points(lonlat=lasso)
     if len(ll) >= _MIN_CLOSABLE_VERTICES and np.array_equal(ll[0], ll[-1]):
         ll = ll[:-1]
-    if len(ll) < _MIN_POLYGON_VERTICES or not model.lifts:
-        return Refusal(reason=empty, detail={})
-    if points_z(window=window, lonlat=ll) is None:
-        return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
+    polygon = len(ll) >= _MIN_POLYGON_VERTICES and bool(model.lifts)
+    if not polygon:
+        return Refusal(reason=empty_reason(connecting=connecting), detail={})
+    elif polygon:
+        return _fitting(ll=ll, rules=rules)
+    else:
+        assert_never(polygon)
+
+
+def _fitting(*, ll: F64, rules: Rules) -> Done[Lasso] | Refusal:
+    """The lasso of a polygon, or the refusal of one whose planning grid exceeds the memory budget."""
     frame = frame_for(lonlat=ll)
     lasso_xy = frame.xy_of(lonlat=ll)
-    if not lasso_fits(lasso_xy=lasso_xy, rules=rules):
+    fits = lasso_fits(lasso_xy=lasso_xy, rules=rules)
+    if not fits:
         return Refusal(reason=RefusalReason.LASSO_TOO_LARGE, detail={})
-    pg = plan_grid(window=window, frame=frame, lasso_xy=lasso_xy, rules=rules)
-    if pg.n == 0:
+    elif fits:
+        return Done(value=Lasso(ll=ll, frame=frame, xy=lasso_xy))
+    else:
+        assert_never(fits)
+
+
+def _context(*, inputs: LassoInputs, connecting: bool) -> Done[Ctx] | Refusal:
+    """The planning context of an admitted lasso.
+
+    Args:
+        inputs: The design, the admitted lasso and the session's terrain, rules and cache.
+        connecting: Whether the lasso is for Connect rather than Extend.
+
+    Returns:
+        The context, or the refusal of a lasso that leaves the terrain or touches no network.
+    """
+    window, rules = inputs.window, inputs.rules
+    ll, frame, lasso_xy = inputs.lasso.ll, inputs.lasso.frame, inputs.lasso.xy
+    empty = empty_reason(connecting=connecting)
+    if points_z(window=window, lonlat=ll) is None:
+        return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
+    elif (pg := plan_grid(window=window, frame=frame, lasso_xy=lasso_xy, rules=rules)).n == 0:
         return Refusal(reason=empty, detail={})
+    elif pg.n != 0:
+        return _anchored(inputs=inputs, pg=pg, empty=empty)
+    else:
+        msg = "unreachable: the planning grid holds cells or none"
+        raise ValueError(msg)
+
+
+def _anchored(*, inputs: LassoInputs, pg: PlanGrid, empty: RefusalReason) -> Done[Ctx] | Refusal:
+    """The planning context of a lasso on terrain with a planning grid, or the refusal of one touching no network."""
+    model, window, rules = inputs.model, inputs.window, inputs.rules
+    frame, lasso_xy = inputs.lasso.frame, inputs.lasso.xy
     networks = design_networks(model=model, window=window, rules=rules)
     anchors = lasso_networks(model=model, networks=networks, frame=frame, lasso_xy=lasso_xy)
     if not anchors:
         return Refusal(reason=empty, detail={})
-    return Ctx(
-        model=model,
-        window=window,
-        rules=rules,
-        frame=frame,
-        lasso_xy=lasso_xy,
-        pg=pg,
-        cache=inputs.cache,
-        proposals=[],
-        n_generated=dict.fromkeys(GENERATABLE, 0),
-        routed={},
-        anchors=anchors,
-        networks=networks,
+    elif anchors:
+        return _ctx(inputs=inputs, pg=pg, networks=networks, anchors=anchors)
+    else:
+        msg = "unreachable: the lasso touches networks or none"
+        raise ValueError(msg)
+
+
+def _ctx(
+    *, inputs: LassoInputs, pg: PlanGrid, networks: tuple[frozenset[str], ...], anchors: frozenset[str]
+) -> Done[Ctx]:
+    """The planning context of a lasso that touches networks."""
+    model, window, rules = inputs.model, inputs.window, inputs.rules
+    frame, lasso_xy = inputs.lasso.frame, inputs.lasso.xy
+    return Done(
+        value=Ctx(
+            model=model,
+            window=window,
+            rules=rules,
+            frame=frame,
+            lasso_xy=lasso_xy,
+            pg=pg,
+            cache=inputs.cache,
+            proposals=[],
+            n_generated=dict.fromkeys(GENERATABLE, 0),
+            routed={},
+            searches={},
+            snapped={},
+            lifts={},
+            types={},
+            gates={},
+            entries={},
+            connectors={},
+            served_before=runs_serve(pg=pg, frame=frame, model=model, rules=rules),
+            anchors=anchors,
+            networks=networks,
+            black=design_black(model=model, window=window, rules=rules, cache=inputs.cache),
+        )
     )
+
+
+def design_classes(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache) -> dict[str, RunClass]:
+    """Every run's class as the design reads it: its published or set difficulty, otherwise its terrain's class.
+
+    Args:
+        model: The design.
+        window: The terrain window.
+        rules: The planner rules.
+        cache: The session's derivation cache, which holds every slope's measure.
+
+    Returns:
+        The class of every slope, by id.
+    """
+    return {
+        s.id: s.run_class(
+            terrain=classify(
+                steep300=measure_slope(slope=s, window=window, rules=rules, cache=cache).steep300, rules=rules
+            )
+        )
+        for s in model.slopes.values()
+    }
+
+
+def design_black(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache) -> frozenset[str]:
+    """The design's black runs: their class as the design reads it is black.
+
+    Args:
+        model: The design.
+        window: The terrain window.
+        rules: The planner rules.
+        cache: The session's derivation cache, which holds every slope's measure.
+
+    Returns:
+        The ids of the black runs.
+    """
+    classes = design_classes(model=model, window=window, rules=rules, cache=cache)
+    return frozenset(s for s, c in classes.items() if is_black(run_class=c))
 
 
 def extend(
     *, inputs: LassoInputs, progress: Progress
-) -> Generator[RouteBatch, list[F64 | None], list[Proposal] | Refusal]:
-    """Every valid system in the lasso, ranked.
+) -> Generator[RouteBatch, list[F64 | None], Done[list[Proposal]] | Refusal]:
+    """The best-ranked valid systems in the lasso, admitted until it is served as real domains are.
 
     Args:
         inputs: The design, the lasso and the session's terrain, rules and cache.
@@ -100,18 +233,26 @@ def extend(
     Yields:
         Route batches, answered with the routed lines.
     """
-    ctx = _context(inputs=inputs, empty=RefusalReason.NO_VALID_EXTENSION)
-    if isinstance(ctx, Refusal):
-        return ctx
-    yield from build_loop(ctx=ctx, progress=progress)
-    if not ctx.proposals:
-        return Refusal(reason=RefusalReason.NO_VALID_EXTENSION, detail={})
-    return ctx.proposals
+    made = _context(inputs=inputs, connecting=False)
+    if made.kind == Outcome.REFUSED:
+        return made
+    elif made.kind == Outcome.DONE:
+        ctx = made.value
+        yield from build_loop(ctx=ctx, progress=progress)
+        if not ctx.proposals:
+            return Refusal(reason=empty_reason(connecting=False), detail={})
+        elif ctx.proposals:
+            return Done(value=ctx.proposals)
+        else:
+            msg = "unreachable: the extension proposes systems or none"
+            raise ValueError(msg)
+    else:
+        assert_never(made)
 
 
 def connect(
     *, inputs: LassoInputs, progress: Progress
-) -> Generator[RouteBatch, list[F64 | None], list[Proposal] | Refusal]:
+) -> Generator[RouteBatch, list[F64 | None], Done[list[Proposal]] | Refusal]:
     """The joining of the networks the lasso touches into one, as proposals.
 
     Args:
@@ -119,19 +260,36 @@ def connect(
         progress: The progress reporter.
 
     Returns:
-        The proposals, or the refusal when the lasso touches fewer than two networks, is too large to plan, or no
-        chain of systems inside it joins them.
+        The proposals, or the refusal when the lasso touches fewer than two networks or not even two-way lifts fit
+        inside it between them.
 
     Yields:
         Route batches, answered with the routed lines.
     """
-    ctx = _context(inputs=inputs, empty=RefusalReason.NOTHING_TO_CONNECT)
-    if isinstance(ctx, Refusal):
-        return ctx
-    model = inputs.model
-    if len(components(ctx=ctx, model=model)) < MIN_NETWORKS:
-        return Refusal(reason=RefusalReason.NOTHING_TO_CONNECT, detail={})
-    yield from connect_networks(ctx=ctx, progress=progress)
-    if len(components(ctx=ctx, model=working_model(base=model, proposals=ctx.proposals))) > 1:
-        return Refusal(reason=RefusalReason.NO_CONNECTION, detail={})
-    return ctx.proposals
+    made = _context(inputs=inputs, connecting=True)
+    if made.kind == Outcome.REFUSED:
+        return made
+    elif made.kind == Outcome.DONE:
+        joined = yield from _join(ctx=made.value, model=inputs.model, progress=progress)
+        return joined
+    else:
+        assert_never(made)
+
+
+def _join(
+    *, ctx: Ctx, model: Model, progress: Progress
+) -> Generator[RouteBatch, list[F64 | None], Done[list[Proposal]] | Refusal]:
+    """The joining of the networks of a planning context, refused when it touches fewer than two."""
+    few = len(components(ctx=ctx, model=model)) < MIN_NETWORKS
+    if few:
+        return Refusal(reason=empty_reason(connecting=True), detail={})
+    elif not few:
+        joined = yield from connect_networks(ctx=ctx, progress=progress)
+        if joined:
+            return Done(value=ctx.proposals)
+        elif not joined:
+            return Refusal(reason=RefusalReason.NO_LIFT_FITS, detail={})
+        else:
+            assert_never(joined)
+    else:
+        assert_never(few)

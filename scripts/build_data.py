@@ -1,13 +1,8 @@
 # Copyright (c) 2026 Michael Medek
-"""Build the HF areas dataset from the alpinfans skimap PMTiles (laptop only, run by hand).
+"""Build the HF areas dataset from the alpinfans skimap PMTiles; invalid files and failed quality gates fail the build.
 
-Every z14 feature is clipped to its exact tile box and its parts are stitched per feature id. An area holds every
-feature whose own `area` attribute names it plus every feature alpinfans lists for it; features no area claims go
-into unassigned grid cells. Every attribute and status is kept; polygon runs (no line) are skipped, and a polygon
-lift fails the build. Every written file passes the planner's own validator, and the build fails on the quality gates.
-
-    python scripts/build_data.py            # local build into data/hf with the quality figures
-    python scripts/build_data.py --upload   # the owner publishes data/hf to Hugging Face
+Features are clipped to their z14 tile box and stitched per id with every attribute; an area gets alpinfans' members and
+the unclaimed features of its real network, the rest go unassigned. Polygon runs are skipped, polygon lifts fail.
 """
 
 import argparse
@@ -21,18 +16,33 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from itertools import pairwise, starmap
+from itertools import pairwise
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, TypedDict, assert_never, cast
 
 import mapbox_vector_tile
 import numpy as np
 import requests
+from build_places import (
+    EXTRACTS,
+    PlaceLayer,
+    area_places,
+    download_commands,
+    extract_file,
+    osm_places,
+    place_layer,
+    poly_file,
+    read_poly,
+)
 from huggingface_hub import HfApi
+from numpy.typing import NDArray
 from pmtiles.reader import MmapSource, all_tiles
-from sets import report
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import cKDTree
+from sets import HF_DIR, ROOT, report
 
-from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, base_id, validate
+from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, importable, validate
 from skicore.constants import (
     BUILD_FRAGMENTED_MAX,
     BUILD_LIFT_LENGTH_MIN,
@@ -43,19 +53,23 @@ from skicore.constants import (
     DEM_TIE_Y_ARCSEC,
     DEM_WIDTH,
     HF_AREAS_REPO,
-    METRES_PER_DEG,
     RETRIES,
     RETRY_BACKOFF_S,
     STITCH_TOL_M,
     UNASSIGNED_CELL_DEG,
+    UNASSIGNED_ID_PREFIX,
 )
+from skicore.geo import F64, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_nums, json_obj, json_rows, json_str, load_json
+from skicore.loading import lift_stations
+from skicore.places import sphere_xyz
+from skicore.polyline import points_to_polyline
+from skicore.rules import load_rules
 
-ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / "data"
 SRC = DATA / "src"
-HF_DIR = DATA / "hf"
 PASSED = DATA / "hf.passed"  # outside data/hf, so it is never published
+OSM_DIR = SRC / "osm"  # the Geofabrik extracts and their polygons, downloaded by the owner
 AF = "https://explorer.alpinfans.com/"
 AF_HEADERS = {"Origin": "https://explorer.alpinfans.com"}  # alpinfans answers CORS reads for its own origin
 ZOOM = 14
@@ -75,14 +89,26 @@ tags:
 
 # alpinfans ski areas (Alps)
 
-Lift and run lines of every alpinfans ski area inside the EuroDEM Alps coverage, one GeoJSON per area, for the Ski \
-Resort Designer v2. Built from the alpinfans skimap tiles, data version {version}, built {built} UTC.
+The alpinfans data plus the extracted OpenStreetMap place names: the lift and run lines of every alpinfans ski area \
+inside the EuroDEM Alps coverage, and the named terrain points around it, one GeoJSON per area, for the Ski Resort \
+Designer v2. Built from the alpinfans skimap tiles, data version {version}, and the Geofabrik OpenStreetMap extracts \
+{extracts}, built {built} UTC.
 
-- `index.json`: `[id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km]` per area, by downhill km.
-- `areas/<id[0:2]>/<id>.geojson`: the area's lifts and runs with every alpinfans attribute.
-- `unassigned.json` and `unassigned/<cell>.geojson`: lifts and runs that alpinfans assigns to no area, by grid cell.
+- `index.json`: `[id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km]` per area with a name and an operating \
+lift or confirmed downhill piste the Ski Resort Designer designs with, by downhill km.
+- `areas/<id[0:2]>/<id>.geojson`: the area's lifts and runs with every alpinfans attribute as published, null where \
+the tiles omit one, and its `places`: \
+`[name, kind, lon, lat, ele]` for every named peak, saddle, col, ridge, valley, hut, lake and locality of \
+OpenStreetMap \
+inside the area's bounding box plus 0.05°, with its EuroDEM elevation.
+- `unassigned.json` and `unassigned/<cell>.geojson`: lifts and runs that belong to no area, by grid cell.
 
-Attribution: data © OpenStreetMap contributors, via OpenSkiMap and alpinfans, under the ODbL.
+An area holds every feature alpinfans assigns it, plus every unassigned operating lift and confirmed downhill piste of \
+its real network: one whose end lies within the learned merge distance of a run line or lift station of the area, \
+directly or through other such features. A feature that joins nothing stays unassigned.
+
+Attribution: data © OpenStreetMap contributors, via OpenSkiMap and alpinfans and, for the places, via Geofabrik, \
+under the ODbL; elevations © EuroGeographics (EuroDEM).
 """
 
 # The pmtiles reader is unannotated: a memory-mapped byte reader, and every tile as ((z, x, y), gzipped bytes).
@@ -152,20 +178,19 @@ def _get_json_once(*, url: str) -> Json:
 
 
 def get_json(*, url: str) -> Json:
-    """A read from alpinfans with the bounded retry for external transient failures (3 attempts, linear backoff).
+    """A read from alpinfans with the bounded retry for external transient failures: RETRIES retries, linear backoff.
+
+    The first attempt and its RETRIES retries make RETRIES + 1 attempts; retry k waits RETRY_BACKOFF_S * k first.
 
     Args:
         url: The alpinfans URL.
-
-    Returns:
-        The parsed document.
     """
-    for attempt in range(RETRIES):
+    for retry in range(1, RETRIES + 1):
         try:
             return _get_json_once(url=url)
         except (requests.ConnectionError, requests.Timeout):
-            time.sleep(RETRY_BACKOFF_S * (attempt + 1))
-    return _get_json_once(url=url)
+            time.sleep(RETRY_BACKOFF_S * retry)
+    return _get_json_once(url=url)  # the last retry: its failure reaches the caller
 
 
 def download(*, url: str, path: Path) -> None:
@@ -195,9 +220,14 @@ def download(*, url: str, path: Path) -> None:
             with path.open("ab") as f:
                 for chunk in r.iter_content(chunk_size=1 << 20):
                     f.write(chunk)
-    if path.stat().st_size != total:
+    complete = path.stat().st_size == total
+    if not complete:
         msg = f"{path.name}: {path.stat().st_size} bytes, expected {total}"
         raise SystemExit(msg)
+    elif complete:
+        return
+    else:
+        assert_never(complete)
 
 
 # --- tiles -> clipped pieces ---------------------------------------------------------------------------------------
@@ -210,31 +240,40 @@ def _segment(*, x0: float, y0: float, x1: float, y1: float, ext: float) -> tuple
         The interval (t0, t1), or None when the segment misses the box.
     """
     dx, dy = x1 - x0, y1 - y0
-    t0, t1 = 0.0, 1.0
+    span: tuple[float, float] | None = (0.0, 1.0)
     for p, q in ((-dx, x0), (dx, ext - x0), (-dy, y0), (dy, ext - y0)):
-        if p == 0:
-            if q < 0:
-                return None
-            continue
-        t = q / p
-        if p < 0:
-            t0 = max(t0, t)
-        elif p > 0:
-            t1 = min(t1, t)
-        else:
-            msg = f"unreachable: a non-zero direction {p} is negative or positive"
-            raise ValueError(msg)
-        if t0 > t1:
-            return None
-    return t0, t1
+        span = _narrowed(span=span, p=p, q=q)
+    return span
+
+
+def _narrowed(*, span: tuple[float, float] | None, p: float, q: float) -> tuple[float, float] | None:
+    """One Liang-Barsky boundary applied to the interval; None once the segment misses the box, and from then on."""
+    if span is None or (p == 0 and q < 0):
+        return None
+    elif p == 0:
+        return span
+    elif p < 0:
+        return _nonempty(t0=max(span[0], q / p), t1=span[1])
+    elif p > 0:
+        return _nonempty(t0=span[0], t1=min(span[1], q / p))
+    else:
+        msg = f"unreachable: a direction {p} is zero, negative or positive"
+        raise ValueError(msg)
+
+
+def _nonempty(*, t0: float, t1: float) -> tuple[float, float] | None:
+    """The interval, None when it is empty."""
+    if t0 > t1:
+        return None
+    elif not t0 > t1:
+        return t0, t1
+    else:
+        msg = "unreachable: an interval is empty or not"
+        raise ValueError(msg)
 
 
 def _clip(*, pts: list[Point], ext: float) -> list[list[Point]]:
-    """Clip a polyline in tile units to the exact tile box [0, ext]^2.
-
-    Returns:
-        The pieces inside the box.
-    """
+    """Clip a polyline in tile units to the exact tile box [0, ext]^2."""
     out: list[list[Point]] = []
     cur: list[Point] = []
     for (x0, y0), (x1, y1) in pairwise(pts):
@@ -243,29 +282,27 @@ def _clip(*, pts: list[Point], ext: float) -> list[list[Point]]:
             if len(cur) >= LINE_MIN_POINTS:
                 out.append(cur)
             cur = []
-            continue
-        t0, t1 = span
-        a = (x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0))
-        b = (x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0))
-        if not cur or cur[-1] != a:
-            if len(cur) >= LINE_MIN_POINTS:
+        elif isinstance(span, tuple):
+            t0, t1 = span
+            a = (x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0))
+            b = (x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0))
+            if not cur or cur[-1] != a:
+                if len(cur) >= LINE_MIN_POINTS:
+                    out.append(cur)
+                cur = [a]
+            cur.append(b)
+            if t1 < 1.0:
                 out.append(cur)
-            cur = [a]
-        cur.append(b)
-        if t1 < 1.0:
-            out.append(cur)
-            cur = []
+                cur = []
+        else:
+            assert_never(span)
     if len(cur) >= LINE_MIN_POINTS:
         out.append(cur)
     return [c for c in out if len(set(c)) >= LINE_MIN_POINTS]
 
 
 def _to_lonlat(*, line: list[Point], x: int, y: int, ext: float) -> list[Point]:
-    """Tile units of tile (x, y) to lon/lat.
-
-    Returns:
-        The line in degrees.
-    """
+    """Tile units of tile (x, y) to lon/lat."""
     n = 2.0**ZOOM
     out: list[Point] = []
     for px, py in line:
@@ -286,53 +323,42 @@ class Feature:
 
 @dataclass
 class TileStats:
-    """What the tile reading saw and how often it had to fill in an unpublished value."""
+    """What the tile reading saw: the contract attributes the tiles omit and the texts they encode as integers."""
 
     tiles: int = 0
     polygon_runs: set[str] = field(default_factory=set)
-    unpublished: Counter[str] = field(default_factory=Counter)  # tile pieces per attribute the tiles omit
+    omitted: Counter[str] = field(default_factory=Counter)  # tile pieces per contract attribute the tiles omit
     text_as_number: Counter[str] = field(default_factory=Counter)  # String fields the tiles encode as integers
 
 
-def _unpublished(*, key: str) -> Json:
-    """The value alpinfans publishes for one it has not: 0 for a number, an empty text for a text."""
-    if key in NUMBER_FIELDS:
-        return 0
-    if key not in NUMBER_FIELDS:
-        return ""
-    msg = f"unreachable: {key} is a number field or not"
-    raise ValueError(msg)
-
-
 def attributes(*, props: dict[str, Json], kind: str, keys: tuple[str, ...], stats: TileStats) -> dict[str, Json]:
-    """Every contract attribute of a tile feature, with the tiles' encoding undone.
+    """Every attribute of a tile feature as the source publishes it, with the tiles' encoding undone.
 
-    Declared String fields the tiles encode as integers become their text again; attributes the tiles omit are
-    alpinfans' unpublished values.
+    Declared String fields the tiles encode as integers become their text again; a contract attribute the tiles omit
+    is null, never an invented value, and every other attribute is copied unchanged.
 
     Returns:
-        The attributes by contract key.
+        The attributes by key.
 
     Raises:
         SystemExit: A text field holds neither text nor an integer.
     """
     out: dict[str, Json] = {}
-    for k in keys:
-        if k not in props:
-            stats.unpublished[f"{kind}.{k}"] += 1
-            out[k] = _unpublished(key=k)
-        elif k not in NUMBER_FIELDS and not isinstance(props[k], str):
-            if isinstance(props[k], bool) or not isinstance(props[k], int):  # bool is an int subclass, never text
-                msg = f"{kind} {props['id']}: {k} is {props[k]!r}"
-                raise SystemExit(msg)
+    for k, v in props.items():
+        text = k in keys and k not in NUMBER_FIELDS
+        if not text or isinstance(v, str):
+            out[k] = v
+        elif isinstance(v, bool) or not isinstance(v, int):  # bool is an int subclass, never text
+            msg = f"{kind} {props['id']}: {k} is {v!r}"
+            raise SystemExit(msg)
+        elif isinstance(v, int):
             stats.text_as_number[f"{kind}.{k}"] += 1
-            out[k] = str(props[k])
-        elif k in NUMBER_FIELDS or isinstance(props[k], str):
-            out[k] = props[k]
+            out[k] = str(v)
         else:
-            msg = f"unreachable: {kind} {k} is unpublished, a number as text or as published"
-            raise ValueError(msg)
-    return out
+            assert_never(v)
+    omitted = [k for k in keys if k not in props]
+    stats.omitted.update(f"{kind}.{k}" for k in omitted)
+    return out | dict.fromkeys(omitted)
 
 
 def tile_lines(*, geometry: dict[str, Json], kind: str, fid: Json, where: str) -> list[list[Point]] | None:
@@ -353,14 +379,23 @@ def tile_lines(*, geometry: dict[str, Json], kind: str, fid: Json, where: str) -
         SystemExit: A polygon lift, or a geometry that is neither a line nor a polygon.
     """
     gtype = json_str(value=geometry["type"], where=where)
-    if gtype in {"Polygon", "MultiPolygon"}:
-        if kind == "run":
-            return None
+    if gtype in {"Polygon", "MultiPolygon"} and kind == "run":
+        return None
+    elif gtype in {"Polygon", "MultiPolygon"}:
         msg = f"{kind} {fid}: a {gtype} lift breaks the source contract (a lift is a line)"
         raise SystemExit(msg)
-    if gtype not in {"LineString", "MultiLineString"}:
+    elif gtype not in {"LineString", "MultiLineString"}:
         msg = f"{kind} {fid}: unexpected geometry {gtype}"
         raise SystemExit(msg)
+    elif gtype in {"LineString", "MultiLineString"}:
+        return _line_rows(geometry=geometry, gtype=gtype, where=where)
+    else:
+        msg = f"unreachable: geometry {gtype} is a polygon, a line or neither"
+        raise ValueError(msg)
+
+
+def _line_rows(*, geometry: dict[str, Json], gtype: str, where: str) -> list[list[Point]]:
+    """The lines of a LineString or MultiLineString geometry in tile units."""
     coords = json_arr(value=geometry["coordinates"], where=where)
     if gtype == "LineString":
         lines = [coords]
@@ -375,9 +410,8 @@ def tile_lines(*, geometry: dict[str, Json], kind: str, fid: Json, where: str) -
 def _tile_features(
     *, tile: dict[str, Json], x: int, y: int, feats: dict[tuple[str, str, str], Feature], stats: TileStats
 ) -> None:
-    for layer, kind, keys in (("lifts", "lift", LIFT_FIELDS), ("runs", "run", RUN_FIELDS)):
-        if layer not in tile:
-            continue
+    layers = (("lifts", "lift", LIFT_FIELDS), ("runs", "run", RUN_FIELDS))
+    for layer, kind, keys in ((layer, kind, keys) for layer, kind, keys in layers if layer in tile):
         where = f"tile {x}/{y} {layer}"
         content = json_obj(value=tile[layer], where=where)
         ext = json_num(value=content["extent"], where=where)
@@ -389,15 +423,17 @@ def _tile_features(
             )
             if lines is None:
                 stats.polygon_runs.add(str(props["id"]))
-                continue
-            attrs = attributes(props=props, kind=kind, keys=keys, stats=stats)
-            # By (kind, id, attributes): alpinfans ids are not unique, distinct features of either kind share them.
-            key = (kind, json_str(value=attrs["id"], where=where), json.dumps(attrs, sort_keys=True))
-            if key not in feats:
-                feats[key] = Feature(kind=kind, props=attrs)
-            for line in lines:
-                for piece in _clip(pts=line, ext=ext):
-                    feats[key].pieces.append(_to_lonlat(line=piece, x=x, y=y, ext=ext))
+            elif isinstance(lines, list):
+                attrs = attributes(props=props, kind=kind, keys=keys, stats=stats)
+                # By (kind, id, attributes): alpinfans ids are not unique, distinct features of either kind share them.
+                key = (kind, json_str(value=attrs["id"], where=where), json.dumps(attrs, sort_keys=True))
+                if key not in feats:
+                    feats[key] = Feature(kind=kind, props=attrs)
+                feats[key].pieces.extend(
+                    _to_lonlat(line=piece, x=x, y=y, ext=ext) for line in lines for piece in _clip(pts=line, ext=ext)
+                )
+            else:
+                assert_never(lines)
 
 
 def read_tiles(
@@ -420,9 +456,10 @@ def read_tiles(
     feats: dict[tuple[str, str, str], Feature] = {}
     stats = TileStats()
     with path.open("rb") as f:
-        for (z, x, y), data in every_tile(mmap_source(f)):
-            if z != ZOOM or not (x_lo <= x <= x_hi and y_lo <= y <= y_hi):
-                continue
+        tiles = every_tile(mmap_source(f))
+        for x, y, data in (
+            (x, y, data) for (z, x, y), data in tiles if z == ZOOM and x_lo <= x <= x_hi and y_lo <= y <= y_hi
+        ):
             stats.tiles += 1
             # The decoder builds only dicts, lists, numbers and strings, so a tile is a value of the Json shape.
             tile = cast(
@@ -435,13 +472,13 @@ def read_tiles(
 # --- stitching -------------------------------------------------------------------------------------------------------
 
 
-def _dist_m(a: Point, b: Point) -> float:
-    kx = METRES_PER_DEG * math.cos(math.radians((a[1] + b[1]) / 2))
-    return math.hypot((a[0] - b[0]) * kx, (a[1] - b[1]) * METRES_PER_DEG)
+def _dist_m(*, a: Point, b: Point) -> float:
+    return float(pair_distance(a=np.asarray([a], dtype=np.float64), b=np.asarray([b], dtype=np.float64)).item(0))
 
 
-def _length_m(line: list[Point]) -> float:
-    return sum(starmap(_dist_m, pairwise(line)))
+def _length_m(*, line: list[Point]) -> float:
+    xy = np.asarray(line, dtype=np.float64)
+    return float(np.sum(pair_distance(a=xy[:-1], b=xy[1:])))
 
 
 def _joined(*, chain: list[Point], piece: list[Point]) -> list[Point] | None:
@@ -450,15 +487,19 @@ def _joined(*, chain: list[Point], piece: list[Point]) -> list[Point] | None:
     Returns:
         The grown chain, or None when no end of the piece meets an end of the chain.
     """
-    if _dist_m(chain[-1], piece[0]) <= STITCH_TOL_M:
+    if _dist_m(a=chain[-1], b=piece[0]) <= STITCH_TOL_M:
         return [*chain, *piece[1:]]
-    if _dist_m(chain[-1], piece[-1]) <= STITCH_TOL_M:
+    elif _dist_m(a=chain[-1], b=piece[-1]) <= STITCH_TOL_M:
         return [*chain, *piece[::-1][1:]]
-    if _dist_m(chain[0], piece[-1]) <= STITCH_TOL_M:
+    elif _dist_m(a=chain[0], b=piece[-1]) <= STITCH_TOL_M:
         return piece[:-1] + chain
-    if _dist_m(chain[0], piece[0]) <= STITCH_TOL_M:
+    elif _dist_m(a=chain[0], b=piece[0]) <= STITCH_TOL_M:
         return piece[::-1][:-1] + chain
-    return None
+    elif not _dist_m(a=chain[0], b=piece[0]) <= STITCH_TOL_M:
+        return None
+    else:
+        msg = "unreachable: an end of the piece meets an end of the chain or none does"
+        raise ValueError(msg)
 
 
 def stitch(*, pieces: list[list[Point]]) -> list[list[Point]]:
@@ -470,26 +511,28 @@ def stitch(*, pieces: list[list[Point]]) -> list[list[Point]]:
     Returns:
         The stitched parts, longest first.
     """
-    todo = sorted(pieces, key=_length_m, reverse=True)
+    todo = sorted(pieces, key=lambda p: _length_m(line=p), reverse=True)
     parts: list[list[Point]] = []
     while todo:
         chain = todo.pop(0)
         grown = True
         while grown:
-            grown = False
-            for i, p in enumerate(todo):
-                joined = _joined(chain=chain, piece=p)
-                if joined is None:
-                    continue
-                chain = joined
-                todo.pop(i)
+            # The first piece, in order, that joins the chain; the scan stops there.
+            joins = enumerate(_joined(chain=chain, piece=p) for p in todo)
+            hit = next(((i, joined) for i, joined in joins if joined is not None), None)
+            if hit is None:
+                grown = False
+            elif isinstance(hit, tuple):
+                chain = hit[1]
+                todo.pop(hit[0])
                 grown = True
-                break
+            else:
+                assert_never(hit)
         parts.append(chain)
     return parts
 
 
-def _rounded(line: list[Point]) -> list[list[float]]:
+def _rounded(*, line: list[Point]) -> list[list[float]]:
     out: list[list[float]] = []
     for lon, lat in line:
         p = [round(lon, COORD_DECIMALS), round(lat, COORD_DECIMALS)]
@@ -507,13 +550,10 @@ def geojson_features(*, feat: Feature) -> list[GeoFeature]:
     Args:
         feat: The tile feature.
 
-    Returns:
-        Its dataset features.
-
     Raises:
         ValueError: The kind is neither lift nor run.
     """
-    parts = [p for p in (_rounded(x) for x in stitch(pieces=feat.pieces)) if len(p) >= LINE_MIN_POINTS]
+    parts = [p for p in (_rounded(line=x) for x in stitch(pieces=feat.pieces)) if len(p) >= LINE_MIN_POINTS]
     props: dict[str, Json] = {"kind": feat.kind, **feat.props}
     if feat.kind == "lift":
         geom: LineGeometry | MultiLineGeometry
@@ -525,11 +565,9 @@ def geojson_features(*, feat: Feature) -> list[GeoFeature]:
             msg = "unreachable: a lift has one part or not"
             raise ValueError(msg)
         return [{"type": "Feature", "geometry": geom, "properties": props}]
-    if feat.kind == "run":
-        if len(parts) == 1:
-            return [
-                {"type": "Feature", "geometry": {"type": "LineString", "coordinates": parts[0]}, "properties": props}
-            ]
+    elif feat.kind == "run" and len(parts) == 1:
+        return [{"type": "Feature", "geometry": {"type": "LineString", "coordinates": parts[0]}, "properties": props}]
+    elif feat.kind == "run":
         return [
             {
                 "type": "Feature",
@@ -538,7 +576,11 @@ def geojson_features(*, feat: Feature) -> list[GeoFeature]:
             }
             for k, part in enumerate(parts)
         ]
-    raise ValueError(feat.kind)
+    elif feat.kind not in {"lift", "run"}:
+        raise ValueError(feat.kind)
+    else:
+        msg = f"unreachable: kind {feat.kind} is a lift, a run or neither"
+        raise ValueError(msg)
 
 
 def extent(*, features: list[GeoFeature]) -> Box:
@@ -569,9 +611,6 @@ def union(*, a: Box, b: Box) -> Box:
     Args:
         a: One box (w, s, e, n).
         b: The other box.
-
-    Returns:
-        Their union.
     """
     return min(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), max(a[3], b[3])
 
@@ -611,17 +650,18 @@ def listing_key(*, kind: str, props: dict[str, Json]) -> tuple[Json, ...]:
         kind: lift or run.
         props: The feature's attributes.
 
-    Returns:
-        The listing key.
-
     Raises:
         ValueError: The kind is neither lift nor run.
     """
     if kind == "lift":
         return ("lift", props["id"], props["name"], props["type"], props["area"])
-    if kind == "run":
+    elif kind == "run":
         return ("run", props["id"], props["name"], props["diff"])
-    raise ValueError(kind)
+    elif kind not in {"lift", "run"}:
+        raise ValueError(kind)
+    else:
+        msg = f"unreachable: kind {kind} is a lift, a run or neither"
+        raise ValueError(msg)
 
 
 def listed(*, area: Json) -> set[tuple[Json, ...]]:
@@ -629,9 +669,6 @@ def listed(*, area: Json) -> set[tuple[Json, ...]]:
 
     Args:
         area: The area file.
-
-    Returns:
-        Its listing keys.
     """
     a = json_obj(value=area, where="area file")
     lifts = {
@@ -662,9 +699,6 @@ def cell_key(*, lonlat: list[float]) -> str:
 
     Args:
         lonlat: The position [lon, lat].
-
-    Returns:
-        The cell key.
     """
     return f"{math.floor(lonlat[0] / UNASSIGNED_CELL_DEG)}_{math.floor(lonlat[1] / UNASSIGNED_CELL_DEG)}"
 
@@ -681,7 +715,10 @@ def first_point(*, feature: GeoFeature) -> list[float]:
     g = feature["geometry"]
     if g["type"] == "LineString":
         return g["coordinates"][0]
-    return g["coordinates"][0][0]
+    elif g["type"] == "MultiLineString":
+        return g["coordinates"][0][0]
+    else:
+        assert_never(g)
 
 
 def _unassigned(
@@ -697,6 +734,15 @@ def _unassigned(
         assert_never(covered)
 
 
+def _claims(*, meta: dict[str, Json]) -> defaultdict[tuple[Json, ...], set[str]]:
+    """The areas whose alpinfans file lists each listing key."""
+    claims: defaultdict[tuple[Json, ...], set[str]] = defaultdict(set)
+    for aid, a in meta.items():
+        for lk in listed(area=a):
+            claims[lk].add(aid)
+    return claims
+
+
 def assign(*, feats: dict[tuple[str, str, str], Feature], meta: dict[str, Json], cover: Box) -> Build:
     """Membership by each feature's own area attribute plus alpinfans' listed ids; unclaimed features by cell.
 
@@ -708,39 +754,210 @@ def assign(*, feats: dict[tuple[str, str, str], Feature], meta: dict[str, Json],
     Returns:
         The features of every area and cell.
     """
-    claims: defaultdict[tuple[Json, ...], set[str]] = defaultdict(set)
-    for aid, a in meta.items():
-        for lk in listed(area=a):
-            claims[lk].add(aid)
+    claims = _claims(meta=meta)
     areas: defaultdict[str, list[GeoFeature]] = defaultdict(list)
     cells: defaultdict[str, list[GeoFeature]] = defaultdict(list)
     lost: Counter[str] = Counter()
     for _, f in sorted(feats.items(), key=lambda kv: tuple(str(x) for x in kv[0])):
         out = geojson_features(feat=f)
-        if not out:
+        if out:
+            mine = set(claims[listing_key(kind=f.kind, props=f.props)])
+            area = json_str(value=f.props["area"], where=f"{f.kind} area")
+            if area in meta:
+                mine.add(area)
+            if mine:
+                for aid in sorted(mine):
+                    areas[aid].extend(out)
+            elif not area:
+                _unassigned(out=out, cover=cover, cells=cells, lost=lost)
+            elif area:
+                lost["area outside the coverage"] += 1
+            else:
+                msg = f"unreachable: a {f.kind} is claimed, unassigned or of an area beyond the coverage"
+                raise ValueError(msg)
+        elif not out:
             lost["degenerate line"] += 1
-            continue
-        mine = set(claims[listing_key(kind=f.kind, props=f.props)])
-        area = json_str(value=f.props["area"], where=f"{f.kind} area")
-        if area in meta:
-            mine.add(area)
-        if mine:
-            for aid in sorted(mine):
-                areas[aid].extend(out)
-        elif not area:
-            _unassigned(out=out, cover=cover, cells=cells, lost=lost)
-        elif area:
-            lost["area outside the coverage"] += 1
         else:
-            msg = f"unreachable: a {f.kind} is claimed, unassigned or of an area beyond the coverage"
+            msg = "unreachable: a feature has lines or not"
             raise ValueError(msg)
     return Build(areas=dict(areas), cells=dict(cells), report={"not written": dict(lost)})
+
+
+# --- the real network of an area -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class _Net:
+    """The features the planner designs with: each one's ends, its reach and the areas holding it.
+
+    A run reaches along its whole line, a lift only at its two stations; an end is a run's first or last point or a
+    lift station. Features are told apart by id and geometry, as alpinfans ids are not unique.
+    """
+
+    features: list[GeoFeature]
+    ends: list[F64]  # (2, 2) lon, lat per feature
+    reach: list[F64]  # (n, 2) lon, lat per feature
+    is_run: list[bool]
+    areas: list[frozenset[str]]  # the areas holding it; none for an unassigned feature
+
+
+def _feature_key(*, feature: GeoFeature) -> str:
+    return json.dumps([feature["properties"]["id"], feature["geometry"]], separators=(",", ":"))
+
+
+def _network_part(*, feature: GeoFeature) -> tuple[F64, F64, bool] | None:
+    """A feature's ends, reach and whether it is a run, where the planner designs with it; None for any other."""
+    doc = {"type": "FeatureCollection", "id": "f", "name": "", "bbox": list(extent(features=[feature])), "places": []}
+    doc["features"] = [feature]
+    a = importable(area=validate(geojson=load_json(text=json.dumps(doc))))
+    if a.runs:
+        line = a.runs[0].lonlat
+        return line[[0, -1]], line, True
+    elif a.lifts:
+        stations = lift_stations(lift=a.lifts[0])
+        return stations, stations, False
+    elif not a.lifts:
+        return None
+    else:
+        msg = "unreachable: a feature is a designed run, a designed lift or neither"
+        raise ValueError(msg)
+
+
+def _net(*, b: Build) -> _Net:
+    """Every network feature of the build once, with the areas that hold it."""
+    owners: dict[str, set[str]] = defaultdict(set)
+    found: dict[str, GeoFeature] = {}
+    for aid, fs in b.areas.items():
+        for f in fs:
+            key = _feature_key(feature=f)
+            owners[key].add(aid)
+            found[key] = f
+    for fs in b.cells.values():
+        for f in fs:
+            found.setdefault(_feature_key(feature=f), f)
+    net = _Net(features=[], ends=[], reach=[], is_run=[], areas=[])
+    for key, f in found.items():
+        part = _network_part(feature=f)
+        if part is not None:
+            net.features.append(f)
+            net.ends.append(part[0])
+            net.reach.append(part[1])
+            net.is_run.append(part[2])
+            net.areas.append(frozenset(owners[key]))
+    return net
+
+
+def _reach_points(*, net: _Net, step: float) -> tuple[F64, NDArray[np.intp]]:
+    """Points along every reach no farther apart than the step, with the feature each lies on."""
+    pts: list[F64] = []
+    owner: list[NDArray[np.intp]] = []
+    for k, (line, run) in enumerate(zip(net.reach, net.is_run, strict=True)):
+        if run:
+            seg = pair_distance(a=line[:-1], b=line[1:])
+            n = np.maximum(np.ceil(seg / step).astype(np.intp), 1)
+            t = np.concatenate([np.arange(m) / m for m in n.tolist()])
+            i = np.repeat(np.arange(len(seg)), n)
+            dense = np.vstack([line[i] + t[:, None] * (line[i + 1] - line[i]), line[-1:]])
+        elif not run:
+            dense = line
+        else:
+            assert_never(run)
+        pts.append(dense)
+        owner.append(np.full(len(dense), k, dtype=np.intp))
+    return np.vstack(pts), np.concatenate(owner)
+
+
+def _gap(*, net: _Net, i: int, j: int) -> float:
+    """The plane distance from the nearer end of feature i to the reach of feature j."""
+    reach = net.reach[j]
+    frame = frame_for(lonlat=np.vstack([reach, net.ends[i]]))
+    ends = frame.xy_of(lonlat=net.ends[i])
+    if net.is_run[j]:
+        return float(np.amin(points_to_polyline(points_xy=ends, line_xy=frame.xy_of(lonlat=reach))[0]))
+    if not net.is_run[j]:
+        return float(np.amin(pair_distance(a=np.repeat(net.ends[i], 2, axis=0), b=np.tile(reach, (2, 1)))))
+    msg = "unreachable: a reach is a run's line or a lift's stations"
+    raise ValueError(msg)
+
+
+def _joins(*, net: _Net, merge_m: float) -> list[tuple[int, int]]:
+    """Every pair of network features, one of them unassigned, where an end of one lies within merge_m of the other.
+
+    Merge distance is how far apart real ends are still one node, so such a feature continues the other's network.
+    The points along each reach only find the candidates; the exact distance decides, so their spacing changes nothing.
+    """
+    step = merge_m / 2
+    pts, owner = _reach_points(net=net, step=step)
+    tree = cKDTree(sphere_xyz(lonlat=pts))
+    ends = np.vstack(net.ends)
+    end_owner = np.repeat(np.arange(len(net.ends)), 2)
+    # A reach point lies within half a step of every point of its line, and a chord is never longer than the plane
+    # distance by more than a step at these lengths, so this radius finds every candidate.
+    near = cast("list[list[int]]", list(tree.query_ball_point(sphere_xyz(lonlat=ends), r=merge_m + step)))
+    loose = np.asarray([not a for a in net.areas], dtype=np.bool_)
+    pairs = {
+        (int(end_owner[e]), int(owner[q]))
+        for e, hits in enumerate(near)
+        for q in hits
+        if owner[q] != end_owner[e] and (loose[end_owner[e]] or loose[owner[q]])
+    }
+    return sorted((i, j) for i, j in pairs if _gap(net=net, i=i, j=j) <= merge_m)
+
+
+def attach_unassigned(*, b: Build, merge_m: float) -> tuple[Build, dict[str, list[GeoFeature]]]:
+    """Give each area the unassigned features of its real network, and keep every other one unassigned.
+
+    A feature joins via a chain of unassigned network features, each end within merge_m of the next one's run line or
+    lift station (the rule that makes real ends one node); only geometry decides, never a box.
+
+    Args:
+        b: The build with alpinfans' own membership.
+        merge_m: The learned merge distance, m.
+
+    Returns:
+        The build with the attached features moved into their areas, and the attached features by area id.
+    """
+    net = _net(b=b)
+    n = len(net.features)
+    pairs = _joins(net=net, merge_m=merge_m)
+    loose = [not a for a in net.areas]
+    inner = [(i, j) for i, j in pairs if loose[i] and loose[j]]
+    graph = csr_array((np.ones(len(inner)), ([i for i, _ in inner], [j for _, j in inner])), shape=(n, n))
+    _, label = connected_components(graph, directed=False)
+    reached: defaultdict[int, set[str]] = defaultdict(set)
+    for i, j in pairs:
+        if loose[i] and not loose[j]:
+            reached[int(label[i])] |= net.areas[j]
+        if loose[j] and not loose[i]:
+            reached[int(label[j])] |= net.areas[i]
+    attached: defaultdict[str, list[GeoFeature]] = defaultdict(list)
+    moved: set[str] = set()
+    for k in range(n):
+        if loose[k] and reached[int(label[k])]:
+            moved.add(_feature_key(feature=net.features[k]))
+            for aid in sorted(reached[int(label[k])]):
+                attached[aid].append(net.features[k])
+    areas = dict(b.areas)
+    for aid, fs in attached.items():
+        areas[aid] = [*_members(b=b, aid=aid), *fs]
+    cells = {
+        key: kept for key, fs in b.cells.items() if (kept := [f for f in fs if _feature_key(feature=f) not in moved])
+    }
+    return Build(areas=areas, cells=cells, report=b.report), dict(attached)
 
 
 # --- writing -------------------------------------------------------------------------------------------------------
 
 
-def write_collection(*, path: Path, fid: str, name: str, box: tuple[float, ...], features: list[GeoFeature]) -> None:
+@dataclass(frozen=True)
+class Content:
+    """What a collection holds: its lift and run features, and the rows of its place layer."""
+
+    features: list[GeoFeature]
+    places: list[Json]
+
+
+def write_collection(*, path: Path, fid: str, name: str, box: tuple[float, ...], content: Content) -> AreaData:
     """Write one FeatureCollection after the planner's own validator passed it.
 
     Args:
@@ -748,7 +965,10 @@ def write_collection(*, path: Path, fid: str, name: str, box: tuple[float, ...],
         fid: The collection id.
         name: The collection name.
         box: Its bounding box (w, s, e, n).
-        features: Its features.
+        content: Its features and its place rows.
+
+    Returns:
+        The collection as the planner validates it.
     """
     doc: dict[str, object] = {
         "type": "FeatureCollection",
@@ -756,11 +976,26 @@ def write_collection(*, path: Path, fid: str, name: str, box: tuple[float, ...],
         "name": name,
         "bbox": [round(v, COORD_DECIMALS) for v in box],
     }
-    doc["features"] = features
+    doc["features"] = content.features
+    doc["places"] = content.places
     text = json.dumps(doc, ensure_ascii=False, separators=(",", ":"))
-    validate(geojson=load_json(text=text))  # exactly the bytes written
+    data = validate(geojson=load_json(text=text))  # exactly the bytes written
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+    return data
+
+
+def searchable(*, area: AreaData) -> bool:
+    """Whether a search offers the area: it has a name and the planner designs with one of its lifts or runs.
+
+    Args:
+        area: A written area.
+
+    Returns:
+        Whether the index lists it.
+    """
+    used = importable(area=area)
+    return bool(area.name.strip()) and bool(used.lifts or used.runs)
 
 
 def quality(*, feats: dict[tuple[str, str, str], Feature]) -> dict[str, float]:
@@ -768,20 +1003,15 @@ def quality(*, feats: dict[tuple[str, str, str], Feature]) -> dict[str, float]:
 
     Args:
         feats: The stitched tile features.
-
-    Returns:
-        The quality figures by name.
     """
     ratios: list[float] = []
     parts: list[int] = []
-    for f in feats.values():
-        if f.kind != "lift":
-            continue
+    for f in (x for x in feats.values() if x.kind == "lift"):
         stitched = stitch(pieces=f.pieces)
         parts.append(len(stitched))
         length = json_num(value=f.props["length"], where="lift length")
         if length > 0:
-            ratios.append(sum(_length_m(p) for p in stitched) / length)
+            ratios.append(sum(_length_m(line=p) for p in stitched) / length)
     r = np.asarray(ratios, dtype=np.float64)
     return {
         "lifts": len(parts),
@@ -824,9 +1054,13 @@ def published_version() -> str | None:
     r = requests.get(f"https://huggingface.co/datasets/{HF_AREAS_REPO}/resolve/main/version.json", timeout=60)
     if r.status_code in {401, 404}:
         return None
-    r.raise_for_status()
-    doc = json_obj(value=cast("Json", r.json()), where="published version.json")
-    return str(doc["alpinfans_version"])
+    elif r.status_code not in {401, 404}:
+        r.raise_for_status()
+        doc = json_obj(value=cast("Json", r.json()), where="published version.json")
+        return str(doc["alpinfans_version"])
+    else:
+        msg = "unreachable: the dataset is published or not"
+        raise ValueError(msg)
 
 
 def upload() -> None:
@@ -837,19 +1071,22 @@ def upload() -> None:
     """
     doc = json_obj(value=load_json(text=(HF_DIR / "version.json").read_text()), where="version.json")
     version = doc["alpinfans_version"]
-    if not PASSED.exists() or PASSED.read_text() != version:
+    passed = PASSED.exists() and PASSED.read_text() == version
+    if not passed:
         msg = "data/hf is not a complete build that passed the quality gates; run the build first"
         raise SystemExit(msg)
-
-    api = HfApi()
-    api.create_repo(repo_id=HF_AREAS_REPO, repo_type="dataset", exist_ok=True)
-    api.upload_folder(
-        repo_id=HF_AREAS_REPO,
-        repo_type="dataset",
-        folder_path=str(HF_DIR),
-        delete_patterns=["areas/**", "unassigned/**"],
-        commit_message="Rebuild from the alpinfans skimap tiles",
-    )
+    elif passed:
+        api = HfApi()
+        api.create_repo(repo_id=HF_AREAS_REPO, repo_type="dataset", exist_ok=True)
+        api.upload_folder(
+            repo_id=HF_AREAS_REPO,
+            repo_type="dataset",
+            folder_path=str(HF_DIR),
+            delete_patterns=["areas/**", "unassigned/**"],
+            commit_message="Rebuild from the alpinfans skimap tiles",
+        )
+    else:
+        assert_never(passed)
 
 
 def _members(*, b: Build, aid: str) -> list[GeoFeature]:
@@ -872,44 +1109,66 @@ def _area_box(*, own: Box, fs: list[GeoFeature]) -> Box:
     raise ValueError(msg)
 
 
-def _write_areas(
-    *, b: Build, meta: dict[str, Json], near: list[list[Json]], cover: Box
-) -> tuple[list[list[Json]], dict[str, list[GeoFeature]]]:
-    """Write every area that lies inside the coverage.
+@dataclass(frozen=True)
+class Written:
+    """The areas a build wrote: the index rows a search offers, every written area's features and the unlisted names."""
+
+    index: list[list[Json]]  # by downhill km
+    features: dict[str, list[GeoFeature]]
+    unlisted: list[str]  # the names of the written areas a search does not offer
+
+
+def _write_areas(*, b: Build, meta: dict[str, Json], near: list[list[Json]], cover: Box, layer: PlaceLayer) -> Written:
+    """Write every area that lies inside the coverage; the index lists those a search offers.
 
     Returns:
-        The index rows, by downhill km, and the written features by area id.
+        The index rows, the written features and the unlisted area names.
     """
     index: list[list[Json]] = []
     written: dict[str, list[GeoFeature]] = {}
+    unlisted: list[str] = []
     by_id = {json_str(value=r[0], where="areas.json id"): r for r in near}
     for aid in sorted(meta):
         fs = _members(b=b, aid=aid)
-        w, s, e, n = json_nums(value=json_obj(value=meta[aid], where=aid)["bbox"], where=f"{aid} bbox")
-        box = _area_box(own=(w, s, e, n), fs=fs)
-        if not inside(box=box, within=cover):
+        own = json_nums(value=json_obj(value=meta[aid], where=aid)["bbox"], where=f"{aid} bbox")
+        box = _area_box(own=(own[0], own[1], own[2], own[3]), fs=fs)
+        covered = inside(box=box, within=cover)
+        if covered:
+            r = by_id[aid]
+            name = json_str(value=r[1], where=f"{aid} name")
+            content = Content(features=fs, places=area_places(layer=layer, box=box, where=f"{aid} {name}"))
+            offered = searchable(
+                area=write_collection(
+                    path=HF_DIR / "areas" / aid[:2] / f"{aid}.geojson", fid=aid, name=name, box=box, content=content
+                )
+            )
+            rounded: list[Json] = [round(v, COORD_DECIMALS) for v in box]
+            if offered:
+                index.append([aid, r[1], r[2], r[4], r[5], rounded, r[10], r[8]])
+            elif not offered:
+                unlisted.append(name)
+            else:
+                assert_never(offered)
+            written[aid] = fs
+        elif not covered:
             continue
-        r = by_id[aid]
-        name = json_str(value=r[1], where=f"{aid} name")
-        write_collection(path=HF_DIR / "areas" / aid[:2] / f"{aid}.geojson", fid=aid, name=name, box=box, features=fs)
-        rounded: list[Json] = [round(v, COORD_DECIMALS) for v in box]
-        index.append([aid, r[1], r[2], r[4], r[5], rounded, r[10], r[8]])
-        written[aid] = fs
+        else:
+            assert_never(covered)
     index.sort(key=lambda row: (-json_num(value=row[7], where="downhill km"), str(row[0])))
-    return index, written
+    return Written(index=index, features=written, unlisted=sorted(unlisted))
 
 
 def _write_cells(*, b: Build) -> list[list[Json]]:
-    """Write every unassigned cell.
-
-    Returns:
-        The unassigned.json rows.
-    """
+    """Write every unassigned cell."""
     cells: list[list[Json]] = []
     for key, fs in sorted(b.cells.items()):
         box = extent(features=fs)
         write_collection(
-            path=HF_DIR / "unassigned" / f"{key}.geojson", fid=f"cell:{key}", name="", box=box, features=fs
+            path=HF_DIR / "unassigned" / f"{key}.geojson",
+            fid=f"{UNASSIGNED_ID_PREFIX}{key}",
+            name="",
+            box=box,
+            content=Content(features=fs, places=[]),  # a cell belongs to no resort, whose terrain window holds places
         )
         rounded: list[Json] = [round(v, COORD_DECIMALS) for v in box]
         cells.append([key, rounded])
@@ -919,22 +1178,40 @@ def _write_cells(*, b: Build) -> list[list[Json]]:
 def _gated_features(*, tiles: Path, cover: Box) -> dict[tuple[str, str, str], Feature]:
     """Read the tiles and report them; nothing goes on when the quality gates are missed.
 
-    Returns:
-        The stitched tile features.
-
     Raises:
         SystemExit: A quality gate is missed.
     """
     feats, stats = read_tiles(path=tiles, box=cover)
     report(line=f"{stats.tiles} tiles, {len(feats)} line features, {len(stats.polygon_runs)} polygon runs skipped")
-    report(line=f"unpublished attributes (tile pieces): {dict(stats.unpublished)}")
+    report(line=f"contract attributes the tiles omit, written as null (tile pieces): {dict(stats.omitted)}")
     report(line=f"text fields encoded as integers (tile pieces): {dict(stats.text_as_number)}")
     q = quality(feats=feats)
     report(line=json.dumps(q))
-    if q["length_ratio_median"] < BUILD_LIFT_LENGTH_MIN or q["fragmented_share"] > BUILD_FRAGMENTED_MAX:
+    missed = q["length_ratio_median"] < BUILD_LIFT_LENGTH_MIN or q["fragmented_share"] > BUILD_FRAGMENTED_MAX
+    if missed:
         msg = f"quality gates missed, nothing written: {q}"
         raise SystemExit(msg)
-    return feats
+    elif not missed:
+        return feats
+    else:
+        assert_never(missed)
+
+
+def network_build(*, feats: dict[tuple[str, str, str], Feature], meta: dict[str, Json], cover: Box) -> Build:
+    """The membership alpinfans gives, with every unclaimed feature of an area's real network given to that area.
+
+    Args:
+        feats: The stitched tile features.
+        meta: Each area's alpinfans file by area id.
+        cover: The DEM coverage (w, s, e, n).
+
+    Returns:
+        The features of every area and cell.
+    """
+    merge_m = load_rules(text=(ROOT / "rules.json").read_text(encoding="utf-8")).hubs.merge_m
+    b, attached = attach_unassigned(b=assign(feats=feats, meta=meta, cover=cover), merge_m=merge_m)
+    report(line=f"{sum(map(len, attached.values()))} unassigned features join the network of {len(attached)} areas")
+    return b
 
 
 def build(*, force: bool) -> None:
@@ -947,9 +1224,18 @@ def build(*, force: bool) -> None:
         SystemExit: The version is already published and force is not set.
     """
     version = str(json_obj(value=get_json(url=f"{AF}data/version.json"), where="alpinfans version.json")["v"])
-    if version == published_version() and not force:
+    blocked = version == published_version() and not force
+    if blocked:
         msg = f"alpinfans {version} is already published; pass --force to rebuild"
         raise SystemExit(msg)
+    elif not blocked:
+        _build_version(version=version)
+    else:
+        assert_never(blocked)
+
+
+def _build_version(*, version: str) -> None:
+    """Build data/hf from one alpinfans version and mark it as passed."""
     cover = coverage()
     tiles = SRC / f"skimap-{version}.pmtiles"
     download(url=f"{AF}tiles/skimap-{version}.pmtiles", path=tiles)
@@ -966,13 +1252,15 @@ def build(*, force: bool) -> None:
     meta = area_files(version=version, ids=[json_str(value=r[0], where="areas.json id") for r in near])
     report(line=f"alpinfans {version}: {len(near)} areas with their point in the coverage")
     feats = _gated_features(tiles=tiles, cover=cover)
+    layer = _place_layer(cover=cover)
     PASSED.unlink(missing_ok=True)
-    b = assign(feats=feats, meta=meta, cover=cover)
+    b = network_build(feats=feats, meta=meta, cover=cover)
     for stale in ("areas", "unassigned"):  # this build's own output, rewritten completely
         if (HF_DIR / stale).exists():
             shutil.rmtree(HF_DIR / stale)
     HF_DIR.mkdir(parents=True, exist_ok=True)
-    index, written = _write_areas(b=b, meta=meta, near=near, cover=cover)
+    w = _write_areas(b=b, meta=meta, near=near, cover=cover, layer=layer)
+    index = w.index
     cells = _write_cells(b=b)
     built = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     (HF_DIR / "index.json").write_text(json.dumps(index, ensure_ascii=False, separators=(",", ":")))
@@ -980,12 +1268,41 @@ def build(*, force: bool) -> None:
     (HF_DIR / "version.json").write_text(
         json.dumps({"alpinfans_version": version, "built_utc": built, "n_areas": len(index)})
     )
-    (HF_DIR / "README.md").write_text(CARD.format(version=version, built=built))
+    (HF_DIR / "README.md").write_text(
+        CARD.format(version=version, built=built, extracts=", ".join(r.rsplit("/", 1)[-1] for r in EXTRACTS))
+    )
     names = {json_str(value=r[0], where="areas.json id"): json_str(value=r[1], where="areas.json name") for r in near}
-    shared = overlaps(areas=written, names=names)
+    shared = overlaps(areas=w.features, names=names)
     report(line=f"{len(index)} areas, {len(cells)} unassigned cells; not written: {b.report['not written']}")
     report(line=f"{len(shared)} area pairs share base feature ids; the largest: {shared[:10]}")
+    named = [x for x in w.unlisted if x.strip()]
+    report(line=f"unlisted in the index: {len(w.unlisted) - len(named)} unnamed areas and {len(named)} named areas")
+    report(line=f"named areas the planner designs nothing with: {json.dumps(named, ensure_ascii=False)}")
     PASSED.write_text(version)  # the build is complete and passed its gates
+
+
+def _place_layer(*, cover: Box) -> PlaceLayer:
+    """The place layer of the OpenStreetMap extracts the owner downloaded.
+
+    Raises:
+        SystemExit: An extract or its polygon is missing.
+    """
+    files = [f(folder=OSM_DIR, region=r) for r in EXTRACTS for f in (extract_file, poly_file)]
+    missing = [str(f) for f in files if not f.exists()]
+    if missing:
+        msg = f"OpenStreetMap extracts are missing: {missing}; download them first:\n" + "\n".join(
+            download_commands(folder=OSM_DIR)
+        )
+        raise SystemExit(msg)
+    elif not missing:
+        rings = [ring for r in EXTRACTS for ring in read_poly(path=poly_file(folder=OSM_DIR, region=r))]
+        places = osm_places(paths=[extract_file(folder=OSM_DIR, region=r) for r in EXTRACTS])
+        layer = place_layer(places=places, cover=cover, rings=rings)
+        report(line=f"{len(layer.rows)} named places with terrain from {len(EXTRACTS)} OpenStreetMap extracts")
+        return layer
+    else:
+        msg = "unreachable: some extract is missing or none is"
+        raise ValueError(msg)
 
 
 def main() -> None:
@@ -996,8 +1313,10 @@ def main() -> None:
     args = ap.parse_args(namespace=Args())
     if args.upload:
         upload()
-        return
-    build(force=args.force)
+    elif not args.upload:
+        build(force=args.force)
+    else:
+        assert_never(args.upload)
 
 
 if __name__ == "__main__":

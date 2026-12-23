@@ -12,7 +12,6 @@ export const STAGE_LABEL = Object.freeze({
   packages: "numpy/scipy",
   planner: "Planner ready",
   data: "Resort data",
-  cells: "Nearby lifts and runs",
   terrain: "Terrain",
   runs: "Draping slopes",
   classify: "Classifying slopes",
@@ -34,7 +33,7 @@ export const STAGE_LABEL = Object.freeze({
  * stages, which a unit test checks against the planner's enum both ways.
  * @type {readonly Stage[]}
  */
-export const CLIENT_STAGES = ["runtime", "packages", "planner", "data", "cells", "terrain"];
+export const CLIENT_STAGES = ["runtime", "packages", "planner", "data", "terrain"];
 
 /**
  * The stages of booting.
@@ -42,23 +41,28 @@ export const CLIENT_STAGES = ["runtime", "packages", "planner", "data", "cells",
  */
 export const BOOT_STAGES = ["runtime", "packages", "planner"];
 /**
- * The stages of loading resorts or a design.
+ * The stages the planner reports while it derives the design: classifying slopes, building lifts and the network.
  * @type {readonly Stage[]}
  */
-export const LOAD_STAGES = ["data", "cells", "terrain", "runs", "classify", "lifts", "network"];
+export const DERIVE_STAGES = ["classify", "lifts", "network"];
 /**
- * An extension beyond the loaded terrain downloads it first; any other action that needs terrain shows that alone.
+ * The stages of loading resorts or a design: the downloads, then draping the slopes and deriving the design.
+ * @type {readonly Stage[]}
+ */
+export const LOAD_STAGES = ["data", "terrain", "runs", ...DERIVE_STAGES];
+/**
+ * The stages of a lasso tool, which works on the loaded terrain only and so downloads nothing.
  * @type {Readonly<Record<"connect" | "extend", readonly Stage[]>>}
  */
 export const LASSO_STAGES = Object.freeze({
-  connect: ["terrain", "connect"],
-  extend: ["terrain", "fields", "candidates", "rounds"],
+  connect: ["connect"],
+  extend: ["fields", "candidates", "rounds"],
 });
 /**
- * The stages of a terrain download alone.
+ * The stages of growing the terrain at an edge: its download, then deriving the design on the grown terrain.
  * @type {readonly Stage[]}
  */
-export const TERRAIN_STAGES = ["terrain"];
+export const GROW_STAGES = ["terrain", ...DERIVE_STAGES];
 
 /**
  * Whether a reported stage name is a known stage.
@@ -72,6 +76,7 @@ const isStage = (stage) => Object.hasOwn(STAGE_LABEL, stage);
  * @typedef {object} FileBytes
  * @property {number} received - decoded bytes so far
  * @property {number} total - its decoded size, 0 while unknown (never known for a compressed body, whose Content-Length counts other bytes)
+ * @property {boolean} isStarted - whether its first bytes arrived, and with them its response headers, which fix its size or leave it unknown for good
  * @property {boolean} isDone - whether it is complete
  */
 
@@ -83,20 +88,53 @@ const isStage = (stage) => Object.hasOwn(STAGE_LABEL, stage);
 const fileShare = (file) => {
   if (file.isDone) {
     return 1;
-  }
-  if (file.total === 0) {
+  } else if (file.total === 0) {
     return 0;
+  } else if (file.total !== 0) {
+    return Math.min(file.received, file.total) / file.total;
+  } else {
+    throw new Error("unreachable: a file is done, of unknown size or under way");
   }
-  return Math.min(file.received, file.total) / file.total;
 };
 
 /**
- * The percentage of a stage that downloads several files at once: every file holds an equal share of the stage, filled by its real bytes. A share never shrinks, since a file's received bytes only grow and its size, once known, stays, so the bar only advances, and it is full once every file has arrived whole.
+ * The weight of one file in its stage: its size where known, else the mean size of the files whose size is known, and an equal weight while no size is known.
+ * @param {FileBytes} file - the file
  * @param {readonly FileBytes[]} files - the stage's files
- * @returns {number} the percentage
+ * @returns {number} the weight, positive
  */
-const filesPct = (files) =>
-  files.length === 0 ? PERCENT : (PERCENT * files.reduce((sum, file) => sum + fileShare(file), 0)) / files.length;
+const fileWeight = (file, files) => {
+  const sized = files.filter((other) => other.total > 0);
+  if (file.total > 0) {
+    return file.total;
+  } else if (sized.length > 0) {
+    return sized.reduce((sum, other) => sum + other.total, 0) / sized.length;
+  } else if (sized.length === 0) {
+    return 1;
+  } else {
+    throw new Error("unreachable: a file has a size, or some other file has one, or none has");
+  }
+};
+
+/**
+ * The percentage of a stage that downloads several files at once: every file holds the share of the stage its bytes have of all the stage's bytes, filled by its real bytes; a file of unknown size (a compressed body, whose Content-Length counts other bytes than the reader) weighs as much as the mean sized file and fills only once it is complete. The weights are fixed once every file has started, so the stage moves only from then on and never goes back, and it is full once every file has arrived whole.
+ * @param {readonly FileBytes[]} files - the stage's files
+ */
+const filesPct = (files) => {
+  const isEmpty = files.length === 0;
+  const isWeighed = files.every((file) => file.isStarted || file.isDone);
+  if (isEmpty) {
+    return PERCENT;
+  } else if (!isWeighed) {
+    return 0;
+  } else if (isWeighed) {
+    const weights = files.map((file) => fileWeight(file, files));
+    const arrived = files.reduce((sum, file, position) => sum + itemAt(weights, position) * fileShare(file), 0);
+    return (PERCENT * arrived) / weights.reduce((sum, weight) => sum + weight, 0);
+  } else {
+    throw new Error("unreachable: a stage has no files, files still to start or all weighed");
+  }
+};
 
 /**
  * The byte progress of a stage that downloads the given number of files at once; it reports the whole stage, which its files fill by their real bytes.
@@ -108,13 +146,14 @@ export const stageBytes = (count, report) => {
   /**
    * @type {FileBytes[]}
    */
-  const files = Array.from({ length: count }, () => ({ received: 0, total: 0, isDone: false }));
+  const files = Array.from({ length: count }, () => ({ received: 0, total: 0, isStarted: false, isDone: false }));
   report(filesPct(files));
   return {
     onBytes: (file) => (received, total) => {
       const entry = itemAt(files, file);
       entry.received = received;
       entry.total = total;
+      entry.isStarted = true;
       report(filesPct(files));
     },
     complete: (file) => {
@@ -138,9 +177,37 @@ const stepItems = (stages, current) =>
       item.className = "done";
     } else if (position === current) {
       item.className = "active";
+    } else if (position > current) {
+      // A stage still to come is a plain step.
+    } else {
+      throw new Error("unreachable: a stage comes before, at or after the active one");
     }
     return item;
   });
+
+/**
+ * The bar's value and furthest step reached after one report; neither ever goes back.
+ * @param {readonly Stage[]} stages - the operation's stages
+ * @param {{value: number, reached: number}} bar - the value and the furthest step so far
+ * @param {Stage} stage - the reported stage
+ * @param {number} pct - its percentage
+ * @returns {{value: number, reached: number}} the value and the furthest step after the report
+ */
+export const advanced = (stages, bar, stage, pct) => {
+  // A known stage outside this operation's list belongs to a re-derivation inside it and moves no bar.
+  const position = stages.indexOf(stage);
+  if (position === -1) {
+    return bar;
+  } else if (position !== -1) {
+    return {
+      value: Math.max(bar.value, (position + Math.min(PERCENT, pct) / PERCENT) / stages.length),
+      // A complete stage counts its step as done.
+      reached: Math.max(bar.reached, position + Number(pct >= PERCENT)),
+    };
+  } else {
+    throw new Error("unreachable: a stage belongs to the operation or not");
+  }
+};
 
 /**
  * A progress bar over a fixed stage list.
@@ -169,16 +236,15 @@ export const createProgress = (element) => {
     update(stage, pct) {
       if (!isStage(stage)) {
         throw new Error(`unknown progress stage ${stage}`);
+      } else if (isStage(stage)) {
+        const next = advanced(run.stages, run, stage, pct);
+        run.value = next.value;
+        run.reached = next.reached;
+        bar.value = run.value;
+        steps.replaceChildren(...stepItems(run.stages, run.reached));
+      } else {
+        throw new Error("unreachable: a progress stage is known or not");
       }
-      // A known stage outside this operation's list belongs to a re-derivation inside it and moves no bar.
-      const position = run.stages.indexOf(stage);
-      if (position === -1) {
-        return;
-      }
-      run.value = Math.max(run.value, (position + Math.min(PERCENT, pct) / PERCENT) / run.stages.length);
-      bar.value = run.value;
-      run.reached = Math.max(run.reached, pct >= PERCENT ? position + 1 : position);
-      steps.replaceChildren(...stepItems(run.stages, run.reached));
     },
     slow() {
       slow.hidden = false;

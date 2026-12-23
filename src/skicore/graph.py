@@ -5,18 +5,17 @@ Runs split at every junction and walks never let a skier climb. The nodes are th
 run crossing, then one per walk onto a run's interior; all of it follows from the geometry and the terrain alone.
 """
 
-from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import assert_never
 
 import numpy as np
 from numpy.typing import NDArray
 from scipy.sparse import csr_array
-from scipy.sparse.csgraph import connected_components
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 
-from skicore.constants import CORE_LIFT_MIN
 from skicore.geo import F64, Arr, LocalFrame, pair_distance
 from skicore.junctions import (
     Crossings,
@@ -24,12 +23,13 @@ from skicore.junctions import (
     Runs,
     Search,
     crossings,
+    near_segments,
     nearest_places,
     runs_of,
     search_of,
     terrain_height,
 )
-from skicore.kinds import BIDIRECTIONAL
+from skicore.kinds import BIDIRECTIONAL, Reach
 from skicore.model import Model
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
@@ -81,9 +81,6 @@ class SkiGraph:
 
         Args:
             node_id: A model or virtual node id.
-
-        Returns:
-            Its index into node_ids.
         """
         return self.positions[node_id]
 
@@ -92,9 +89,6 @@ class SkiGraph:
 
         Args:
             node_id: A model node id.
-
-        Returns:
-            Their ids.
         """
         i = self.index(node_id=node_id)
         ends = np.asarray([(a, b) for a, b, _ in self.hub_links], dtype=np.intp).reshape(-1, 2)
@@ -267,9 +261,10 @@ def _junctions(*, search: Search, nodes: F64, rules: Rules) -> _Junctions:
     """The three meeting mechanisms of nodes and runs, decided on the lines alone."""
     runs = search.runs
     chain = runs.brk_node.astype(np.int64) * len(runs.ids) + runs.brk_run
-    stop_node, stop_on, _ = nearest_places(search=search, points=nodes, radius=rules.hubs.merge_m, stops=chain)
+    near = near_segments(search=search, points=nodes, radius=rules.hubs.walk_m)  # the merge distance is shorter
+    stop_node, stop_on, _ = nearest_places(search=search, near=near.within(radius=rules.hubs.merge_m), stops=chain)
     stops = np.concatenate((chain, stop_node.astype(np.int64) * len(runs.ids) + stop_on.run))
-    walk_node, walk_on, walk_d = nearest_places(search=search, points=nodes, radius=rules.hubs.walk_m, stops=stops)
+    walk_node, walk_on, walk_d = nearest_places(search=search, near=near, stops=stops)
     return _Junctions(
         stop_node=stop_node,
         stop_on=stop_on,
@@ -296,7 +291,7 @@ def _run_stops(*, runs: Runs, junctions: _Junctions, n_model: int) -> list[_Stop
 
 def _pairs(*, model: Model, index: Mapping[str, int], search: Search, junctions: _Junctions, rules: Rules) -> Pairs:
     """Every candidate walk: model node pairs within the longest walk, and each node to its places on runs."""
-    nodes = np.asarray([model.nodes[n].lonlat for n in index], dtype=np.float64).reshape(-1, 2)
+    nodes = model.lonlats(ids=index)
     i, j, d = _node_pairs(lonlat=nodes, frame=search.frame, pad=search.pad, radius=rules.hubs.walk_m)
     n_w = junctions.walk_node.size
     w_idx = np.arange(n_w, dtype=np.intp) + len(index) + junctions.cross.on_a.run.size
@@ -316,13 +311,10 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
         model: The design model.
         window: The loaded DEM window, for the heights of crossings and walk places and the ground of every walk.
         rules: The network scales, the height noise, the class grades and the routing step.
-
-    Returns:
-        The graph.
     """
     ids = sorted(model.nodes)
     index = {n: k for k, n in enumerate(ids)}
-    nodes = np.asarray([model.nodes[n].lonlat for n in ids], dtype=np.float64).reshape(-1, 2)
+    nodes = model.lonlats(ids=ids)
     runs = runs_of(model=model, index=index)
     search = search_of(runs=runs, nodes=nodes)
     junctions = _junctions(search=search, nodes=nodes, rules=rules)
@@ -331,8 +323,8 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
     z = np.concatenate(
         (
             np.asarray([model.nodes[n].z for n in ids], dtype=np.float64),
-            terrain_height(window=window, lonlat=cross.on_a.lonlat),
-            terrain_height(window=window, lonlat=walk_on.lonlat),
+            terrain_height(window=window, lonlat=cross.on_a.lonlat, what="a slope crossing"),
+            terrain_height(window=window, lonlat=walk_on.lonlat, what="a walk's end on a run"),
         )
     )
     names = (
@@ -377,15 +369,21 @@ def adjacency(*, n: int, u: I64, v: I64) -> csr_array[np.float64, tuple[int, int
         n: The number of nodes.
         u: Edge tails.
         v: Edge heads.
-
-    Returns:
-        The n x n matrix.
     """
     pair = np.unique(np.column_stack((u, v)).astype(np.int64), axis=0).reshape(-1, 2)
     return csr_array((np.ones(pair.shape[0]), (pair[:, 0], pair[:, 1])), shape=(n, n))
 
 
-def _strong(*, graph: SkiGraph, keep: Arr) -> NDArray[np.int32]:
+def strong_labels(*, graph: SkiGraph, keep: Arr) -> NDArray[np.int32]:
+    """Strongly connected component labels per node over the kept edges.
+
+    Args:
+        graph: The resort graph.
+        keep: Per edge whether it counts.
+
+    Returns:
+        The component label of each graph node.
+    """
     adj = adjacency(n=graph.n_nodes, u=graph.edge_u[keep], v=graph.edge_v[keep])
     _, labels = connected_components(adj, directed=True, connection="strong")
     return np.asarray(labels, dtype=np.int32)
@@ -400,7 +398,7 @@ def scc_labels(*, graph: SkiGraph) -> NDArray[np.int32]:
     Returns:
         The component label of each graph node.
     """
-    return _strong(graph=graph, keep=np.ones(graph.edge_u.size, dtype=np.bool_))
+    return strong_labels(graph=graph, keep=np.ones(graph.edge_u.size, dtype=np.bool_))
 
 
 def skiable_labels(*, graph: SkiGraph) -> NDArray[np.int32]:
@@ -414,16 +412,43 @@ def skiable_labels(*, graph: SkiGraph) -> NDArray[np.int32]:
     Returns:
         The component label of each graph node.
     """
-    return _strong(graph=graph, keep=np.asarray([k != EdgeKind.LIFT_DOWN for k in graph.edge_kind], dtype=np.bool_))
+    return strong_labels(
+        graph=graph, keep=np.asarray([k != EdgeKind.LIFT_DOWN for k in graph.edge_kind], dtype=np.bool_)
+    )
 
 
 @dataclass(frozen=True, eq=False)
 class Core:
-    """The core areas: every strong component holding the core-warning number of lifts."""
+    """The core areas: every strong component holding both stations of a lift, a ski circuit."""
 
     labels: NDArray[np.int32]
     core_labels: frozenset[int]
     exists: bool
+    reached: NDArray[np.bool_]  # per graph node: whether a way from a core area leads to it
+
+    def reach(self, *, u: int, v: int) -> Reach:
+        """How an object from u to v stands to the core areas.
+
+        Outside a core, a way from a core to its start makes it a dead end: a way on from its end back into a core
+        would put both ends into that core's strong component.
+
+        Args:
+            u: Graph index of its start.
+            v: Graph index of its end.
+
+        Returns:
+            Inside a core, a dead end or disconnected.
+        """
+        inside = self.in_core(u=u, v=v)
+        reached = bool(self.reached.item(u))
+        if inside:
+            return Reach.CORE
+        elif reached:
+            return Reach.DEAD_END
+        elif not reached:
+            return Reach.DISCONNECTED
+        else:
+            assert_never(reached)
 
     def in_core(self, *, u: int, v: int) -> bool:
         """Whether an object from u to v lies inside one core area.
@@ -452,36 +477,33 @@ class Core:
 
 
 def core(*, graph: SkiGraph, model: Model) -> Core:
-    """Every strong component holding both stations of the core-warning number of lifts is a core area.
+    """Every strong component holding both stations of a lift is a core area, a circuit only a lift closes.
 
     Each loaded resort's own network is one; the flags exist only once one such component exists.
 
     Args:
         graph: The resort graph.
         model: The design model whose lifts are counted.
-
-    Returns:
-        The core areas.
     """
     labels = scc_labels(graph=graph)
     lifts = list(model.lifts.values())
     bottom = labels[np.asarray([graph.index(node_id=x.bottom) for x in lifts], dtype=np.intp)].astype(np.int64)
     top = labels[np.asarray([graph.index(node_id=x.top) for x in lifts], dtype=np.intp)].astype(np.int64)
     per = np.bincount(bottom[bottom == top], minlength=int(np.amax(labels, initial=-1)) + 1)
-    cores = frozenset(np.flatnonzero(per >= CORE_LIFT_MIN).tolist())
-    return Core(labels=labels, core_labels=cores, exists=bool(cores))
+    cores = frozenset(np.flatnonzero(per).tolist())
+    reached = _reached(graph=graph, sources=np.flatnonzero(np.isin(labels, list(cores))))
+    return Core(labels=labels, core_labels=cores, exists=bool(cores), reached=reached)
 
 
-def edge_lookup(*, graph: SkiGraph) -> Mapping[str, list[int]]:
-    """The graph edges of every slope and lift id.
-
-    Args:
-        graph: The resort graph.
-
-    Returns:
-        The edge indices per object id.
-    """
-    out: defaultdict[str, list[int]] = defaultdict(list)
-    for e, ent in ((e, ent) for e, ent in enumerate(graph.edge_entity) if ent):  # a walk belongs to no object
-        out[ent].append(e)
-    return out
+def _reached(*, graph: SkiGraph, sources: NDArray[np.intp]) -> NDArray[np.bool_]:
+    """Per graph node whether a way from one of the sources leads to it, over every edge the core areas use."""
+    if sources.size == 0:
+        return np.zeros(graph.n_nodes, dtype=np.bool_)
+    elif sources.size > 0:
+        adj = adjacency(n=graph.n_nodes, u=graph.edge_u, v=graph.edge_v)
+        dist = dijkstra(adj, directed=True, indices=sources, unweighted=True, min_only=True)
+        out: NDArray[np.bool_] = np.isfinite(np.asarray(dist, dtype=np.float64))
+        return out
+    else:
+        msg = "unreachable: there are sources or none"
+        raise ValueError(msg)

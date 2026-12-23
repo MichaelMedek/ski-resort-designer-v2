@@ -1,20 +1,16 @@
 # Copyright (c) 2026 Michael Medek
 """Joining the networks inside the lasso into one by slopes.
 
-The join is a chain of systems, each a lift up from one station to the next with its own run back down, so a skier
-crosses the join both ways by skiing and riding lifts up.
-
-Stations are a lattice of the learned station separation over the lasso plus the networks' own nodes, each node its
-own station. A system edge joins two stations when a lift between them passes every learned rule of a generated lift
-and its run back down can be skied; the cheapest chain (the fewest systems, then the most vertical) is built, and a
-piece that cannot be built is taken out of the search, which then runs again.
+A join is systems (a lift with its own run down) and runs alone that a skier crosses both ways, on a lattice of the
+learned station separation, peaks and network nodes; the cheapest is built, a failing piece leaves the search, rerun.
 """
 
 import heapq
+import math
 from collections.abc import Generator
 from dataclasses import dataclass, replace
-from itertools import combinations, pairwise
-from typing import TYPE_CHECKING, Final, assert_never
+from itertools import combinations, count, pairwise
+from typing import Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -22,18 +18,45 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from skicore.constants import STEEP_LONG_M
+from skicore.commonness import line_log_commonness, log_type_posterior
+from skicore.constants import PLAN_ARRAY_BYTES, STEEP_LONG_M
+from skicore.earthwork import graded_share
 from skicore.errors import ContractError
-from skicore.fields import PLAN_VALUES
-from skicore.geo import F64, Arr, compass_sector, points_in_polygon, segment_inside_polygon
-from skicore.graph import SkiGraph, build_graph, skiable_labels
-from skicore.kinds import COMPASS_ORDER, EXTENSION_CLASSES, GENERATABLE, RunClass, Stage
-from skicore.lifts import LiftGeometry, line_profiles, measure_lines, profile_steps
+from skicore.fields import PLAN_VALUES, bounded_slopelines, local_maxima
+from skicore.geo import (
+    F64,
+    Arr,
+    compass_sector,
+    crossing_pairs,
+    pair_distance,
+    points_in_polygon,
+    segment_inside_polygon,
+)
+from skicore.glide import AT_REST, can_glide, push_head
+from skicore.graph import SkiGraph, build_graph, scc_labels, skiable_labels
+from skicore.kinds import (
+    BIDIRECTIONAL,
+    COMPASS_ORDER,
+    EXTENSION_CLASSES,
+    GENERATABLE,
+    LiftType,
+    RunClass,
+    Stage,
+    StationRole,
+)
+from skicore.lifts import (
+    LiftGeometry,
+    Lines,
+    Profiles,
+    line_measures,
+    line_profiles,
+    measure_lines,
+    profile_steps,
+)
 from skicore.model import Model, Node
-from skicore.polyline import steepest_window
+from skicore.polyline import cumulative_length, mean_deviation, points_to_polyline, steepest_window
 from skicore.progress import Progress
 from skicore.propose import (
-    LAST_RESORT_TYPE,
     PREFERRED_TYPES,
     ROUND_TICKS,
     Ctx,
@@ -44,14 +67,19 @@ from skicore.propose import (
     Routing,
     System,
     depends,
+    first_layout,
     generated_capacity,
     grown_labels,
-    joining_lift,
+    horizon,
     lift_conflicts,
     lift_segments,
     next_proposal_id,
+    node_entry,
+    node_of,
     preferred_masks,
+    preferred_types,
     proposal_ref,
+    ranked_lift,
     rename_system,
     round_tick,
     route_all,
@@ -59,21 +87,23 @@ from skicore.propose import (
     working_model,
 )
 from skicore.router import RoutedRun
-
-if TYPE_CHECKING:
-    from collections.abc import Mapping
+from skicore.rules import Rules
+from skicore.sites import site_feasible, site_measures
+from skicore.terrain import elevation
+from skicore.walks import Pairs, walk_directions
 
 _NONE = dict.fromkeys(GENERATABLE, 0)  # no lifts pending in the current step
 MIN_NETWORKS: Final = 2  # a join needs two networks
+_BRAID_CROSSINGS: Final = 2  # a line crossed a second time is crossed again: the least braid
+_MERGE_PREFIX: Final = "chain:m"  # the join-local nodes where a run meets a run it braids with
 _SECTORS = len(COMPASS_ORDER)  # the compass sectors around a station
 
 
 def components(*, ctx: Ctx, model: Model) -> list[set[str]]:
     """The networks to join, largest first.
 
-    A network is a part of the grown networks a skier gets around by skiing and riding lifts up (never down) that
-    holds a whole lift and at least one node inside the lasso; a part beyond the lasso (reachable only by riding a
-    lift down) is not a network to join.
+    A network is a part a skier gets around by skiing and riding lifts up (never down) that holds a whole lift and a
+    node inside the lasso; a part reachable only by riding a lift down is not one.
 
     Args:
         ctx: The extension context.
@@ -106,7 +136,7 @@ def _merged(*, graph: SkiGraph, a: set[str], b: set[str]) -> bool:
     )
 
 
-def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built") -> Proposal:
+def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built", ridden_down: bool) -> Proposal:
     """The systems of one join as one proposal.
 
     The chain's stations keep one id across its systems and stay known as stations to the later joins; every other
@@ -116,34 +146,41 @@ def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built") -> Proposal:
         ctx: The extension context.
         plan: The station graph; learns the chain's stations under their proposal ids.
         built: The chain's systems, bottom first, and its stations.
-
-    Returns:
-        The proposal.
+        ridden_down: Whether its lifts are two-way lifts skiers also ride down, without runs of their own.
     """
     pid = next_proposal_id(ctx=ctx)
     systems, shared = built.systems, built.shared
 
-    def keep(ref: str) -> str:
-        station = ref in shared
-        if station:
+    def keep(*, ref: str) -> str:
+        local = ref in shared or ref in built.merges
+        if local:
             return proposal_ref(pid=pid, ref=ref)
-        elif not station:
+        elif not local:
             return ref
         else:
-            assert_never(station)
+            assert_never(local)
 
-    plan.station_of.update({keep(k): station for k, (station, _) in shared.items()})
-    nodes: dict[str, Node] = {keep(k): Node(id=keep(k), lon=v.lon, lat=v.lat, z=v.z) for k, (_, v) in shared.items()}
+    plan.station_of.update({keep(ref=k): station for k, (station, _) in shared.items()})
+    own = {k: v for k, (_, v) in shared.items()} | built.merges
+    nodes: dict[str, Node] = {keep(ref=k): Node(id=keep(ref=k), lon=v.lon, lat=v.lat, z=v.z) for k, v in own.items()}
     runs: list[GenRun] = []
     lifts: list[GenLift] = []
     for k, sys in enumerate(systems):
         sys_nodes, sys_runs, sys_lift = rename_system(sys=sys, pid=f"{pid}:{k}")
         nodes.update(sys_nodes)
-        runs += [GenRun(start=keep(r.start), end=keep(r.end), lonlat=r.lonlat, run=r.run) for r in sys_runs]
+        runs += [GenRun(start=keep(ref=r.start), end=keep(ref=r.end), lonlat=r.lonlat, run=r.run) for r in sys_runs]
         lifts.append(
-            GenLift(bottom=keep(sys_lift.bottom), top=keep(sys_lift.top), geo=sys_lift.geo, capacity=sys_lift.capacity)
+            GenLift(
+                bottom=keep(ref=sys_lift.bottom),
+                top=keep(ref=sys_lift.top),
+                geo=sys_lift.geo,
+                capacity=sys_lift.capacity,
+            )
         )
-    prop = Proposal(id=pid, depends_on=(), nodes=nodes, runs=tuple(runs), lifts=tuple(lifts), score=0.0)
+    runs += [GenRun(start=keep(ref=r.start), end=keep(ref=r.end), lonlat=r.lonlat, run=r.run) for r in built.slopes]
+    prop = Proposal(
+        id=pid, depends_on=(), nodes=nodes, runs=tuple(runs), lifts=tuple(lifts), score=0.0, ridden_down=ridden_down
+    )
     return replace(prop, depends_on=depends(ctx=ctx, prop=prop))
 
 
@@ -171,13 +208,16 @@ def _inside_nodes(*, ctx: Ctx, model: Model, nodes: set[str]) -> tuple[list[str]
 class SystemEdges:
     """Candidate systems between stations: lift bottoms and tops (station indices), verticals, preferred types.
 
-    `preferred` tells whether a chairlift or a gondola may serve a system; else only an aerial tram may.
+    `liftable` tells whether a generated lift of some type may serve a system at all; a system no lift serves still
+    offers its run down. `preferred` tells whether a chairlift or a gondola may serve it; else only an aerial tram may.
     """
 
     low: NDArray[np.intp]
     high: NDArray[np.intp]
     rise: F64
+    liftable: NDArray[np.bool_]
     preferred: NDArray[np.bool_]
+    rarity: F64  # -ln C of the type of highest posterior: how unusual a real lift of that type the line would be
 
 
 def _uphill_pairs(
@@ -210,8 +250,8 @@ def _uphill_pairs(
         yield np.concatenate((a[up], b[down])), np.concatenate((b[up], a[down]))
 
 
-def _profiles(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[F64, F64]:
-    """The overshoot and counter-descent of every line, in chunks whose sampled profiles fit the memory budget.
+def _profiles(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> Profiles:
+    """The profiles of every line, in chunks whose sampled profiles fit the memory budget.
 
     Args:
         ctx: The extension context.
@@ -219,66 +259,170 @@ def _profiles(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[F64, F64]:
         top_ll: Top stations (lon, lat), (m, 2).
 
     Returns:
-        The overshoot and the counter-descent of each line, m.
+        The overshoot, counter-descent and sag of each line.
     """
     samples = int(np.max(profile_steps(a=bottom_ll, b=top_ll, rules=ctx.rules), initial=0)) + 1
     per_chunk = max(PLAN_VALUES // samples, 1)
     chunks = np.array_split(np.arange(len(bottom_ll)), max(-(-len(bottom_ll) // per_chunk), 1))
     out = [line_profiles(window=ctx.window, bottom_ll=bottom_ll[c], top_ll=top_ll[c], rules=ctx.rules) for c in chunks]
-    return np.concatenate([o[0] for o in out]), np.concatenate([o[1] for o in out])
+    return Profiles(
+        overshoot=np.concatenate([o.overshoot for o in out]),
+        counter=np.concatenate([o.counter for o in out]),
+        sag=np.concatenate([o.sag for o in out]),
+    )
 
 
-def _system_edges(*, ctx: Ctx, ll: F64, pairs: tuple[NDArray[np.intp], NDArray[np.intp]]) -> SystemEdges:
-    """Every uphill line between two stations that a generated lift of some type may take.
+def _system_edges(*, ctx: Ctx, ll: F64, pairs: tuple[NDArray[np.intp], NDArray[np.intp]], gliding: bool) -> SystemEdges:
+    """Every station pair close enough for a lift whose run down could glide, which lift type may take its line.
 
-    The lines are measured by the same checks the lift builder applies, at the stations' own positions: the length,
-    inclination and vertical a preferred type allows (a chairlift or gondola within its extremes, an aerial tram only
-    where neither may serve), station slopes and top elevation, and ground that climbs as under real lifts.
+    A pair's run is a candidate whether a lift may serve it or not; it needs only the glide rule's energy bound, and a
+    lift's own run is that run. Lift lines are measured by the lift builder's own checks at the stations' positions.
+    The pairs whose run cannot glide serve only a two-way lift ridden down, the last resort, and are kept apart.
 
     Args:
         ctx: The extension context.
         ll: Station positions (lon, lat).
         pairs: The lower and the higher station of every pair close enough for a lift.
+        gliding: Whether the pairs kept are those whose run could glide, or those whose run cannot.
+    """
+    lo, hi = pairs
+    lines = measure_lines(window=ctx.window, frame=ctx.frame, bottom_ll=ll[lo], top_ll=ll[hi], rules=ctx.rules)
+    glide = can_glide(drop=lines.rise, horizontal=lines.length, rules=ctx.rules) == gliding
+    lo, hi = lo[glide], hi[glide]
+    lines = _subset(lines=lines, mask=glide)
+    liftable, preferred, rarity = _lift_fit(ctx=ctx, ll=ll, pairs=(lo, hi), lines=lines)
+    return SystemEdges(low=lo, high=hi, rise=lines.rise, liftable=liftable, preferred=preferred, rarity=rarity)
+
+
+def _lift_fit(
+    *, ctx: Ctx, ll: F64, pairs: tuple[NDArray[np.intp], NDArray[np.intp]], lines: Lines
+) -> tuple[Arr, Arr, F64]:
+    """Which pairs a generated lift may serve, whether a chairlift or gondola may, and the rarity of the line.
+
+    The type rule (chairlift or gondola within p1-p99, an aerial tram only where both carry a p99 warning) and ground
+    climbing as under real lifts decide the lift; other learned measures rank it by rarity, -ln C of its likeliest type.
+
+    Args:
+        ctx: The extension context.
+        ll: Station positions (lon, lat).
+        pairs: The lower and the higher station of every pair.
+        lines: The pairs' measured lines.
 
     Returns:
-        The candidate systems.
+        Per pair whether a lift may serve it, whether a preferred type may, and its rarity.
     """
     rules = ctx.rules
     lo, hi = pairs
-    lines = measure_lines(window=ctx.window, frame=ctx.frame, bottom_ll=ll[lo], top_ll=ll[hi], rules=rules)
     allowed = preferred_masks(lines=lines, rules=rules)
     some: Arr = np.logical_or.reduce(tuple(allowed.values()))
-    lo, hi = lo[some], hi[some]
-    overshoot, counter = _profiles(ctx=ctx, bottom_ll=ll[lo], top_ll=ll[hi])
+    prof = _profiles(ctx=ctx, bottom_ll=ll[lo[some]], top_ll=ll[hi[some]])
     serves = {
-        t: allowed[t][some] & (overshoot <= rules.lifts[t].overshoot_max) & (counter <= rules.lifts[t].counter_max)
+        t: allowed[t][some]
+        & (prof.overshoot <= rules.lifts[t].overshoot_max)
+        & (prof.counter <= rules.lifts[t].counter_max)
         for t in GENERATABLE
     }
     fit: Arr = np.logical_or.reduce(tuple(serves.values()))
-    preferred: Arr = np.logical_or.reduce(tuple(serves[t] for t in PREFERRED_TYPES))
-    return SystemEdges(low=lo[fit], high=hi[fit], rise=lines.rise[some][fit], preferred=preferred[fit])
+    kept = _subset(lines=lines, mask=some)
+    best = _best_types(lines=kept, serves=serves, rules=rules)
+    common = np.stack(
+        [
+            line_log_commonness(lift_type=t, measures=line_measures(lines=kept, sag=prof.sag), rules=rules)
+            for t in GENERATABLE
+        ]
+    )
+    at = np.flatnonzero(some)[fit]
+    liftable = np.zeros(lo.size, dtype=np.bool_)
+    liftable[at] = True
+    preferred = np.zeros(lo.size, dtype=np.bool_)
+    preferred[at] = np.logical_or.reduce(tuple(serves[t] for t in PREFERRED_TYPES))[fit]
+    rarity = np.zeros(lo.size, dtype=np.float64)
+    rarity[at] = -common[best[fit], np.flatnonzero(fit)]
+    return liftable, preferred, rarity
 
 
-def _all_system_edges(*, ctx: Ctx, st: "Stations", r: float) -> SystemEdges:
+def _best_types(*, lines: Lines, serves: dict[LiftType, Arr], rules: Rules) -> NDArray[np.intp]:
+    """Per line, the index in GENERATABLE of its type of the highest posterior among the types that serve it.
+
+    The joint density is evaluated only where two or more types serve a line; a type that serves alone is its best.
+
+    Args:
+        lines: The measured lines.
+        serves: Per type, which lines it serves.
+        rules: The planner parameters.
+
+    Returns:
+        The type index per line.
+    """
+    contested = np.sum([serves[t] for t in GENERATABLE], axis=0) > 1
+    post = np.full((len(GENERATABLE), lines.length.size), -np.inf)
+    for k, t in enumerate(GENERATABLE):
+        post[k, serves[t]] = 0.0
+        ask = serves[t] & contested
+        post[k, ask] = log_type_posterior(lift_type=t, length=lines.length[ask], vertical=lines.rise[ask], rules=rules)
+    return np.asarray(np.argmax(post, axis=0), dtype=np.intp)
+
+
+def _subset(*, lines: Lines, mask: Arr) -> Lines:
+    """The measured lines a mask keeps."""
+    return Lines(
+        length=lines.length[mask],
+        rise=lines.rise[mask],
+        top_z=lines.top_z[mask],
+        bottom_slope=lines.bottom_slope[mask],
+        top_slope=lines.top_slope[mask],
+    )
+
+
+def _buildable(*, ctx: Ctx, st: "Stations", role: StationRole) -> NDArray[np.bool_]:
+    """Per station whether a lift may end there in a role.
+
+    A node of the networks always; a new station only on ground real stations of that role stand on (*Station sites*).
+
+    Args:
+        ctx: The extension context.
+        st: The stations.
+        role: The lift end.
+
+    Returns:
+        The mask.
+    """
+    ok = np.ones(st.z.size, dtype=np.bool_)
+    new = np.setdiff1d(np.arange(st.z.size), np.asarray(sorted(st.of.values()), dtype=np.intp))
+    sites = site_measures(
+        window=ctx.window,
+        lonlat=st.ll[new],
+        z=st.z[new],
+        radius=ctx.rules.hubs.link_m,
+        rock_grade=ctx.rules.sites.rock_grade,
+    )
+    ok[new] = site_feasible(sites=sites, role=role, rules=ctx.rules)
+    return ok
+
+
+def all_system_edges(*, ctx: Ctx, st: "Stations", r: float, gliding: bool) -> SystemEdges:
     """The candidate systems of every chunk of station pairs within `r`, in one set.
 
     Args:
         ctx: The extension context.
         st: The stations.
         r: The longest line a lift may serve.
-
-    Returns:
-        The candidate systems.
+        gliding: Whether the systems are those whose run could glide, or the lines only a two-way lift may serve.
     """
     parts = [
-        _system_edges(ctx=ctx, ll=st.ll, pairs=pairs)
+        _system_edges(ctx=ctx, ll=st.ll, pairs=pairs, gliding=gliding)
         for pairs in _uphill_pairs(tree=cKDTree(st.xy), xy=st.xy, z=st.z, r=r)
     ]
+    low = np.concatenate([p.low for p in parts])
+    high = np.concatenate([p.high for p in parts])
+    bottom_ok, top_ok = (_buildable(ctx=ctx, st=st, role=role) for role in (StationRole.BOTTOM, StationRole.TOP))
     return SystemEdges(
-        low=np.concatenate([p.low for p in parts]),
-        high=np.concatenate([p.high for p in parts]),
+        low=low,
+        high=high,
         rise=np.concatenate([p.rise for p in parts]),
-        preferred=np.concatenate([p.preferred for p in parts]),
+        liftable=np.concatenate([p.liftable for p in parts]) & bottom_ok[low] & top_ok[high],
+        preferred=np.concatenate([p.preferred for p in parts]) & bottom_ok[low] & top_ok[high],
+        rarity=np.concatenate([p.rarity for p in parts]),
     )
 
 
@@ -293,8 +437,8 @@ class _Ranking:
 def _rankings(*, xy: F64, z: F64, edges: SystemEdges) -> tuple[_Ranking, _Ranking]:
     """Per top station and sector the systems from the lowest bottom up, per bottom station from the highest top down.
 
-    Runs end as low and lifts reach as high as the terrain allows, but in every group the systems a chairlift or a
-    gondola may serve come before those only an aerial tram may; ties keep the systems' order.
+    Runs end as low and lifts reach as high as possible, but chairlift or gondola systems come before tram-only ones,
+    and those before liftless ones, whose run alone stands in where no lift's does; ties keep the systems' order.
 
     Args:
         xy: Station plane coordinates.
@@ -308,35 +452,39 @@ def _rankings(*, xy: F64, z: F64, edges: SystemEdges) -> tuple[_Ranking, _Rankin
     d = xy[low] - xy[high]
     sector = compass_sector(bearing=np.degrees(np.arctan2(d[:, 0], d[:, 1])))
     tram_only = ~edges.preferred
+    no_lift = ~edges.liftable
     out: list[_Ranking] = []
     for station, height in ((high, z[low]), (low, -z[high])):
-        order = np.lexsort((height, tram_only, sector, station))
+        order = np.lexsort((height, tram_only, no_lift, sector, station))
         out.append(_Ranking(order=order, key=station[order] * _SECTORS + sector[order]))
     return out[0], out[1]
 
 
-def _in_view(*, rankings: tuple[_Ranking, _Ranking], gone: NDArray[np.bool_], depth: int) -> NDArray[np.bool_]:
-    """The systems in view: of every group the first `depth` + 1 systems still in the search.
+# CHOICE architecture: the most bytes the view-rank memo of one search holds, one planning array.
+VIEW_MEMO_BYTES: Final = PLAN_ARRAY_BYTES
 
-    A system out of the search exposes the next of its groups, so a shorter line stands in for an extreme one whose
-    run or layout fails; the groups are ranked once, so the exposure is deterministic.
+
+def _view_ranks(*, rankings: tuple[_Ranking, _Ranking], gone: NDArray[np.bool_]) -> NDArray[np.intp]:
+    """Per system its best rank within its groups among the systems still in the search; a system out of it has none.
+
+    The systems in view at a depth are those ranked within it: of every group the first `depth` + 1 systems still in
+    the search. A system out of the search exposes the next of its groups, so a shorter line stands in for an extreme
+    one whose run or layout fails; the groups are ranked once, so the exposure is deterministic, and the ranks serve
+    every depth.
 
     Args:
         rankings: The groups, best first.
         gone: The systems out of the search.
-        depth: The rank within its group up to which a system is in view.
-
-    Returns:
-        A mask over the systems.
     """
-    seen = np.zeros(gone.size, dtype=np.bool_)
+    rank = np.full(gone.size, np.iinfo(np.intp).max, dtype=np.intp)
     for r in rankings:
         alive = ~gone[r.order]
         key = r.key[alive]
         pos = np.arange(key.size)
         first = np.maximum.accumulate(np.where(np.diff(key, prepend=-1) != 0, pos, 0))
-        seen[r.order[alive][pos - first <= depth]] = True
-    return seen
+        at = r.order[alive]
+        rank[at] = np.minimum(rank[at], pos - first)
+    return rank
 
 
 @dataclass(eq=False)
@@ -355,12 +503,15 @@ class _Plan:
     edges: SystemEdges  # every candidate system
     visible: NDArray[np.bool_]  # the systems in view of the chain the current search found
     by_top: dict[int, list[int]]  # top station -> the edges it is the top of
-    ski: dict[RunClass, csr_array[np.float64, tuple[int, int]]]  # each admitted class's ski edges, to trace a run on
-    heaviest: dict[RunClass, float]  # each class's costliest ski edge, the step that proves a search exhausted
     segs: tuple[F64, F64]  # the design's lifts when the tool started, (bottoms, tops)
     traces: dict[tuple[int, RunClass], NDArray[np.intp] | None]  # (edge, class) -> slopeline, None when unskiable
     runs: dict[int, RoutedRun | None]  # verified edges: the run, or None when no admitted class passes the gates
+    lift_checked: set[int]  # systems whose lift line went through the cheap checks
+    liftless: set[int]  # of those, the ones whose lift fails them: their run alone may still serve
     rounds: int  # verifying rounds so far, for the progress bar
+    two_way: bool  # whether a pair no chain of systems joins may be joined by two-way lifts, the last resort
+    stations: "Stations"  # the stations the systems join
+    transport: frozenset[int]  # the systems whose run cannot glide, added for the two-way lifts alone
 
 
 def _lattice(*, ctx: Ctx) -> NDArray[np.intp]:
@@ -394,25 +545,41 @@ class Stations:
     of: dict[str, int]  # network node -> its station
 
 
+def _peaks(*, ctx: Ctx) -> NDArray[np.intp]:
+    """The terrain's local maxima in the lasso: cells highest within the suppression radius, one per plateau.
+
+    A peak is where a lift top climbs from every side and slopes leave in every direction.
+
+    Args:
+        ctx: The extension context.
+
+    Returns:
+        The active cells that are peaks.
+    """
+    pg = ctx.pg
+    z: F64 = np.full(pg.terrain.shape, -np.inf)
+    z[pg.cy, pg.cx] = pg.z(cells=np.arange(pg.n))
+    rad = max(1, round(ctx.rules.calibration.ext_nms_m / pg.terrain.step))
+    top = local_maxima(grid=z, radius=rad)
+    return np.flatnonzero(top[pg.cy, pg.cx])
+
+
 def stations(*, ctx: Ctx, model: Model, nets: list[set[str]]) -> Stations:
-    """Every network node inside the lasso as its own station, and every lattice cell no node lies on.
+    """Every network node inside the lasso as its own station, and every lattice cell and peak no node lies on.
 
     Args:
         ctx: The extension context.
         model: The working model.
         nets: The networks to join.
-
-    Returns:
-        The stations.
     """
     pg = ctx.pg
     ids: list[str] = []
     for n in nets:
         ids += _inside_nodes(ctx=ctx, model=model, nodes=n)[0]
-    node_ll: F64 = np.asarray([model.nodes[n].lonlat for n in ids], dtype=np.float64).reshape(-1, 2)
+    node_ll: F64 = model.lonlats(ids=ids)
     node_xy = ctx.frame.xy_of(lonlat=node_ll)
     node_cells = pg.cells_of(xy=node_xy)
-    lattice = np.setdiff1d(_lattice(ctx=ctx), node_cells)
+    lattice = np.setdiff1d(np.union1d(_lattice(ctx=ctx), _peaks(ctx=ctx)), node_cells)
     lattice_xy = pg.xy(cells=lattice)
     return Stations(
         cells=np.concatenate((lattice, node_cells)),
@@ -430,18 +597,10 @@ def _plan(*, ctx: Ctx, model: Model, nets: list[set[str]]) -> _Plan:
         ctx: The extension context.
         model: The working model.
         nets: The networks to join.
-
-    Returns:
-        The station graph.
     """
     st = stations(ctx=ctx, model=model, nets=nets)
-    # The longest line a type may serve: a preferred type's extreme length, the last resort's typical one.
-    longest = max(
-        ctx.rules.lifts[LAST_RESORT_TYPE].length[1], *(ctx.rules.lifts[t].extreme.length[1] for t in PREFERRED_TYPES)
-    )
-    edges = _all_system_edges(ctx=ctx, st=st, r=longest)
-    graphs: Mapping[RunClass, tuple[csr_array[np.float64, tuple[int, int]], ...]] = ctx.pg.ski
-    ski = {cls: graphs[cls][0] for cls in EXTENSION_CLASSES}
+    edges = all_system_edges(ctx=ctx, st=st, r=horizon(rules=ctx.rules), gliding=True)
+    no_lift: set[int] = set(np.flatnonzero(~edges.liftable).tolist())
     by_top: dict[int, list[int]] = {}
     for k, hi in enumerate(edges.high.tolist()):
         by_top.setdefault(hi, []).append(k)
@@ -454,21 +613,22 @@ def _plan(*, ctx: Ctx, model: Model, nets: list[set[str]]) -> _Plan:
         edges=edges,
         visible=np.zeros(edges.low.size, dtype=np.bool_),
         by_top=by_top,
-        ski=ski,
-        heaviest={cls: float(np.max(m.data, initial=0.0)) for cls, m in ski.items()},
         segs=lift_segments(ctx=ctx, model=model),
         traces={},
         runs={},
+        lift_checked=set(no_lift),
+        liftless=no_lift,
         rounds=0,
+        two_way=False,
+        stations=st,
+        transport=frozenset(),
     )
 
 
 def _trace_top(*, ctx: Ctx, plan: _Plan, edge: int, cls: RunClass) -> None:
     """The cheapest slopelines of a class from a system's top down to its bottom and to its top's other bottoms in view.
 
-    The search is limited to a cost that starts at the farthest bottom's distance, a slopeline costing at least its
-    plane length, and doubles until every bottom is reached or the search stops growing over a span of at least the
-    costliest step, so nothing beyond the bottoms is searched. Only the slopelines are kept.
+    One bounded search from the top serves them all; only the slopelines are kept.
 
     Args:
         ctx: The extension context.
@@ -480,26 +640,9 @@ def _trace_top(*, ctx: Ctx, plan: _Plan, edge: int, cls: RunClass) -> None:
     source = int(plan.cells.item(top))
     edges = sorted({edge} | {k for k in plan.by_top[top] if plan.visible.item(k) and (k, cls) not in plan.traces})
     lows = plan.cells[plan.edges.low[np.asarray(edges, dtype=np.intp)]]
-    graph = plan.ski[cls]
-    span = ctx.pg.xy(cells=lows) - ctx.pg.xy(cells=np.asarray([source], dtype=np.intp))
-    limit = max(float(np.max(np.hypot(span[:, 0], span[:, 1]))), ctx.pg.terrain.step)
-    reached = -1
-    while True:
-        dist, pred = dijkstra(graph, directed=True, indices=source, limit=limit, return_predecessors=True)
-        settled = int(np.count_nonzero(np.isfinite(dist)))
-        if np.isfinite(dist[lows]).all() or (settled == reached and limit / 2.0 >= plan.heaviest[cls]):
-            break
-        reached = settled
-        limit *= 2.0
-    pred_ix: NDArray[np.int32] = np.asarray(pred)
-    for k, low in zip(edges, lows.tolist(), strict=True):
-        if pred_ix.item(low) < 0:
-            plan.traces[k, cls] = None
-            continue
-        path = [int(low)]
-        while path[-1] != source:
-            path.append(int(pred_ix.item(path[-1])))
-        plan.traces[k, cls] = np.asarray(path[::-1], dtype=np.intp)
+    paths = bounded_slopelines(pg=ctx.pg, run_class=cls, source=source, targets=lows, searches=ctx.searches)
+    for k, path in zip(edges, paths, strict=True):
+        plan.traces[k, cls] = path
 
 
 def _trace(*, ctx: Ctx, plan: _Plan, edge: int, cls: RunClass) -> NDArray[np.intp] | None:
@@ -530,11 +673,8 @@ def _keeps_cap(*, ctx: Ctx, cells: NDArray[np.intp], cls: RunClass) -> bool:
     Returns:
         Whether its steepest 300 m keep within the cap.
     """
-    xy, z = ctx.pg.xy(cells=cells), ctx.pg.z(cells=cells)
-    step = np.diff(xy, axis=0)
-    seg: F64 = np.hypot(step[:, 0], step[:, 1])
-    s_along = np.concatenate((np.zeros(1), np.cumsum(seg)))
-    return steepest_window(s=s_along, z=z, w=STEEP_LONG_M) <= ctx.rules.runs[cls].cap300
+    s_along = cumulative_length(xy=ctx.pg.xy(cells=cells))
+    return steepest_window(s=s_along, z=ctx.pg.z(cells=cells), w=STEEP_LONG_M) <= ctx.rules.runs[cls].cap300
 
 
 def _promising(*, ctx: Ctx, plan: _Plan, edge: int) -> list[tuple[RunClass, NDArray[np.intp]]]:
@@ -556,9 +696,15 @@ def _promising(*, ctx: Ctx, plan: _Plan, edge: int) -> list[tuple[RunClass, NDAr
         t = _trace(ctx=ctx, plan=plan, edge=edge, cls=cls)
         if t is None:
             continue
-        if _keeps_cap(ctx=ctx, cells=t, cls=cls):
+        elif _keeps_cap(ctx=ctx, cells=t, cls=cls):
             return [(cls, t)]
-        first = first or [(cls, t)]
+        elif first:
+            continue
+        elif not first:
+            first = [(cls, t)]
+        else:
+            msg = "unreachable: a class was traced first or not"
+            raise ValueError(msg)
     return first
 
 
@@ -572,9 +718,6 @@ def _with_others(
         plan: The station graph.
         edge: The system.
         first: The most promising class, already routed.
-
-    Returns:
-        The classes with their slopelines.
     """
     passed = any(ctx.routed[c, t.tobytes()] is not None for c, t in first)
     if passed:
@@ -612,10 +755,10 @@ def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> R
     k = plan.rounds
     plan.rounds += 1
 
-    def first(done: int, total: int) -> None:
+    def first(*, done: int, total: int) -> None:
         progress.advance(stage=Stage.CONNECT, done=round_tick(k=k, done=done, total=2 * total), total=ROUND_TICKS)
 
-    def second(done: int, total: int) -> None:
+    def second(*, done: int, total: int) -> None:
         progress.advance(
             stage=Stage.CONNECT,
             done=round_tick(k=k, done=total + done, total=2 * total),
@@ -633,9 +776,10 @@ def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> R
 
 @dataclass(frozen=True, eq=False)
 class Chain:
-    """A chain of systems the search found: its systems, how deep into their groups it reaches, and its cost."""
+    """A join the search found: the lifts it rides up, the runs it skis alone, how deep it reaches, its cost."""
 
-    systems: list[int]
+    systems: list[int]  # the systems whose lift is ridden, each with its own run
+    slopes: list[int]  # the systems whose run alone is skied, their lift not built
     depth: int  # the rank within its groups up to which a system is in view of the chain
     cost: float
     visible: NDArray[np.bool_]  # the systems in view of the chain
@@ -643,29 +787,30 @@ class Chain:
 
 @dataclass(eq=False)
 class ChainSearch:
-    """The cheapest chains of systems between two station sets that hold no forbidden combination, cheapest first.
+    """The cheapest joins of two station sets that hold no forbidden combination of lifts, cheapest first.
 
-    A chain costs its systems, 1 each, plus less than 1/n for each one's missing vertical (n the station count), so
-    the fewest systems come first and the most vertical decides between equally many. Systems work both ways, up by
-    lift and down by run, so the station graph is undirected. A chain that holds every system of a forbidden
-    combination splits into the chains without one of them (Lawler 1972), so a conflict between systems excludes
-    only the chains that hold all of them. A chain sees the first systems of every group still in its search, as few
-    as join the stations, so a weaker system serves only where the stronger ones leave no chain.
+    A join goes there and back, up by lifts (each with its run), down by runs alone; for rarity and glide deficit a lift
+    costs 1 + at most 1/(2(n + 1)), a run alone 1/(4(n + 1)) + as much (n stations); forbidden sets split (Lawler 1972).
     """
 
     low: NDArray[np.intp]  # each system's bottom station
     high: NDArray[np.intp]  # each system's top station
-    rise: F64  # each system's vertical
+    liftable: NDArray[np.bool_]  # whether a lift may serve each system; else only its run alone
+    rarity: F64  # each system's rarity, -ln C
+    deficit: F64  # each system's run's deficit 1 - exp(-push / noise) L / (L + L_e) once routed, before it 1
     n: int  # the station count
     starts: NDArray[np.intp]
     ends: NDArray[np.intp]
     index: dict[tuple[int, int], int]  # (low, high) station pair -> system
     rankings: tuple[_Ranking, _Ranking]
     deepest: int  # the depth at which every system still in the search is in view
-    forbidden: list[frozenset[int]]  # combinations of systems no chain holds all of
+    forbidden: list[frozenset[int]]  # combinations of lifts no join holds all of
     frontier: list[tuple[int, float, int, frozenset[int]]]  # (depth bound, cost bound, order, excluded systems)
     seen: set[frozenset[int]]  # every excluded set ever on the frontier
     banned: frozenset[int]  # the bans the bounds on the frontier hold for
+    liftless: frozenset[int]  # the lifts out of the search the bounds hold for
+    views: dict[bytes, NDArray[np.intp]]  # memo: the view ranks of the latest masks of systems out of the search
+    masks: tuple[NDArray[np.bool_], NDArray[np.bool_]]  # `banned` and `liftless` as masks
 
     @classmethod
     def of(
@@ -676,7 +821,7 @@ class ChainSearch:
         z: F64,
         between: tuple[NDArray[np.intp], NDArray[np.intp]],
     ) -> "ChainSearch":
-        """A search over every chain from a start station to an end station.
+        """A search over every join of a start station and an end station.
 
         Args:
             edges: The systems.
@@ -696,7 +841,9 @@ class ChainSearch:
         return cls(
             low=edges.low,
             high=edges.high,
-            rise=edges.rise,
+            liftable=edges.liftable,
+            rarity=edges.rarity,
+            deficit=np.ones(edges.low.size, dtype=np.float64),
             n=z.size,
             starts=between[0],
             ends=between[1],
@@ -707,124 +854,299 @@ class ChainSearch:
             frontier=[(0, 0.0, 0, root)],
             seen={root},
             banned=frozenset(),
+            liftless=frozenset(),
+            views={},
+            masks=(np.zeros(edges.low.size, dtype=np.bool_), np.zeros(edges.low.size, dtype=np.bool_)),
         )
 
-    def _system(self, *, a: int, b: int) -> int:
-        """The system between two stations, either way round."""
-        upward = (a, b) in self.index
-        if upward:
-            return self.index[a, b]
-        elif not upward:
-            return self.index[b, a]
-        else:
-            assert_never(upward)
+    def restart(self) -> None:
+        """Every branch's bound back to 0: a cost may have fallen since the bounds were taken."""
+        self.frontier = [(0, 0.0, order, excluded) for _, _, order, excluded in self.frontier]
+        heapq.heapify(self.frontier)
 
-    def _path(self, *, gone: NDArray[np.bool_], depth: int) -> Chain | None:
-        """The cheapest chain of the systems in view at a depth that avoids the systems out of the search.
+    def _ranks(self, *, gone: NDArray[np.bool_]) -> NDArray[np.intp]:
+        """The view ranks with the given systems out of the search; the searches of one join ask for the same again."""
+        key = np.packbits(gone).tobytes()
+        if key in self.views:
+            self.views[key] = self.views.pop(key)  # the most recently asked for last
+        elif key not in self.views:
+            ranks = _view_ranks(rankings=self.rankings, gone=gone)
+            held = sum(r.nbytes for r in self.views.values()) + ranks.nbytes
+            while held > VIEW_MEMO_BYTES and self.views:  # the least recently asked for give way
+                held -= self.views.pop(next(iter(self.views))).nbytes
+            self.views[key] = ranks
+        else:
+            msg = "unreachable: the view ranks are held or not"
+            raise ValueError(msg)
+        return self.views[key]
+
+    def _arcs(self, *, path: list[int]) -> tuple[list[int], list[int]]:
+        """The lifts ridden up and the runs skied down along a station path."""
+        lifts: list[int] = []
+        runs: list[int] = []
+        for a, b in pairwise(path):
+            upward = (a, b) in self.index
+            if upward:
+                lifts.append(self.index[a, b])
+            elif not upward:
+                runs.append(self.index[b, a])
+            else:
+                assert_never(upward)
+        return lifts, runs
+
+    def _one_way(self, *, w: "_Weights", src: NDArray[np.intp], dst: NDArray[np.intp]) -> list[int] | None:
+        """The cheapest station path from a source to a destination station on the weighted arcs."""
+        mat = csr_array((w.cost, (w.tail, w.head)), shape=(self.n, self.n))
+        dist, pred, _ = dijkstra(mat, directed=True, indices=src, min_only=True, return_predecessors=True)
+        reach = dist[dst]
+        reached = bool(np.isfinite(reach).any())
+        if not reached:
+            return None
+        elif reached:
+            path = [int(dst.item(int(np.argmin(reach))))]
+            while pred.item(path[-1]) >= 0:
+                path.append(int(pred.item(path[-1])))
+            return path[::-1]
+        else:
+            assert_never(reached)
+
+    def _both_ways(
+        self, *, keep: NDArray[np.bool_], up: NDArray[np.bool_], order: list[tuple[NDArray[np.intp], NDArray[np.intp]]]
+    ) -> Chain | None:
+        """A join of one path each way in the order given; the lifts the first rode are free for the second."""
+        # Only the systems kept carry arcs: their weights alone, in system order, give the same arcs as all of them.
+        kept = np.flatnonzero(keep)
+        lift_w, run_w = self._weights(kept=kept)
+        built: set[int] = set()
+        lifts: set[int] = set()
+        runs: set[int] = set()
+        for src, dst in order:
+            free = np.isin(kept, np.asarray(sorted(built), dtype=np.intp))
+            costs = np.where(free, run_w, lift_w)
+            w = _Weights.of(
+                ends=(self.low[kept], self.high[kept]),
+                keep=np.ones(kept.size, dtype=np.bool_),
+                up=up[kept],
+                cost=(costs, run_w),
+            )
+            path = self._one_way(w=w, src=src, dst=dst)
+            if path is None:
+                return None
+            elif isinstance(path, list):
+                ridden, skied = self._arcs(path=path)
+                lifts |= set(ridden)
+                built |= set(ridden)
+                runs |= set(skied)
+            else:
+                assert_never(path)
+        only = runs - lifts
+        cost = float(np.sum(lift_w[np.searchsorted(kept, np.asarray(sorted(lifts), dtype=np.intp))])) + float(
+            np.sum(run_w[np.searchsorted(kept, np.asarray(sorted(only), dtype=np.intp))])
+        )
+        return Chain(systems=sorted(lifts), slopes=sorted(only), depth=0, cost=cost, visible=keep)
+
+    def _weights(self, *, kept: NDArray[np.intp]) -> tuple[F64, F64]:
+        """The lift arc and the run arc cost of each of the given systems."""
+        # A join holds at most 2n arcs, so with every extra term below 1/(2(n + 1)) they sum to less than one lift.
+        scale = 2.0 * float(self.n + 1)
+        top = max(float(np.max(self.rarity, initial=0.0)), np.finfo(np.float64).tiny)
+        lift_w = 1.0 + (self.rarity[kept] / top + self.deficit[kept]) / (2.0 * scale)
+        return lift_w, (1.0 + self.deficit[kept]) / (2.0 * scale)
+
+    def _path(
+        self,
+        *,
+        gone: NDArray[np.bool_],
+        liftless: NDArray[np.bool_],
+        ranks: tuple[NDArray[np.intp], NDArray[np.intp]],
+        depth: int,
+    ) -> Chain | None:
+        """The cheapest join of the systems in view at a depth that avoids the systems out of the search.
+
+        Both directions are tried first, and the cheaper union is the join.
 
         Args:
             gone: The systems out of the search.
+            liftless: The systems whose lift is out of the search; their run alone may still be skied.
+            ranks: The view ranks with the systems out of the search gone, and with those whose lift is out gone too.
             depth: The rank within its group up to which a system is in view.
 
         Returns:
-            The chain, or None when the systems in view join no start to an end.
+            The join, or None when the systems in view join no start to an end both ways.
         """
-        visible = _in_view(rankings=self.rankings, gone=gone, depth=depth)
+        # A system whose lift is out exposes the next lift of its groups and keeps its own run where it is in view.
+        runs_only = (ranks[0] <= depth) & liftless
+        visible = (ranks[1] <= depth) | runs_only
         keep = visible & ~gone
-        w = 1.0 + (1.0 - self.rise[keep] / max(float(np.max(self.rise)), 1.0)) / (self.n + 1)
-        lo, hi = self.low[keep], self.high[keep]
-        shape = (self.n, self.n)
-        mat = csr_array((np.concatenate((w, w)), (np.concatenate((lo, hi)), np.concatenate((hi, lo)))), shape=shape)
-        dist, pred, _ = dijkstra(mat, directed=True, indices=self.starts, min_only=True, return_predecessors=True)
-        reach = dist[self.ends]
-        if not np.isfinite(reach).any():
+        up = keep & ~liftless
+        go, back = (self.starts, self.ends), (self.ends, self.starts)
+        tried = [self._both_ways(keep=keep, up=up, order=o) for o in ([go, back], [back, go])]
+        joins = [j for j in tried if j is not None]
+        if not joins:
             return None
-        k = int(np.argmin(reach))
-        path = [int(self.ends.item(k))]
-        while pred.item(path[-1]) >= 0:
-            path.append(int(pred.item(path[-1])))
-        chain = [self._system(a=a, b=b) for a, b in pairwise(path[::-1])]
-        return Chain(systems=chain, depth=depth, cost=float(reach.item(k)), visible=visible)
+        elif joins:
+            best = min(joins, key=lambda j: j.cost)
+            return Chain(systems=best.systems, slopes=best.slopes, depth=depth, cost=best.cost, visible=visible)
+        else:
+            msg = "unreachable: a direction joins or none does"
+            raise ValueError(msg)
 
-    def cheapest(self, *, banned: set[int]) -> Chain | None:
-        """The cheapest chain that avoids the banned systems at the least depth that joins the stations at all.
+    def cheapest(self, *, banned: set[int], liftless: set[int]) -> Chain | None:
+        """The cheapest join that avoids the banned systems, of lifts with their own runs first, at the least depth.
 
-        A deeper view holds every system of a shallower one, so whether a chain exists only grows with the depth and
-        the least depth is found by bisection between the strongest systems and every system.
+        The pairs no lift may serve come last: their runs alone join only where the systems a lift may serve leave
+        no join at any depth, and such a join ranks after every other, one depth beyond the deepest.
 
         Args:
             banned: Systems taken out of the search.
+            liftless: Systems whose lift is taken out of the search.
 
         Returns:
-            The chain from a start to an end station, or None when no chain exists even with every system in view.
+            The join of a start and an end station, or None when none exists even with every system in view.
         """
+        return self.cheapest_of(gone=self.mask_of(systems=banned), no_lift=self.mask_of(systems=liftless))
+
+    def mask_of(self, *, systems: set[int] | frozenset[int]) -> NDArray[np.bool_]:
+        """Per system whether it is one of the given ones; the sets hold many systems and a mask needs no order."""
+        mask = np.zeros(self.low.size, dtype=np.bool_)
+        mask[np.fromiter(systems, dtype=np.intp, count=len(systems))] = True
+        return mask
+
+    def cheapest_of(self, *, gone: NDArray[np.bool_], no_lift: NDArray[np.bool_]) -> Chain | None:
+        """The cheapest join as `cheapest` finds it, the banned systems and those whose lift is out given as masks."""
         if self.low.size == 0 or self.starts.size == 0 or self.ends.size == 0:
             return None
-        gone = np.zeros(self.low.size, dtype=np.bool_)
-        gone[np.asarray(sorted(banned), dtype=np.intp)] = True
-        found = self._path(gone=gone, depth=0)
-        if found is not None:
+        elif isinstance(found := self._least_depth(gone=gone | ~self.liftable, liftless=no_lift), Chain):
             return found
-        found = self._path(gone=gone, depth=self.deepest)
-        if found is None:
+        elif (last := self._least_depth(gone=gone, liftless=no_lift)) is None:
             return None
-        shallow, deep = 0, self.deepest  # no chain at `shallow`, `found` at `deep`
-        while deep - shallow > 1:
-            mid = (shallow + deep) // 2
-            at = self._path(gone=gone, depth=mid)
-            if at is None:
-                shallow = mid
-            elif isinstance(at, Chain):
-                found, deep = at, mid
-            else:
-                assert_never(at)
-        return found
+        elif isinstance(last, Chain):
+            return Chain(
+                systems=last.systems, slopes=last.slopes, depth=self.deepest + 1, cost=last.cost, visible=last.visible
+            )
+        else:
+            assert_never(last)
+
+    def _least_depth(self, *, gone: NDArray[np.bool_], liftless: NDArray[np.bool_]) -> Chain | None:
+        """The cheapest join at the least depth that joins the stations at all.
+
+        A deeper view holds every system of a shallower one, so whether a join exists only grows with the depth and
+        the least depth is found by bisection between the strongest systems and every system.
+
+        Args:
+            gone: The systems out of the search.
+            liftless: The systems whose lift is out of the search.
+
+        Returns:
+            The join, or None when none exists even with every system in view.
+        """
+        # The view ranks do not depend on the depth, so every depth the bisection tries reads them.
+        ranks = (self._ranks(gone=gone), self._ranks(gone=gone | liftless))
+        first = self._path(gone=gone, liftless=liftless, ranks=ranks, depth=0)
+        if isinstance(first, Chain):
+            return first
+        elif (found := self._path(gone=gone, liftless=liftless, ranks=ranks, depth=self.deepest)) is None:
+            return None
+        elif isinstance(found, Chain):
+            shallow, deep = 0, self.deepest  # no join at `shallow`, `found` at `deep`
+            while deep - shallow > 1:
+                mid = (shallow + deep) // 2
+                at = self._path(gone=gone, liftless=liftless, ranks=ranks, depth=mid)
+                if at is None:
+                    shallow = mid
+                elif isinstance(at, Chain):
+                    found, deep = at, mid
+                else:
+                    assert_never(at)
+            return found
+        else:
+            assert_never(found)
 
     def forbid(self, *, systems: frozenset[int]) -> None:
-        """No chain holds all of these systems from now on.
+        """No join holds all of these lifts from now on.
 
         Args:
             systems: The combination.
         """
         self.forbidden.append(systems)
 
-    def next(self, *, banned: set[int]) -> tuple[Chain, frozenset[int]] | None:
-        """The cheapest chain that avoids the banned systems and holds no forbidden combination, least depth first.
+    def next(self, *, banned: set[int], liftless: set[int]) -> tuple[Chain, frozenset[int]] | None:
+        """The cheapest join that avoids the banned systems and holds no forbidden combination, least depth first.
 
-        A branch is dropped only when no chain is left with every system in view; bans and exclusions only grow, so
-        none ever is again. A ban or an exclusion brings systems into view that may lower a branch's depth or cost, so
-        every bound restarts from 0 when the bans grow and a new branch starts at 0; a bound is raised when it is
-        stale, and the chain found stays on the frontier until a ban or a forbidden combination excludes it.
+        A branch is dropped only when no join is left in view (bans only grow); growing bans may lower bounds, so all
+        restart from 0, a stale one is raised, and the join found stays on the frontier until a ban or exclusion.
 
         Args:
             banned: Systems taken out of the search.
+            liftless: Systems whose lift is taken out of the search.
 
         Returns:
-            The chain and the systems its branch excludes, or None when no chain is left.
+            The join and the systems its branch excludes, or None when no join is left.
         """
-        if banned != self.banned:
-            self.frontier = [(0, 0.0, order, excluded) for _, _, order, excluded in self.frontier]
-            heapq.heapify(self.frontier)
-            self.banned = frozenset(banned)
+        if banned != self.banned or liftless != self.liftless:
+            self.restart()
+            self.banned, self.liftless = frozenset(banned), frozenset(liftless)
+            # The bans and the lifts out hold for every branch until they change: their masks once.
+            self.masks = (self.mask_of(systems=banned), self.mask_of(systems=liftless))
+        gone, no_lift = self.masks
         while self.frontier:
             depth, bound, order, excluded = heapq.heappop(self.frontier)
-            found = self.cheapest(banned=banned | excluded)
+            found = self.cheapest_of(gone=gone, no_lift=no_lift | self.mask_of(systems=excluded))
             if found is None:
                 continue
-            if (found.depth, found.cost) > (depth, bound):
+            elif (found.depth, found.cost) > (depth, bound):
                 heapq.heappush(self.frontier, (found.depth, found.cost, order, excluded))
-                continue
-            held = set(found.systems)
-            clash = next((f for f in self.forbidden if f <= held), None)
-            if clash is None:
+            elif (clash := _first_within(sets=self.forbidden, held=set(found.systems))) is None:
                 heapq.heappush(self.frontier, (found.depth, found.cost, order, excluded))
                 return found, excluded
-            for k in sorted(clash):
-                child = excluded | {k}
-                if child not in self.seen:
-                    self.seen.add(child)
-                    heapq.heappush(self.frontier, (0, 0.0, len(self.seen), child))
+            elif isinstance(clash, frozenset):
+                for k in sorted(clash):
+                    child = excluded | {k}
+                    if child not in self.seen:
+                        self.seen.add(child)
+                        heapq.heappush(self.frontier, (0, 0.0, len(self.seen), child))
+            else:
+                assert_never(clash)
         return None
+
+
+@dataclass(frozen=True, eq=False)
+class _Weights:
+    """The directed arcs of a search: up by lift from a system's bottom, down by run alone from its top."""
+
+    tail: NDArray[np.intp]
+    head: NDArray[np.intp]
+    cost: F64
+
+    @classmethod
+    def of(
+        cls,
+        *,
+        ends: tuple[NDArray[np.intp], NDArray[np.intp]],
+        keep: NDArray[np.bool_],
+        up: NDArray[np.bool_],
+        cost: tuple[F64, F64],
+    ) -> "_Weights":
+        """The arcs of the systems kept: a lift arc where the lift is still in the search, a run arc always.
+
+        Args:
+            ends: Each system's bottom and top station.
+            keep: The systems in the search.
+            up: Those whose lift is in the search too.
+            cost: Each system's lift arc cost and run arc cost.
+        """
+        low, high = ends
+        lift_w, run_w = cost
+        return cls(
+            tail=np.concatenate((low[up], high[keep])),
+            head=np.concatenate((high[up], low[keep])),
+            cost=np.concatenate((lift_w[up], run_w[keep])),
+        )
+
+
+def _first_within(*, sets: list[frozenset[int]], held: set[int]) -> frozenset[int] | None:
+    """The first of the sets that the held systems hold all of, or None."""
+    return next((f for f in sets if f <= held), None)
 
 
 def _station(*, plan: _Plan, k: int, node_at: dict[int, Node]) -> Node:
@@ -834,14 +1156,15 @@ def _station(*, plan: _Plan, k: int, node_at: dict[int, Node]) -> Node:
         plan: The station graph.
         k: The station.
         node_at: The joined networks' nodes by station.
-
-    Returns:
-        The station's node.
     """
     if k in node_at:
         return node_at[k]
-    lon, lat = plan.ll[k, :].tolist()
-    return Node(id=f"chain:s{k}", lon=lon, lat=lat, z=float(plan.z.item(k)))
+    elif k not in node_at:
+        lon, lat = plan.ll[k, :].tolist()
+        return Node(id=f"chain:s{k}", lon=lon, lat=lat, z=float(plan.z.item(k)))
+    else:
+        msg = "unreachable: a station is a joined node or not"
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True, eq=False)
@@ -884,12 +1207,15 @@ def _hop(*, ctx: Ctx, plan: _Plan, k: int, node_at: dict[int, Node]) -> _Hop | N
     if run is None:
         msg = "a chain was built on a system whose run failed its gates"
         raise ContractError(msg)
-    snapped = snapped_run(ctx=ctx, run=run, start=top, end=bottom)
-    if snapped is None:
+    # left at rest at its top
+    elif (snapped := snapped_run(ctx=ctx, run=run, start=top, end=bottom, entry_head=AT_REST)) is None:
         return None
-    pa = ctx.frame.xy_of(lonlat=bottom.lonlat[None, :])[0, :]
-    pb = ctx.frame.xy_of(lonlat=top.lonlat[None, :])[0, :]
-    return _Hop(bottom=bottom, top=top, run=snapped, line=_Placed(edge=k, bottom=pa, top=pb))
+    elif isinstance(snapped, GenRun):
+        pa = ctx.frame.xy_of(lonlat=bottom.lonlat[None, :])[0, :]
+        pb = ctx.frame.xy_of(lonlat=top.lonlat[None, :])[0, :]
+        return _Hop(bottom=bottom, top=top, run=snapped, line=_Placed(edge=k, bottom=pa, top=pb))
+    else:
+        assert_never(snapped)
 
 
 def _own_line_ok(*, ctx: Ctx, plan: _Plan, line: _Placed) -> bool:
@@ -899,9 +1225,6 @@ def _own_line_ok(*, ctx: Ctx, plan: _Plan, line: _Placed) -> bool:
         ctx: The extension context.
         plan: The station graph.
         line: The line.
-
-    Returns:
-        Whether the line passes.
     """
     inside = segment_inside_polygon(a=line.bottom, b=line.top, polygon_xy=ctx.lasso_xy)
     return inside and not lift_conflicts(ctx=ctx, bottom=line.bottom, top=line.top, segs=plan.segs)
@@ -914,9 +1237,6 @@ def _in_way(*, ctx: Ctx, line: _Placed, lifts: list[_Placed]) -> frozenset[int]:
         ctx: The extension context.
         line: The new line.
         lifts: The lifts it must neither cross nor run against.
-
-    Returns:
-        Their edges.
     """
     return frozenset(
         p.edge
@@ -925,89 +1245,169 @@ def _in_way(*, ctx: Ctx, line: _Placed, lifts: list[_Placed]) -> frozenset[int]:
     )
 
 
-def _system(*, ctx: Ctx, hop: _Hop, geo: LiftGeometry) -> System:
-    """The lift from bottom to top serving its own run, at its type's generated capacity.
+def _system(*, ctx: Ctx, ends: tuple[Node, Node], line: _Placed, runs: tuple[GenRun, ...], geo: LiftGeometry) -> System:
+    """The lift from bottom to top serving its runs, at its type's generated capacity.
 
     Args:
         ctx: The extension context.
-        hop: The system's stations, run and line.
+        ends: The bottom and the top station.
+        line: The lift's line.
+        runs: Its own run, or none for a two-way lift skiers ride down.
         geo: The lift's layout.
-
-    Returns:
-        The system.
     """
+    bottom, top = ends
     return System(
-        fresh_xy=hop.line.top,
-        network_xy=hop.line.bottom,
+        fresh_xy=line.top,
+        network_xy=line.bottom,
         nodes={},
-        runs=(hop.run,),
-        lift=GenLift(
-            bottom=hop.bottom.id, top=hop.top.id, geo=geo, capacity=generated_capacity(geo=geo, rules=ctx.rules)
-        ),
+        runs=runs,
+        lift=GenLift(bottom=bottom.id, top=top.id, geo=geo, capacity=generated_capacity(geo=geo, rules=ctx.rules)),
         score=0.0,
+        weight=0.0,  # a join is not ranked either
         fitting=(geo.lift_type,),
+        opens=0,  # a join is not ranked: Connect builds the cheapest chain
+        near=np.zeros(ctx.pg.n, dtype=np.bool_),
     )
 
 
 @dataclass(frozen=True, eq=False)
 class _Built:
-    """A chain's systems once every one is built, else why some are not.
+    """A join's systems and runs once every one is built, else why some are not.
 
-    `dead` systems fail on their own (their run snapped onto the stations fails its gates, or their line leaves the
-    lasso, conflicts with a lift of the design or has no layout), `blocked` ones conflict with lifts of earlier joins,
-    and each of `pairs` is two of the chain's systems whose lines conflict with each other.
+    `dead` systems fail their run's gates, `liftless` ones their lift (leaves the lasso, conflicts or has no layout),
+    `blocked` ones conflict with earlier joins' lifts, and each of `pairs` is two of the join's conflicting lifts.
     """
 
     systems: list[System]
-    shared: dict[str, tuple[int, Node]]  # the chain's new stations: id -> (station, node)
+    slopes: list[GenRun]  # the runs skied without their lift
+    shared: dict[str, tuple[int, Node]]  # the join's new stations: id -> (station, node)
+    merges: dict[str, Node]  # where a run of the join ends on a run it meets
     placed: list[_Placed]
     dead: frozenset[int]
+    liftless: frozenset[int]
     blocked: dict[int, frozenset[int]]  # system -> the earlier joins' lifts (edges) in its way
     pairs: list[frozenset[int]]
 
+    @property
+    def failed(self) -> bool:
+        """Whether some part of the join cannot be built as found."""
+        return bool(self.dead or self.liftless or self.blocked or self.pairs)
 
-def _build(*, ctx: Ctx, plan: _Plan, chain: list[int], node_at: dict[int, Node], earlier: list[_Placed]) -> _Built:
-    """The chain's systems, each lift the joining lift of its line; the chain's earlier lifts count in its mix.
+
+def _slopes(
+    *, ctx: Ctx, plan: _Plan, chain: Chain, node_at: dict[int, Node]
+) -> tuple[list[GenRun], set[int], dict[str, tuple[int, Node]]]:
+    """The runs a join skis without their lift, each snapped onto its stations.
+
+    Returns:
+        The runs, the systems whose run fails on its stations, and the new stations the runs use.
+    """
+    out: list[GenRun] = []
+    dead: set[int] = set()
+    shared: dict[str, tuple[int, Node]] = {}
+    for k in chain.slopes:
+        hop = _hop(ctx=ctx, plan=plan, k=k, node_at=node_at)
+        if hop is None:
+            dead.add(k)
+        elif isinstance(hop, _Hop):
+            out.append(hop.run)
+            stations = (int(plan.edges.low.item(k)), int(plan.edges.high.item(k)))
+            shared.update(
+                {n.id: (s, n) for s, n in zip(stations, (hop.bottom, hop.top), strict=True) if s not in node_at}
+            )
+        else:
+            assert_never(hop)
+    return out, dead, shared
+
+
+def _build(*, ctx: Ctx, plan: _Plan, chain: Chain, node_at: dict[int, Node], earlier: list[_Placed]) -> _Built:
+    """The join's lifts, each the joining lift of its line with its own run, and its runs skied alone.
+
+    The join's earlier lifts count in its type mix.
 
     Args:
         ctx: The extension context.
         plan: The station graph.
-        chain: The chain's systems.
+        chain: The join.
         node_at: The joined networks' nodes by station.
         earlier: The lifts of the joins before this one.
 
     Returns:
-        The systems, or the reasons some cannot be built.
+        The systems and runs, or the reasons some cannot be built.
     """
     systems: list[System] = []
-    shared: dict[str, tuple[int, Node]] = {}
     placed: list[_Placed] = []
-    dead: set[int] = set()
+    liftless: set[int] = set()
     blocked: dict[int, frozenset[int]] = {}
     pairs: list[frozenset[int]] = []
     extra = dict(_NONE)
-    for k in chain:
+    slopes, dead, shared = _slopes(ctx=ctx, plan=plan, chain=chain, node_at=node_at)
+    for k in chain.systems:
         hop = _hop(ctx=ctx, plan=plan, k=k, node_at=node_at)
-        if hop is None or not _own_line_ok(ctx=ctx, plan=plan, line=hop.line):
+        if hop is None:
             dead.add(k)
             continue
-        in_way = _in_way(ctx=ctx, line=hop.line, lifts=earlier)
-        clash = _in_way(ctx=ctx, line=hop.line, lifts=placed)
+        elif not _own_line_ok(ctx=ctx, plan=plan, line=hop.line):
+            liftless.add(k)
+            continue
+        elif isinstance(hop, _Hop):
+            in_way = _in_way(ctx=ctx, line=hop.line, lifts=earlier)
+            clash = _in_way(ctx=ctx, line=hop.line, lifts=placed)
+        else:
+            assert_never(hop)
         if in_way:
             blocked[k] = in_way
         pairs += [frozenset((j, k)) for j in sorted(clash)]
         if in_way or clash:
             continue
-        geo = joining_lift(ctx=ctx, bottom_ll=hop.bottom.lonlat, top_ll=hop.top.lonlat, extra=extra)
-        if geo is None:
-            dead.add(k)
-            continue
-        systems.append(_system(ctx=ctx, hop=hop, geo=geo))
-        placed.append(hop.line)
-        extra[geo.lift_type] += 1
-        stations = (int(plan.edges.low.item(k)), int(plan.edges.high.item(k)))
-        shared.update({n.id: (s, n) for s, n in zip(stations, (hop.bottom, hop.top), strict=True) if s not in node_at})
-    return _Built(systems=systems, shared=shared, placed=placed, dead=frozenset(dead), blocked=blocked, pairs=pairs)
+        elif (geo := ranked_lift(ctx=ctx, bottom_ll=hop.bottom.lonlat, top_ll=hop.top.lonlat, extra=extra)) is None:
+            liftless.add(k)
+        elif isinstance(geo, LiftGeometry):
+            systems.append(_system(ctx=ctx, ends=(hop.bottom, hop.top), line=hop.line, runs=(hop.run,), geo=geo))
+            placed.append(hop.line)
+            extra[geo.lift_type] += 1
+            stations = (int(plan.edges.low.item(k)), int(plan.edges.high.item(k)))
+            shared.update(
+                {n.id: (s, n) for s, n in zip(stations, (hop.bottom, hop.top), strict=True) if s not in node_at}
+            )
+        else:
+            assert_never(geo)
+    return _Built(
+        systems=systems,
+        slopes=slopes,
+        shared=shared,
+        merges={},
+        placed=placed,
+        dead=frozenset(dead),
+        liftless=frozenset(liftless),
+        blocked=blocked,
+        pairs=pairs,
+    )
+
+
+def _check_lifts(*, ctx: Ctx, plan: _Plan, systems: list[int]) -> bool:
+    """The cheap checks of a join's lifts before any of their runs is routed.
+
+    The line lies inside the lasso, clear of the design's lifts, with a strict layout of a type its line admits.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph; learns which lifts were checked and which failed.
+        systems: The join's lifts.
+    """
+    ok = True
+    # Lazy, so a system the loop checked is skipped again further on.
+    for k in (k for k in systems if k not in plan.lift_checked):
+        plan.lift_checked.add(k)
+        lo, hi = int(plan.edges.low.item(k)), int(plan.edges.high.item(k))
+        line = _Placed(edge=k, bottom=plan.xy[lo, :], top=plan.xy[hi, :])
+        passed = _own_line_ok(ctx=ctx, plan=plan, line=line) and (
+            ranked_lift(ctx=ctx, bottom_ll=plan.ll[lo, :], top_ll=plan.ll[hi, :], extra=dict(_NONE)) is not None
+        )
+        if not passed:
+            plan.liftless.add(k)
+            ok = False
+    return ok
 
 
 @dataclass(frozen=True, eq=False)
@@ -1053,38 +1453,70 @@ def _ends(
     return node_at, (ends[0], np.setdiff1d(ends[1], ends[0]))
 
 
-def _alternatives(*, plan: _Plan, search: ChainSearch, chain: list[int], banned: set[int]) -> list[int]:
-    """The chain together with alternatives that avoid its unverified systems, to verify in one batch.
+def _alternatives(*, plan: _Plan, search: ChainSearch, chain: Chain, banned: set[int], liftless: set[int]) -> list[int]:
+    """The join's systems together with those of alternatives that avoid its unverified ones, to verify in one batch.
+
+    One alternative per system the join holds, its lifts and its runs skied alone: each round avoids every system of the
+    batch not verified yet, as if all of them failed, so the batch holds what the search would try next.
 
     Args:
         plan: The station graph.
-        search: The pair's chain search.
-        chain: The chain's systems.
+        search: The pair's search.
+        chain: The join.
         banned: Systems taken out of the search.
+        liftless: Systems whose lift is taken out of the search.
 
     Returns:
-        Every system of the chain and its alternatives, sorted.
+        Every system of the join and of its alternatives, sorted.
     """
-    batch = set(chain)
-    avoid = set(banned)
-    for _ in range(len(chain)):  # one alternative per system the chain rides
-        avoid |= {k for k in batch if k not in plan.runs}
-        alt = search.cheapest(banned=avoid)
+    batch = set(chain.systems) | set(chain.slopes)
+    gone, no_lift = search.mask_of(systems=banned), search.mask_of(systems=liftless)
+    for _ in range(len(batch)):
+        gone[np.asarray([k for k in batch if k not in plan.runs], dtype=np.intp)] = True
+        alt = search.cheapest_of(gone=gone, no_lift=no_lift)
         if alt is None:
             break
-        batch |= set(alt.systems)
+        elif isinstance(alt, Chain):
+            batch |= set(alt.systems) | set(alt.slopes)
+        else:
+            assert_never(alt)
     return sorted(batch)
+
+
+def _unverified(*, plan: _Plan, search: ChainSearch, chain: Chain, bans: tuple[set[int], set[int]]) -> list[int]:
+    """The systems to verify next: the join's lifts and runs skied alone, with alternatives; none when all are verified.
+
+    Args:
+        plan: The station graph.
+        search: The pair's search.
+        chain: The join.
+        bans: The systems taken out of the search, and those whose lift is.
+
+    Returns:
+        The systems whose runs to route, none when the join's runs are all verified.
+    """
+    whole = all(k in plan.runs for k in (*chain.systems, *chain.slopes))
+    if not whole:
+        return _alternatives(plan=plan, search=search, chain=chain, banned=bans[0], liftless=bans[1])
+    elif whole:
+        return []
+    else:
+        assert_never(whole)
+
+
+def _forbid(*, search: ChainSearch, pairs: list[frozenset[int]]) -> None:
+    """No join holds both lifts of any of these pairs from now on."""
+    for f in pairs:
+        search.forbid(systems=f)
 
 
 def _join(
     *, ctx: Ctx, plan: _Plan, pair: _Join, progress: Progress
 ) -> Generator[RouteBatch, list[F64 | None], _Outcome]:
-    """The cheapest chain of systems between two networks; none when the station graph holds none.
+    """The cheapest join of two networks by lifts with their own runs and runs skied alone; none when none exists.
 
-    A system whose run or line fails on its own leaves the search; one whose line conflicts with an earlier join's
-    lift leaves this join's search; either way the next systems of its groups come into view. Two systems whose lines
-    conflict with each other only exclude the chains that hold both. Each step bans or forbids part of the chain
-    before it, so the search ends.
+    Lifts are checked before runs are routed: a failed run removes its system, a failed lift leaves its run, and two
+    lifts in mutual conflict exclude only joins holding both; each step bans part of the last join, so the search ends.
 
     Args:
         ctx: The extension context.
@@ -1097,42 +1529,471 @@ def _join(
 
     Yields:
         The route batches.
-
-    Raises:
-        ContractError: The built chain does not join the networks.
     """
     model = working_model(base=ctx.model, proposals=ctx.proposals)
     node_at, between = _ends(model=model, plan=plan, pair=pair)
     search = ChainSearch.of(edges=plan.edges, xy=plan.xy, z=plan.z, between=between)
+    # The runs an earlier join routed keep their deficits: they are verified once per lasso, never again.
+    _note_deficits(ctx=ctx, plan=plan, search=search, edges=list(plan.runs))
     for f in pair.forbidden:
         search.forbid(systems=f)
     dead: set[int] = set()
     blocked: dict[int, frozenset[int]] = {}
     while True:
-        banned = dead | set(blocked) | {k for k, r in plan.runs.items() if r is None}
-        found = search.next(banned=banned)
+        banned = dead | plan.transport | {k for k, r in plan.runs.items() if r is None}
+        liftless = plan.liftless | set(blocked)
+        found = search.next(banned=banned, liftless=liftless)
         if found is None:
             return _Outcome(joined=None, placed=[], in_way=frozenset[int]().union(*blocked.values()))
-        chain = found[0].systems
-        plan.visible = found[0].visible
-        if any(k not in plan.runs for k in chain):
-            batch = _alternatives(plan=plan, search=search, chain=chain, banned=banned | found[1])
-            yield from _verify(ctx=ctx, plan=plan, edges=batch, progress=progress)
+        elif isinstance(found, tuple):
+            chain = found[0]
+            plan.visible = chain.visible
+        else:
+            assert_never(found)
+        if not _check_lifts(ctx=ctx, plan=plan, systems=chain.systems):
             continue
-        built = _build(ctx=ctx, plan=plan, chain=chain, node_at=node_at, earlier=pair.earlier)
-        dead |= built.dead
-        blocked.update(built.blocked)
-        for f in built.pairs:
-            search.forbid(systems=f)
-        if built.dead or built.blocked or built.pairs:
-            continue
-        prop = _to_proposal(ctx=ctx, plan=plan, built=built)
-        joined = working_model(base=ctx.model, proposals=[*ctx.proposals, prop])
-        graph = build_graph(model=joined, window=ctx.window, rules=ctx.rules)
-        if not _merged(graph=graph, a=pair.a, b=pair.b):
-            msg = "a chain of systems with their own runs does not join the networks it links"
-            raise ContractError(msg)
-        return _Outcome(joined=prop, placed=built.placed, in_way=frozenset[int]().union(*blocked.values()))
+        elif edges := _unverified(plan=plan, search=search, chain=chain, bans=(banned, liftless | found[1])):
+            yield from _verify(ctx=ctx, plan=plan, edges=edges, progress=progress)
+            _note_deficits(ctx=ctx, plan=plan, search=search, edges=edges)
+        elif not edges:
+            built = _build(ctx=ctx, plan=plan, chain=chain, node_at=node_at, earlier=pair.earlier)
+            dead |= built.dead
+            plan.liftless |= built.liftless
+            blocked.update(built.blocked)
+            _forbid(search=search, pairs=built.pairs)
+            if built.failed:
+                continue
+            elif not built.failed:
+                built = _shared(ctx=ctx, plan=plan, chain=chain, at=(node_at, model, pair), built=built)
+                prop = _joined(
+                    ctx=ctx, plan=plan, pair=pair, built=_merged_runs(ctx=ctx, built=_single_runs(ctx=ctx, built=built))
+                )
+                return _Outcome(joined=prop, placed=built.placed, in_way=frozenset[int]().union(*blocked.values()))
+            else:
+                assert_never(built.failed)
+        else:
+            msg = "unreachable: the join's runs are verified or not"
+            raise ValueError(msg)
+
+
+def _station_pairs(*, built: _Built, model: Model) -> list[tuple[Node, frozenset[str]]]:
+    """Every lift station of a join and of the design, each with the lifts it serves.
+
+    Returns:
+        The stations, the join's own new ones first.
+    """
+    lifts: dict[str, set[str]] = {}
+    nodes: dict[str, Node] = dict(model.nodes) | {n.id: n for _, n in built.shared.values()}
+    for k, sys in enumerate(built.systems):
+        for ref in (sys.lift.bottom, sys.lift.top):
+            lifts.setdefault(ref, set()).add(f"join:{k}")
+    for lid, lift in model.lifts.items():
+        for ref in (lift.bottom, lift.top):
+            lifts.setdefault(ref, set()).add(lid)
+    return [(nodes[ref], frozenset(lifts[ref])) for ref in sorted(lifts, key=lambda r: (r not in built.shared, r))]
+
+
+def _transfer_to(
+    *, ctx: Ctx, node: Node, served: frozenset[str], others: list[tuple[Node, frozenset[str]]]
+) -> Node | None:
+    """The nearest station of other lifts a new station is a transfer to, both ways, as the walk rules admit one.
+
+    Args:
+        ctx: The extension context.
+        node: The new station.
+        served: The lifts it serves.
+        others: The other stations, each with the lifts it serves.
+
+    Returns:
+        That station, or None when no station of other lifts lies within the link distance on a transfer.
+    """
+    cands = [o for o, lifts in others if o.id != node.id and not lifts & served]
+    ll = np.asarray([o.lonlat for o in cands], dtype=np.float64).reshape(-1, 2)
+    d = pair_distance(a=ll, b=np.broadcast_to(node.lonlat, ll.shape))
+    near = np.flatnonzero(d <= ctx.rules.hubs.link_m)
+    pairs = Pairs(
+        i=np.zeros(near.size, dtype=np.intp),
+        j=np.arange(1, near.size + 1, dtype=np.intp),
+        d=d[near],
+        transfer=np.ones(near.size, dtype=np.bool_),
+    )
+    walks = walk_directions(
+        pairs=pairs,
+        lonlat=np.vstack((node.lonlat[None, :], ll[near])),
+        z=np.concatenate(([node.z], np.asarray([cands[k].z for k in near.tolist()], dtype=np.float64))),
+        window=ctx.window,
+        rules=ctx.rules,
+    )
+    both = np.flatnonzero(walks.ij & walks.ji)
+    best = [near.item(k) for k in both[np.argsort(pairs.d[both], kind="stable")].tolist()]
+    found = bool(best)
+    if found:
+        return cands[best[0]]
+    elif not found:
+        return None
+    else:
+        assert_never(found)
+
+
+def _shared(*, ctx: Ctx, plan: _Plan, chain: Chain, at: tuple[dict[int, Node], Model, _Join], built: _Built) -> _Built:
+    """The join with each new lift station that is a transfer to another lift's station moved onto that station.
+
+    Owner rule: lifts ending close together share one station. The join is built again on the moved stations, its
+    lifts laid out and its runs gated anew; it keeps them only when it still builds whole and joins the networks.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        chain: The join.
+        at: The joined networks' nodes by station, the working model, and the networks to join.
+        built: The join as built.
+
+    Returns:
+        The join on shared stations, or as built.
+    """
+    node_at, model, pair = at
+    moved = _moves(ctx=ctx, built=built, stations=_station_pairs(built=built, model=model))
+    any_moved = bool(moved)
+    if any_moved:
+        grown = _build(ctx=ctx, plan=plan, chain=chain, node_at=node_at | moved, earlier=pair.earlier)
+        whole = not grown.failed and len(grown.systems) == len(built.systems)
+        keep = whole and _merged_with(ctx=ctx, plan=plan, pair=pair, built=grown)
+        if keep:
+            return grown
+        elif not keep:
+            return built
+        else:
+            assert_never(keep)
+    elif not any_moved:
+        return built
+    else:
+        assert_never(any_moved)
+
+
+def _moves(*, ctx: Ctx, built: _Built, stations: list[tuple[Node, frozenset[str]]]) -> dict[int, Node]:
+    """Each new station of a join that a transfer reaches another lift's station from, by plan station, onto that one.
+
+    A station moved or moved onto stays; a moved station is no target, so no chain of moves forms.
+
+    Args:
+        ctx: The extension context.
+        built: The join as built.
+        stations: Every lift station of the join and of the design, each with the lifts it serves, the new ones first.
+
+    Returns:
+        The moved stations' plan station and the node each moves onto.
+    """
+    moved: dict[int, Node] = {}
+    taken: set[str] = set()
+    gone: set[str] = set()
+    for node, served in stations:
+        free = node.id in built.shared and node.id not in taken
+        if free:
+            target = _transfer_to(
+                ctx=ctx, node=node, served=served, others=[x for x in stations if x[0].id not in gone]
+            )
+            if isinstance(target, Node):
+                moved[built.shared[node.id][0]] = target
+                taken |= {node.id, target.id}
+                gone.add(node.id)
+            elif target is None:
+                pass  # no transfer reaches another station
+            else:
+                assert_never(target)
+        elif not free:
+            pass  # a station of the design, or one already shared, stays where it is
+        else:
+            assert_never(free)
+    return moved
+
+
+def _merged_with(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built) -> bool:
+    """Whether a built join joins its networks."""
+    prop = _to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=False)
+    graph = build_graph(
+        model=working_model(base=ctx.model, proposals=[*ctx.proposals, prop]), window=ctx.window, rules=ctx.rules
+    )
+    return _merged(graph=graph, a=pair.a, b=pair.b)
+
+
+def _single_runs(*, ctx: Ctx, built: _Built) -> _Built:
+    """The join without a run that a longer run of the join skis along from the same start to past its end.
+
+    Slopelines from one top share their search, so a shorter one often starts a longer one, closer than the run gap;
+    the longer run passes its end within the merge distance, a stop (*Walks*), so the shorter run's way down remains.
+
+    Args:
+        ctx: The extension context.
+        built: The join's systems and runs.
+
+    Returns:
+        The join with each such shorter run removed.
+    """
+    runs = [r for sys in built.systems for r in sys.runs] + built.slopes
+    gap, merge = ctx.rules.calibration.ext_run_gap_m, ctx.rules.hubs.merge_m
+    kept: list[GenRun] = []
+    doubled: set[int] = set()
+    for short in sorted(runs, key=lambda r: -r.run.m.length):  # each against the longer runs kept
+        along = [
+            long
+            for long in kept
+            if long.start == short.start
+            and long.run.m.length > short.run.m.length
+            and mean_deviation(line_xy=short.run.xy, ref_xy=long.run.xy) <= gap
+            and points_to_polyline(points_xy=short.run.xy[-1:], line_xy=long.run.xy)[0].item(0) <= merge
+        ]
+        if along:
+            doubled.add(id(short))
+        elif not along:
+            kept.append(short)
+        else:
+            msg = "unreachable: a shorter run doubles a longer one or not"
+            raise ValueError(msg)
+    return replace(
+        built,
+        systems=[replace(sys, runs=tuple(r for r in sys.runs if id(r) not in doubled)) for sys in built.systems],
+        slopes=[r for r in built.slopes if id(r) not in doubled],
+    )
+
+
+@dataclass(frozen=True, eq=False)
+class _Braid:
+    """Where a run braids with another line: the first and the last of its crossings, as arc lengths and points."""
+
+    first: tuple[float, F64]
+    last: tuple[float, F64]
+    leaves: bool  # the other line passes the run's start within the merge distance above the first crossing
+    rejoins: bool  # the other line passes the run's end within the merge distance below the last crossing
+
+
+def _merged_runs(*, ctx: Ctx, built: _Built) -> _Built:
+    """The join with each run that braids with a longer run skiing that run between their first and last crossing.
+
+    Real runs that meet merge, so a run crossing a longer one twice rides it from the first crossing (*Walks*) to the
+    last, unless it passes its end within the merge distance; longest first, a piece failing the gates keeps it whole.
+
+    Args:
+        ctx: The extension context.
+        built: The join's systems and runs.
+
+    Returns:
+        The join with each braiding run in its pieces, and the nodes where they meet the other runs.
+    """
+    model = working_model(base=ctx.model, proposals=ctx.proposals)
+    state = _Merging(
+        model=model,
+        lines=[ctx.frame.xy_of(lonlat=sl.coords[:, :2]) for sl in model.slopes.values()],
+        nodes={k: v for k, (_, v) in built.shared.items()},
+        merges=dict(built.merges),
+    )
+    final: dict[int, tuple[GenRun, ...]] = {}
+    for run in sorted([r for sys in built.systems for r in sys.runs] + built.slopes, key=lambda r: -r.run.m.length):
+        final[id(run)] = _unbraided(ctx=ctx, state=state, run=run)
+    return replace(
+        built,
+        systems=[replace(sys, runs=tuple(p for r in sys.runs for p in final[id(r)])) for sys in built.systems],
+        slopes=[p for r in built.slopes for p in final[id(r)]],
+        merges=state.merges,
+    )
+
+
+@dataclass(eq=False)
+class _Merging:
+    """The lines a join's runs are compared with so far, the nodes they end at, and the merge nodes made."""
+
+    model: Model
+    lines: list[F64]
+    nodes: dict[str, Node]
+    merges: dict[str, Node]
+
+
+def _unbraided(*, ctx: Ctx, state: _Merging, run: GenRun) -> tuple[GenRun, ...]:
+    """A run as the pieces that braid with no line kept before, each piece examined again, and kept for the next.
+
+    Args:
+        ctx: The extension context.
+        state: The lines and nodes so far; receives the kept pieces and the new merge nodes.
+        run: The run.
+
+    Returns:
+        Its pieces, the run itself where it braids with nothing or a piece fails the run gates.
+    """
+    braid = _braid(line=run.run.xy, others=state.lines, merge=ctx.rules.hubs.merge_m)
+    pieces: list[GenRun | None] = []
+    spec: list[tuple[Node, Node, tuple[float, F64], tuple[float, F64]]] = []
+    if braid is not None:
+        known = state.nodes | state.merges
+        ends = (
+            node_of(nodes=known, model=state.model, ref=run.start),
+            node_of(nodes=known, model=state.model, ref=run.end),
+        )
+        spec = _pieces(ctx=ctx, run=run, braid=braid, ends=ends, k=len(state.merges))
+        pieces = [
+            snapped_run(
+                ctx=ctx,
+                run=replace(run.run, xy=_piece(xy=run.run.xy, lo=lo, hi=hi)),
+                start=a,
+                end=b,
+                entry_head=node_entry(ctx=ctx, node_id=a.id),
+            )
+            for a, b, lo, hi in spec
+        ]
+    whole = [p for p in pieces if p is not None]
+    if braid is None or len(whole) < len(pieces):
+        state.lines.append(run.run.xy)
+        return (run,)
+    elif len(whole) >= len(pieces):
+        state.merges.update({n.id: n for a, b, _, _ in spec for n in (a, b) if n.id.startswith(_MERGE_PREFIX)})
+        return tuple(q for p in whole for q in _unbraided(ctx=ctx, state=state, run=p))
+    else:
+        msg = "unreachable: a run braids into whole pieces or not"
+        raise ValueError(msg)
+
+
+def _pieces(
+    *, ctx: Ctx, run: GenRun, braid: _Braid, ends: tuple[Node, Node], k: int
+) -> list[tuple[Node, Node, tuple[float, F64], tuple[float, F64]]]:
+    """The pieces a braiding run keeps, each with its nodes and its ends along the run.
+
+    From its start to the first crossing unless the other line leaves from there, and from the last crossing to its
+    end unless the other line passes that end.
+
+    Args:
+        ctx: The extension context.
+        run: The run.
+        braid: How it braids.
+        ends: Its start and end nodes.
+        k: The first free number of the merge nodes, which names the new ones.
+
+    Returns:
+        Per piece its start and end node and its ends along the run (arc length and point).
+    """
+    xy = run.run.xy
+    out: list[tuple[Node, Node, tuple[float, F64], tuple[float, F64]]] = []
+    if not braid.leaves:
+        out.append((ends[0], _merge_node(ctx=ctx, at=braid.first[1], k=k), (0.0, xy[0, :]), braid.first))
+    if not braid.rejoins:
+        out.append(
+            (_merge_node(ctx=ctx, at=braid.last[1], k=k + len(out)), ends[1], braid.last, (run.run.m.length, xy[-1, :]))
+        )
+    return out
+
+
+def _merge_node(*, ctx: Ctx, at: F64, k: int) -> Node:
+    """A node where a run meets a run it braids with, at a point of the frame."""
+    ll = ctx.frame.lonlat_of(xy=at[None, :])
+    z = elevation(window=ctx.window, lon=ll[:, 0], lat=ll[:, 1]).item(0)
+    return Node(id=f"{_MERGE_PREFIX}{k}", lon=ll.item(0, 0), lat=ll.item(0, 1), z=z)
+
+
+def _piece(*, xy: F64, lo: tuple[float, F64], hi: tuple[float, F64]) -> F64:
+    """The stretch of a line between two of its points, each given by its arc length and position."""
+    arc = cumulative_length(xy=xy)
+    return np.vstack((lo[1][None, :], xy[(arc > lo[0]) & (arc < hi[0])], hi[1][None, :]))
+
+
+def _crossings(*, a: F64, b: F64) -> tuple[F64, F64, F64]:
+    """Where line a properly crosses line b: the arc length along each and the point, in order along a.
+
+    Args:
+        a: The first line, (n, 2).
+        b: The second line, (m, 2).
+
+    Returns:
+        The arcs along a, the arcs along b and the points, (k, 2).
+    """
+    i, j = crossing_pairs(a0=a[:-1], a1=a[1:], b0=b[:-1], b1=b[1:])  # in bounded blocks: no (n, m) matrix at once
+    r, w, d = a[i + 1] - a[i], b[j + 1] - b[j], b[j] - a[i]
+    den = r[:, 0] * w[:, 1] - r[:, 1] * w[:, 0]  # a proper crossing is of segments that are not parallel
+    t = (d[:, 0] * w[:, 1] - d[:, 1] * w[:, 0]) / den
+    u = (d[:, 0] * r[:, 1] - d[:, 1] * r[:, 0]) / den
+    sa, sb = cumulative_length(xy=a), cumulative_length(xy=b)
+    arc_a = sa[i] + t * (sa[i + 1] - sa[i])
+    order = np.argsort(arc_a, kind="stable")
+    arc_b = sb[j] + u * (sb[j + 1] - sb[j])
+    return arc_a[order], arc_b[order], np.asarray((a[i] + t[:, None] * r)[order], dtype=np.float64)
+
+
+def _braid(*, line: F64, others: list[F64], merge: float) -> _Braid | None:
+    """How a line braids with the first line it braids with along it, if any.
+
+    It braids with a line it crosses twice or more beyond the merge distance from its start, each crossing farther
+    down both lines.
+
+    Args:
+        line: The run's line, (n, 2) in the frame.
+        others: The lines it is compared with.
+        merge: The merge distance, m.
+
+    Returns:
+        The braid whose first crossing comes first along the line, or None.
+    """
+    lo, hi = np.min(line, axis=0), np.max(line, axis=0)
+    best: _Braid | None = None
+    boxed = (o for o in others if not (np.any(np.max(o, axis=0) < lo) or np.any(np.min(o, axis=0) > hi)))
+    for other in boxed:
+        braid = _braid_with(line=line, other=other, merge=merge)
+        if braid is not None and (best is None or braid.first[0] < best.first[0]):
+            best = braid
+    return best
+
+
+def _braid_with(*, line: F64, other: F64, merge: float) -> _Braid | None:
+    """How a line braids with one other line: two or more crossings beyond the merge distance, farther down both."""
+    arc_a, arc_b, points = _crossings(a=line, b=other)
+    beyond = np.flatnonzero(arc_a > merge)
+    braids = beyond.size >= _BRAID_CROSSINGS and not arc_b.item(beyond.item(-1)) <= arc_b.item(beyond.item(0))
+    if not braids:
+        return None
+    elif braids:
+        i, j = beyond.item(0), beyond.item(-1)
+        d, s = points_to_polyline(points_xy=line[[0, -1], :], line_xy=other)
+        leaves = bool(d.item(0) <= merge and s.item(0) < arc_b.item(i))
+        rejoins = bool(d.item(1) <= merge and s.item(1) > arc_b.item(j))
+        return _Braid(first=(arc_a.item(i), points[i]), last=(arc_a.item(j), points[j]), leaves=leaves, rejoins=rejoins)
+    else:
+        assert_never(braids)
+
+
+def _note_deficits(*, ctx: Ctx, plan: _Plan, search: ChainSearch, edges: list[int]) -> None:
+    """Rank routed runs by how far they fall short of a glide on graded ground: 1 - exp(-push / noise) L / (L + L_e).
+
+    The push a skier at rest adds to keep moving (*Glide rule*) is measured against the terrain's height noise, the
+    tolerance of the glide rule itself, so a run within it still ranks below one a skier glides down without pushing;
+    L / (L + L_e) is the share of its building that is normal grading (*Earthwork*), 0 deficit for a run with both.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph with the routed runs.
+        search: The pair's search; receives the deficits.
+        edges: The systems just verified.
+    """
+    noise = ctx.rules.hubs.level_eps_m
+    for k in edges:
+        run = plan.runs[k]
+        if run is not None:
+            graded = graded_share(runs=[(run.m, run.routed_as)], rules=ctx.rules)
+            search.deficit[k] = -math.expm1(-push_head(m=run.m, entry_head=AT_REST) / noise + math.log(graded))
+    search.restart()  # a routed run's deficit lies below the largest one it held before
+
+
+def _joined(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built) -> Proposal:
+    """A built join as one proposal, which must join its networks.
+
+    Raises:
+        ContractError: The built join does not join the networks.
+    """
+    prop = _to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=False)
+    joined = working_model(base=ctx.model, proposals=[*ctx.proposals, prop])
+    graph = build_graph(model=joined, window=ctx.window, rules=ctx.rules)
+    merged = _merged(graph=graph, a=pair.a, b=pair.b)
+    if not merged:
+        msg = "a join of lifts with their own runs and of runs skied alone does not join the networks it links"
+        raise ContractError(msg)
+    elif merged:
+        return prop
+    else:
+        assert_never(merged)
 
 
 def _count(*, ctx: Ctx, prop: Proposal, by: int) -> None:
@@ -1179,9 +2040,8 @@ def _join_rest(
 ) -> Generator[RouteBatch, list[F64 | None], frozenset[int] | None]:
     """Join the networks left pair by pair, the largest pair first, backtracking over the joins.
 
-    When the rest cannot be joined after a join and lifts of that join were in the way of chains the rest tried, the
-    join is searched again for its cheapest chain that does not hold all of them; otherwise the next pair is joined
-    first. Each repeat excludes the chain before it, so the search ends.
+    When the rest cannot be joined and this join's lifts blocked chains the rest tried, the join is searched again for
+    its cheapest chain without all of them; otherwise the next pair goes first. Each repeat excludes the chain before.
 
     Args:
         ctx: The extension context; its proposals receive the joins.
@@ -1198,40 +2058,404 @@ def _join_rest(
     comps = components(ctx=ctx, model=working_model(base=ctx.model, proposals=ctx.proposals))
     if len(comps) < MIN_NETWORKS:
         return None
+    elif len(comps) >= MIN_NETWORKS:
+        return (yield from _join_pairs(ctx=ctx, plan=plan, comps=comps, earlier=earlier, progress=progress))
+    else:
+        msg = "unreachable: the networks left are one or more"
+        raise ValueError(msg)
+
+
+def _join_pairs(
+    *, ctx: Ctx, plan: _Plan, comps: list[set[str]], earlier: list[_Placed], progress: Progress
+) -> Generator[RouteBatch, list[F64 | None], frozenset[int] | None]:
+    """Join two or more networks pair by pair, the largest pair first, backtracking over the joins of `_join_rest`."""
     in_way: set[int] = set()
     for a, b in combinations(comps, 2):
-        forbidden: list[frozenset[int]] = []
-        while True:
-            pair = _Join(a=a, b=b, forbidden=tuple(forbidden), earlier=earlier)
-            out = yield from _join(ctx=ctx, plan=plan, pair=pair, progress=progress)
-            in_way |= out.in_way
-            if out.joined is None:
-                break
-            placed = [*earlier, *out.placed]
-            below = yield from _then_rest(ctx=ctx, plan=plan, prop=out.joined, earlier=placed, progress=progress)
-            if below is None:
-                return None
-            mine = below & {p.edge for p in out.placed}
-            in_way |= below - mine
-            if not mine:
-                break
-            forbidden.append(mine)
+        found = yield from _join_pair(ctx=ctx, plan=plan, pair=(a, b), earlier=earlier, progress=progress)
+        if found is None:
+            return None
+        elif isinstance(found, tuple):
+            chained, blocked = found
+            in_way |= blocked
+        else:
+            assert_never(found)
+        below: frozenset[int] | None = frozenset()
+        if plan.two_way and not chained:
+            below = yield from _two_way_rest(
+                ctx=ctx, plan=plan, pair=_Join(a=a, b=b, forbidden=(), earlier=earlier), progress=progress
+            )
+        if below is None:
+            return None
+        elif isinstance(below, frozenset):
+            in_way |= below
+        else:
+            assert_never(below)
     return frozenset(in_way)
 
 
-def connect_networks(*, ctx: Ctx, progress: Progress) -> Generator[RouteBatch, list[F64 | None], None]:
-    """Join the networks in the lasso into one; when they cannot be, no join is admitted.
+def _join_pair(
+    *, ctx: Ctx, plan: _Plan, pair: tuple[set[str], set[str]], earlier: list[_Placed], progress: Progress
+) -> Generator[RouteBatch, list[F64 | None], tuple[bool, set[int]] | None]:
+    """Join one pair and the rest, repeating without this join's lifts that blocked the rest.
 
-    Every joining lift counts toward the generated type mix.
+    Returns:
+        None once one network remains, else whether some chain of systems joins the pair and the lifts in the way.
+
+    Yields:
+        The route batches.
+    """
+    a, b = pair
+    in_way: set[int] = set()
+    forbidden: list[frozenset[int]] = []
+    chained = False  # whether some chain of systems joins the pair
+    while True:
+        out = yield from _join(
+            ctx=ctx, plan=plan, pair=_Join(a=a, b=b, forbidden=tuple(forbidden), earlier=earlier), progress=progress
+        )
+        in_way |= out.in_way
+        if out.joined is None:
+            break
+        elif isinstance(out.joined, Proposal):
+            chained = True
+            placed = [*earlier, *out.placed]
+            below = yield from _then_rest(ctx=ctx, plan=plan, prop=out.joined, earlier=placed, progress=progress)
+        else:
+            assert_never(out.joined)
+        if below is None:
+            return None
+        elif isinstance(below, frozenset):
+            mine = below & {p.edge for p in out.placed}
+            in_way |= below - mine
+        else:
+            assert_never(below)
+        if not mine:
+            break
+        elif mine:
+            forbidden.append(mine)
+        else:
+            msg = "unreachable: this join's lifts were in the way or not"
+            raise ValueError(msg)
+    return chained, in_way
+
+
+def _add_transport(*, ctx: Ctx, plan: _Plan) -> None:
+    """Add to the plan the lines whose run cannot glide, which only a two-way lift ridden down may serve.
+
+    They join the systems after every other, so no index the search has used moves, and the search for chains of
+    systems never takes them, since none has a run of its own.
+    """
+    extra = all_system_edges(ctx=ctx, st=plan.stations, r=horizon(rules=ctx.rules), gliding=False)
+    first = plan.edges.low.size
+    e = plan.edges
+    plan.edges = SystemEdges(
+        low=np.concatenate((e.low, extra.low)),
+        high=np.concatenate((e.high, extra.high)),
+        rise=np.concatenate((e.rise, extra.rise)),
+        liftable=np.concatenate((e.liftable, extra.liftable)),
+        preferred=np.concatenate((e.preferred, extra.preferred)),
+        rarity=np.concatenate((e.rarity, extra.rarity)),
+    )
+    plan.visible = np.concatenate((plan.visible, np.zeros(extra.low.size, dtype=np.bool_)))
+    for k, hi in enumerate(extra.high.tolist(), start=first):
+        plan.by_top.setdefault(hi, []).append(k)
+    no_lift = {first + k for k in np.flatnonzero(~extra.liftable).tolist()}
+    plan.lift_checked |= no_lift
+    plan.liftless |= no_lift
+    plan.transport = frozenset(range(first, plan.edges.low.size))
+
+
+def _two_way_rest(
+    *, ctx: Ctx, plan: _Plan, pair: _Join, progress: Progress
+) -> Generator[RouteBatch, list[F64 | None], frozenset[int] | None]:
+    """Join a pair no chain of systems joins by two-way lifts, then the rest, the join taken back when the rest fails.
+
+    Returns:
+        None once one network remains, else the lifts of the joins so far that were in the way.
+
+    Yields:
+        The route batches.
+    """
+    out = _two_way_join(ctx=ctx, plan=plan, pair=pair)
+    if out.joined is None:
+        return frozenset()
+    elif isinstance(out.joined, Proposal):
+        placed = [*pair.earlier, *out.placed]
+        below = yield from _then_rest(ctx=ctx, plan=plan, prop=out.joined, earlier=placed, progress=progress)
+        return below
+    else:
+        assert_never(out.joined)
+
+
+def connect_networks(*, ctx: Ctx, progress: Progress) -> Generator[RouteBatch, list[F64 | None], bool]:
+    """Join the networks in the lasso into one: by systems and runs, else in part by two-way lifts ridden down.
+
+    Every joining lift counts toward the generated type mix. Where no sequence of joins by systems and runs ends with
+    one network, the same search over join orders runs again, a pair no chain of systems joins by two-way lifts.
 
     Args:
-        ctx: The extension context.
+        ctx: The extension context; its proposals receive the joins.
         progress: The progress sink.
+
+    Returns:
+        Whether one network remains; false only when not even a two-way lift fits inside the lasso.
 
     Yields:
         The route batches.
     """
     model = working_model(base=ctx.model, proposals=ctx.proposals)
     plan = _plan(ctx=ctx, model=model, nets=components(ctx=ctx, model=model))
-    yield from _join_rest(ctx=ctx, plan=plan, earlier=[], progress=progress)
+    below = yield from _join_rest(ctx=ctx, plan=plan, earlier=[], progress=progress)
+    if below is not None:
+        # The last resort: the same search over join orders, a pair no chain of systems joins joined by two-way lifts,
+        # which may also take the lines whose run cannot glide, measured only now.
+        _add_transport(ctx=ctx, plan=plan)
+        plan.two_way = True
+        below = yield from _join_rest(ctx=ctx, plan=plan, earlier=[], progress=progress)
     progress.advance(stage=Stage.CONNECT, done=1, total=1)
+    return below is None
+
+
+def _two_way_path(
+    *, plan: _Plan, ends: tuple[NDArray[np.intp], NDArray[np.intp]], failed: set[int]
+) -> tuple[float, list[int]] | None:
+    """The fewest two-way lifts from a station of one group to one of the other, ridden either way.
+
+    A lift arc costs as in the chain search, one per lift and less than one lift in rarity over the whole path.
+
+    Args:
+        plan: The station graph.
+        ends: The stations of the first and of the second group.
+        failed: Systems the path may not use.
+
+    Returns:
+        The path's cost and its systems in order, or None when the stations are not linked by liftable lines.
+    """
+    src, dst = ends
+    if not src.size or not dst.size:
+        return None
+    elif src.size and dst.size:
+        return _two_way_systems(plan=plan, ends=ends, failed=failed)
+    else:
+        msg = "unreachable: both groups have stations or not"
+        raise ValueError(msg)
+
+
+def _two_way_systems(
+    *, plan: _Plan, ends: tuple[NDArray[np.intp], NDArray[np.intp]], failed: set[int]
+) -> tuple[float, list[int]] | None:
+    """The cost and systems of the fewest two-way lifts between two groups that both have stations, or None."""
+    src, dst = ends
+    graph, arc = _two_way_arcs(plan=plan, failed=failed)
+    dist, pred, _ = dijkstra(graph, indices=src, min_only=True, return_predecessors=True)
+    best = int(dst[np.argmin(dist[dst])])
+    reached = bool(np.isfinite(dist[best]))
+    if not reached:
+        return None
+    elif reached:
+        stations = [best]
+        while int(pred[stations[-1]]) >= 0:
+            stations.append(int(pred[stations[-1]]))
+        return float(dist[best]), [arc[a, b] for a, b in pairwise(stations)]
+    else:
+        assert_never(reached)
+
+
+def _two_way_arcs(
+    *, plan: _Plan, failed: set[int]
+) -> tuple[csr_array[np.float64, tuple[int, int]], dict[tuple[int, int], int]]:
+    """The undirected graph of the liftable systems left, and each one's system by its two stations, either way round.
+
+    Args:
+        plan: The station graph.
+        failed: Systems whose lift cannot be built as a two-way lift.
+
+    Returns:
+        The graph over the stations and the system of each station pair.
+    """
+    edges = plan.edges
+    n = plan.xy.shape[0]
+    usable = edges.liftable.copy()
+    usable[sorted(plan.liftless | failed)] = False
+    ks = np.flatnonzero(usable)
+    rho_max = max(float(np.max(edges.rarity, initial=0.0)), float(np.finfo(np.float64).tiny))
+    w = 1.0 + edges.rarity[ks] / (2.0 * (n + 1) * rho_max)
+    lo, hi = edges.low[ks], edges.high[ks]
+    graph = csr_array((np.concatenate((w, w)), (np.concatenate((lo, hi)), np.concatenate((hi, lo)))), shape=(n, n))
+    arc = {(int(a), int(b)): int(k) for a, b, k in zip(lo.tolist(), hi.tolist(), ks.tolist(), strict=True)}
+    arc.update({(b, a): k for (a, b), k in list(arc.items())})
+    return graph, arc
+
+
+def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
+    """The join of two groups by the fewest two-way lifts that skiers ride up and down, without runs of their own.
+
+    The last resort where no chain of systems joins: each lift is a generatable two-way type its line admits, inside the
+    lasso, strictly laid out and in conflict with no lift of an earlier join or of its own path.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        pair: The groups to join.
+
+    Returns:
+        The joining proposal or none.
+
+    Raises:
+        ContractError: The built lifts do not join the groups.
+    """
+    model = working_model(base=ctx.model, proposals=ctx.proposals)
+    node_at, ends = _ends(model=model, plan=plan, pair=pair)
+    built = _two_way_search(ctx=ctx, plan=plan, ends=ends, node_at=node_at, earlier=pair.earlier)
+    if built is None:
+        return _Outcome(joined=None, placed=[], in_way=frozenset())
+    elif isinstance(built, _Built):
+        prop = _to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=True)
+        joined = working_model(base=ctx.model, proposals=[*ctx.proposals, prop])
+        graph = build_graph(model=joined, window=ctx.window, rules=ctx.rules)
+        labels = scc_labels(graph=graph)
+        a = {int(labels.item(graph.index(node_id=n))) for n in pair.a}
+        b = {int(labels.item(graph.index(node_id=n))) for n in pair.b}
+        if not a & b:
+            msg = "a chain of two-way lifts does not join the networks it links"
+            raise ContractError(msg)
+        elif a & b:
+            return _Outcome(joined=prop, placed=built.placed, in_way=frozenset())
+        else:
+            msg = "unreachable: the groups share a component or not"
+            raise ValueError(msg)
+    else:
+        assert_never(built)
+
+
+def _two_way_search(
+    *,
+    ctx: Ctx,
+    plan: _Plan,
+    ends: tuple[NDArray[np.intp], NDArray[np.intp]],
+    node_at: dict[int, Node],
+    earlier: list[_Placed],
+) -> _Built | None:
+    """The cheapest path of two-way lifts that can all be built, or None when none can.
+
+    A lift no two-way lift serves leaves every path. Two lifts of one path in conflict leave neither for good: every
+    path keeps at most one of them, so the search branches, each branch without one of them, cheapest branch first.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        ends: The stations of the first and of the second group.
+        node_at: The joined groups' nodes by station.
+        earlier: The lifts of the joins before this one.
+    """
+    failed: set[int] = set()  # systems no two-way lift serves, on whatever path
+    order = count()
+    queue: list[tuple[float, int, frozenset[int]]] = [(0.0, next(order), frozenset())]
+    seen: set[frozenset[int]] = {frozenset()}
+    while queue:
+        cost, _, banned = heapq.heappop(queue)
+        found = _two_way_path(plan=plan, ends=ends, failed=failed | banned)
+        if found is None:
+            continue
+        elif found[0] > cost:  # dearer than the bound it was queued at: back in line at its cost
+            heapq.heappush(queue, (found[0], next(order), banned))
+        elif found[0] <= cost:
+            attempt = _two_way_built(ctx=ctx, plan=plan, path=found[1], node_at=node_at, earlier=earlier)
+            if not attempt.failed:
+                return attempt
+            elif attempt.failed:
+                failed |= attempt.liftless
+                if attempt.liftless:  # the same branch again, without the lifts no path can hold
+                    heapq.heappush(queue, (cost, next(order), banned))
+                _branch(queue=queue, seen=seen, banned=banned, pairs=attempt.pairs, at=(cost, order))
+            else:
+                assert_never(attempt.failed)
+        else:
+            msg = "unreachable: a path is found within its bound, beyond it or not at all"
+            raise ValueError(msg)
+    return None
+
+
+def _branch(
+    *,
+    queue: list[tuple[float, int, frozenset[int]]],
+    seen: set[frozenset[int]],
+    banned: frozenset[int],
+    pairs: list[frozenset[int]],
+    at: tuple[float, "count[int]"],
+) -> None:
+    """Queue one branch per lift of the first conflicting pair, each without that lift, at the cost bound `at`."""
+    cost, order = at
+    for k in sorted(frozenset[int]().union(*pairs[:1])):
+        if banned | {k} not in seen:
+            seen.add(banned | {k})
+            heapq.heappush(queue, (cost, next(order), banned | {k}))
+
+
+def _two_way_lift(
+    *, ctx: Ctx, plan: _Plan, ends: tuple[Node, Node], line: _Placed, lifts: list[_Placed]
+) -> LiftGeometry | None:
+    """The two-way lift of a line: inside the lasso, clear of every lift, of a two-way type its line admits.
+
+    Returns:
+        The lift, or None when the line cannot carry one.
+    """
+    clear = _own_line_ok(ctx=ctx, plan=plan, line=line) and not _in_way(ctx=ctx, line=line, lifts=lifts)
+    if not clear:
+        return None
+    elif clear:
+        bottom, top = ends
+        fit = preferred_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
+        return first_layout(
+            ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in fit if t in BIDIRECTIONAL]
+        )
+    else:
+        assert_never(clear)
+
+
+def _two_way_built(
+    *, ctx: Ctx, plan: _Plan, path: list[int], node_at: dict[int, Node], earlier: list[_Placed]
+) -> _Built:
+    """The two-way lifts of a path, or the ones that cannot be built as such in `liftless`.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        path: The systems whose lifts the path rides.
+        node_at: The joined groups' nodes by station.
+        earlier: The lifts of the joins before this one.
+
+    Returns:
+        The systems, without runs, and the path's new stations.
+    """
+    systems: list[System] = []
+    placed: list[_Placed] = []
+    liftless: set[int] = set()
+    pairs: list[frozenset[int]] = []
+    shared: dict[str, tuple[int, Node]] = {}
+    for k in path:
+        stations = (int(plan.edges.low.item(k)), int(plan.edges.high.item(k)))
+        bottom, top = (_station(plan=plan, k=s, node_at=node_at) for s in stations)
+        line = _Placed(edge=k, bottom=plan.xy[stations[0], :], top=plan.xy[stations[1], :])
+        geo = _two_way_lift(ctx=ctx, plan=plan, ends=(bottom, top), line=line, lifts=earlier)
+        clash = _in_way(ctx=ctx, line=line, lifts=placed)
+        if geo is None:
+            liftless.add(k)
+        elif clash:  # in the way of a lift of this path only: another path may hold either
+            pairs.extend(frozenset({k, j}) for j in sorted(clash))
+        elif isinstance(geo, LiftGeometry):
+            systems.append(_system(ctx=ctx, ends=(bottom, top), line=line, runs=(), geo=geo))
+            placed.append(line)
+            shared.update({n.id: (s, n) for s, n in zip(stations, (bottom, top), strict=True) if s not in node_at})
+        else:
+            assert_never(geo)
+    return _Built(
+        systems=systems,
+        slopes=[],
+        shared=shared,
+        merges={},
+        placed=placed,
+        dead=frozenset(),
+        liftless=frozenset(liftless),
+        blocked={},
+        pairs=pairs,
+    )

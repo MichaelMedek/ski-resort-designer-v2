@@ -7,11 +7,17 @@ Every helper raises a ContractError that starts with the caller's ``where``, so 
 import json
 import math
 from collections import Counter
-from typing import TypeAlias
+from typing import Final, TypeAlias, assert_never
+
+import numpy as np
 
 from skicore.errors import ContractError
+from skicore.geo import F64
+from skicore.kinds import RunClass
 
 Json: TypeAlias = "bool | int | float | str | list[Json] | dict[str, Json] | None"
+LINE_MIN_ROWS: Final = 2  # a line has at least its two ends
+JSON_VALUE: Final = (bool, int, float, str, list, dict)  # every Json type but null, so `isinstance` partners `is None`
 
 
 def _unique_keys(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
@@ -21,7 +27,11 @@ def _unique_keys(pairs: list[tuple[str, Json]]) -> dict[str, Json]:
         repeated = sorted(k for k, n in Counter(k for k, _ in pairs).items() if n > 1)
         msg = f"JSON object repeats the keys {repeated}"
         raise ContractError(msg)
-    return out
+    elif len(out) == len(pairs):
+        return out
+    else:
+        msg = "unreachable: the object repeats a key or not"
+        raise ValueError(msg)
 
 
 def load_json(*, text: str) -> Json:
@@ -45,10 +55,13 @@ def json_obj(*, value: Json, where: str) -> dict[str, Json]:
         value: The parsed value.
         where: The location named in the error, for example ``rules.json meta``.
     """
-    if not isinstance(value, dict):
+    if isinstance(value, dict):
+        return value
+    elif not isinstance(value, dict):
         msg = f"{where}: expected an object"
         raise ContractError(msg)
-    return value
+    else:
+        assert_never(value)
 
 
 def json_keys(*, value: Json, keys: frozenset[str], where: str) -> dict[str, Json]:
@@ -64,7 +77,31 @@ def json_keys(*, value: Json, keys: frozenset[str], where: str) -> dict[str, Jso
     if missing or extra:
         msg = f"{where}: missing {sorted(missing)}, unexpected {sorted(extra)}"
         raise ContractError(msg)
-    return d
+    elif not missing and not extra:
+        return d
+    else:
+        msg = "unreachable: the keys match or not"
+        raise ValueError(msg)
+
+
+def json_with_keys(*, value: Json, keys: frozenset[str], where: str) -> dict[str, Json]:
+    """Narrow to an object that holds at least the given keys; a source may publish more.
+
+    Args:
+        value: The parsed value.
+        keys: The keys the object must hold.
+        where: The location named in the error.
+    """
+    d = json_obj(value=value, where=where)
+    missing = keys - set(d)
+    if missing:
+        msg = f"{where}: missing {sorted(missing)}"
+        raise ContractError(msg)
+    elif not missing:
+        return d
+    else:
+        msg = "unreachable: some key is missing or none is"
+        raise ValueError(msg)
 
 
 def json_arr(*, value: Json, where: str) -> list[Json]:
@@ -74,10 +111,13 @@ def json_arr(*, value: Json, where: str) -> list[Json]:
         value: The parsed value.
         where: The location named in the error.
     """
-    if not isinstance(value, list):
+    if isinstance(value, list):
+        return value
+    elif not isinstance(value, list):
         msg = f"{where}: expected an array"
         raise ContractError(msg)
-    return value
+    else:
+        assert_never(value)
 
 
 def json_num(*, value: Json, where: str) -> float:
@@ -90,7 +130,10 @@ def json_num(*, value: Json, where: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
         msg = f"{where}: expected a finite number"
         raise ContractError(msg)
-    return float(value)
+    elif isinstance(value, int | float):
+        return float(value)
+    else:
+        assert_never(value)
 
 
 def json_int(*, value: Json, where: str) -> int:
@@ -103,7 +146,10 @@ def json_int(*, value: Json, where: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         msg = f"{where}: expected an integer"
         raise ContractError(msg)
-    return value
+    elif isinstance(value, int):
+        return value
+    else:
+        assert_never(value)
 
 
 def json_str(*, value: Json, where: str) -> str:
@@ -113,10 +159,13 @@ def json_str(*, value: Json, where: str) -> str:
         value: The parsed value.
         where: The location named in the error.
     """
-    if not isinstance(value, str):
+    if isinstance(value, str):
+        return value
+    elif not isinstance(value, str):
         msg = f"{where}: expected a string"
         raise ContractError(msg)
-    return value
+    else:
+        assert_never(value)
 
 
 def json_opt_str(*, value: Json, where: str) -> str | None:
@@ -128,7 +177,25 @@ def json_opt_str(*, value: Json, where: str) -> str | None:
     """
     if value is None:
         return None
-    return json_str(value=value, where=where)
+    elif isinstance(value, JSON_VALUE):
+        return json_str(value=value, where=where)
+    else:
+        assert_never(value)
+
+
+def json_opt_num(*, value: Json, where: str) -> float | None:
+    """Narrow to a finite number or null, the value a source omitted.
+
+    Args:
+        value: The parsed value.
+        where: The location named in the error.
+    """
+    if value is None:
+        return None
+    elif isinstance(value, JSON_VALUE):
+        return json_num(value=value, where=where)
+    else:
+        assert_never(value)
 
 
 def json_strs(*, value: Json, where: str) -> list[str]:
@@ -159,3 +226,45 @@ def json_rows(*, value: Json, where: str) -> list[list[float]]:
         where: The location named in the error.
     """
     return [json_nums(value=p, where=where) for p in json_arr(value=value, where=where)]
+
+
+def json_line(*, value: Json, cols: int, where: str) -> F64:
+    """Narrow to a line: at least two rows of exactly `cols` numbers, such as [lon, lat] positions.
+
+    Args:
+        value: The parsed value.
+        cols: The numbers per row.
+        where: The location named in the error.
+    """
+    rows = json_rows(value=value, where=where)
+    shaped = len(rows) >= LINE_MIN_ROWS and all(len(p) == cols for p in rows)
+    if not shaped:
+        msg = f"{where}: expected at least two rows of {cols} numbers"
+        raise ContractError(msg)
+    elif shaped:
+        return np.asarray(rows, dtype=np.float64)
+    else:
+        assert_never(shaped)
+
+
+def json_opt_run_class(*, value: Json, where: str) -> RunClass | None:
+    """Narrow to a run class name or null; any other value breaks the contract.
+
+    Args:
+        value: The parsed value.
+        where: The location named in the error.
+    """
+    name = json_opt_str(value=value, where=where)
+    if name is None:
+        return None
+    elif isinstance(name, str):
+        if name not in {c.value for c in RunClass}:
+            msg = f"{where}: expected a run class or null"
+            raise ContractError(msg)
+        elif name in {c.value for c in RunClass}:
+            return RunClass(name)
+        else:
+            msg = f"unreachable: {name!r} is a run class or not"
+            raise ValueError(msg)
+    else:
+        assert_never(name)

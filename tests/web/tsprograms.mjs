@@ -45,15 +45,20 @@ const checkVendoredVersions = () => {
       throw new Error(
         `tests/web/package.json pins ${name} ${String(pins.devDependencies[name])}, the vendored runtime is ${String(manifest.versions[name])}`,
       );
+    } else if (pins.devDependencies[name] === manifest.versions[name]) {
+      // The pin and the vendored runtime agree: the next library is checked.
+    } else {
+      throw new Error("unreachable: a pin equals the vendored version or not");
     }
   }
 };
 
 /** Each vendored bundle's sibling declaration path, mapped to its re-export of the npm package that `paths` points at. */
 const DECLARATIONS = new Map(
-  VENDORED.flatMap(({ name, bundle }) =>
-    bundle === undefined ? [] : [[repositoryPath(bundle.replace(/\.mjs$/v, ".d.mts")), name]],
-  ),
+  VENDORED.filter(({ bundle }) => bundle !== undefined).map(({ name, bundle }) => [
+    repositoryPath(String(bundle).replace(/\.mjs$/v, ".d.mts")),
+    name,
+  ]),
 );
 
 export const CONFIGS = ["tsconfig.app.json", "tsconfig.worker.json", "tsconfig.node.json"];
@@ -73,11 +78,13 @@ const parseConfig = (name) => {
   });
   if (parsed === undefined) {
     throw new Error(`${name} could not be read`);
-  }
-  if (parsed.errors.length > 0) {
+  } else if (parsed.errors.length > 0) {
     throw new Error(ts.formatDiagnostics(parsed.errors, ts.createCompilerHost({})));
+  } else if (parsed.errors.length === 0) {
+    return parsed;
+  } else {
+    throw new Error("unreachable: a parsed tsconfig holds errors or none");
   }
-  return parsed;
 };
 
 /**
@@ -92,7 +99,13 @@ const buildProgram = (name) => {
   host.fileExists = (path) => DECLARATIONS.has(path) || ts.sys.fileExists(path);
   host.readFile = (path) => {
     const pkg = DECLARATIONS.get(path);
-    return pkg === undefined ? ts.sys.readFile(path) : `export * from "${pkg}";\n`;
+    if (pkg === undefined) {
+      return ts.sys.readFile(path);
+    } else if (pkg !== undefined) {
+      return `export * from "${pkg}";\n`;
+    } else {
+      throw new Error("unreachable: a declaration path maps to a package or not");
+    }
   };
   for (const [path, pkg] of DECLARATIONS) {
     const { resolvedModule } = ts.resolveModuleName(
@@ -106,6 +119,10 @@ const buildProgram = (name) => {
     );
     if (resolvedModule === undefined) {
       throw new Error(`${name}: "paths" maps no type declaration for the vendored ${pkg}`);
+    } else if (resolvedModule !== undefined) {
+      // The vendored bundle's package resolves: its declaration exports the package's types.
+    } else {
+      throw new Error("unreachable: a vendored package resolves or not");
     }
   }
   return ts.createProgram({ rootNames: fileNames, options, host });

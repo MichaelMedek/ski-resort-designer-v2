@@ -1,23 +1,8 @@
 # Copyright (c) 2026 Michael Medek
-"""Fit the routing step, the router weights and the grade-term constants on the learning set (laptop only).
+"""Fit the routing step, router weights and grade-term constants on the learning set (laptop, run by learn.py).
 
-Imported by learn.py --calibrate. The values listed as CHOICE in the free-parameter register are not fitted.
-
-Every evaluated parameter vector is the complete one that would ship: the turn limit, the escalation and every other
-learned or derived value are recomputed from each candidate before its runs are routed, and the shipped values carry
-exactly the precision they were evaluated at.
-
-- Routing grid: every candidate step is evaluated, and the largest one whose re-routed learning runs stay within one
-  class boundary of a 5 m reference route is taken; the planning grid is twice the routing step.
-- Router weights and grade-term constants: a coordinate search (factors 1/2 and 2, two passes, fixed seed) that
-  minimises the median distance between re-routed and real learning runs (6-point sketches, inner 4 points jittered)
-  without routing fewer of them within their cap. The over-cap grade term has one coefficient, per percentage point
-  squared. The corridor stays its CHOICE design value: a fitted corridor is too narrow for the switchbacks a capped
-  run needs, which was seen on the validation runs (the one design decision that used the validation set).
-- The grid study and the search alternate until the routing step chosen under the fitted weights is the step they
-  were fitted at.
-- The search runs are drawn uniformly at random from every learning run of the protocol; the grid study uses the
-  first of them, and the fitted vector is reported on further runs that no selection decision saw.
+Each candidate is the complete vector that would ship, every other learned or derived value recomputed from it at the
+precision evaluated; the grid study and the search alternate to a fixed point, reported on runs no selection saw.
 """
 
 import json
@@ -28,11 +13,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, assert_never, cast
 
 import numpy as np
-from sets import area, report
+from sets import area, area_frame, area_window, report
 
-from skicore.areas import AreaData
 from skicore.classify import classify
 from skicore.constants import (
+    DEM_CELL_ARCSEC,
+    METRES_PER_DEG,
     PROTOCOL_SEED,
     RESAMPLE_SKETCH_POINTS,
     ROUTER_SEARCH_RUNS,
@@ -40,42 +26,45 @@ from skicore.constants import (
     VALID_ROUTER_MIN_DROP_M,
     VALID_SKETCH_JITTER_M,
 )
-from skicore.geo import F64, LocalFrame, frame_for
+from skicore.earthwork import equivalent_length
+from skicore.geo import F64, LocalFrame
 from skicore.jsonvalue import Json, json_num
 from skicore.kinds import RUN_CLASS_ORDER, RunClass
-from skicore.polyline import mean_deviation, resample_n
-from skicore.router import build_corridor, route_class
+from skicore.polyline import LineMeasure, mean_deviation, resample_n
+from skicore.router import Corridor, RoutedRun, build_corridor, finish_line, route_class
 from skicore.rules import Rules, load_rules
-from skicore.terrain import Bounds, DemWindow
-from skicore.terrain_file import cache_path, read_window
+from skicore.terrain import ARCSEC_PER_DEG, DemWindow, coverage
 
 if TYPE_CHECKING:
     from learn import LearnRun
 
 SEARCHED = (
     "router_w_cross",
+    "router_w_earth",
     "router_w_sketch",
     "router_w_back",
     "router_w_turn",
     "grade_below_w",
+    "grade_flat_w",
     "grade_above_w",
     "grade_over_w",
     "grade_uphill_base",
     "grade_uphill_slope",
 )
-GRID_STEPS = (5.0, 7.5, 10.0, 12.5, 15.0, 20.0)  # the resolution study's candidates; 5 m is the reference
+# CHOICE protocol, terrain resolution: the routing step lies between half the finer DEM post spacing (the east-west
+# one, at the coverage's northern edge) and half the coarser (north-south) spacing, two samples per post spacing.
+_POST_SPACING_M = DEM_CELL_ARCSEC / ARCSEC_PER_DEG * METRES_PER_DEG
+STEP_FLOOR_M = _POST_SPACING_M * math.cos(math.radians(coverage().north)) / 2.0
+STEP_CEILING_M = _POST_SPACING_M / 2.0
 GRID_RUNS = 40
 WORKERS = 8
 SEARCH_PASSES = 2
 SEARCH_FACTORS = (0.5, 2.0)
 DECIMALS = 4
-WINDOW_PAD_DEG = 0.01  # terrain around an area for the gradient stencil of its outermost vertices
 
 Entry = dict[str, Json]  # one calibration value with its objective and provenance
 Calibration = dict[str, Entry]
 Sample = tuple[str, RunClass, F64, F64]  # (area id, class, jittered sketch, real run)
-
-_WINDOWS: dict[str, tuple[DemWindow, LocalFrame]] = {}  # per worker process
 
 
 class Complete(Protocol):
@@ -91,18 +80,30 @@ class Complete(Protocol):
 
 @dataclass(frozen=True)
 class Score:
-    """How one parameter vector routes a sample."""
+    """How one parameter vector routes a sample: how many runs, how close, and how alike their side gradient."""
 
     routed: int
-    median: float
+    median: float  # median distance of the re-routed to the real runs, m
+    cross: float  # mean gap of their mean absolute cross-slope, %
+    earth: float  # mean gap of their earthwork-equivalent length, m
+
+
+@dataclass(frozen=True)
+class Routed:
+    """One routed sample: within the cap or not, its distance, steep300 and its side-gradient gaps to the real run."""
+
+    ok: bool
+    distance: float
+    steep300: float
+    cross: float
+    earth: float
+
+
+MISS = Routed(ok=False, distance=float("inf"), steep300=float("nan"), cross=float("nan"), earth=float("nan"))
 
 
 def r(*, x: float) -> float:
-    """Round a learned value to the published precision.
-
-    Returns:
-        The value rounded to DECIMALS.
-    """
+    """Round a learned value to the published precision."""
     return round(float(x), DECIMALS)
 
 
@@ -115,65 +116,64 @@ def entry(*, value: float, objective: str) -> Entry:
     return {"value": r(x=value), "objective": objective, "fitted_on": "learning set"}
 
 
-def load_window(*, a: AreaData) -> DemWindow:
-    """One area's terrain, padded for the gradient stencil.
+def derived(*, value: float, objective: str) -> Entry:
+    """One calibration entry derived from theory alone, so no data enter it.
 
     Returns:
-        The DEM window around the area's bounding box.
+        The rounded value with its derivation and provenance.
     """
-    w, s, e, n = a.bbox
-    p = WINDOW_PAD_DEG
-    return read_window(path=cache_path(), bounds=Bounds(west=w - p, south=s - p, east=e + p, north=n + p))
-
-
-def area_frame(*, a: AreaData) -> LocalFrame:
-    """The frame an area's sample lines live in.
-
-    Returns:
-        The local frame centred on the area's bounding box.
-    """
-    return frame_for(lonlat=np.asarray(((a.bbox[0], a.bbox[1]), (a.bbox[2], a.bbox[3])), dtype=np.float64))
+    return {"value": r(x=value), "objective": objective, "fitted_on": "derived from theory"}
 
 
 def jittered_sketch(*, xy: F64, rng: np.random.Generator) -> F64:
-    """6 points of the real run with the inner 4 jittered by up to the protocol distance.
-
-    Returns:
-        The jittered sketch.
-    """
+    """6 points of the real run with the inner 4 jittered by up to the protocol distance."""
     sk = resample_n(xy=xy, n=RESAMPLE_SKETCH_POINTS)
     sk[1:-1] += rng.uniform(-VALID_SKETCH_JITTER_M, VALID_SKETCH_JITTER_M, size=(RESAMPLE_SKETCH_POINTS - 2, 2))
     return sk
 
 
 def _window(*, area_id: str) -> tuple[DemWindow, LocalFrame]:
-    """One learning area's terrain and frame, loaded once per worker process.
-
-    Returns:
-        The window and the frame.
-    """
-    if area_id not in _WINDOWS:
-        a = area(area_id=area_id)
-        _WINDOWS[area_id] = (load_window(a=a), area_frame(a=a))
-    return _WINDOWS[area_id]
+    """One learning area's terrain, read once per worker process, and its frame."""
+    a = area(area_id=area_id)
+    return area_window(boxes=(a.bbox,)), area_frame(a=a)
 
 
-def _route_one(task: tuple[str, str, RunClass, F64, F64]) -> tuple[bool, float, float]:
-    """Route one sketch at its label's class.
-
-    Returns:
-        (routed within the cap, mean deviation to the real run, steep300).
-    """
+def _route_one(task: tuple[str, str, RunClass, F64, F64]) -> Routed:
+    """Route one sketch at its label's class and compare it with the real run, finished the same way."""
     rules_text, area_id, label, sketch, real = task
     rules = load_rules(text=rules_text)
     window, frame = _window(area_id=area_id)
     cor = build_corridor(window=window, frame=frame, sketch_xy=sketch, rules=rules)
     if cor is None:
-        return False, float("inf"), float("nan")
-    res = route_class(window=window, cor=cor, run_class=label, rules=rules)
-    if res.run is None:
-        return False, float("inf"), float("nan")
-    return True, mean_deviation(line_xy=res.run.xy, ref_xy=real), res.run.m.steep300
+        return MISS
+    elif isinstance(cor, Corridor):
+        run = route_class(window=window, cor=cor, run_class=label, rules=rules, glide=False).run
+        return _scored(run=run, real=finish_line(window=window, frame=frame, path_xy=real, rules=rules), rules=rules)
+    else:
+        assert_never(cor)
+
+
+def _scored(*, run: RoutedRun | None, real: LineMeasure | None, rules: Rules) -> Routed:
+    """One routed class against the real run, a miss when none routed; a real run always lies on known terrain."""
+    if real is None:
+        msg = "a real learning run lies on terrain without data"
+        raise ValueError(msg)
+    elif run is None:
+        return MISS
+    elif isinstance(run, RoutedRun):
+        k = run.routed_as
+        return Routed(
+            ok=True,
+            distance=mean_deviation(line_xy=run.xy, ref_xy=real.xy),
+            steep300=run.m.steep300,
+            cross=abs(float(np.mean(np.abs(run.m.cross))) - float(np.mean(np.abs(real.cross)))),
+            earth=abs(
+                equivalent_length(m=run.m, run_class=k, rules=rules)
+                - equivalent_length(m=real, run_class=k, rules=rules)
+            ),
+        )
+    else:
+        assert_never(run)
 
 
 def evaluate(*, pool: ProcessPoolExecutor, rules_text: str, sample: Sequence[Sample]) -> tuple[Score, list[float]]:
@@ -184,23 +184,24 @@ def evaluate(*, pool: ProcessPoolExecutor, rules_text: str, sample: Sequence[Sam
     """
     tasks = [(rules_text, aid, cls, sk, real) for aid, cls, sk, real in sample]
     out = list(pool.map(_route_one, tasks, chunksize=4))
-    routed = [d for ok, d, _ in out if ok]
+    routed = [x for x in out if x.ok]
     if routed:
-        median = float(np.median(np.asarray(routed, dtype=np.float64)))
+        score = Score(
+            routed=len(routed),
+            median=float(np.median([x.distance for x in routed])),
+            cross=float(np.mean([x.cross for x in routed])),
+            earth=float(np.mean([x.earth for x in routed])),
+        )
     elif not routed:
-        median = float("inf")
+        score = Score(routed=0, median=float("inf"), cross=float("inf"), earth=float("inf"))
     else:
         msg = "unreachable: some runs are routed or none"
         raise ValueError(msg)
-    return Score(routed=len(routed), median=median), [s for _, _, s in out]
+    return score, [x.steep300 for x in out]
 
 
 def _with(*, cal: Calibration, values: dict[str, float]) -> Calibration:
-    """The calibration with some values replaced, their objectives kept.
-
-    Returns:
-        A new calibration.
-    """
+    """The calibration with some values replaced, their objectives kept."""
     out = {k: dict(v) for k, v in cal.items()}
     for k, v in values.items():
         out[k]["value"] = v
@@ -233,9 +234,15 @@ def router_samples(*, runs: "list[LearnRun]", rng: np.random.Generator) -> tuple
     if len(pool) < need:
         msg = f"the learning set holds {len(pool)} protocol runs, the calibration needs {need}"
         raise ValueError(msg)
-    order = cast("list[int]", rng.permutation(len(pool))[:need].tolist())
-    picked = [(pool[i].area_id, pool[i].label, jittered_sketch(xy=pool[i].m.xy, rng=rng), pool[i].m.xy) for i in order]
-    return picked[:ROUTER_SEARCH_RUNS], picked[ROUTER_SEARCH_RUNS:]
+    elif len(pool) >= need:
+        order = cast("list[int]", rng.permutation(len(pool))[:need].tolist())
+        picked = [
+            (pool[i].area_id, pool[i].label, jittered_sketch(xy=pool[i].m.xy, rng=rng), pool[i].m.xy) for i in order
+        ]
+        return picked[:ROUTER_SEARCH_RUNS], picked[ROUTER_SEARCH_RUNS:]
+    else:
+        msg = "unreachable: the learning set holds the runs the calibration needs or not"
+        raise ValueError(msg)
 
 
 def _within_one_class(*, ref: list[float], s300: list[float], rules: Rules) -> bool:
@@ -246,19 +253,22 @@ def _within_one_class(*, ref: list[float], s300: list[float], rules: Rules) -> b
     """
     ok = True
     for a, b in zip(ref, s300, strict=True):
-        if math.isnan(a):
-            continue  # not routed at the reference step either
-        if math.isnan(b):
+        if not math.isnan(a) and not math.isnan(b):
+            ka = RUN_CLASS_ORDER.index(classify(steep300=a, rules=rules))
+            kb = RUN_CLASS_ORDER.index(classify(steep300=b, rules=rules))
+            ok &= abs(ka - kb) <= 1
+        elif not math.isnan(a) and math.isnan(b):
             ok = False  # the coarser step loses a run the reference routes
-            continue
-        ka = RUN_CLASS_ORDER.index(classify(steep300=a, rules=rules))
-        kb = RUN_CLASS_ORDER.index(classify(steep300=b, rules=rules))
-        ok &= abs(ka - kb) <= 1
+        elif math.isnan(a):
+            continue  # not routed at the reference step either
+        else:
+            msg = "unreachable: a run is routed at each step or not"
+            raise ValueError(msg)
     return ok
 
 
 def _at_step(*, cal: Calibration, step: float, complete: Complete) -> Calibration:
-    """The complete calibration at one routing step, the planning grid twice it.
+    """The complete calibration at one routing step; the planning grid, twice it, is derived from it.
 
     Returns:
         The calibration with the grid entries and everything derived from them.
@@ -266,15 +276,14 @@ def _at_step(*, cal: Calibration, step: float, complete: Complete) -> Calibratio
     grid = {
         "grid_route_m": entry(
             value=step,
-            objective="largest routing step keeping re-routed learning runs within one class of the 5 m route",
+            objective="step ceiling if re-routed learning runs keep their step-floor class within one, else the floor",
         ),
-        "grid_plan_m": entry(value=2 * step, objective="twice the routing step"),
     }
     return complete(base={**cal, **grid})
 
 
 @dataclass(frozen=True)
-class _Fit:
+class Fit:
     """The process pool, the rules tables and the completion every candidate goes through."""
 
     pool: ProcessPoolExecutor
@@ -282,8 +291,11 @@ class _Fit:
     complete: Complete
 
 
-def grid_study(*, fit: _Fit, cal: Calibration, sample: list[Sample]) -> float:
-    """The largest routing step whose runs stay within one class boundary of the 5 m reference routes.
+def grid_study(*, fit: Fit, cal: Calibration, sample: list[Sample]) -> float:
+    """The step ceiling when its runs stay within one class boundary of the routes at the step floor, else the floor.
+
+    Two samples per DEM post spacing: the floor is half the finer one (at the coverage's northern edge), the ceiling
+    half the coarser; no step resolves the bilinear slope breaks, so accuracy decides. The planning grid is twice it.
 
     Returns:
         The routing step, m.
@@ -294,22 +306,42 @@ def grid_study(*, fit: _Fit, cal: Calibration, sample: list[Sample]) -> float:
         text = _text(rules_dict=fit.rules_dict, cal=_at_step(cal=cal, step=step, complete=fit.complete))
         return evaluate(pool=fit.pool, rules_text=text, sample=sample)[1]
 
-    ref = s300(step=GRID_STEPS[0])
-    acceptable = [GRID_STEPS[0]]
-    for step in GRID_STEPS[1:]:  # feasibility need not be monotonic in the step, so every candidate is evaluated
-        ok = _within_one_class(ref=ref, s300=s300(step=step), rules=rules)
-        if ok:
-            report(line=f"  grid study: {step} m keeps every class within one boundary")
-            acceptable.append(step)
-        elif not ok:
-            report(line=f"  grid study: {step} m does not keep every class within one boundary")
-        else:
-            assert_never(ok)
-    return max(acceptable)
+    floor, ceiling = r(x=STEP_FLOOR_M), r(x=STEP_CEILING_M)  # the precision that ships is the one evaluated
+    ok = _within_one_class(ref=s300(step=floor), s300=s300(step=ceiling), rules=rules)
+    if ok:
+        report(line=f"  grid study: the {ceiling} m ceiling keeps every class within one boundary")
+        return ceiling
+    elif not ok:
+        report(line=f"  grid study: the {ceiling} m ceiling does not keep every class within one boundary")
+        return floor
+    else:
+        assert_never(ok)
 
 
-def coordinate_search(*, fit: _Fit, cal: Calibration, sample: list[Sample]) -> tuple[Calibration, Score]:
+def _relative(*, s: Score, start: Score) -> float:
+    """The search objective: distance, side-gradient gap and earthwork gap, each relative to its value at the start.
+
+    Raises:
+        ValueError: A start value is zero, so the sample cannot scale that term.
+    """
+    scales = (start.median, start.cross, start.earth)
+    if min(scales) <= 0:
+        msg = f"the calibration sample gives a zero scale among {scales}"
+        raise ValueError(msg)
+    elif min(scales) > 0:
+        return s.median / start.median + s.cross / start.cross + s.earth / start.earth
+    else:
+        msg = f"unreachable: the scales {scales} are positive or not"
+        raise ValueError(msg)
+
+
+def coordinate_search(*, fit: Fit, cal: Calibration, sample: list[Sample]) -> tuple[Calibration, Score]:
     """Coordinate search over the router weights and grade-term constants, each trial completed before routing.
+
+    Factors 1/2 and 2 over fixed passes make the re-routed runs of jittered 6-point sketches under the learned
+    corridor most like the real ones, never routing fewer: as close, and as alike in side gradient and earthwork, each
+    term relative to its value at the start, so the data decides what a side gradient costs. Each grade term has one
+    coefficient per pp squared.
 
     Returns:
         The complete calibration with the fitted values, and its score on the sample.
@@ -320,17 +352,26 @@ def coordinate_search(*, fit: _Fit, cal: Calibration, sample: list[Sample]) -> t
         return evaluate(pool=fit.pool, rules_text=text, sample=sample)[0]
 
     values = {k: r(x=json_num(value=cal[k]["value"], where=f"calibration {k}")) for k in SEARCHED}
-    best = score(values=values)
-    report(line=f"  router search start: median {best.median:.1f} m, routed {best.routed}/{len(sample)}")
+    start = best = score(values=values)
+    report(
+        line=f"  router search start: median {best.median:.1f} m, cross gap {best.cross:.2f} %, "
+        f"earth gap {best.earth:.1f} m, routed {best.routed}/{len(sample)}"
+    )
     for _ in range(SEARCH_PASSES):
         for k in SEARCHED:
             for f in SEARCH_FACTORS:
                 trial = {**values, k: r(x=values[k] * f)}  # the precision that ships is the one evaluated
                 s = score(values=trial)
-                if s.routed >= best.routed and s.median < best.median:
+                if s.routed >= best.routed and _relative(s=s, start=start) < _relative(s=best, start=start):
                     values, best = trial, s
-                    report(line=f"  router search: {k} -> {trial[k]:.4g}, median {s.median:.1f} m, routed {s.routed}")
-    objective = "coordinate search: median distance of re-routed to real learning runs, routed count kept"
+                    report(
+                        line=f"  router search: {k} -> {trial[k]:.4g}, median {s.median:.1f} m, "
+                        f"cross gap {s.cross:.2f} %, earth gap {s.earth:.1f} m, routed {s.routed}"
+                    )
+    objective = (
+        "coordinate search: median distance, mean cross-slope gap and mean earthwork gap of re-routed to real "
+        "learning runs, each relative to its start, routed count kept"
+    )
     fitted = {k: entry(value=v, objective=objective) for k, v in values.items()}
     return fit.complete(base={**cal, **fitted}), best
 
@@ -338,10 +379,7 @@ def coordinate_search(*, fit: _Fit, cal: Calibration, sample: list[Sample]) -> t
 def fit_all(
     *, runs: "list[LearnRun]", rules_dict: dict[str, Json], base: Calibration, complete: Complete
 ) -> Calibration:
-    """Fit every former CHOICE value on the learning set, to a fixed point of the routing step and the weights.
-
-    Returns:
-        The complete fitted calibration.
+    """Fit the routing step, router weights and grade terms on the learning set, to a fixed point of step and weights.
 
     Raises:
         ValueError: The routing step cycles without a fixed point, or the shipped vector does not reproduce its score.
@@ -350,24 +388,34 @@ def fit_all(
     search, held_out = router_samples(runs=runs, rng=rng)
     grid_sample = search[:GRID_RUNS]  # a uniform random subset: the search runs are in random order
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-        fit = _Fit(pool=pool, rules_dict=rules_dict, complete=complete)
+        fit = Fit(pool=pool, rules_dict=rules_dict, complete=complete)
         steps = [grid_study(fit=fit, cal=base, sample=grid_sample)]
         cal, best = coordinate_search(fit=fit, cal=_at_step(cal=base, step=steps[-1], complete=complete), sample=search)
         while (step := grid_study(fit=fit, cal=cal, sample=grid_sample)) != steps[-1]:
             if step in steps:
                 msg = f"the routing step cycles through {[*steps, step]} m without a fixed point"
                 raise ValueError(msg)
-            steps.append(step)
-            report(line=f"  the fitted weights choose a {step} m step: refitting the weights at it")
-            cal, best = coordinate_search(fit=fit, cal=_at_step(cal=cal, step=step, complete=complete), sample=search)
+            elif step not in steps:
+                steps.append(step)
+                report(line=f"  the fitted weights choose a {step} m step: refitting the weights at it")
+                cal, best = coordinate_search(
+                    fit=fit, cal=_at_step(cal=cal, step=step, complete=complete), sample=search
+                )
+            else:
+                msg = "unreachable: a step was chosen before or not"
+                raise ValueError(msg)
         text = _text(rules_dict=rules_dict, cal=cal)
-        if evaluate(pool=pool, rules_text=text, sample=search)[0] != best:
+        reproduced = evaluate(pool=pool, rules_text=text, sample=search)[0] == best
+        if not reproduced:
             msg = "the shipped calibration does not reproduce the score it was selected by"
             raise ValueError(msg)
-        held = evaluate(pool=pool, rules_text=text, sample=held_out)[0]
+        elif reproduced:
+            held = evaluate(pool=pool, rules_text=text, sample=held_out)[0]
+        else:
+            assert_never(reproduced)
     report(
-        line=f"calibration at {steps[-1]} m on {len(held_out)} unseen learning runs: "
-        f"median {held.median:.1f} m, routed {held.routed}/{len(held_out)}"
+        line=f"calibration at {steps[-1]} m on {len(held_out)} unseen learning runs: median {held.median:.1f} m, "
+        f"cross gap {held.cross:.2f} %, earth gap {held.earth:.1f} m, routed {held.routed}/{len(held_out)}"
     )
     return cal
 

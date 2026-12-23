@@ -6,7 +6,7 @@
     <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.tile.opentopomap.org; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'"
+      content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https://huggingface.co https://*.hf.co https://*.tile.opentopomap.org; object-src 'none'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types default"
     />
     <title>Ski Resort Designer</title>
     <link rel="stylesheet" href="vendor/maplibre-gl/maplibre-gl.css" />
@@ -40,7 +40,6 @@
         </div>
         <div class="row">
           <button class="pill" id="undo">↩️ Undo</button>
-          <button class="pill" id="reset-view">📷 Reset view</button>
         </div>
       </section>
       <section>

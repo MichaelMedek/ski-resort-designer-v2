@@ -9,13 +9,24 @@ import sys
 
 import numpy as np
 import pytest
-from backtest import half_split, hidden_capacity_json, kept_area_json, main, matched, session_for, window_for
-from conftest import load_area
-from sets import area, area_json, learning_set, validation_set
+from backtest import (
+    half_split,
+    hidden_capacity_json,
+    kept_area_json,
+    main,
+    mapped,
+    matched,
+    session_for,
+)
+from conftest import load_area, load_window, loaded_session
+from learn import connection_rows, connection_ways, held_out_ids, learning_inputs
+from sets import area, area_json, area_path, area_window, feature_ids, full_area, learning_set, validation_set
 
 from skicore.areas import importable, validate
+from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAIL_PCT
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, load_json
+from skicore.loading import run_identity
 from skicore.rules import load_rules
 
 
@@ -36,7 +47,7 @@ def test_every_validation_and_learning_domain_loads(rules_text: str) -> None:
         s = session_for(
             rules_text=rules_text,
             areas=[area_json(area_id=row.id)],
-            win=window_for(boxes=((a.bbox[0], a.bbox[1], a.bbox[2], a.bbox[3]),)),
+            win=area_window(boxes=(a.bbox,)),
         )
         assert s.model.lifts or s.model.slopes, row.name
 
@@ -55,13 +66,14 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
     [
         (("calibration", "grid_route_m", "value"), 0),
         (("calibration", "grade_over_w", "value"), 0),
-        (("calibration", "corridor_max_m", "value"), 160),
+        (("calibration", "corridor_max_m", "value"), 100),  # below the corridor minimum
         (("calibration", "escalation_count", "value"), 2.5),
-        (("calibration", "ext_band_share", "value"), 1.5),
-        (("calibration", "ext_realism_min", "value"), -0.1),
+        (("calibration", "ext_run_gap_m", "value"), 0),
+        (("commonness", "run_per_lift_m"), 0),
+        (("commonness", "joint", "chairlift", "length"), [1000.0, 2000.0]),  # one vertical per length
+        (("commonness", "joint", "gondola"), {"length": [900.0, 1800.0], "vertical": [300.0, 600.0]}),  # not its n
         (("runs", "easy", "cap100"), 10.0),
         (("runs", "easy", "cross_max"), 13.5),
-        (("runs", "easy", "terrain_band"), [20.0, 20.0]),
         (("lifts", "gondola", "capacity", "p10"), 9000),
         (("lifts", "gondola", "share"), -0.1),
         (("lifts", "chairlift", "interval", "headway_s"), 0),
@@ -79,6 +91,27 @@ def test_a_parameter_outside_its_domain_is_a_contract_error(
     """Regression: zero steps and scales, equal bounds, unordered percentiles and coerced metadata loaded silently."""
     with pytest.raises(ContractError):
         load_rules(text=_mutated(rules_text=rules_text, path=path, value=value))
+
+
+@pytest.mark.parametrize(
+    ("lo", "hi"),
+    [
+        (COMMON_TAIL_PCT, COMMON_EXTREME_PCT),  # the upper tail: p95 = p99
+        (COMMON_PERCENTILES - 1 - COMMON_EXTREME_PCT, COMMON_PERCENTILES - 1 - COMMON_TAIL_PCT),  # the lower: p1 = p5
+    ],
+)
+def test_a_ranking_tail_tied_between_its_tail_and_extreme_percentile_is_a_contract_error(
+    rules_text: str, lo: int, hi: int
+) -> None:
+    """The degenerate tail: equal tail and extreme percentiles of a continuous measure are a broken table, no atom."""
+    doc = json_obj(value=load_json(text=rules_text), where="rules.json")
+    lifts = json_obj(value=json_obj(value=doc["commonness"], where="commonness")["lifts"], where="lifts")
+    values = json_arr(value=json_obj(value=lifts["chairlift"], where="chairlift")["length"], where="length")
+    tied = [*values[: lo + 1], *([values[lo]] * (hi - lo)), *values[hi + 1 :]]
+    with pytest.raises(ContractError, match="tail needs a spread"):
+        load_rules(
+            text=_mutated(rules_text=rules_text, path=("commonness", "lifts", "chairlift", "length"), value=tied)
+        )
 
 
 def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity() -> None:
@@ -114,9 +147,52 @@ def test_one_generated_top_recovers_at_most_one_hidden_top() -> None:
     assert matched(hidden=hidden, generated=[np.asarray([0.0, 900.0])], radius=400.0) == 0
 
 
-def test_a_realism_threshold_above_one_is_in_its_domain(rules_text: str) -> None:
-    """Regression: the realism ratio was held to a share in [0, 1], but a run steeper than its target exceeds one."""
-    path = ("calibration", "ext_realism_min", "value")
-    assert load_rules(
-        text=_mutated(rules_text=rules_text, path=path, value=1.25)
-    ).calibration.ext_realism_min == pytest.approx(1.25)
+def test_the_learning_provenance_covers_every_area_file_learning_reads() -> None:
+    # Regression: the walk distance is learned from every non-validation domain's connection ways, and learning reads
+    # every validation domain's identities to hold them out, but the content hash covered only the learning set's
+    # files, so changes to those inputs went unrecorded; the hash covers exactly what learning reads.
+    inputs = set(learning_inputs(rows=learning_set()))
+    read = {area_path(area_id=row.id) for row in (*learning_set(), *connection_rows(), *validation_set())}
+    assert {p for p in inputs if p.suffix == ".geojson"} == read
+
+
+def test_only_the_values_that_cannot_be_fitted_yet_stay_hand_set(rules_text: str) -> None:
+    # Regression: twelve active routing and extension values kept a hand-set provenance; the uphill limit and the
+    # corridor are learned, the peak count, the systems per round and their spacing follow from the build loop, and the
+    # below-flat weight is fitted. Only the values the data cannot identify yet remain.
+    cal = json_obj(value=json_obj(value=load_json(text=rules_text), where="rules.json")["calibration"], where="cal")
+    hand_set = {k for k, v in cal.items() if json_obj(value=v, where=k)["fitted_on"] == "not fitted"}
+    assert hand_set == set()
+    assert not {"ext_peaks", "ext_per_round", "ext_system_spacing_m"} & set(cal)
+
+
+def test_a_connection_way_a_validation_domain_holds_is_never_learned_from_an_overlapping_area() -> None:
+    """Regression: connection ways were held out by area id, so an overlapping area still fed held-out ways in."""
+    row = next(r for r in connection_rows() if connection_ways(rows=(r,), held_out=frozenset()))
+    held = frozenset(run_identity(run=r) for r in full_area(area_id=row.id).runs)  # as if a validation domain held them
+    assert connection_ways(rows=(row,), held_out=held) == []
+    assert held_out_ids() >= feature_ids(area_id=validation_set()[0].id)
+
+
+def test_the_sets_tell_apart_distinct_features_that_share_an_alpinfans_id() -> None:
+    """Regression: the split knew a feature by kind and base id alone, so distinct features sharing an id merged."""
+    ids = [feature_ids(area_id=row.id) for row in (*learning_set(), *validation_set())]
+    assert any(len({(kind, base) for kind, base, _ in x}) < len(x) for x in ids)
+
+
+def test_the_naming_protocol_keeps_each_mapped_name_on_its_own_feature_when_two_share_an_id(rules_text: str) -> None:
+    """Regression: the map's names were looked up by base id, so an unnamed run sharing a named run's id kept a name."""
+    doc = load_area(name="hochzeiger")
+    feats = [json_obj(value=f, where="feature") for f in json_arr(value=doc["features"], where="features")]
+    props = [json_obj(value=f["properties"], where="properties") for f in feats]
+    a = importable(area=validate(geojson=doc))
+    named = next(r for r in a.runs if r.name)
+    unnamed = next(r for r in a.runs if not r.name)
+    for p in props:
+        if p["kind"] == "run" and p["id"] == unnamed.source_id:
+            p["id"] = named.source_id
+    shared = validate(geojson=doc)
+    s = loaded_session(rules_text=rules_text, areas=[doc], win=load_window(name="hochzeiger"))
+    model = mapped(s=s, a=shared)
+    names = sorted(str(x.name) for x in model.slopes.values() if x.source_id == named.source_id)
+    assert names == sorted([named.name, "None"])

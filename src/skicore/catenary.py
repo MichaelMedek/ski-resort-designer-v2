@@ -8,8 +8,9 @@ import numpy as np
 
 from skicore.geo import F64
 
-# Newton's method converges quadratically and its small-sag start lies within 0.5 % of the root for every design sag,
-# so three steps reach double precision (0.5 % -> 1e-5 -> 1e-10 -> 1e-16).
+# ENG: Newton's method converges quadratically and its small-sag start 4 sag / sqrt(1 + r^2) lies within 0.48 % of the
+# root for every design sag up to 0.06 and any chord slope r (worst on a level span at sag 0.06), so three steps reach
+# double precision (0.5 % -> 1e-5 -> 1e-10 -> 1e-16).
 SAG_NEWTON_STEPS: Final = 3
 
 
@@ -39,9 +40,6 @@ def _half_angle(*, r: F64, sag: float) -> F64:
     Args:
         r: The chord slope (z1 - z0) / L of each span.
         sag: Design mid-span sag below the chord as a share of the span.
-
-    Returns:
-        t of each span.
     """
     t = 4.0 * sag / np.sqrt(1.0 + r**2)  # the small-sag limit
     for _ in range(SAG_NEWTON_STEPS):
@@ -86,9 +84,6 @@ def fit(*, x0: float, z0: float, x1: float, z1: float, sag: float) -> Catenary:
         x1: Second anchor position, m.
         z1: Second anchor height, m.
         sag: Design mid-span sag below the chord as a share of the span.
-
-    Returns:
-        The fitted curve.
     """
     a, x_m, z_c = params(x0=np.asarray(x0), z0=np.asarray(z0), x1=np.asarray(x1), z1=np.asarray(z1), sag=sag)
     return Catenary(a=float(a), x_m=float(x_m), z_c=float(z_c))

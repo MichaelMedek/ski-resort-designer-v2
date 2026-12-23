@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """Walks between places on the ground: which pairs a skier walks, which way, and no chain of walks that climbs.
 
-The terrain decides every walk on the exact bilinear surface along its straight line, and unknown terrain is no ground
-to walk on. A walk inside a station complex climbs like stairs, a gentle walk like a village street, and no chain of
-the other walks climbs more than the height noise.
+The exact bilinear terrain along its straight line decides every walk; unknown terrain is no ground. A station-complex
+walk climbs like stairs, a gentle walk like a village street, and no chain of other walks climbs more than the noise.
 """
 
 from dataclasses import dataclass
@@ -15,12 +14,11 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 
-from skicore.constants import COORD_STEP_M
+from skicore.constants import COORD_STEP_M, PERCENT
 from skicore.geo import F64, Arr
-from skicore.junctions import ranks
 from skicore.kinds import RunClass
 from skicore.rules import Rules
-from skicore.terrain import DemWindow, elevation, to_cell
+from skicore.terrain import DemWindow, elevation, patch_edges
 
 Ints = NDArray[np.intp]
 
@@ -52,23 +50,8 @@ class Walks:
     gentle: Arr  # a mean grade at most the easiest class's target
     ij: Arr
     ji: Arr
-
-
-def _grid_crossings(*, x0: F64, x1: F64) -> tuple[Ints, F64]:
-    """Where each line from x0 to x1 crosses an integer strictly between its ends, as a share of the line.
-
-    Args:
-        x0: Start coordinates.
-        x1: End coordinates.
-
-    Returns:
-        The line of each crossing and its share along that line.
-    """
-    first = np.asarray(np.floor(np.minimum(x0, x1)), dtype=np.intp) + 1
-    count = np.maximum(np.asarray(np.ceil(np.maximum(x0, x1)), dtype=np.intp) - first, 0)
-    line = np.repeat(np.arange(x0.size, dtype=np.intp), count)
-    k = first[line] + ranks(counts=count)
-    return line, np.asarray((k - x0[line]) / (x1 - x0)[line])
+    ski_ij: Arr  # a skier gets from i down to j at any distance: no cliff, no climb beyond the noise on the way
+    ski_ji: Arr
 
 
 @dataclass(frozen=True, eq=False)
@@ -83,13 +66,10 @@ class _Samples:
 
 def _line_samples(*, a: F64, b: F64) -> _Samples:
     """The ends of each line and where it crosses a patch edge: the lines through the cell centres."""
-    ca, ra = to_cell(lon=a[:, 0], lat=a[:, 1])
-    cb, rb = to_cell(lon=b[:, 0], lat=b[:, 1])
-    lu, tu = _grid_crossings(x0=ca - 0.5, x1=cb - 0.5)
-    lv, tv = _grid_crossings(x0=ra - 0.5, x1=rb - 0.5)
+    cross, share = patch_edges(a=a, b=b)
     n = np.arange(a.shape[0], dtype=np.intp)
-    line = np.concatenate((n, n, lu, lv))
-    t = np.concatenate((np.zeros(n.size), np.ones(n.size), tu, tv))
+    line = np.concatenate((n, n, cross))
+    t = np.concatenate((np.zeros(n.size), np.ones(n.size), share))
     order = np.lexsort((t, line))
     count = np.bincount(line, minlength=n.size).astype(np.intp)
     return _Samples(
@@ -112,9 +92,8 @@ def _turns(*, h0: F64, h_mid: F64, h1: F64) -> F64:
 def _profile(*, window: DemWindow, a: F64, b: F64) -> tuple[F64, Ints]:
     """The terrain along each straight line at every place where the bilinear surface can turn.
 
-    The bilinear patches are the squares between neighbouring cell centres; inside one, the surface along a straight
-    line is a quadratic, so between the line's ends, its patch-edge crossings and each piece's stationary point the
-    terrain is monotone and no hump or dip hides.
+    Inside a bilinear patch (between neighbouring cell centres) the surface along a line is quadratic, so between the
+    ends, patch-edge crossings and each piece's stationary point the terrain is monotone and no hump or dip hides.
 
     Args:
         window: The loaded DEM window.
@@ -183,13 +162,17 @@ def _kinds(*, transfer: Arr, far: Arr) -> tuple[WalkKind, ...]:
     return tuple(out)
 
 
+def _skied(*, sound: Arr, climbs: tuple[F64, F64], rise: F64, eps: float) -> tuple[Arr, Arr]:
+    """Which way a skier gets down each pair at any distance: sound ground, no climb nor rise beyond the noise."""
+    up_ij, up_ji = climbs
+    return sound & (up_ij <= eps) & (rise <= eps), sound & (up_ji <= eps) & (-rise <= eps)
+
+
 def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rules: Rules) -> Walks:
     """Which way a skier can walk each pair on its own, before the chain bound.
 
-    Two ends at one place are one place. A transfer climbs at most the station-transfer height on the way. Any other
-    walk needs no cliff between its ends and gentle ground beyond the link distance; it rises at most the noise from
-    end to end and climbs at most the noise on the way, or the station-transfer height where its mean grade is gentle,
-    as a village street does.
+    Ends at one place are one place; a transfer climbs at most the station-transfer height. Other walks need no cliff
+    and gentle ground beyond the link distance, and rise and climb at most the noise (transfer height if gentle).
 
     Args:
         pairs: The candidate pairs.
@@ -197,15 +180,12 @@ def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rul
         z: Every graph node's height.
         window: The loaded DEM window.
         rules: The network scales and the class grades.
-
-    Returns:
-        The walks.
     """
     hubs = rules.hubs
     known, up_ij, up_ji = ground_climbs(window=window, a=lonlat[pairs.i], b=lonlat[pairs.j])
     rise = z[pairs.j] - z[pairs.i]
-    gentle = 100.0 * np.abs(rise) <= rules.runs[RunClass.NOVICE].target * pairs.d
-    cliff = 100.0 * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.EXPERT].cap100 * pairs.d
+    gentle = PERCENT * np.abs(rise) <= rules.runs[RunClass.NOVICE].target * pairs.d
+    cliff = PERCENT * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.EXPERT].cap100 * pairs.d
     far = pairs.d > hubs.link_m
     walk = ~pairs.transfer & known & ~cliff & (gentle | ~far)
     on_way = np.where(gentle, hubs.transfer_dz_m, hubs.level_eps_m)  # the climb a walk may meet on its way
@@ -213,12 +193,15 @@ def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rul
     one_place = pairs.d == 0
     ij = (station & (up_ij <= hubs.transfer_dz_m)) | (walk & (up_ij <= on_way) & (rise <= hubs.level_eps_m))
     ji = (station & (up_ji <= hubs.transfer_dz_m)) | (walk & (up_ji <= on_way) & (-rise <= hubs.level_eps_m))
+    skied = _skied(sound=known & ~cliff, climbs=(up_ij, up_ji), rise=rise, eps=hubs.level_eps_m)
     return Walks(
         pairs=pairs,
         kind=_kinds(transfer=pairs.transfer, far=far),
         gentle=np.asarray(gentle),
         ij=np.asarray(one_place | ij),
         ji=np.asarray(one_place | ji),
+        ski_ij=np.asarray(one_place | skied[0]),
+        ski_ji=np.asarray(one_place | skied[1]),
     )
 
 
@@ -249,20 +232,18 @@ def _spread(*, src: Ints, dst: Ints, value: F64, take_max: bool) -> F64:
     return out
 
 
-def _reach_extremes(*, u: Ints, v: Ints, z: F64) -> tuple[F64, F64]:
+def _reach_extremes(*, pair: NDArray[np.int64], z: F64) -> tuple[F64, F64]:
     """Per node, the highest node it reaches and the lowest node that reaches it along the given edges.
 
     Computed on the condensation: one strong component reaches all of itself.
 
     Args:
-        u: Edge tails.
-        v: Edge heads.
+        pair: The distinct edges as (tail, head) rows, sorted.
         z: Every node's height.
 
     Returns:
         The highest reachable height and the lowest reaching height of every node.
     """
-    pair = np.unique(np.column_stack((u, v)).astype(np.int64), axis=0).reshape(-1, 2)
     adj = csr_array((np.ones(pair.shape[0]), (pair[:, 0], pair[:, 1])), shape=(z.size, z.size))
     n_comp, label = connected_components(adj, directed=True, connection="strong")
     hi = np.full(n_comp, -np.inf)
@@ -279,13 +260,8 @@ def _reach_extremes(*, u: Ints, v: Ints, z: F64) -> tuple[F64, F64]:
 def chain_bound(*, u: Ints, v: Ints, z: F64, free: Arr, eps: float) -> Arr:
     """The walks to keep so that no chain of walks through a bounded climbing walk climbs more than eps.
 
-    A free walk (a transfer, a gentle walk) is kept as its own rule decided, and every bounded walk that does not
-    climb is kept. A bounded walk that rises more than eps is a chain of its own that climbs too far, so it is no
-    candidate. A climbing candidate u -> v is kept where, along the free walks, the walks that do not climb and the
-    candidates that climb no more than it does (rises compared at the height step), the highest place v reaches and
-    the lowest place that reaches u lie at most eps apart. A chain through a kept climbing walk lies entirely among the
-    walks its largest bounded climbing walk was tested on, so it climbs at most eps; each walk is decided on the
-    candidates alone, so the result depends on no order.
+    Free and non-climbing walks are kept, a bounded walk rising over eps is not; a climbing u -> v is kept where, over
+    walks climbing no more (rises at the height step), v's highest reach and u's lowest reacher lie within eps.
 
     Args:
         u: Walk starts (graph nodes).
@@ -302,9 +278,14 @@ def chain_bound(*, u: Ints, v: Ints, z: F64, free: Arr, eps: float) -> Arr:
     keep = flat.copy()
     climbing = ~flat & (rise <= eps)
     level = np.ceil(rise / COORD_STEP_M)  # rises are compared no finer than the positions resolve
+    # The distinct walks, sorted once: those of a context are the sorted distinct walks of its own walks.
+    pairs, walk_pair = np.unique(np.column_stack((u, v)).astype(np.int64), axis=0, return_inverse=True)
+    pairs, walk_pair = pairs.reshape(-1, 2), walk_pair.reshape(-1)
     for lv in np.unique(level[climbing]).tolist():
         context = flat | (climbing & (level <= lv))
-        hi, lo = _reach_extremes(u=u[context], v=v[context], z=z)
+        present = np.zeros(pairs.shape[0], dtype=np.bool_)
+        present[walk_pair[context]] = True
+        hi, lo = _reach_extremes(pair=pairs[present], z=z)
         tried = climbing & (level == lv)
         keep[tried] = hi[v[tried]] - lo[u[tried]] <= eps
     return np.asarray(keep)

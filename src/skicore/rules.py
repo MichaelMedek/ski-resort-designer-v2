@@ -10,9 +10,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from functools import cached_property
 from types import MappingProxyType
-from typing import Final
+from typing import Final, assert_never
 
-from skicore.constants import NAME_WORD_MIN_LETTERS
+from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAIL_PCT, TYPICAL_PCT
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
 from skicore.kinds import (
@@ -21,17 +21,20 @@ from skicore.kinds import (
     GENERATABLE,
     NAME_GROUPS,
     NAME_KINDS,
+    PROFILES,
+    RANGE_MEASURES,
     RUN_CLASS_ORDER,
+    SITE_RANKED,
+    SITE_TWO_SIDED,
     Carrier,
     Compass,
+    LiftMeasure,
     LiftType,
-    Ordinal,
     RunClass,
+    SiteMeasure,
+    StationRole,
 )
 
-TOP_KEYS = frozenset(
-    {"meta", "runs", "classify300", "aspect_weight", "lifts", "tram", "topology", "hubs", "names", "calibration"}
-)
 META_KEYS = frozenset(
     {
         "alpinfans_version",
@@ -52,16 +55,13 @@ SHARE_SUM_TOL: Final = 1e-6  # float rounding of the stored shares, not a modell
 
 @dataclass(frozen=True)
 class RunRules:
-    """Learned geometry of one run class: grade targets and caps, cross slope, terrain band, length, sinuosity."""
+    """Learned geometry of one run class: grade targets and caps, cross slope."""
 
     target: float
     cap100: float
     cap300: float
     cross_ok: float
     cross_max: float
-    terrain_band: tuple[float, float]
-    min_length: float
-    max_sinuosity: float
     n: int
 
 
@@ -112,16 +112,44 @@ class LiftRules:
     inclination: tuple[float, float]
     vertical: tuple[float, float]
     extreme: Ranges
-    top_slope_max: float
-    bottom_slope_max: float
-    top_elev_max: float
     overshoot_max: float  # how far the ground under the line may rise above the top station, m
     counter_max: float  # the ground's largest cumulative descent along the line from bottom to top, m
     capacity: Pct5
     occupancy: Pct3
+    speed: float  # mean travel speed between the stations: inclined length over the published ride time, m/s
     n: int
     share: float | None  # among serious lifts (chairlift, gondola, aerial tram); None for the surface lift
     interval: Interval | None  # exactly the interval carrier types have one
+
+
+@dataclass(frozen=True)
+class Quantiles:
+    """Every whole percentile of a learned distribution, p0 to p100, non-decreasing."""
+
+    values: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class LineSample:
+    """The real lifts of one generatable type, each its horizontal length and vertical: the joint density's points."""
+
+    length: tuple[float, ...]  # m, each > 0
+    vertical: tuple[float, ...]  # m
+
+
+@dataclass(frozen=True)
+class Commonness:
+    """The learned distributions that rank how common a generated design is; none of them gates one."""
+
+    lifts: Mapping[LiftType, Mapping[LiftMeasure, Quantiles]]  # per generatable type and line measure
+    joint: Mapping[LiftType, LineSample]  # per generatable type: its real lines, whose joint density picks the type
+    serve_radius_m: float  # median distance from a real domain's skiable cell to its nearest run, m
+    run_per_lift_m: float  # median over real domains of their run length per lift length, m per m
+    lifts_per_km2: float  # median over the same domains of their lift count per skiable area, per km2
+    purpose: Mapping[str, float]  # per purpose profile: its smoothed share of real lifts, relative to the commonest
+    top_classes: float  # median number of run classes a real lift's top serves
+    non_black_share: float  # median over real domains of their lifts a skier circulates on without a black run
+    black_only_share: float  # share of real lift-to-lift connections on skis that need a black run
 
 
 @dataclass(frozen=True)
@@ -133,11 +161,10 @@ class TramRules:
 
 @dataclass(frozen=True)
 class Topology:
-    """Learned distances between lift stations and run ends, and runs per chairlift top."""
+    """Learned distances between lift stations and run ends."""
 
     top_to_run_start_p75: float
     bottom_to_run_end_p75: float
-    runs_from_chair_top_median: float
 
 
 @dataclass(frozen=True)
@@ -153,14 +180,19 @@ class HubRules:
 
 @dataclass(frozen=True)
 class NameRules:
-    """The learned words of real names: facility words and suffixes, toponymic generics, and the ordinal form."""
+    """The learned words of real names: facility words and suffixes, generics, common words and reach."""
 
     facility_words: Mapping[str, tuple[str, ...]]  # per name kind: every lift type and the slope
     facility_suffixes: Mapping[str, tuple[str, ...]]  # per name group: the lift and the slope
     generics: tuple[str, ...]
-    ordinal: Ordinal
-    ordinal_first: int  # the number of the first numbered object beside a bare name
-    ordinal_names: Mapping[str, int]  # how many real names differ from another only by an ordinal of each form
+    common_words: tuple[str, ...]  # words the names of many areas hold: they describe, a place is local
+    reach_m: float  # how far a real name typically reaches for its place, m
+    word_min_letters: int  # a word is a run of at least this many letters (a definition)
+
+    @cached_property
+    def common_set(self) -> frozenset[str]:
+        """The common words as a set."""
+        return frozenset(self.common_words)
 
     @cached_property
     def facility_word_set(self) -> frozenset[str]:
@@ -178,70 +210,58 @@ class Calibration:
     """The calibrated values: learned on the learning set, derived from other values, or a listed CHOICE value."""
 
     grid_route_m: float
-    grid_plan_m: float
     learn_resample_m: float
-    learn_gradient_m: float
     router_w_cross: float
+    router_w_earth: float
     router_w_sketch: float
     router_w_back: float
     router_w_turn: float
-    grade_uphill_limit: float
     grade_uphill_base: float
     grade_uphill_slope: float
     grade_below_w: float
     grade_above_w: float
     grade_over_w: float  # the over-cap coefficient per percentage point squared
     grade_flat: float
+    grade_flat_w: float  # the below-flat coefficient per percentage point squared
     max_turn_deg: float
     corridor_share: float
     corridor_min_m: float
     corridor_max_m: float
-    uphill_max_m: float
+    route_edges_max: float  # the corridor edges of the longest real run: the route budget
     escalation_factor: float
     escalation_count: float
-    ext_ring_min_m: float
-    ext_ring_max_m: float
     ext_nms_m: float
-    ext_peaks: float
-    ext_drop_min_m: float
-    ext_realism_min: float
-    ext_novelty_m: float
-    ext_band_share: float
     ext_run_gap_m: float
     ext_station_sep_m: float
     ext_opposite_gap_m: float
     ext_parallel_gap_m: float  # learned p5 distance between real lifts side by side in the same direction
-    ext_per_round: float
-    ext_system_spacing_m: float
-    ext_blue_bonus: float
-    ext_typ_w0: float
-    ext_typ_w1: float
-    ext_score_runs: float
-    ext_score_pylons: float
+
+    # The dependent values are defined by others, so they are derived, never stored beside them.
+    @property
+    def grid_plan_m(self) -> float:
+        """The planning grid step: twice the routing step."""
+        return 2.0 * self.grid_route_m
+
+    @property
+    def learn_gradient_m(self) -> float:
+        """The gradient step: half the resample step, so each central difference spans one resample step."""
+        return self.learn_resample_m / 2.0
 
 
 CALIBRATION_KEYS = frozenset(f.name for f in fields(Calibration))
-COUNT_KEYS = frozenset({"escalation_count", "ext_peaks", "ext_per_round"})  # stored as numbers, used as counts
-UNIT_SHARE_KEYS = frozenset({"ext_band_share"})
+COUNT_KEYS = frozenset({"escalation_count", "route_edges_max"})  # stored as numbers, used as counts
 # Steps, divisors, distances and lengths: zero or less has no meaning.
 POSITIVE_KEYS = frozenset(
     {
         "grid_route_m",
-        "grid_plan_m",
         "learn_resample_m",
-        "learn_gradient_m",
         "grade_over_w",
         "grade_above_w",
         "corridor_share",
         "corridor_min_m",
         "ext_nms_m",
-        "ext_novelty_m",
-        "ext_drop_min_m",
         "ext_run_gap_m",
         "ext_station_sep_m",
-        "ext_system_spacing_m",
-        "ext_blue_bonus",
-        "ext_ring_min_m",
         "max_turn_deg",
     }
 )
@@ -250,6 +270,7 @@ POSITIVE_KEYS = frozenset(
 NON_NEGATIVE_KEYS = frozenset(
     {
         "router_w_cross",
+        "router_w_earth",
         "router_w_sketch",
         "router_w_back",
         "router_w_turn",
@@ -257,23 +278,18 @@ NON_NEGATIVE_KEYS = frozenset(
         "grade_uphill_base",
         "grade_uphill_slope",
         "grade_flat",
-        "uphill_max_m",
+        "grade_flat_w",
         "ext_opposite_gap_m",
         "ext_parallel_gap_m",
-        "ext_realism_min",
-        "ext_typ_w0",
-        "ext_typ_w1",
-        "ext_score_runs",
-        "ext_score_pylons",
     }
 )
-ORDERED_KEYS = (("corridor_min_m", "corridor_max_m"), ("ext_ring_min_m", "ext_ring_max_m"))
+ORDERED_KEYS = (("corridor_min_m", "corridor_max_m"),)
 MAX_TURN_DEG: Final = 180.0
-_DOMAIN_KEYS = POSITIVE_KEYS | NON_NEGATIVE_KEYS | COUNT_KEYS | UNIT_SHARE_KEYS | {k for p in ORDERED_KEYS for k in p}
-_SPECIAL_KEYS = frozenset({"grade_uphill_limit", "escalation_factor"})  # their own domain checks in _calibration
-if _DOMAIN_KEYS | _SPECIAL_KEYS != CALIBRATION_KEYS:
-    msg = f"calibration keys without a domain: {sorted(CALIBRATION_KEYS - _DOMAIN_KEYS - _SPECIAL_KEYS)}"
-    raise AssertionError(msg)
+_DOMAIN_KEYS = POSITIVE_KEYS | NON_NEGATIVE_KEYS | COUNT_KEYS | {k for p in ORDERED_KEYS for k in p}
+_SPECIAL_KEYS = frozenset({"escalation_factor"})  # their own domain checks in _calibration
+assert _DOMAIN_KEYS | _SPECIAL_KEYS == CALIBRATION_KEYS, (
+    f"calibration keys without a domain: {sorted(CALIBRATION_KEYS - _DOMAIN_KEYS - _SPECIAL_KEYS)}"
+)
 
 
 @dataclass(frozen=True)
@@ -286,6 +302,14 @@ class Meta:
 
 
 @dataclass(frozen=True)
+class SiteRules:
+    """The ground real lift stations stand on: the grade no real run crosses, and every site measure per role."""
+
+    rock_grade: float  # the steepest DEM-cell grade any real run crosses, %
+    tables: Mapping[StationRole, Mapping[SiteMeasure, Quantiles]]
+
+
+@dataclass(frozen=True)
 class Rules:
     """Every learned or calibrated parameter, validated."""
 
@@ -294,11 +318,16 @@ class Rules:
     classify300: tuple[float, float, float, float]
     aspect_weight: Mapping[Compass, float]
     lifts: Mapping[LiftType, LiftRules]
+    commonness: Commonness
+    sites: SiteRules
     tram: TramRules
     topology: Topology
     hubs: HubRules
     names: NameRules
     calibration: Calibration
+
+
+TOP_KEYS = frozenset(f.name for f in fields(Rules))
 
 
 # The rules file's narrowing: the shared JSON checks, each error naming the place in rules.json.
@@ -323,6 +352,10 @@ def _need(*, ok: bool, where: str, rule: str) -> None:
     if not ok:
         msg = f"rules.json {where}: {rule}"
         raise ContractError(msg)
+    elif ok:
+        return
+    else:
+        assert_never(ok)
 
 
 def _pair(*, v: Json, where: str) -> tuple[float, float]:
@@ -346,18 +379,12 @@ def _run_rules(*, r: dict[str, Json], where: str) -> RunRules:
         cap300=_f(v=r["cap300"], where=f"{where}.cap300"),
         cross_ok=_f(v=r["cross_ok"], where=f"{where}.cross_ok"),
         cross_max=_f(v=r["cross_max"], where=f"{where}.cross_max"),
-        terrain_band=_pair(v=r["terrain_band"], where=f"{where}.terrain_band"),
-        min_length=_f(v=r["min_length"], where=f"{where}.min_length"),
-        max_sinuosity=_f(v=r["max_sinuosity"], where=f"{where}.max_sinuosity"),
         n=_i(v=r["n"], where=f"{where}.n"),
     )
     # The grade term divides by the target and by cap100 - target, the cross term by cross_max - cross_ok.
     _need(ok=0 < out.target < out.cap100, where=where, rule="0 < target < cap100 required")
     _need(ok=out.cap300 > 0, where=f"{where}.cap300", rule="must be positive")
     _need(ok=0 <= out.cross_ok < out.cross_max, where=where, rule="0 <= cross_ok < cross_max required")
-    _need(ok=out.terrain_band[0] >= 0, where=f"{where}.terrain_band", rule="steepness is non-negative")
-    _need(ok=out.min_length > 0, where=f"{where}.min_length", rule="must be positive")
-    _need(ok=out.max_sinuosity >= 1, where=f"{where}.max_sinuosity", rule="sinuosity is at least 1")
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one run")
     return out
 
@@ -401,27 +428,25 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
     elif share is None:
         share_v = None
     else:
-        raise ValueError(share)
+        assert_never(share)
     interval_v: Interval | None
     if interval is not None:
         interval_v = _interval(v=interval, where=f"{where}.interval")
     elif interval is None:
         interval_v = None
     else:
-        raise ValueError(interval)
+        assert_never(interval)
     typical, extreme = _ranges(r=r, where=where)
     out = LiftRules(
         length=typical.length,
         inclination=typical.inclination,
         vertical=typical.vertical,
         extreme=extreme,
-        top_slope_max=_f(v=r["top_slope_max"], where=f"{where}.top_slope_max"),
-        bottom_slope_max=_f(v=r["bottom_slope_max"], where=f"{where}.bottom_slope_max"),
-        top_elev_max=_f(v=r["top_elev_max"], where=f"{where}.top_elev_max"),
         overshoot_max=_f(v=r["overshoot_max"], where=f"{where}.overshoot_max"),
         counter_max=_f(v=r["counter_max"], where=f"{where}.counter_max"),
         capacity=Pct5(**{k: _f(v=cap[k], where=f"{where}.capacity.{k}") for k in ("p1", "p10", "p50", "p90", "p99")}),
         occupancy=Pct3(**{k: _f(v=occ[k], where=f"{where}.occupancy.{k}") for k in ("p10", "p50", "p90")}),
+        speed=_f(v=r["speed"], where=f"{where}.speed"),
         n=_i(v=r["n"], where=f"{where}.n"),
         share=share_v,
         interval=interval_v,
@@ -429,8 +454,8 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
     c, o = out.capacity, out.occupancy
     _ordered(values=(c.p1, c.p10, c.p50, c.p90, c.p99), where=f"{where}.capacity")
     _ordered(values=(o.p10, o.p50, o.p90), where=f"{where}.occupancy")
-    _need(ok=out.top_slope_max > 0 and out.bottom_slope_max > 0, where=where, rule="station slope limits are positive")
     _need(ok=out.counter_max >= 0, where=f"{where}.counter_max", rule="a cumulative descent is non-negative")
+    _need(ok=out.speed > 0, where=f"{where}.speed", rule="a speed is positive")
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")
     _need(ok=out.share is None or 0 <= out.share <= 1, where=f"{where}.share", rule="a share lies in [0, 1]")
     return out
@@ -476,11 +501,8 @@ def _calibration(*, v: Json, runs: Mapping[RunClass, RunRules]) -> Calibration:
         _need(ok=values[k] >= 0, where=f"calibration.{k}", rule="must not be negative")
     for k in COUNT_KEYS:
         _need(ok=count(value=values[k]) >= 1, where=f"calibration.{k}", rule="a count of at least 1")
-    for k in UNIT_SHARE_KEYS:
-        _need(ok=0 <= values[k] <= 1, where=f"calibration.{k}", rule="a share lies in [0, 1]")
     for lo, hi in ORDERED_KEYS:
         _need(ok=values[lo] < values[hi], where=f"calibration.{lo}", rule=f"must be below {hi}")
-    _need(ok=cal.grade_uphill_limit < 0, where="calibration.grade_uphill_limit", rule="an uphill grade is negative")
     _need(ok=cal.escalation_factor > 1, where="calibration.escalation_factor", rule="an escalation grows the weight")
     _need(ok=cal.max_turn_deg <= MAX_TURN_DEG, where="calibration.max_turn_deg", rule="a turn is at most 180 degrees")
     # F(g) vanishes at every class target and cap only when the flat grade lies at or below each target.
@@ -535,6 +557,120 @@ def _aspect(*, v: Json) -> Mapping[Compass, float]:
     return MappingProxyType(out)
 
 
+def _quantiles(*, v: Json, where: str, low: bool, high: bool) -> Quantiles:
+    """A learned percentile table; each tail that ranks needs a spread between its tail and extreme percentiles."""
+    values = tuple(_f(v=x, where=where) for x in json_arr(value=v, where=f"rules.json {where}"))
+    _need(ok=len(values) == COMMON_PERCENTILES, where=where, rule=f"expected {COMMON_PERCENTILES} percentiles")
+    _need(ok=list(values) == sorted(values), where=where, rule="percentiles must not decrease")
+    top = COMMON_PERCENTILES - 1  # the p100 entry
+    lo, lo_tail = top - COMMON_EXTREME_PCT, top - COMMON_TAIL_PCT
+    _need(ok=not low or values[lo] < values[lo_tail], where=where, rule="the lower tail needs a spread")
+    upper = values[COMMON_TAIL_PCT] < values[COMMON_EXTREME_PCT]
+    _need(ok=not high or upper, where=where, rule="the upper tail needs a spread")
+    return Quantiles(values=values)
+
+
+def _line_sample(*, v: Json, where: str) -> LineSample:
+    """The real lines of one type; the joint density needs two measures per line and a spread in both."""
+    d = _obj(v=v, keys=frozenset({"length", "vertical"}), where=where)
+    length = tuple(_f(v=x, where=f"{where}.length") for x in json_arr(value=d["length"], where=f"rules.json {where}"))
+    vert = tuple(_f(v=x, where=f"{where}.vertical") for x in json_arr(value=d["vertical"], where=f"rules.json {where}"))
+    _need(ok=len(length) == len(vert), where=where, rule="one vertical per length")
+    _need(ok=all(x > 0 for x in length), where=f"{where}.length", rule="> 0 required")
+    _need(ok=len(set(length)) > 1 and len(set(vert)) > 1, where=where, rule="both measures need a spread")
+    return LineSample(length=length, vertical=vert)
+
+
+def _commonness(*, v: Json) -> Commonness:
+    d = _obj(
+        v=v,
+        keys=frozenset(
+            {
+                "lifts",
+                "joint",
+                "serve_radius_m",
+                "run_per_lift_m",
+                "lifts_per_km2",
+                "purpose",
+                "top_classes",
+                "network",
+            }
+        ),
+        where="commonness",
+    )
+    joint = _obj(v=d["joint"], keys=frozenset(t.value for t in GENERATABLE), where="commonness.joint")
+    lifts = _obj(v=d["lifts"], keys=frozenset(t.value for t in GENERATABLE), where="commonness.lifts")
+    measures = frozenset(m.value for m in LiftMeasure)
+    out: dict[LiftType, Mapping[LiftMeasure, Quantiles]] = {}
+    for t in GENERATABLE:
+        table = _obj(v=lifts[t.value], keys=measures, where=f"commonness.lifts.{t.value}")
+        out[t] = MappingProxyType(
+            {
+                m: _quantiles(
+                    v=table[m.value], where=f"commonness.lifts.{t.value}.{m.value}", low=m in RANGE_MEASURES, high=True
+                )
+                for m in LiftMeasure
+            }
+        )
+    radius = _f(v=d["serve_radius_m"], where="commonness.serve_radius_m")
+    _need(ok=radius > 0, where="commonness.serve_radius_m", rule="> 0 required")
+    run_m = _f(v=d["run_per_lift_m"], where="commonness.run_per_lift_m")
+    _need(ok=run_m > 0, where="commonness.run_per_lift_m", rule="> 0 required")
+    density = _f(v=d["lifts_per_km2"], where="commonness.lifts_per_km2")
+    _need(ok=density > 0, where="commonness.lifts_per_km2", rule="> 0 required")
+    purpose = _purpose(v=d["purpose"])
+    top_classes = _f(v=d["top_classes"], where="commonness.top_classes")
+    _need(ok=top_classes >= 1, where="commonness.top_classes", rule=">= 1 required")
+    net = _obj(v=d["network"], keys=frozenset({"non_black_share", "black_only_share"}), where="commonness.network")
+    shares = {k: _f(v=net[k], where=f"commonness.network.{k}") for k in sorted(net)}
+    _need(ok=all(0 <= x <= 1 for x in shares.values()), where="commonness.network", rule="shares in [0, 1] required")
+    return Commonness(
+        lifts=MappingProxyType(out),
+        joint=MappingProxyType(
+            {t: _line_sample(v=joint[t.value], where=f"commonness.joint.{t.value}") for t in GENERATABLE}
+        ),
+        serve_radius_m=radius,
+        run_per_lift_m=run_m,
+        lifts_per_km2=density,
+        purpose=purpose,
+        top_classes=top_classes,
+        non_black_share=shares["non_black_share"],
+        black_only_share=shares["black_only_share"],
+    )
+
+
+def _sites(*, v: Json) -> SiteRules:
+    """The station-site tables; the ranked measures need the tails they rank by, rock only gates."""
+    d = _obj(v=v, keys=frozenset({"rock_grade", *(r.value for r in StationRole)}), where="sites")
+    rock = _f(v=d["rock_grade"], where="sites.rock_grade")
+    _need(ok=rock > 0, where="sites.rock_grade", rule="> 0 required")
+    measures = frozenset(m.value for m in SiteMeasure)
+    tables: dict[StationRole, Mapping[SiteMeasure, Quantiles]] = {}
+    for role in StationRole:
+        table = _obj(v=d[role.value], keys=measures, where=f"sites.{role.value}")
+        tables[role] = MappingProxyType(
+            {
+                m: _quantiles(
+                    v=table[m.value],
+                    where=f"sites.{role.value}.{m.value}",
+                    low=m in SITE_TWO_SIDED,
+                    high=m in SITE_RANKED,
+                )
+                for m in SiteMeasure
+            }
+        )
+    return SiteRules(rock_grade=rock, tables=MappingProxyType(tables))
+
+
+def _purpose(*, v: Json) -> Mapping[str, float]:
+    """The weight of every purpose profile: shares relative to the commonest, so each is in (0, 1] and one is 1."""
+    d = _obj(v=v, keys=frozenset(PROFILES), where="commonness.purpose")
+    out = {k: _f(v=d[k], where=f"commonness.purpose.{k}") for k in PROFILES}
+    _need(ok=all(0 < x <= 1 for x in out.values()), where="commonness.purpose", rule="weights in (0, 1] required")
+    _need(ok=max(out.values()) == 1, where="commonness.purpose", rule="the commonest profile weighs 1")
+    return MappingProxyType(out)
+
+
 def _tram(*, v: Json) -> TramRules:
     tram = _obj(v=v, keys=frozenset({"dwell_s"}), where="tram")
     out = TramRules(dwell_s=_f(v=tram["dwell_s"], where="tram.dwell_s"))
@@ -550,26 +686,27 @@ def _hubs_and_topology(*, hubs_v: Json, topo_v: Json) -> tuple[HubRules, Topolog
     _need(ok=0 < h.merge_m <= h.link_m <= h.walk_m, where="hubs", rule="0 < merge_m <= link_m <= walk_m required")
     _need(ok=h.level_eps_m >= 0, where="hubs.level_eps_m", rule="must not be negative")
     _need(ok=h.transfer_dz_m >= h.level_eps_m, where="hubs.transfer_dz_m", rule="must not be below level_eps_m")
-    _need(ok=all(getattr(t, k) >= 0 for k in topo), where="topology", rule="distances and counts are non-negative")
+    _need(ok=all(getattr(t, k) >= 0 for k in topo), where="topology", rule="distances are non-negative")
     return h, t
 
 
-NAMES_KEYS = frozenset({"facility_words", "facility_suffixes", "generics", "ordinal", "ordinal_first", "ordinal_names"})
+NAMES_KEYS = frozenset(f.name for f in fields(NameRules))
+DEFINITION_KEYS = frozenset({"value", "objective"})  # a defined value and the definition it states
 
 
-def _name_words(*, v: Json, where: str) -> tuple[str, ...]:
+def _name_words(*, v: Json, where: str, min_letters: int) -> tuple[str, ...]:
     """A learned word list: distinct lower-case words of at least a word's letters, in sorted order."""
     out = tuple(_s(v=x, where=where) for x in json_arr(value=v, where=f"rules.json {where}"))
-    ok = all(w.isalpha() and w == w.lower() and len(w) >= NAME_WORD_MIN_LETTERS for w in out)
-    _need(ok=ok, where=where, rule="every entry is a lower-case word of at least two letters")
+    ok = all(w.isalpha() and w == w.lower() and len(w) >= min_letters for w in out)
+    _need(ok=ok, where=where, rule="every entry is a lower-case word of at least a word's letters")
     _need(ok=list(out) == sorted(set(out)), where=where, rule="distinct words in sorted order")
     return out
 
 
-def _word_table(*, v: Json, keys: tuple[str, ...], where: str) -> Mapping[str, tuple[str, ...]]:
+def _word_table(*, v: Json, keys: tuple[str, ...], where: str, min_letters: int) -> Mapping[str, tuple[str, ...]]:
     """Word lists per kind or group; a word belongs to at most one of them."""
     d = _obj(v=v, keys=frozenset(keys), where=where)
-    out = {k: _name_words(v=d[k], where=f"{where}.{k}") for k in keys}
+    out = {k: _name_words(v=d[k], where=f"{where}.{k}", min_letters=min_letters) for k in keys}
     flat = [w for ws in out.values() for w in ws]
     _need(ok=len(flat) == len(set(flat)), where=where, rule="a word belongs to one kind only")
     return MappingProxyType(out)
@@ -577,27 +714,49 @@ def _word_table(*, v: Json, keys: tuple[str, ...], where: str) -> Mapping[str, t
 
 def _names(*, v: Json) -> NameRules:
     d = _obj(v=v, keys=NAMES_KEYS, where="names")
-    counts = _obj(v=d["ordinal_names"], keys=frozenset(o.value for o in Ordinal), where="names.ordinal_names")
-    form = _s(v=d["ordinal"], where="names.ordinal")
-    _need(ok=form in {o.value for o in Ordinal}, where="names.ordinal", rule="an ordinal form of the table")
+    word = _obj(v=d["word_min_letters"], keys=DEFINITION_KEYS, where="names.word_min_letters")
+    _s(v=word["objective"], where="names.word_min_letters.objective")
+    letters = _i(v=word["value"], where="names.word_min_letters.value")
+    _need(ok=letters >= 1, where="names.word_min_letters", rule="a word has at least one letter")
     out = NameRules(
-        facility_words=_word_table(v=d["facility_words"], keys=NAME_KINDS, where="names.facility_words"),
-        facility_suffixes=_word_table(v=d["facility_suffixes"], keys=NAME_GROUPS, where="names.facility_suffixes"),
-        generics=_name_words(v=d["generics"], where="names.generics"),
-        ordinal=Ordinal(form),
-        ordinal_first=_i(v=d["ordinal_first"], where="names.ordinal_first"),
-        ordinal_names=MappingProxyType(
-            {o.value: _i(v=counts[o.value], where=f"names.ordinal_names.{o.value}") for o in Ordinal}
+        facility_words=_word_table(
+            v=d["facility_words"], keys=NAME_KINDS, where="names.facility_words", min_letters=letters
         ),
+        facility_suffixes=_word_table(
+            v=d["facility_suffixes"], keys=NAME_GROUPS, where="names.facility_suffixes", min_letters=letters
+        ),
+        generics=_name_words(v=d["generics"], where="names.generics", min_letters=letters),
+        common_words=_name_words(v=d["common_words"], where="names.common_words", min_letters=letters),
+        reach_m=_f(v=d["reach_m"], where="names.reach_m"),
+        word_min_letters=letters,
     )
-    n = out.ordinal_names
-    _need(ok=all(x >= 0 for x in n.values()), where="names.ordinal_names", rule="a count is non-negative")
-    _need(ok=all(n[out.ordinal.value] >= x for x in n.values()), where="names.ordinal", rule="the more frequent form")
-    _need(ok=out.ordinal_first >= 1, where="names.ordinal_first", rule="an ordinal number is at least 1")
+    _need(ok=out.reach_m > 0, where="names.reach_m", rule="a reach is a positive distance")
     _need(ok=bool(out.generics), where="names.generics", rule="no generic names no place")
     taken = out.facility_word_set | set(out.suffixes_longest_first)
     _need(ok=not taken & set(out.generics), where="names.generics", rule="no generic is a facility word or suffix")
     return out
+
+
+def _summaries_agree(*, lifts: Mapping[LiftType, LiftRules], commonness: Commonness) -> None:
+    """A generatable type's typical and extreme ranges are its commonness table's p10-p90 and p1-p99, exactly.
+
+    Its joint sample holds exactly the type's real lifts the tables count.
+    """
+    top = COMMON_PERCENTILES - 1
+    for t, tables in commonness.lifts.items():
+        n = len(commonness.joint[t].length)
+        _need(ok=n == lifts[t].n, where=f"commonness.joint.{t.value}", rule="must hold the type's n real lifts")
+        for m in (LiftMeasure.LENGTH, LiftMeasure.INCLINATION, LiftMeasure.VERTICAL):
+            q = tables[m].values
+            typical = (q[top - TYPICAL_PCT], q[TYPICAL_PCT])
+            extreme = (q[top - COMMON_EXTREME_PCT], q[COMMON_EXTREME_PCT])
+            where = f"lifts.{t.value}.{m.value}"
+            _need(ok=tuple(getattr(lifts[t], m.value)) == typical, where=where, rule="must be its commonness p10-p90")
+            _need(
+                ok=tuple(getattr(lifts[t].extreme, m.value)) == extreme,
+                where=f"lifts.{t.value}.extreme.{m.value}",
+                rule="must be its commonness p1-p99",
+            )
 
 
 def load_rules(*, text: str) -> Rules:
@@ -608,12 +767,17 @@ def load_rules(*, text: str) -> Rules:
     d = _obj(v=load_json(text=text), keys=TOP_KEYS, where="$")
     runs = _runs(v=d["runs"])
     hubs, topology = _hubs_and_topology(hubs_v=d["hubs"], topo_v=d["topology"])
+    lifts = _lifts(v=d["lifts"])
+    commonness = _commonness(v=d["commonness"])
+    _summaries_agree(lifts=lifts, commonness=commonness)
     return Rules(
         meta=_meta(v=d["meta"], runs=runs),
         runs=runs,
         classify300=_classify300(v=d["classify300"], runs=runs),
         aspect_weight=_aspect(v=d["aspect_weight"]),
-        lifts=_lifts(v=d["lifts"]),
+        lifts=lifts,
+        commonness=commonness,
+        sites=_sites(v=d["sites"]),
         tram=_tram(v=d["tram"]),
         topology=topology,
         hubs=hubs,
@@ -624,10 +788,14 @@ def load_rules(*, text: str) -> Rules:
 
 def count(*, value: float) -> int:
     """A calibrated count stored as a number; it must be a non-negative integer."""
-    if value != math.floor(value) or value < 0:
+    whole = value == math.floor(value) and value >= 0
+    if not whole:
         msg = f"calibrated count {value} is not a non-negative integer"
         raise ContractError(msg)
-    return int(value)
+    elif whole:
+        return int(value)
+    else:
+        assert_never(whole)
 
 
 def generated_share(*, rules: Rules, lift_type: LiftType) -> float:
@@ -636,4 +804,7 @@ def generated_share(*, rules: Rules, lift_type: LiftType) -> float:
     if share is None:
         msg = f"lift type {lift_type} has no learned share"
         raise ContractError(msg)
-    return share
+    elif isinstance(share, int | float):
+        return share
+    else:
+        assert_never(share)

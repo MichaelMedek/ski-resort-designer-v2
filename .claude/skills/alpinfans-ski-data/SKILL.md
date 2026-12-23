@@ -10,7 +10,9 @@ description: >-
 # alpinfans ski-resort data
 
 Look up factual ski-resort data from the alpinfans explorer, which serves OpenSkiMap / OpenStreetMap data and is the planner's one and only lift and run source.
-All commands run `python3 scripts/af_query.py <command> ...` and fail fast: a bad id, country or network error prints a clear `ERROR: ...` to stderr and exits 2, never a confusing null.
+All commands run from the repository root as `.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py <command> ...`, since the script takes the lift-type table, its exclusions and the lift types from the installed `skicore` package.
+They fail fast: a bad id, country, unknown lift type, unexpected field or network error prints a clear `ERROR: ...` to stderr and exits 2, never a confusing null.
+Each run resolves the current data version once and reads every file of that one version; the script keeps no cache.
 
 ## Endpoints
 
@@ -48,26 +50,19 @@ A single area's `bbox` can span two countries for a cross-border domain.
 
 ## Planner lift types
 
-The planner knows four lift types; the script maps alpinfans types exactly as the planner's lift-type table does:
-
-| Planner type | alpinfans types |
-|---|---|
-| surface_lift | drag_lift, t-bar, j-bar, platter, rope_tow, magic_carpet |
-| chairlift | chair_lift |
-| gondola | gondola, mixed_lift |
-| aerial_tram | cable_car, funicular |
-
-Funiculars map to aerial_tram for connectivity only; the planner never generates them. Any other type (for example `railway`) is reported as `unmapped`, the planner's single documented exclusion.
+The script maps alpinfans types with the planner's own lift-type table, imported from `skicore`, so the two never drift; `types` prints it together with the documented exclusions (railways and children's lifts).
+A lift of an excluded type gets the planner type `excluded` and is counted apart in `liftstats`; any other unknown type stops the command with an error.
 
 ## Lookup commands
 
 ```
-python3 scripts/af_query.py version                          # current data version (data-build freshness)
-python3 scripts/af_query.py resort "<name>" [--cc AT]        # find an area + its id
-python3 scripts/af_query.py facts <area_id>                  # km by colour, longest run, vertical drop, operating lifts (also by planner lift type), elevation, position
-python3 scripts/af_query.py country <ISO2> --min 50          # a country's areas ranked by groomed km
-python3 scripts/af_query.py combine <id1> <id2> ...          # sum the areas of one lift-ticket domain
-python3 scripts/af_query.py lift <area_id> "<lift-name>"     # every raw field of the matching lift(s) plus its planner row
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py version                                          # current data version (data-build freshness)
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py types                                            # the planner's lift-type table and its exclusions
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py resort "<name>" [--cc AT]                        # find an area + its id
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py facts <area_id>                                  # km by colour, longest run, vertical drop, operating lifts (also by planner lift type), elevation, position
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py country <ISO2> --min 50                          # a country's areas ranked by groomed km
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py combine <id1> <id2> ...                          # sum the areas of one lift-ticket domain
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py lift <area_id> "<lift-name>"                     # every raw field of the matching lift(s) plus its planner row
 ```
 
 ## Planner commands
@@ -75,15 +70,15 @@ python3 scripts/af_query.py lift <area_id> "<lift-name>"     # every raw field o
 These turn alpinfans attributes into the units the planner uses, for checking learned values in `rules.json` and for designing realistic lifts and runs.
 
 ```
-python3 scripts/af_query.py lifts <area_id>                              # every operating lift, one JSON row each
-python3 scripts/af_query.py runs <area_id>                               # every run, one JSON row each
-python3 scripts/af_query.py liftstats <id1> <id2> ...                    # per-planner-type percentiles over the given areas
-python3 scripts/af_query.py liftstats --cc CH --min 80 --top 8           # ... or over a country's largest areas
-python3 scripts/af_query.py runstats  <id1> ... | --cc AT --min 50 --top 20   # per-class percentiles of runs
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py lifts <area_id>                                  # every operating lift, one JSON row each
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py runs <area_id>                                   # every run, one JSON row each
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py liftstats <id1> <id2> ...                        # per-planner-type percentiles over the given areas
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py liftstats --cc CH --min 80 --top 8               # ... or over a country's largest areas
+.venv/bin/python .claude/skills/alpinfans-ski-data/scripts/af_query.py runstats  <id1> ... | --cc AT --min 50 --top 20  # per-class percentiles of runs
 ```
 
-A **lift row** has `planner_type`, `length_m`, `vertical_m` (`ele_max − ele_min`), `rise_per_length_pct` (`100 · vertical / length`), `capacity_pph`, `occupancy`, `duration_s`, `speed_m_s` (`length / duration`) and, for cable cars, `tram_dwell_s`.
-The dwell inverts the reversible-tram capacity formula `Q = 3600 · n / (T + dwell)` of the planner, giving `dwell = 3600 · occupancy / capacity − duration`, so it can be compared with the 60 s used by the planner.
+A **lift row** has `planner_type`, `length_m`, `vertical_m` (`ele_max − ele_min`), `rise_per_length_pct` (`100 · vertical / length`), `capacity_pph`, `occupancy`, `duration_s`, `speed_m_s` (`length / duration`) and, for aerial trams, `tram_dwell_s`.
+The dwell inverts the reversible-tram capacity formula `Q = 3600 · n / (T + dwell)` of the planner, giving `dwell = 3600 · occupancy / capacity − duration`, so it can be compared with the learned dwell in `rules.json`.
 A **run row** has `class` (alpinfans `diff`), `length_m`, `drop_m` and `mean_grade_pct` (`100 · drop / length`).
 `liftstats` and `runstats` print p1 / p10 / p50 / p90 / p99 and `n` per field, matching the percentiles stored in `rules.json`.
 

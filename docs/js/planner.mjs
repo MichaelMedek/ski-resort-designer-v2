@@ -80,15 +80,53 @@ export const LIFT_PLURAL = Object.freeze({
  */
 export const LIFT_TYPES = Object.freeze(["surface_lift", "chairlift", "gondola", "aerial_tram", "funicular"]);
 
+/**
+ * The route criteria in browsing order, with their label.
+ * @type {readonly (readonly [import("./protocol.mjs").Criterion, string])[]}
+ */
+export const ROUTE_CRITERIA = Object.freeze([
+  ["fewest_lifts", "Fewest lifts"],
+  ["shortest_slope", "Shortest slope"],
+]);
+// The route overlay's colour per criterion it wins first, bright cyan for the fewest lifts and bright gold for the shortest slope, drawn semi-transparent at this alpha out of 255.
+export const ROUTE_HEX = Object.freeze({ fewest_lifts: "#00c8d2", shortest_slope: "#f0c814" });
+export const ROUTE_ALPHA = 150;
+// The route overlay is wider than any piste belt, so it reads as an overlay and not as another run, and never thinner than a few pixels when zoomed out.
+export const ROUTE_WIDTH_M = 60;
+export const ROUTE_MIN_PX = 6;
+// It floats this far above the pistes and lifts it traces, so it hovers clearly over them.
+export const ROUTE_FLOAT_M = 100;
+// A ski leg of the route names at most this many of its slopes and walks, then "…" when it has more.
+export const ROUTE_PREVIEW = 3;
+
 for (const table of [COLOUR_HEX, COLOUR_EMOJI, COLOUR_NAME]) {
-  if (Object.keys(table).join(",") !== COLOURS.join(",")) {
+  const agrees = Object.keys(table).join(",") === COLOURS.join(",");
+  if (!agrees) {
     throw new Error("colour tables disagree");
+  } else if (agrees) {
+    // The table names exactly the colours.
+  } else {
+    throw new Error("unreachable: a colour table agrees or not");
   }
 }
 for (const table of [LIFT_EMOJI, LIFT_NAME, LIFT_PLURAL]) {
-  if (Object.keys(table).join(",") !== LIFT_TYPES.join(",")) {
+  const agrees = Object.keys(table).join(",") === LIFT_TYPES.join(",");
+  if (!agrees) {
     throw new Error("lift-type tables disagree");
+  } else if (agrees) {
+    // The table names exactly the lift types.
+  } else {
+    throw new Error("unreachable: a lift-type table agrees or not");
   }
+}
+
+const criteriaAgree = Object.keys(ROUTE_HEX).join(",") === ROUTE_CRITERIA.map(([criterion]) => criterion).join(",");
+if (!criteriaAgree) {
+  throw new Error("route colours disagree with the route criteria");
+} else if (criteriaAgree) {
+  // Every criterion has its colour.
+} else {
+  throw new Error("unreachable: the route colours agree or not");
 }
 
 /**
@@ -98,22 +136,17 @@ for (const table of [LIFT_EMOJI, LIFT_NAME, LIFT_PLURAL]) {
  * @param {string} key - the key to look up
  * @param {string} what - what the key names, for the error message
  * @returns {T} the entry
- * @throws {Error} when the table has no entry for the key
  */
 export const lookup = (table, key, what) => {
-  const value = Object.hasOwn(table, key) ? table[key] : undefined;
-  if (value === undefined) {
+  const value = table[key];
+  if (value === undefined || !Object.hasOwn(table, key)) {
     throw new Error(`unknown ${what} ${key}`);
+  } else if (value !== undefined) {
+    return value;
+  } else {
+    throw new Error("unreachable: a closed table holds the key or not");
   }
-  return value;
 };
-
-/**
- * Whether a string is one of the run classes.
- * @param {string} key - the name to test
- * @returns {key is RunClass} true for a run class
- */
-export const isRunClass = (key) => Object.hasOwn(CLASS_COLOUR, key);
 
 /**
  * Whether a string is one of the lift types.
