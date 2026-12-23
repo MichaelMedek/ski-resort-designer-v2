@@ -426,7 +426,7 @@ def test_every_project_function_is_called_with_keywords_and_has_no_hidden_defaul
 VALIDATION_ONLY = ("demo_maps", "valfimba", "Ischgl_Scuol_ValFimba")
 
 
-@pytest.mark.parametrize("name", ["learn.py", "calibrate.py", "learn_names.py", "sets.py"])
+@pytest.mark.parametrize("name", ["learn.py", "calibrate.py", "sets.py"])
 def test_no_learning_script_reads_a_hand_design(name: str) -> None:
     text = (ROOT / "scripts" / name).read_text(encoding="utf-8")
     assert not [v for v in VALIDATION_ONLY if v in text]

@@ -16,7 +16,7 @@ from skicore.geo import F64
 from skicore.kinds import RunClass
 from skicore.polyline import LineMeasure
 from skicore.rules import Rules
-from skicore.width import HALVES, cut_limit, slope_width
+from skicore.width import HALVES, built_width, cut_limit
 
 
 def _wedge(*, width: F64 | float, depth: F64 | float) -> F64:
@@ -24,20 +24,25 @@ def _wedge(*, width: F64 | float, depth: F64 | float) -> F64:
     return np.asarray(np.multiply(width, depth) / (2.0 * HALVES))
 
 
-def edge_cut(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
-    """H = |c| B / 200 per point: the vertical cut at the inner edge of the piste as built, B = max(W, W_min), m.
+def edge_cut(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F64:
+    """H per point: the deeper of the two edges of the level piste as built, B = max(W, W_min), against the terrain, m.
+
+    The terrain across the line is z + c x / 100 + k x^2 / 2, so the edges at x = +-B/2 lie |c| B / 200 + |k| B^2 / 8
+    from the level belt at the deeper one: the cut on a planar sidehill, the fill of both edges on a crest and the cut
+    of both in a gully.
 
     Args:
         cross_slope: Cross-slope per point, %.
+        bend: The terrain's curvature across the line per point, 1/m.
         band: The class's width band.
         c_ok: The class's learned median cross-slope, %.
     """
     c = np.abs(np.asarray(cross_slope, dtype=np.float64))
-    built = np.maximum(slope_width(cross_slope=c, band=band, c_ok=c_ok), band.w_min)
-    return np.asarray(c * built / (HALVES * PERCENT))
+    built = built_width(cross_slope=c, band=band, c_ok=c_ok)
+    return np.asarray(c * built / (HALVES * PERCENT) + np.abs(bend) * built**2 / (4.0 * HALVES))
 
 
-def excess_ratio(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
+def excess_ratio(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F64:
     """E = V / V_ok per point: the excavation beyond the cut limit in metres of normally graded piste per metre.
 
     The piste is built at its width, never narrower than the class minimum; V is the part of its cut wedge deeper than
@@ -45,6 +50,7 @@ def excess_ratio(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
 
     Args:
         cross_slope: Cross-slope per point, %.
+        bend: The terrain's curvature across the line per point, 1/m.
         band: The class's width band.
         c_ok: The class's learned median cross-slope, %.
 
@@ -52,18 +58,20 @@ def excess_ratio(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
         e per point, zero wherever the edge cut keeps within the limit.
     """
     c = np.abs(np.asarray(cross_slope, dtype=np.float64))
-    built = np.maximum(slope_width(cross_slope=c, band=band, c_ok=c_ok), band.w_min)
+    built = built_width(cross_slope=c, band=band, c_ok=c_ok)
     h_th = cut_limit(band=band, c_ok=c_ok)
-    depth = edge_cut(cross_slope=c, band=band, c_ok=c_ok)
+    depth = edge_cut(cross_slope=c, bend=bend, band=band, c_ok=c_ok)
     beyond = np.maximum(depth - h_th, 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):  # level ground cuts nothing
         deep = np.where(depth > 0, beyond**2 / depth, 0.0)
     return np.asarray(_wedge(width=built, depth=deep) / _wedge(width=band.w_max, depth=h_th))
 
 
-def class_excess(*, cross_slope: F64, run_class: RunClass, rules: Rules) -> F64:
+def class_excess(*, cross_slope: F64, bend: F64, run_class: RunClass, rules: Rules) -> F64:
     """E per point for a run of a class, by its width band and learned median cross-slope."""
-    return excess_ratio(cross_slope=cross_slope, band=WIDTH_BAND[run_class], c_ok=rules.runs[run_class].cross_ok)
+    return excess_ratio(
+        cross_slope=cross_slope, bend=bend, band=WIDTH_BAND[run_class], c_ok=rules.runs[run_class].cross_ok
+    )
 
 
 def _segments(*, m: LineMeasure, per_point: F64) -> F64:
@@ -73,7 +81,11 @@ def _segments(*, m: LineMeasure, per_point: F64) -> F64:
 
 def equivalent_length(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> float:
     """L_e = the integral of e: the run's earthwork beyond the cut limit as a length of normally graded piste, m."""
-    return float(np.sum(_segments(m=m, per_point=class_excess(cross_slope=m.cross, run_class=run_class, rules=rules))))
+    return float(
+        np.sum(
+            _segments(m=m, per_point=class_excess(cross_slope=m.cross, bend=m.bend, run_class=run_class, rules=rules))
+        )
+    )
 
 
 def graded_share(*, runs: Sequence[tuple[LineMeasure, RunClass]], rules: Rules) -> float:
@@ -97,7 +109,7 @@ WHOLE_GRADING = 1.0
 
 def _unrealistic(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> NDArray[np.bool_]:
     """Per point, whether its excavation beyond the cut limit exceeds a whole normal grading: the earthwork doubles."""
-    return np.asarray(class_excess(cross_slope=m.cross, run_class=run_class, rules=rules) > WHOLE_GRADING)
+    return np.asarray(class_excess(cross_slope=m.cross, bend=m.bend, run_class=run_class, rules=rules) > WHOLE_GRADING)
 
 
 def needs_unrealistic(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
@@ -122,7 +134,7 @@ def side_cut(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> SideCut:
         rules: The planner rules.
     """
     bad = _unrealistic(m=m, run_class=run_class, rules=rules)
-    h = edge_cut(cross_slope=m.cross, band=WIDTH_BAND[run_class], c_ok=rules.runs[run_class].cross_ok)
+    h = edge_cut(cross_slope=m.cross, bend=m.bend, band=WIDTH_BAND[run_class], c_ok=rules.runs[run_class].cross_ok)
     touched = bad[1:] | bad[:-1]
     return SideCut(height=float(np.max(h[bad])), length=float(np.sum(np.diff(m.s)[touched])))
 

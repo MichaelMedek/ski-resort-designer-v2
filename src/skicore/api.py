@@ -34,7 +34,7 @@ from skicore.jsonvalue import (
     load_json,
 )
 from skicore.junctions import slope_arc
-from skicore.kinds import EXTENSION_CLASSES, Kind, LiftType, Outcome, RefusalReason, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
 from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
 from skicore.model import Model, empty_model, frozen_map
 from skicore.placeholders import is_placeholder, placeholders
@@ -115,6 +115,7 @@ class Session:
         """
         stations = sorted({n for x in model.lifts.values() for n in (x.bottom, x.top)})
         on = landed_on_lines(model=model, nodes=stations, window=self.win(), rules=self.rules)
+        on = landing.ends_on_slopes(model=on, window=self.win(), rules=self.rules)
         return landing.shared_crossings(model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m)
 
     def _derive_named(self, *, model: Model, areas: Mapping[str, AreaData]) -> tuple[Model, Derived]:
@@ -124,9 +125,7 @@ class Session:
         the areas the design is loaded with, so a load names its objects after the data it brings.
         """
         crossed = self._crossed(model=model)
-        names = object_names(
-            model=crossed, areas=list(areas.values()), rules=self.rules.names, tol=same_object_tol(rules=self.rules)
-        )
+        names = object_names(model=crossed, areas=list(areas.values()))
         named = with_names(model=crossed, names=names)
         derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
         return named, derived
@@ -142,14 +141,17 @@ class Session:
     def _commit_edit(self, *, model: Model, then: "Callable[[], Response]") -> Response:
         """Commit a user's edit and answer with `then`, or refuse it when it leaves a slope no piste may be.
 
-        A slope steeper over 300 m than the expert cap is no safe piste, so no edit builds one; the session stays
-        unchanged. Slopes the edit did not change keep their mapped or set difficulty and are not judged here.
+        A slope steeper over 300 m than black's cap is no piste of any class, so no edit makes one steeper than it was;
+        the session stays unchanged. Slopes the edit did not change are not judged here.
         """
         named, derived = self._derive_named(model=model, areas=self.areas)
-        steep = edits.beyond_expert(
+        steep = edits.beyond_black(
             before=self.model,
             after=named,
-            steep300={k: v.m.steep300 for k, v in derived.slopes.items()},
+            steep300=(
+                {k: v.m.steep300 for k, v in self.der().slopes.items()},
+                {k: v.m.steep300 for k, v in derived.slopes.items()},
+            ),
             rules=self.rules,
         )
         if isinstance(steep, Refusal):
@@ -224,7 +226,6 @@ class Session:
                     model=self.model,
                     areas=self.areas.values(),
                     index=self.index,
-                    rules=self.rules.names,
                     tol=same_object_tol(rules=self.rules),
                 )
                 memo = CoreMemo(
@@ -250,12 +251,7 @@ class Session:
             for k in (k for k in pending if k in lifts):
                 lifts[k] = replace(lifts[k], name=None)
             unnamed = replace(self.model, slopes=frozen_map(d=slopes), lifts=frozen_map(d=lifts))
-            names = object_names(
-                model=unnamed,
-                areas=list(self.areas.values()),
-                rules=self.rules.names,
-                tol=same_object_tol(rules=self.rules),
-            )
+            names = object_names(model=unnamed, areas=list(self.areas.values()))
             given = {**names.slopes, **names.lifts}
             derived = self.der()
             for k in pending:
@@ -329,7 +325,7 @@ class Session:
 
     def boot(self, *, index: list[Json]) -> Response:
         """The first state of a fresh session, which keeps the places the search index names."""
-        self.index = index_places(rows=index, rules=self.rules.names)
+        self.index = index_places(rows=index)
         return self._ok()
 
     def load_areas(self, *, areas: list[Json], dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
@@ -577,11 +573,15 @@ class Session:
 
     def delete_nodes(self, *, node_ids: list[str]) -> Response:
         """Delete nodes from their paths."""
-        return self._commit_model(res=edits.delete_nodes(model=self.model, node_ids=list(node_ids)))
+        return self._commit_model(
+            res=edits.delete_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
+        )
 
     def cut_connection(self, *, a: str, b: str) -> Response:
         """Cut the segment joining two adjacent nodes."""
-        return self._commit_model(res=edits.cut_connection(model=self.model, a=a, b_node=b))
+        return self._commit_model(
+            res=edits.cut_connection(model=self.model, a=a, b_node=b, ctx=self._edit_ctx(window=self.win()))
+        )
 
     def insert_node(self, *, object_id: str, at: list[float]) -> Response:
         """Split a slope with a new node at a point; within the merge distance of a chain node it is that node."""
@@ -652,7 +652,7 @@ class Session:
 
     def route_path(self, *, frame: list[float], sketch: list[list[float]], run_class: str) -> Response:
         """One route job of an extension's batch, on this session's terrain window."""
-        known = run_class in {c.value for c in EXTENSION_CLASSES}
+        known = run_class in {c.value for c in RUN_CLASS_ORDER}
         if not known:
             msg = f"route_path: unknown run class {run_class!r}"
             raise ContractError(msg)

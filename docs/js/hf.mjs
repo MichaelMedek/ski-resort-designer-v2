@@ -527,7 +527,7 @@ export const downloadJson = async ({ url, onBytes, onSlow }) => {
  * @param {unknown} value - the parsed value
  * @returns {value is Record<string, unknown>} true for an object
  */
-export const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
+const isRecord = (value) => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /**
  * Check the documented keys and types of version.json.
@@ -566,7 +566,7 @@ export const revisionUrl = (repo) => `${HF}api/datasets/${repo}/revision/main?ex
  * @param {string} sha - the commit
  * @returns {string} the folder URL, ending in a slash
  */
-export const resolveUrl = (repo, sha) => `${HF}datasets/${repo}/resolve/${sha}/`;
+const resolveUrl = (repo, sha) => `${HF}datasets/${repo}/resolve/${sha}/`;
 
 /**
  * The current commit of a dataset's main branch.

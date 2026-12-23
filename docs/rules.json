@@ -254,21 +254,13 @@
         }
     },
     "runs": {
-        "novice": {
-            "target": 11.6642,
-            "cap100": 24.251,
-            "cap300": 18.0279,
-            "cross_ok": 15.7604,
-            "cross_max": 39.5507,
-            "n": 382
-        },
         "easy": {
             "target": 15.5788,
             "cap100": 32.0464,
             "cap300": 25.8989,
             "cross_ok": 15.1851,
             "cross_max": 40.9566,
-            "n": 2942
+            "n": 3324
         },
         "intermediate": {
             "target": 22.4702,
@@ -284,22 +276,12 @@
             "cap300": 39.9636,
             "cross_ok": 12.57,
             "cross_max": 36.8033,
-            "n": 674
-        },
-        "expert": {
-            "target": 31.9034,
-            "cap100": 55.849,
-            "cap300": 43.5474,
-            "cross_ok": 19.9582,
-            "cross_max": 49.4174,
-            "n": 4
+            "n": 678
         }
     },
     "classify300": [
-        18.0279,
         25.8989,
-        35.7873,
-        39.9636
+        35.7873
     ],
     "aspect_weight": {
         "N": 1.0,
@@ -556,178 +538,12 @@
     "tram": {
         "dwell_s": 57.0
     },
-    "topology": {
-        "top_to_run_start_p75": 27.9451,
-        "bottom_to_run_end_p75": 17.9371
-    },
     "hubs": {
         "merge_m": 43.6214,
         "link_m": 110.1811,
         "walk_m": 314.2886,
         "level_eps_m": 8.4369,
         "transfer_dz_m": 14.7722
-    },
-    "names": {
-        "facility_words": {
-            "surface_lift": [],
-            "chairlift": [
-                "tsd"
-            ],
-            "gondola": [],
-            "aerial_tram": [],
-            "funicular": [],
-            "slope": [
-                "abfahrt",
-                "accès",
-                "chemin",
-                "myrtilles",
-                "piste",
-                "route",
-                "skiroute",
-                "skiweg",
-                "talabfahrt",
-                "variante",
-                "verbindung"
-            ]
-        },
-        "facility_suffixes": {
-            "lift": [
-                "bahn",
-                "lift"
-            ],
-            "slope": [
-                "abfahrt",
-                "hang",
-                "piste",
-                "tour",
-                "weg"
-            ]
-        },
-        "generics": [
-            "alm",
-            "baby",
-            "berg",
-            "col",
-            "eck",
-            "grand",
-            "horn",
-            "kar",
-            "mont",
-            "osses",
-            "petit",
-            "petite",
-            "plan",
-            "pré",
-            "ttes",
-            "tête"
-        ],
-        "common_words": [
-            "aigle",
-            "aiguille",
-            "alm",
-            "alpage",
-            "baby",
-            "bas",
-            "belvedere",
-            "bis",
-            "black",
-            "blanc",
-            "blanche",
-            "bleue",
-            "bois",
-            "boulevard",
-            "chamois",
-            "chardons",
-            "choucas",
-            "club",
-            "col",
-            "combe",
-            "coqs",
-            "creux",
-            "croix",
-            "cross",
-            "crête",
-            "crêtes",
-            "côte",
-            "dahu",
-            "de",
-            "del",
-            "des",
-            "du",
-            "edelweiss",
-            "er",
-            "escargot",
-            "express",
-            "familien",
-            "fis",
-            "fontaine",
-            "forêt",
-            "gentiane",
-            "gentianes",
-            "grand",
-            "grande",
-            "haut",
-            "la",
-            "lac",
-            "lacs",
-            "le",
-            "les",
-            "liaison",
-            "lièvre",
-            "loup",
-            "lutins",
-            "marmotte",
-            "marmottes",
-            "mittelstation",
-            "mont",
-            "monte",
-            "mur",
-            "mélèzes",
-            "noir",
-            "noire",
-            "nord",
-            "ost",
-            "panorama",
-            "park",
-            "perdrix",
-            "petit",
-            "petite",
-            "pierre",
-            "plan",
-            "plateau",
-            "pré",
-            "re",
-            "renard",
-            "rennstrecke",
-            "rhodos",
-            "roche",
-            "rouge",
-            "saint",
-            "ski",
-            "slalom",
-            "soleil",
-            "sonnen",
-            "sources",
-            "stade",
-            "standard",
-            "steil",
-            "super",
-            "süd",
-            "talstation",
-            "tétras",
-            "tête",
-            "val",
-            "vallon",
-            "village",
-            "west",
-            "zur",
-            "übungs"
-        ],
-        "reach_m": 1065.9,
-        "word_min_letters": {
-            "value": 2,
-            "objective": "Definition: a word is a maximal run of at least this many letters; a single letter is a label or an initial."
-        }
     },
     "commonness": {
         "lifts": {
@@ -6284,11 +6100,7 @@
             "connect+summit+valley": 0.0596,
             "repeat+connect+summit+valley": 0.1558
         },
-        "top_classes": 2.0,
-        "network": {
-            "non_black_share": 0.9412,
-            "black_only_share": 0.0339
-        }
+        "top_classes": 2.0
     },
     "sites": {
         "rock_grade": 177.7889,

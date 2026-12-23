@@ -31,14 +31,21 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from numpy.typing import NDArray
 from sets import area_json
-from test_graph import FLAT, net
+from test_graph import FLAT, FRAME, net, terrain
 
 from skicore import edits, landing
 from skicore.api import METHODS, STEPPED, Session, new_session, steps
 from skicore.areas import validate
 from skicore.capacity import lift_capacity
 from skicore.classify import classify
-from skicore.constants import ALPINFANS_DIFFICULTY, COORD_STEP_M, EXTENSION_MARGIN_DEG, WIDTH_BAND
+from skicore.constants import (
+    ALPINFANS_DIFFICULTY,
+    COORD_STEP_M,
+    EXTENSION_MARGIN_DEG,
+    PERCENT,
+    STEEP_LONG_M,
+    WIDTH_BAND,
+)
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
@@ -304,7 +311,7 @@ def test_a_sketch_beyond_the_loaded_terrain_is_refused_and_the_session_is_unchan
 @pytest.mark.parametrize("n", [2, 4, 8])
 def test_a_slope_with_two_four_and_eight_points_routes_with_one_class(hochzeiger: Session, n: int) -> None:
     # Regression: every sketch of the old test was refused, so it asserted nothing; a sketch along the longest real
-    # run is always routed, and the slope carries the one class its terrain gives, within the expert cap.
+    # run is always routed, and the slope carries the one class its terrain gives, within black's cap.
     lines = [x.source.line for x in hochzeiger.model.slopes.values() if x.source is not None]
     sketch: list[list[float]] = resample_n(xy=max(lines, key=len), n=n).tolist()
     out = call(session=hochzeiger, method="route_slope", args={"sketch": sketch}, buf=None)
@@ -314,7 +321,7 @@ def test_a_slope_with_two_four_and_eight_points_routes_with_one_class(hochzeiger
     info = hochzeiger.der().slopes[sid]
     assert sl["class"].text == info.run_class.value
     assert info.run_class == classify(steep300=info.m.steep300, rules=hochzeiger.rules)
-    assert info.m.steep300 <= hochzeiger.rules.runs[RunClass.EXPERT].cap300
+    assert info.m.steep300 <= hochzeiger.rules.runs[RunClass.ADVANCED].cap300
 
 
 def test_undo_restores_the_previous_state_exactly(hochzeiger: Session) -> None:
@@ -351,8 +358,9 @@ def test_dragging_a_station_rebuilds_its_lift_there_or_is_refused_and_changes_no
             msg = f"unreachable: move_node answered {out.value}"
             raise ValueError(msg)
     # Under the learned router weights every slope at these tops descends to where the top lands; a top dropped onto
-    # a shared crossing node of its own slope would close a loop, which is refused and changes nothing.
-    assert set(refused.values()) <= {"merge_closes_loop"}
+    # a shared crossing node of its own slope would close a loop, and one that leaves a slope steeper over 300 m than
+    # black's cap would build no piste of any class: both are refused and change nothing.
+    assert set(refused.values()) <= {"merge_closes_loop", "too_steep"}
 
 
 @settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -515,7 +523,7 @@ def test_the_route_planner_rides_a_lift_from_its_bottom_to_its_top(hochzeiger: S
         args={"start": lift["bottom"].text, "end": lift["top"].text},
         buf=None,
     )
-    assert out["routes"].keys() == {"novice", "easy", "intermediate", "advanced"}
+    assert out["routes"].keys() == {"easy", "intermediate", "advanced"}
     for cls in sorted(out["routes"].keys()):
         for criterion in sorted(out["routes"][cls].keys()):
             route = out["routes"][cls][criterion]
@@ -775,7 +783,7 @@ def test_a_derived_capacity_is_rounded_to_100_and_a_published_one_stays_as_given
 def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_them(hochzeiger: Session) -> None:
     st = state(s=hochzeiger)
     slope = next(x for x in st["slopes"] if not x["source_id"].is_null)
-    other = next(c for c in ("expert", "novice") if c != slope["class"].text)
+    other = next(c for c in ("advanced", "easy") if c != slope["class"].text)
     out = call(
         session=hochzeiger,
         method="edit",
@@ -873,7 +881,7 @@ def test_a_route_job_of_an_unknown_class_is_a_contract_error(hochzeiger: Session
         call(
             session=hochzeiger,
             method="route_path",
-            args={"frame": [10.8, 47.1], "sketch": [[0.0, 0.0], [0.0, -500.0]], "run_class": "novice"},
+            args={"frame": [10.8, 47.1], "sketch": [[0.0, 0.0], [0.0, -500.0]], "run_class": "freeride"},
             buf=None,
         )
 
@@ -1050,10 +1058,90 @@ def test_a_rename_keeps_the_derivation_and_changes_only_the_name(hochzeiger: Ses
         ]
 
 
-def test_no_edit_builds_a_slope_steeper_than_the_expert_cap(fresh: "Callable[[], Session]") -> None:
-    """Owner rule: a slope steeper over 300 m than the expert cap is no safe piste, so no edit ever builds one."""
+def _dragged(*, s: Session, node_id: str, east_m: float, north_m: float) -> J:
+    """The answer to a drag of a node by metres east and north."""
+    at = s.model.nodes[node_id].lonlat
+    to = LocalFrame(lon0=float(at[0]), lat0=float(at[1])).lonlat_of(xy=np.asarray([[east_m, north_m]]))[0]
+    return call(session=s, method="move_node", args={"node_id": node_id, "to": [float(to[0]), float(to[1])]}, buf=None)
+
+
+def _slight_drag_keeps(*, s: Session, sid: str) -> bool:
+    """Whether a 5 m drag of the slope's top is applied, asserting what either answer must hold.
+
+    Applied, it keeps the mapped class on a line within the class's cap or no steeper than its old line; refused, it
+    is refused only as too steep and changes nothing.
+    """
+    run_class = s.model.slopes[sid].difficulty
+    assert isinstance(run_class, RunClass)
+    was, before = s.der().slopes[sid].m.steep300, state(s=s)
+    out = _dragged(s=s, node_id=s.model.slopes[sid].nodes[0], east_m=5.0, north_m=0.0)
+    if "state" in out:
+        assert s.model.slopes[sid].difficulty == run_class
+        assert s.der().slopes[sid].run_class == run_class
+        now = s.der().slopes[sid].m.steep300
+        assert now <= s.rules.runs[run_class].cap300 or not edits.steeper(now=now, was=was, rules=s.rules)
+        return True
+    elif "refused" in out:
+        # A slope at the node or linked to it whose re-routed line stays beyond black's cap is no piste.
+        assert out["refused"]["reason"].text == "too_steep", out.value
+        assert state(s=s).value == before.value
+        return False
+    else:
+        msg = f"unreachable: move_node answered {out.value}"
+        raise ValueError(msg)
+
+
+def test_a_slight_drag_keeps_blue_on_a_real_run_steeper_than_blues_cap(fresh: "Callable[[], Session]") -> None:
+    """Regression: a 5 m drag dropped the mapped grade, so a blue run whose real line exceeds blue's cap turned red."""
     probe = fresh()
-    cap = probe.rules.runs[RunClass.EXPERT].cap300
+    cap = probe.rules.runs[RunClass.EASY].cap300
+    steep_blue = [
+        k
+        for k, x in sorted(probe.model.slopes.items())
+        if x.source is not None and x.difficulty == RunClass.EASY and probe.der().slopes[k].m.steep300 > cap
+    ]
+    assert steep_blue
+    applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in steep_blue]
+    assert any(applied)
+
+
+def test_a_slight_drag_keeps_red_on_a_real_red_run(fresh: "Callable[[], Session]") -> None:
+    """Regression: the re-route of a slight drag took the class whose line followed the old one most closely."""
+    s = fresh()
+    red = [
+        k for k, x in sorted(s.model.slopes.items()) if x.source is not None and x.difficulty == RunClass.INTERMEDIATE
+    ]
+    assert red
+    applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in red]
+    assert any(applied)
+
+
+def test_a_drag_re_routes_a_slope_as_its_own_class_and_never_steeper_than_it(fresh: "Callable[[], Session]") -> None:
+    """Regression: a 10 m drag of a black run on gentle terrain re-routed it beyond black's cap.
+
+    The steeper line followed the old one more closely; the re-route now keeps its class and that class's cap.
+    """
+    s = fresh()
+    black = RunClass.ADVANCED
+    sid = next(
+        k
+        for k, x in sorted(s.model.slopes.items())
+        if x.source is not None and x.difficulty == black and s.der().slopes[k].m.steep300 < s.rules.classify300[0]
+    )
+    out = _dragged(s=s, node_id=s.model.slopes[sid].nodes[-1], east_m=0.0, north_m=-10.0)
+    assert "state" in out, out.value
+    assert s.model.slopes[sid].difficulty == black
+    assert s.der().slopes[sid].run_class == black
+    assert s.der().slopes[sid].m.steep300 <= s.rules.runs[black].cap300
+
+
+def test_no_edit_builds_a_slope_steeper_than_the_black_cap(fresh: "Callable[[], Session]") -> None:
+    """Owner rule: a slope steeper over 300 m than black's cap is no piste of any class, so no edit ever builds one.
+
+    A real run already beyond the cap stays a run while an edit makes it no steeper than it was.
+    """
+    probe = fresh()
+    cap = probe.rules.runs[RunClass.ADVANCED].cap300
     steep = sorted(probe.der().slopes, key=lambda k: -probe.der().slopes[k].m.steep300)[:4]
     assert probe.der().slopes[steep[0]].m.steep300 > cap  # the fixture holds a real slope beyond the cap
     built = 0
@@ -1062,13 +1150,19 @@ def test_no_edit_builds_a_slope_steeper_than_the_expert_cap(fresh: "Callable[[],
             s = fresh()
             node = s.model.slopes[sid].nodes[end]
             to = [float(s.model.nodes[node].lonlat[0]) + 0.0004, float(s.model.nodes[node].lonlat[1]) + 0.0002]
-            before = state(s=s)
+            before, was_steep = state(s=s), {k: v.m.steep300 for k, v in s.der().slopes.items()}
             out = call(session=s, method="move_node", args={"node_id": node, "to": to}, buf=None)
             if "state" in out:
                 built += 1
-                free = [k for k, x in s.model.slopes.items() if x.difficulty is None]
-                assert free
-                assert all(s.der().slopes[k].m.steep300 <= cap + 1e-9 for k in free)
+                # A slope beyond the cap after the drag was that steep before, or detached and kept its own line.
+                kept_line = {x.text for x in out["detached"]}
+                now = {k: v.m.steep300 for k, v in s.der().slopes.items()}
+                assert all(
+                    k in kept_line
+                    or (k in was_steep and not edits.steeper(now=now[k], was=was_steep[k], rules=s.rules))
+                    for k in now
+                    if now[k] > cap
+                )
             elif "refused" in out:
                 assert out["refused"]["reason"].text == "too_steep", (sid, end, out.value)
                 assert state(s=s).value == before.value
@@ -1076,6 +1170,27 @@ def test_no_edit_builds_a_slope_steeper_than_the_expert_cap(fresh: "Callable[[],
                 msg = f"unreachable: move_node answered {out.value}"
                 raise ValueError(msg)
     assert built
+
+
+def test_a_sketch_only_a_line_steeper_than_black_can_follow_is_refused_and_changes_nothing(rules_text: str) -> None:
+    """Owner rule: there is no class above black, so a sketch only a line beyond black's cap can follow is refused.
+
+    The step is twice black's cap over one 300 m window and one cell wide, so no line down it keeps within any cap.
+    """
+    s = booted_session(rules_text=rules_text)
+    cap = s.rules.runs[RunClass.ADVANCED].cap300
+    step = 2.0 * cap * STEEP_LONG_M / PERCENT  # twice black's cap over one 300 m window, a single cell high
+
+    def stepped(x: F64, y: F64) -> F64:
+        return np.asarray(1000.0 + 0.05 * y + step * (y > 0.0) + 0.0 * x)
+
+    win = terrain(height=stepped)
+    assert "state" in call(session=s, method="set_dem", args={"dem_meta": meta_of(win=win)}, buf=win.buffer())
+    sketch = FRAME.lonlat_of(xy=np.asarray([[0.0, 600.0], [0.0, 0.0], [0.0, -600.0]])).tolist()
+    before = state(s=s)
+    out = call(session=s, method="route_slope", args={"sketch": sketch}, buf=None)
+    assert out["refused"]["reason"].text == "no_feasible_class", out.value
+    assert state(s=s).value == before.value
 
 
 def test_a_sketch_too_long_to_route_is_refused_and_changes_nothing(hochzeiger: Session) -> None:
@@ -1254,13 +1369,12 @@ def test_a_node_dropped_beside_a_slope_line_splits_it_there_and_joins_it(hochzei
         if "state" in out:
             split = hochzeiger.model.slopes[other.id]
             # A drop onto a line is a connection: it is applied only where something at the dragged node follows it,
-            # so the node it lands on, a new split or a chain node (a shared crossing) within the merge distance along
-            # the line, is a node of another object too.
-            new = hochzeiger.model.slopes[slope.id].nodes[-1]
-            assert new in split.nodes
+            # so a node the split adds is a node of another object too (crossings of re-routed slopes add more).
+            added = set(split.nodes) - set(other.nodes)
+            assert added
             after = hochzeiger.model
-            users = [x.id for x in after.slopes.values() if new in x.nodes and x.id != other.id]
-            users += [x.id for x in after.lifts.values() if new in {x.bottom, x.top}]
+            users = [x.id for x in after.slopes.values() if added & set(x.nodes) and x.id != other.id]
+            users += [x.id for x in after.lifts.values() if added & {x.bottom, x.top}]
             assert users, (slope.id, other.id)
             call(session=hochzeiger, method="undo", args={}, buf=None)
         elif "refused" in out:
@@ -1269,9 +1383,10 @@ def test_a_node_dropped_beside_a_slope_line_splits_it_there_and_joins_it(hochzei
         else:
             msg = f"unreachable: move_node answered {out.value}"
             raise ValueError(msg)
-    # Nothing at s11's or s17's end follows its drop onto the other line.
-    # Under the learned router weights the dragged slope follows every one of these drops.
-    assert refused == {}
+    # The drops lie away from every chain node now that crossings are chain nodes; one of them is too steep for s11 to
+    # follow, refused with the state unchanged, and the dragged slope follows every other one.
+    assert set(refused.values()) <= {"too_steep"}
+    assert len(refused) <= 1
 
 
 def test_a_lift_station_clicked_beside_a_slope_line_lands_on_it(hochzeiger: Session) -> None:
@@ -1386,6 +1501,44 @@ def test_a_lift_station_beside_a_slope_line_stands_on_it_once_the_design_holds_i
     assert "state" in out
     lift = hochzeiger.model.lifts[lift_id]
     assert lift.bottom in hochzeiger.model.slopes[slope.id].nodes[1:-1]
+
+
+def test_a_run_end_a_walk_took_downhill_to_another_slope_is_a_node_of_it_and_a_drag_moves_both(
+    hochzeiger: Session,
+) -> None:
+    """Owner finding: a run ended at a free node joined to the slope below only by a walk; now the end is on that line.
+
+    The run reaches the other slope at a chain node both hold, so dragging that node moves the junction of both.
+    """
+    m = hochzeiger.model
+    joins = [
+        (x.id, y.id, n)
+        for x in sorted(m.slopes.values(), key=lambda v: v.id)
+        for n in (x.nodes[0], x.nodes[-1])
+        for y in sorted(m.slopes.values(), key=lambda v: v.id)
+        if y.id != x.id and n in y.nodes[1:-1]
+    ]
+    assert joins
+    moved = 0
+    for run, other, node in joins[:8]:
+        at = m.nodes[node]
+        out = call(
+            session=hochzeiger, method="move_node", args={"node_id": node, "to": [at.lon + 0.00005, at.lat]}, buf=None
+        )
+        applied = "state" in out
+        if applied:
+            after = hochzeiger.model
+            # The two slopes still meet at one node they share (the dropped node, or the node it lands on beside
+            # another line); a slope that cannot follow keeps its line on a node of its own.
+            shared = set(after.slopes[run].nodes) & set(after.slopes[other].nodes)
+            assert shared or len(out["detached"]) > 0, (run, other)
+            moved += int(bool(shared))
+            call(session=hochzeiger, method="undo", args={}, buf=None)
+        elif not applied:
+            pass  # a drag no slope there can follow is refused and changes nothing
+        else:
+            assert_never(applied)
+    assert moved
 
 
 # --- review 2026-12-23 regressions -------------------------------------------------------------------------------
@@ -1697,4 +1850,4 @@ def test_a_slopes_segments_between_its_chain_nodes_add_up_to_the_slope(fresh: "C
         assert len(x["segments"]) == len(s.model.slopes[sid].nodes) - 1
         assert sum(g.m.length for g in info.segments) == pytest.approx(info.m.length, rel=1e-12)
         assert sum(g.m.drop for g in info.segments) == pytest.approx(info.m.drop, abs=1e-9)
-        assert {g["class"].value for g in x["segments"]} <= {"novice", "easy", "intermediate", "advanced", "expert"}
+        assert {g["class"].value for g in x["segments"]} <= {"easy", "intermediate", "advanced"}

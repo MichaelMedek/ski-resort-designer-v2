@@ -12,8 +12,6 @@ class Kind(StrEnum):
     SLOPE = "slope"
     LIFT = "lift"
     NODE = "node"
-    HUB_LINK = "hub_link"
-    PROPOSAL = "proposal"
 
 
 class Reach(StrEnum):
@@ -25,23 +23,14 @@ class Reach(StrEnum):
 
 
 class RunClass(StrEnum):
-    """The five run classes, novice to expert."""
+    """The three run classes, blue, red and black, easiest first; a run steeper than black's cap is no piste."""
 
-    NOVICE = "novice"
     EASY = "easy"
     INTERMEDIATE = "intermediate"
     ADVANCED = "advanced"
-    EXPERT = "expert"
 
 
 RUN_CLASS_ORDER: tuple[RunClass, ...] = tuple(RunClass)
-
-# The classes automatic extension generates: blue, red and black.
-EXTENSION_CLASSES: tuple[RunClass, ...] = (RunClass.EASY, RunClass.INTERMEDIATE, RunClass.ADVANCED)
-
-# The classes a skier who skis no black run uses: novice, blue and red.
-NON_BLACK: frozenset[RunClass] = frozenset({RunClass.NOVICE, RunClass.EASY, RunClass.INTERMEDIATE})
-assert set(RunClass) > NON_BLACK
 
 
 class Purpose(StrEnum):
@@ -223,12 +212,6 @@ class RefusalReason(StrEnum):
     SKETCH_TOO_LARGE = "sketch_too_large"
     DESIGN_CHANGED = "design_changed"
     DROP_NOT_FOLLOWED = "drop_not_followed"
-
-
-# The kinds a name statistic tells apart: every lift type, and the slope.
-NAME_KINDS: tuple[str, ...] = (*(t.value for t in LiftType), Kind.SLOPE.value)
-# The groups a facility suffix belongs to: a lift of any type, or a slope.
-NAME_GROUPS: tuple[str, ...] = (Kind.LIFT.value, Kind.SLOPE.value)
 
 
 class PlaceKind(StrEnum):

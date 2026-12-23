@@ -463,18 +463,6 @@ class Core:
         lu = self.labels.item(u)
         return lu in self.core_labels and lu == self.labels.item(v)
 
-    def one_way(self, *, u: int, v: int) -> bool:
-        """Whether an object from u to v leaves its strong component, so the skier cannot come back.
-
-        Args:
-            u: Graph index of its start.
-            v: Graph index of its end.
-
-        Returns:
-            True when its ends lie in different strong components.
-        """
-        return self.labels.item(u) != self.labels.item(v)
-
 
 def core(*, graph: SkiGraph, model: Model) -> Core:
     """Every strong component holding both stations of a lift is a core area, a circuit only a lift closes.

@@ -162,7 +162,7 @@ test("a chosen resort an undo removes is forgotten, so loading it again shows th
   await searchAndLoad(page, ZUGSPITZE);
   await searchAndLoad(page, GRUENTEN);
   const both = loadedSummary(await appState(page)).cores;
-  expect(both.length).toBe(2);
+  expect(both).toHaveLength(2);
   const [largest, other] = [itemAt(both, 0), itemAt(both, 1)];
   await pickCore(page, other.id);
   await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${other.name}`);

@@ -143,6 +143,7 @@ class LineMeasure:
     grade: F64  # along-grade per segment, % (positive downhill)
     steepness: F64  # terrain steepness per vertex, %
     cross: F64  # cross-slope per vertex, %
+    bend: F64  # the terrain's curvature across the line per vertex, 1/m: negative on a crest, positive in a gully
     fall_bearing: F64  # per vertex, degrees
     length: float
     drop: float
@@ -170,6 +171,7 @@ def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
         grade=m.grade[start:end],
         steepness=m.steepness[start : end + 1],
         cross=m.cross[start : end + 1],
+        bend=m.bend[start : end + 1],
         fall_bearing=m.fall_bearing[start : end + 1],
         length=float(s[-1]),
         drop=float(z[0] - z[-1]),
@@ -182,33 +184,57 @@ def measure(*, window: DemWindow, frame: LocalFrame, xy: F64, gradient_h: float)
     """Measure a planar line on the terrain (NaN terrain is a contract violation for a line that must exist)."""
     z = drape(frame=frame, window=window, xy=xy)
     gx, gy = gradient_at(window=window, frame=frame, xy=xy, h=gradient_h)
-    known = bool(np.isfinite(z).all() and np.isfinite(gx).all() and np.isfinite(gy).all())
+    bend = _bend(window=window, frame=frame, xy=xy, z=z, h=gradient_h)
+    known = bool(np.isfinite(z).all() and np.isfinite(gx).all() and np.isfinite(gy).all() and np.isfinite(bend).all())
     if not known:
         msg = "terrain is missing under a line that must lie on known terrain"
         raise ContractError(msg)
     elif known:
-        return _measured(xy=xy, z=z, gx=gx, gy=gy)
+        return _measured(xy=xy, z=z, gx=gx, gy=gy, bend=bend)
     else:
         assert_never(known)
 
 
-def _measured(*, xy: F64, z: F64, gx: F64, gy: F64) -> LineMeasure:
+def _bend(*, window: DemWindow, frame: LocalFrame, xy: F64, z: F64, h: float) -> F64:
+    """The terrain's curvature across a line at each vertex: the second difference over the gradient step either side.
+
+    The same step the cross-slope is measured over, so the terrain across the line is z + c x / 100 + k x^2 / 2 to the
+    second order: a crest bends down to both sides (k < 0), a gully up, a planar sidehill not at all.
+    """
+    across = _normals(xy=xy)
+    up = drape(frame=frame, window=window, xy=xy + h * across)
+    down = drape(frame=frame, window=window, xy=xy - h * across)
+    return np.asarray((up + down - 2.0 * z) / (h * h))
+
+
+def _normals(*, xy: F64) -> F64:
+    """The unit normal of a line at each vertex, from its segment directions, the last vertex taking the last one's."""
+    uv = _directions(xy=xy)
+    return np.column_stack((-uv[:, 1], uv[:, 0]))
+
+
+def _directions(*, xy: F64) -> F64:
+    """The unit direction of a line at each vertex, its segment's, the last vertex taking the last segment's."""
+    d = np.diff(xy, axis=0)
+    seg = np.hypot(d[:, 0], d[:, 1])
+    u = np.where(seg[:, None] > 0, d / np.maximum(seg, 1e-12)[:, None], 0.0)
+    if len(u) > 0:
+        return np.vstack([u, u[-1:]])
+    elif len(u) == 0:
+        return np.zeros((1, 2))
+    else:
+        msg = "unreachable: a line has segments or not"
+        raise ValueError(msg)
+
+
+def _measured(*, xy: F64, z: F64, gx: F64, gy: F64, bend: F64) -> LineMeasure:
     """The measures of a line draped on known terrain, from its elevations and terrain gradients."""
     s = cumulative_length(xy=xy)
     ds = np.diff(s)
     dz = np.diff(z)
     with np.errstate(divide="ignore", invalid="ignore"):
         grade = np.where(ds > 0, -PERCENT * dz / ds, 0.0)
-    d = np.diff(xy, axis=0)
-    seg = np.hypot(d[:, 0], d[:, 1])
-    u = np.where(seg[:, None] > 0, d / np.maximum(seg, 1e-12)[:, None], 0.0)
-    if len(u) > 0:
-        uv = np.vstack([u, u[-1:]])
-    elif len(u) == 0:
-        uv = np.zeros((1, 2))
-    else:
-        msg = "unreachable: a line has segments or not"
-        raise ValueError(msg)
+    uv = _directions(xy=xy)
     _, cross = along_cross(gx=gx, gy=gy, ux=uv[:, 0], uy=uv[:, 1])
     return LineMeasure(
         xy=xy,
@@ -217,6 +243,7 @@ def _measured(*, xy: F64, z: F64, gx: F64, gy: F64) -> LineMeasure:
         grade=np.asarray(grade),
         steepness=np.asarray(PERCENT * np.hypot(gx, gy)),
         cross=cross,
+        bend=bend,
         fall_bearing=fall_bearing(gx=gx, gy=gy),
         length=float(s[-1]),
         drop=float(z[0] - z[-1]),

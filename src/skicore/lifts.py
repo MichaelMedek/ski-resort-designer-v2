@@ -637,7 +637,7 @@ def line_profiles(*, window: DemWindow, bottom_ll: F64, top_ll: F64, rules: Rule
 
 
 def range_notes(*, geo: LiftGeometry, rules: Rules) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-    """Notes for values outside the typical p10-p90, warnings outside the extreme p1-p99 and for relaxed layouts.
+    """Notes for values outside the typical p10-p90, warnings outside the extreme p1-p99 and for a missing pylon layout.
 
     Args:
         geo: The built lift.

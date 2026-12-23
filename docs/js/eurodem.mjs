@@ -82,7 +82,7 @@ const BILINEAR_SPAN = 2;
  * @param {number} lat - latitude
  * @returns {[number, number]} column and row
  */
-export const toCell = (lon, lat) => [
+const toCell = (lon, lat) => [
   (ARCSEC_PER_DEGREE * lon - DEM.tieX) / DEM.cellArcsec,
   (DEM.tieY - ARCSEC_PER_DEGREE * lat) / DEM.cellArcsec,
 ];

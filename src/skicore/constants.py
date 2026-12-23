@@ -57,11 +57,9 @@ class WidthBand(NamedTuple):
 
 WIDTH_BAND: Final[Mapping[RunClass, WidthBand]] = MappingProxyType(
     {
-        RunClass.NOVICE: WidthBand(w_max=25.0, w_min=10.0),
         RunClass.EASY: WidthBand(w_max=35.0, w_min=20.0),
         RunClass.INTERMEDIATE: WidthBand(w_max=40.0, w_min=25.0),
         RunClass.ADVANCED: WidthBand(w_max=35.0, w_min=20.0),
-        RunClass.EXPERT: WidthBand(w_max=35.0, w_min=20.0),
     }
 )
 assert set(WIDTH_BAND) == set(RunClass)
@@ -117,16 +115,18 @@ assert set(ALPINFANS_LIFT_TYPE.values()) == set(LiftType)
 # Material ropeways (OSM aerialway=goods) and zip lines never reach alpinfans: OpenSkiMap's closed lift-type set, which
 # this table and these exclusions cover exactly, has no type for them, so one would be an unknown type, a crash.
 ALPINFANS_EXCLUDED_LIFT_TYPES: Final = frozenset({"railway", "rope_tow", "magic_carpet"})
-# alpinfans piste grade -> run class (ENG).
+# alpinfans piste grade -> run class (ENG, owner): its five grades fold into the three colours, novice into blue and
+# expert into black, so every class is the image of a grade.
 ALPINFANS_DIFFICULTY: Final[Mapping[str, RunClass]] = MappingProxyType(
     {
-        "novice": RunClass.NOVICE,
+        "novice": RunClass.EASY,
         "easy": RunClass.EASY,
         "intermediate": RunClass.INTERMEDIATE,
         "advanced": RunClass.ADVANCED,
-        "expert": RunClass.EXPERT,
+        "expert": RunClass.ADVANCED,
     }
 )
+assert set(ALPINFANS_DIFFICULTY.values()) == set(RunClass)
 assert not ALPINFANS_EXCLUDED_LIFT_TYPES & set(ALPINFANS_LIFT_TYPE)
 # The planner designs with operating lifts and operating downhill runs (a documented rule of one function).
 IMPORT_STATUS: Final = frozenset({"operating"})

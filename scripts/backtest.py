@@ -40,6 +40,7 @@ from skicore.api import Session, dispatch, new_session, steps
 from skicore.areas import AreaData
 from skicore.capacity import derived_capacity
 from skicore.classify import classify
+from skicore.connect import design_belts, run_belts, shared_pistes
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
@@ -69,23 +70,14 @@ from skicore.loading import (
     same_object_tol,
     source_lines,
 )
-from skicore.model import Model, Source, frozen_map
+from skicore.model import Source
 from skicore.places import (
     DIGIT,
-    design_places,
-    index_places,
     layer_places,
     name_parts,
-    normalised,
-    original_names,
     place_index,
-    real_names,
-    segment_place,
-    segments,
-    source_places,
     sphere_xyz,
     without_noun,
-    words,
 )
 from skicore.polyline import mean_deviation, measure, resample
 from skicore.propose import design_networks, lasso_networks, preferred_masks
@@ -200,6 +192,7 @@ class ConnectPair(TypedDict):
     pair: list[str]
     joined: bool
     ridden_down: bool  # whether a proposal joins by two-way lifts ridden down, the owner's last resort
+    shared_pistes: int  # pairs of proposed runs side by side as one piste, 0 by the owner's rule
     seconds: float
     seed: int | None  # the seed of the jittered lasso, None for the case's own lasso
     rounds: int  # the route batches the connect handed out, one round trip to the route workers each
@@ -290,7 +283,7 @@ class ProposedLift:
 
     type: str
     cable: F64
-    warnings: list[Json]  # values beyond the type's extreme range and relaxed pylon layouts
+    warnings: list[Json]  # values beyond the type's extreme range and missing pylon layouts
 
 
 @dataclass(frozen=True)
@@ -477,7 +470,7 @@ def router_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> RouterRep
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
         res = list(pool.map(_router_one, tasks, chunksize=4))
     routed = [x.forced for x in res if x.forced is not None]
-    by_class = ((c, [x for x in res if x.label == c.value]) for c in RUN_CLASS_ORDER[:-1])
+    by_class = ((c, [x for x in res if x.label == c.value]) for c in RUN_CLASS_ORDER)
     per_class: dict[str, PerClass] = {c.value: _per_class(rs=rs) for c, rs in by_class if rs}
     return {
         "runs": len(res),
@@ -1265,6 +1258,16 @@ def connect_rounds(*, s: Session, lasso: list[list[np.float64]]) -> tuple[dict[s
         return json_obj(value=load_json(text=cast("str", stop.value)), where="connect"), rounds, jobs
 
 
+def _proposed_shared_pistes(*, s: Session, lasso: list[list[np.float64]]) -> int:
+    """The pairs of the open proposals' runs that lie side by side as one piste, among them or beside the design."""
+    frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
+    return shared_pistes(
+        belts=run_belts(runs=[r for p in s.proposals for r in p.runs], rules=s.rules, frame=frame),
+        design=design_belts(model=s.model, window=s.win(), rules=s.rules, cache=s.cache, frame=frame),
+        merge=s.rules.hubs.merge_m,
+    )
+
+
 def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> ConnectPair:
     """One must-join pair, joined when a skier gets from either top to the other without riding a lift down.
 
@@ -1280,13 +1283,20 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         max((r for r in index() if r.name == name and (r.n_lifts > 0 or r.km > 0)), key=lambda r: r.km)
         for name, _ in case.ends
     ]
-    box = (
-        min(r.bbox[0] for r in rows),
-        min(r.bbox[1] for r in rows),
-        max(r.bbox[2] for r in rows),
-        max(r.bbox[3] for r in rows),
+    s = session_for(
+        rules_text=rules_text,
+        areas=[area_json(area_id=r.id) for r in rows],
+        win=area_window(
+            boxes=(
+                (
+                    min(r.bbox[0] for r in rows),
+                    min(r.bbox[1] for r in rows),
+                    max(r.bbox[2] for r in rows),
+                    max(r.bbox[3] for r in rows),
+                ),
+            )
+        ),
     )
-    s = session_for(rules_text=rules_text, areas=[area_json(area_id=r.id) for r in rows], win=area_window(boxes=(box,)))
     tops, lasso = tops_and_lasso(s=s, case=case)
     if isinstance(seed, int):
         lasso = jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=seed)
@@ -1295,6 +1305,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
     seconds = time.time() - t
     joined = False
     ridden_down = False
+    shared = _proposed_shared_pistes(s=s, lasso=lasso)
     if "state" in out:
         props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
         ridden_down = any(json_obj(value=p, where="proposal")["ridden_down"] is True for p in props)
@@ -1306,6 +1317,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         "pair": [lift for _, lift in case.ends],
         "joined": joined,
         "ridden_down": ridden_down,
+        "shared_pistes": shared,
         "seconds": round(seconds, 1),
         "seed": seed,
         "rounds": rounds,
@@ -1440,27 +1452,6 @@ def learning_check(*, rules_text: str) -> LearningReport:
 # --- naming ----------------------------------------------------------------------------------------------------
 
 
-class LooReport(TypedDict):
-    """Leave-one-out naming of the real objects: the rule's score against a random place as near as the right one."""
-
-    objects: int
-    score: float  # share whose chosen place equals a place of its real name
-    baseline: float  # mean chance of a uniformly random place no farther than the nearest right one
-    one_segment_lifts: int
-    lifts_top: float  # one-segment lifts named right from their top station (the rule)
-    lifts_bottom: float  # the same lifts named right from their bottom station instead
-    good: list[str]
-    bad: list[str]
-
-
-class PrecisionReport(TypedDict):
-    """The extraction's precision on a labelled random sample of the extracted places."""
-
-    sample: int
-    labelled: int
-    precision: float | None  # None until every sampled place is labelled
-
-
 class DistanceReport(TypedDict):
     """The distance from new objects of the Connect and Extend cases to the place that names them, m."""
 
@@ -1474,45 +1465,15 @@ class DistanceReport(TypedDict):
 class NamingReport(TypedDict):
     """The naming protocol: the evaluation numbers, and its two gates."""
 
-    leave_one_out: LooReport
-    precision: PrecisionReport
     distance: DistanceReport
-    load_ms: float  # the load step (extraction and k-d tree) for the largest design, median of the repeats
+    load_ms: float  # the load step (the place layer's k-d tree) for the largest design, median of the repeats
     load_design: str
     load_objects: int
-    unnamed: list[str]  # gate: generated objects whose name is no place in a learned form
+    unnamed: list[str]  # gate: generated objects whose name is no place of the place layer and its type noun
     repeated: list[str]  # gate: generated names with a number, or sharing a place part another name holds
-    contract: list[str]  # gate: extracted places that break the extraction contract
 
 
-NAMING_DIR = ROOT / "data" / "work" / "research" / "naming"
-NAMING_LABELS = NAMING_DIR / "precision_labels.json"
-NAMING_SAMPLE = 300  # the size of the labelled sample of extracted places
-NAMING_EXAMPLES = 12  # good and bad leave-one-out choices the report lists
 LOAD_REPEATS = 5
-
-
-@dataclass(frozen=True)
-class LooObject:
-    """One real object of the leave-one-out run."""
-
-    name: str
-    ok: bool
-    baseline: float
-    distance: float
-    chosen: str
-    one_segment_lift: bool
-    bottom_ok: bool
-
-
-@dataclass(frozen=True)
-class Anchors:
-    """A real object's name, the anchor the rule names it from, its bottom station, and its kind of name."""
-
-    name: str
-    rule: F64
-    bottom: F64
-    one_segment_lift: bool
 
 
 def _named(*, name: str | None) -> str:
@@ -1525,275 +1486,19 @@ def _named(*, name: str | None) -> str:
         assert_never(name)
 
 
-def _feature(*, s: Session, object_id: str) -> str:
-    """The mapped feature of a real object by its complete identity: kind, base id and the line it was imported with.
-
-    alpinfans ids are not unique, so distinct features sharing a base id never leave together.
-    """
-    if object_id in s.model.slopes:
-        kind, source = Kind.SLOPE, s.model.slopes[object_id].source
-    elif object_id in s.model.lifts:
-        kind, source = Kind.LIFT, s.model.lifts[object_id].source
-    else:
-        msg = f"unreachable: object {object_id}"
-        raise ValueError(msg)
-    if source is None:
-        msg = f"object {object_id} is not real"
-        raise SystemExit(msg)
-    elif isinstance(source, Source):
-        k, base, line = identity(kind=kind, source_id=source.id, line=source.line)
-        return f"{k}:{base}:{line.hex()}"
-    else:
-        assert_never(source)
-
-
-def _owner(*, s: Session, object_id: str) -> str:
-    """The feature a place comes from; a place of the index or of a resort's own name comes from none ("")."""
-    real = bool(object_id)
-    if real:
-        return _feature(s=s, object_id=object_id)
-    elif not real:
-        return ""
-    else:
-        assert_never(real)
-
-
-def _anchors(*, s: Session, object_id: str) -> Anchors:
-    if object_id in s.model.lifts:
-        lift = s.model.lifts[object_id]
-        name = _named(name=lift.name)
-        return Anchors(
-            name=name,
-            rule=s.model.nodes[lift.top].lonlat,
-            bottom=s.model.nodes[lift.bottom].lonlat,
-            one_segment_lift=len(segments(name=name)) == 1,
-        )
-    if object_id in s.model.slopes:
-        slope = s.model.slopes[object_id]
-        start = slope.coords[0, :2]
-        return Anchors(name=_named(name=slope.name), rule=start, bottom=start, one_segment_lift=False)
-    msg = f"unreachable: object {object_id}"
-    raise ValueError(msg)
-
-
 @dataclass(frozen=True, eq=False)
 class PlaceSet:
-    """Every place in memory with its position on the sphere and the feature it comes from ("" for the index)."""
+    """Every point of the place layer with its position on the sphere."""
 
     texts: list[str]
     xyz: F64
-    owners: list[str]
 
 
-def mapped(*, s: Session, a: AreaData) -> Model:
-    """The design with only the names the map gives: a real object the map leaves unnamed has no name here.
-
-    Each object is judged by its own feature, re-matched by its imported line; a base id alone is shared by distinct
-    features, one named and one not.
-
-    Returns:
-        The model with every generated name taken off again.
-    """
-    feature = real_features(s=s, a=a)
-    named = {oid for oid, j in feature[Kind.SLOPE].items() if a.runs[j].name} | {
-        oid for oid, j in feature[Kind.LIFT].items() if a.lifts[j].name
-    }
-    slopes = {k: replace(x, name=None) for k, x in s.model.slopes.items() if k not in named}
-    lifts = {k: replace(x, name=None) for k, x in s.model.lifts.items() if k not in named}
-    return replace(
-        s.model,
-        slopes=frozen_map(d={**s.model.slopes, **slopes}),
-        lifts=frozen_map(d={**s.model.lifts, **lifts}),
-    )
-
-
-def place_set(*, s: Session, model: Model) -> PlaceSet:
-    """The places of a design's real names and of the index, each with the feature it comes from."""
-    owned = design_places(
-        model=model, index=s.index, areas=s.areas.values(), rules=s.rules.names, tol=same_object_tol(rules=s.rules)
-    )
-    owned += [("", p) for p in layer_places(areas=s.areas.values())]  # the real points of the place layer
-    places = [p for _, p in owned]
-    owners = [_owner(s=s, object_id=oid) for oid, _ in owned]
-    xyz = sphere_xyz(lonlat=np.asarray([p.lonlat for p in places], dtype=np.float64))
-    return PlaceSet(texts=[p.text for p in places], xyz=xyz, owners=owners)
-
-
-@dataclass(frozen=True)
-class Choice:
-    """The place the rule chooses for one anchor among the other places."""
-
-    text: str
-    distance: float
-    baseline: float  # the chance of a uniformly random place no farther than the nearest right one
-
-
-def choice(*, ps: PlaceSet, others: NDArray[np.bool_], at: F64, truths: set[str]) -> Choice:
-    """The nearest other place, and the random baseline at the distance of the nearest right place."""
-    d = np.linalg.norm(ps.xyz - sphere_xyz(lonlat=at.reshape(1, 2)), axis=1)
-    d_other = np.where(others, d, np.inf)
-    chosen = int(np.argmin(d_other))
-    right = others & np.asarray([t in truths for t in ps.texts], dtype=np.bool_)
-    if not np.any(right):
-        return Choice(text=ps.texts[chosen], distance=float(d_other[chosen]), baseline=0.0)
-    if np.any(right):
-        disc = others & (d <= float(np.min(d[right])))
-        baseline = float(np.sum(disc & right) / np.sum(disc))
-        return Choice(text=ps.texts[chosen], distance=float(d_other[chosen]), baseline=baseline)
-    msg = "unreachable: some place is right or none is"
-    raise ValueError(msg)
-
-
-def _loo_one(task: tuple[str, str]) -> list[LooObject]:
-    """Every real object of one validation area named by the rule from every place but its own feature's."""
-    rules_text, area_id = task
-    a = area(area_id=area_id)
-    s = session_for(rules_text=rules_text, areas=[area_json(area_id=area_id)], win=area_window(boxes=(a.bbox,)))
-    model = mapped(s=s, a=a)
-    ps = place_set(s=s, model=model)
-    by_object: dict[str, set[str]] = {}
-    names = real_names(model=model, data=original_names(areas=s.areas.values()), tol=same_object_tol(rules=s.rules))
-    for oid, p in source_places(model=model, names=names, rules=s.rules.names):
-        by_object.setdefault(oid, set()).add(p.text)
-    out: list[LooObject] = []
-    for oid, truths in sorted(by_object.items()):
-        feature = _feature(s=s, object_id=oid)
-        others = np.asarray([o != feature for o in ps.owners], dtype=np.bool_)
-        anchors = _anchors(s=s, object_id=oid)
-        rule = choice(ps=ps, others=others, at=anchors.rule, truths=truths)
-        bottom = choice(ps=ps, others=others, at=anchors.bottom, truths=truths)
-        out.append(
-            LooObject(
-                name=anchors.name,
-                ok=rule.text in truths,
-                baseline=rule.baseline,
-                distance=rule.distance,
-                chosen=rule.text,
-                one_segment_lift=anchors.one_segment_lift,
-                bottom_ok=bottom.text in truths,
-            )
-        )
-    return out
-
-
-def _example(*, x: LooObject) -> str:
-    return f"{x.name} -> {x.chosen} ({round(x.distance)} m)"
-
-
-def leave_one_out(*, rows: tuple[IndexRow, ...], rules_text: str) -> LooReport:
-    """Each real object of the validation areas whose name yields a place, named by the rule from all other places.
-
-    Returns:
-        The leave-one-out report.
-    """
-    with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-        objs = [x for xs in pool.map(_loo_one, [(rules_text, r.id) for r in rows]) for x in xs]
-    lifts = [x for x in objs if x.one_segment_lift]
-    return {
-        "objects": len(objs),
-        "score": float(np.mean([x.ok for x in objs])),
-        "baseline": float(np.mean([x.baseline for x in objs])),
-        "one_segment_lifts": len(lifts),
-        "lifts_top": float(np.mean([x.ok for x in lifts])),
-        "lifts_bottom": float(np.mean([x.bottom_ok for x in lifts])),
-        "good": [_example(x=x) for x in objs if x.ok][:NAMING_EXAMPLES],
-        "bad": [_example(x=x) for x in objs if not x.ok][:NAMING_EXAMPLES],
-    }
-
-
-@dataclass(frozen=True)
-class Extracted:
-    """One extracted place and the name it was read from."""
-
-    place: str
-    name: str
-
-
-def extracted(*, rows: tuple[IndexRow, ...], rules: Rules) -> list[Extracted]:
-    """Every distinct place read from the validation areas' importable names and from the search index.
-
-    Returns:
-        The places with their names, in sorted order.
-    """
-    lifts = {x.name for r in rows for x in area(area_id=r.id).lifts}
-    runs = {x.name for r in rows for x in area(area_id=r.id).runs}
-    names = sorted(lifts | runs | {r.name for r in index()})
-    out = {
-        Extracted(place=p, name=n)
-        for n in names
-        for p in (segment_place(segment=seg, rules=rules.names) for seg in segments(name=n))
-        if p is not None
-    }
-    return sorted(out, key=lambda e: (e.place, e.name))
-
-
-def _stems(*, name: str, rules: Rules) -> set[str]:
-    """The words of a name cut before a facility suffix they end in."""
-    return {
-        w[: len(w) - len(s)]
-        for w in words(text=normalised(name=name), rules=rules.names)
-        for s in rules.names.suffixes_longest_first
-        if w.endswith(s)
-    }
-
-
-def _name_words(*, name: str, rules: Rules) -> set[str]:
-    """The words of a name, each also without any facility suffix it ends in."""
-    return set(words(text=normalised(name=name), rules=rules.names)) | _stems(name=name, rules=rules)
-
-
-def contract_breaks(*, places: list[Extracted], rules: Rules) -> list[str]:
-    """Extracted places that break the extraction contract.
-
-    Every place holds a word that is or ends in a generic or a word that is no common word, and only words of its name,
-    cut before a facility suffix.
-
-    Returns:
-        One line per broken place.
-    """
-    out = []
-    for e in places:
-        held = set(words(text=e.place, rules=rules.names))
-        generic = any(w.endswith(rules.names.generics) for w in held)
-        local = bool(held - rules.names.common_set)
-        if not (generic or local) or not held <= _name_words(name=e.name, rules=rules):
-            out.append(f"{e.place!r} from {e.name!r}")
-    return out
-
-
-def _labels() -> dict[tuple[str, str], bool]:
-    """The recorded labels of the sampled places: whether each is a real place."""
-    out: dict[tuple[str, str], bool] = {}
-    recorded = NAMING_LABELS.exists()
-    if not recorded:
-        return out
-    elif recorded:
-        for x in json_arr(value=load_json(text=NAMING_LABELS.read_text(encoding="utf-8")), where=NAMING_LABELS.name):
-            o = json_obj(value=x, where=NAMING_LABELS.name)
-            key = (json_str(value=o["place"], where="label place"), json_str(value=o["name"], where="label name"))
-            out[key] = json_str(value=o["label"], where="label") == "place"
-        return out
-    else:
-        assert_never(recorded)
-
-
-def precision(*, places: list[Extracted]) -> PrecisionReport:
-    """The share of real places in a random sample of the extracted places, by the labels recorded by inspection.
-
-    The sample is drawn with the protocol seed and written beside the labels, which are recorded once by inspection.
-    """
-    rng = np.random.default_rng(PROTOCOL_SEED)
-    pick = sorted(rng.choice(len(places), size=min(NAMING_SAMPLE, len(places)), replace=False).tolist())
-    sample = [places[i] for i in pick]
-    NAMING_DIR.mkdir(parents=True, exist_ok=True)
-    rows = [{"place": e.place, "name": e.name} for e in sample]
-    (NAMING_DIR / "precision_sample.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
-    labels = _labels()
-    known = [labels[e.place, e.name] for e in sample if (e.place, e.name) in labels]
-    out: PrecisionReport = {"sample": len(sample), "labelled": len(known), "precision": None}
-    if len(known) == len(sample):
-        out["precision"] = float(np.mean(known))
-    return out
+def place_set(*, s: Session) -> PlaceSet:
+    """The points of the loaded areas' place layers, the only places a generated name is written from."""
+    places = layer_places(areas=s.areas.values())
+    xyz = sphere_xyz(lonlat=np.asarray([p.lonlat for p in places], dtype=np.float64).reshape(-1, 2))
+    return PlaceSet(texts=[p.text for p in places], xyz=xyz)
 
 
 @dataclass(frozen=True)
@@ -1837,15 +1542,15 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
         The distance per new object to the nearest place its name is written from, every new object whose name is
         no place, and every new name that holds a number or that another object holds.
     """
-    ps = place_set(s=s, model=s.model)
+    ps = place_set(s=s)
     before = set(s.model.slopes) | set(s.model.lifts)
     call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
-    call(s=s, method="name_objects", args={"answers": []}, buf=None)  # the background naming after the accept
+    call(s=s, method="name_objects", args={}, buf=None)  # the background naming after the accept
     texts = set(ps.texts)
     new = [(k, x.name, x.coords[0, :2]) for k, x in s.model.slopes.items() if k not in before]
     new += [(k, x.name, s.model.nodes[x.top].lonlat) for k, x in s.model.lifts.items() if k not in before]
-    parts = {k: name_parts(name=_named(name=x.name), rules=s.rules.names) for k, x in s.model.slopes.items()}
-    parts.update({k: name_parts(name=_named(name=x.name), rules=s.rules.names) for k, x in s.model.lifts.items()})
+    parts = {k: name_parts(name=_named(name=x.name)) for k, x in s.model.slopes.items()}
+    parts.update({k: name_parts(name=_named(name=x.name)) for k, x in s.model.lifts.items()})
     real = {k for k, x in s.model.slopes.items() if x.source is not None}
     real |= {k for k, x in s.model.lifts.items() if x.source is not None}
     distances: list[float] = []
@@ -1911,16 +1616,12 @@ def _connect_named(*, rules_text: str, case: ConnectCase) -> tuple[Named, Sessio
     return named_proposals(s=s, props=props, where=" + ".join(lift for _, lift in case.ends)), loaded
 
 
-def load_ms(*, s: Session, index_rows: list[Json]) -> float:
-    """The load step of the rule for one design: every name read into places and the k-d tree, median of repeats, ms."""
+def load_ms(*, s: Session) -> float:
+    """The load step of the rule for one design: the place layer's index, median of repeats, ms."""
     times = []
     for _ in range(LOAD_REPEATS):
         t = time.perf_counter()
-        index = index_places(rows=index_rows, rules=s.rules.names)
-        owned = design_places(
-            model=s.model, index=index, areas=s.areas.values(), rules=s.rules.names, tol=same_object_tol(rules=s.rules)
-        )
-        place_index(places=[p for _, p in owned])
+        place_index(places=layer_places(areas=s.areas.values()))
         times.append(1000.0 * (time.perf_counter() - t))
     return float(np.median(times))
 
@@ -1937,14 +1638,12 @@ def _distances(*, values: list[float]) -> DistanceReport:
 
 
 def naming_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> NamingReport:
-    """The place rule on the validation set: leave-one-out, precision, distances and the two gates.
+    """The place rule on the validation set: distances and the two gates.
 
     Args:
         rows: The validation areas.
         rules_text: The rules.json text.
     """
-    rules = load_rules(text=rules_text)
-    places = extracted(rows=rows, rules=rules)
     with ProcessPoolExecutor(max_workers=WORKERS) as pool:
         halves = list(pool.map(_half_named, [(rules_text, r.id) for r in rows]))
     connects = [_connect_named(rules_text=rules_text, case=c) for c in CONNECT_CASES]
@@ -1955,15 +1654,12 @@ def naming_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> NamingRep
     designs.append((biggest.name, session_for(rules_text=rules_text, areas=[area_json(area_id=biggest.id)], win=win)))
     name, largest = max(designs, key=lambda d: len(d[1].model.slopes) + len(d[1].model.lifts))
     return {
-        "leave_one_out": leave_one_out(rows=rows, rules_text=rules_text),
-        "precision": precision(places=places),
         "distance": _distances(values=[d for n in named for d in n.distances]),
-        "load_ms": round(load_ms(s=largest, index_rows=index_json()), 1),
+        "load_ms": round(load_ms(s=largest), 1),
         "load_design": name,
         "load_objects": len(largest.model.slopes) + len(largest.model.lifts),
         "unnamed": [u for n in named for u in n.unnamed],
         "repeated": [u for n in named for u in n.repeated],
-        "contract": contract_breaks(places=places, rules=rules),
     }
 
 
@@ -2009,6 +1705,7 @@ def _run(*, only: str | None, rows: tuple[IndexRow, ...], rules_text: str, rules
         misses += _missed(
             bars=(
                 ("connecting resorts", k["success_share"] < 1.0),
+                ("one piste per run", any(x["shared_pistes"] > 0 for x in k["pairs"])),
                 ("connect route rounds", max(p["rounds"] for p in k["pairs"]) > CONNECT_ROUNDS_MAX),
             )
         )
@@ -2021,7 +1718,6 @@ def _run(*, only: str | None, rows: tuple[IndexRow, ...], rules_text: str, rules
             bars=(
                 ("generated objects named after no place", bool(n["unnamed"])),
                 ("generated names numbered or repeated", bool(n["repeated"])),
-                ("extraction contract", bool(n["contract"])),
             )
         )
     if only in {None, "learning"}:

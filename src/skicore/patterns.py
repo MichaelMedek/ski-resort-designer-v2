@@ -17,7 +17,7 @@ from scipy.sparse.csgraph import dijkstra
 from skicore.errors import ContractError
 from skicore.geo import F64, Arr
 from skicore.graph import EdgeKind, SkiGraph, adjacency
-from skicore.kinds import NON_BLACK, Purpose, RunClass
+from skicore.kinds import Purpose, RunClass
 from skicore.rules import Rules
 from skicore.sites import disc_cells
 from skicore.terrain import DemWindow
@@ -106,8 +106,8 @@ def is_valley(*, window: DemWindow, lonlat: F64, z: float, rules: Rules) -> bool
 
 
 def is_black(*, run_class: RunClass) -> bool:
-    """Whether a run class is black: advanced or expert."""
-    return run_class not in NON_BLACK
+    """Whether a run class is black, the steepest class."""
+    return run_class == RunClass.ADVANCED
 
 
 def ski_edges(*, graph: SkiGraph) -> Arr:

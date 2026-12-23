@@ -120,8 +120,8 @@ def test_a_lift_two_learning_domains_share_counts_once_with_both_contexts() -> N
         valley=False,
     )
     per = [
-        DomainPatterns(lifts={shared: first}, non_black=None, connections=(0, 0)),
-        DomainPatterns(lifts={shared: second, alone: first}, non_black=None, connections=(0, 0)),
+        DomainPatterns(lifts={shared: first}),
+        DomainPatterns(lifts={shared: second, alone: first}),
     ]
     got = combined_lifts(per=per)
     assert len(got) == 2
@@ -161,15 +161,15 @@ def test_the_grid_study_keeps_the_step_ceiling_only_while_every_run_stays_within
     rules_text: str, rules: Rules, monkeypatch: pytest.MonkeyPatch, ceiling: str, kept: str
 ) -> None:
     """The routing step is the ceiling while re-routed runs keep their class at the floor within one, else the floor."""
-    low, mid, _, high = rules.classify300
-    easy = (low + mid) / 2
+    low, high = rules.classify300
+    blue, red = low / 2, (low + high) / 2
     at_ceiling = {
-        "same class": [low / 3, easy],
-        "one class harder": [easy, easy],
-        "far harder": [high + 1.0, easy],
-        "lost": [math.nan, easy],
+        "same class": [low / 3, blue],
+        "one class harder": [red, blue],
+        "far harder": [high + 1.0, blue],
+        "lost": [math.nan, blue],
     }[ceiling]
-    routed = iter([[low / 2, easy], at_ceiling])  # the floor is routed first
+    routed = iter([[blue, blue], at_ceiling])  # the floor is routed first
 
     def evaluate(*, pool: object, rules_text: str, sample: object) -> tuple[None, list[float]]:
         del pool, rules_text, sample

@@ -45,10 +45,11 @@ from skicore.geo import (
 )
 from skicore.glide import AT_REST, CRUISE_HEAD_M, entry_heads, new_glide_memo, node_head, push_head
 from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, scc_labels, skiable_labels
+from skicore.junctions import crossings, runs_of, search_of
 from skicore.kinds import (
     BIDIRECTIONAL,
-    EXTENSION_CLASSES,
     GENERATABLE,
+    RUN_CLASS_ORDER,
     CapacityBasis,
     LiftMeasure,
     LiftOrigin,
@@ -63,7 +64,6 @@ from skicore.patterns import edge_adjacency, non_black_edges, reached, ski_edges
 from skicore.polyline import measure
 from skicore.progress import Recorder
 from skicore.propose import (
-    ADMITTED_LABELS,
     LEADS_SOMEWHERE,
     PREFERRED_TYPES,
     Ctx,
@@ -812,14 +812,14 @@ def test_the_run_gate_holds_the_final_line_to_the_routers_admission(
     s, _, lasso, _ = extended
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     r = s.proposals[0].runs[0].run
-    assert gate_run(ctx=ctx, run=r, entry_head=CRUISE_HEAD_M, labels=ADMITTED_LABELS)
+    assert gate_run(ctx=ctx, run=r, entry_head=CRUISE_HEAD_M)
     back = measure(
         window=ctx.window, frame=ctx.frame, xy=r.xy[::-1].copy(), gradient_h=s.rules.calibration.learn_gradient_m
     )
     assert back.drop < 0
-    # The same line skied the wrong way: length, sinuosity, band, cross-slope, label and lasso all pass unchanged.
+    # The same line skied the wrong way: length, sinuosity, band, cross-slope and lasso all pass unchanged.
     climbing = RoutedRun(routed_as=r.routed_as, label=r.label, xy=back.xy, m=back, deviation=r.deviation)
-    assert not gate_run(ctx=ctx, run=climbing, entry_head=CRUISE_HEAD_M, labels=ADMITTED_LABELS)
+    assert not gate_run(ctx=ctx, run=climbing, entry_head=CRUISE_HEAD_M)
 
 
 def test_a_merge_a_slope_cannot_descend_to_is_refused_and_changes_nothing(hochzeiger: Session) -> None:
@@ -1231,14 +1231,14 @@ def test_a_further_line_several_classes_find_counts_once_and_is_routed_as_each(
     order = np.argsort(xy[:, 0])
     line, far = order[:12], order[-12:]  # cells at the two ends of the lasso, far apart
     length = 1000.0
-    offered = [(length, (line, c)) for c in EXTENSION_CLASSES]
+    offered = [(length, (line, c)) for c in RUN_CLASS_ORDER]
     kept = distinct_within(ctx=ctx, kept=[xy[far]], held=0.0, offered=offered, budget=2 * length)
-    assert [c for _, c in kept] == list(EXTENSION_CLASSES)
+    assert [c for _, c in kept] == list(RUN_CLASS_ORDER)
     # The station's own routed runs count toward the budget: a station that holds it takes no further line.
     assert not distinct_within(ctx=ctx, kept=[xy[far]], held=2 * length, offered=offered, budget=2 * length)
     # Regression: a kept line's other classes offered after the budget filled were dropped; they are one candidate.
     middle = order[order.size // 2 - 6 : order.size // 2 + 6]
-    first, second = EXTENSION_CLASSES[0], EXTENSION_CLASSES[1]
+    first, second = RUN_CLASS_ORDER[0], RUN_CLASS_ORDER[1]
     late = [(length, (line, first)), (length, (middle, first)), (length, (line, second))]
     assert [c for _, c in distinct_within(ctx=ctx, kept=[xy[far]], held=0.0, offered=late, budget=length)] == [
         first,
@@ -1246,7 +1246,7 @@ def test_a_further_line_several_classes_find_counts_once_and_is_routed_as_each(
     ]
 
 
-JITTERS = 4  # lassos whose vertices each move by up to one planning cell
+JITTERS = 2  # lassos whose vertices each move by up to one planning cell; each extension is one Hochzeiger Extend
 JITTER_SEED = 15
 STABLE_BAND = 0.2  # every jittered lift count within this share of the mean count, the owner's stability bar
 
@@ -1551,6 +1551,25 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
         start, end = graph.index(node_id=slope.nodes[0]), graph.index(node_id=slope.nodes[-1])
         assert not len(near.down_from) or reached(adj=adj, sources=np.asarray([start], dtype=np.intp)).item(k), slope.id
         assert not len(near.down_to) or reached(adj=adj, sources=np.asarray([k], dtype=np.intp)).item(end), slope.id
+
+
+def test_accepting_an_extension_shares_one_node_at_every_crossing_and_no_vertex_holds_two(
+    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
+) -> None:
+    """Regression: accept crashed with a slope whose breaks (0, 1, 1, ...) repeated a vertex.
+
+    A crossing on a vertex that already holds a chain node is that node; accepted runs that cross the design's runs
+    share one node with them, and every slope still has one chain node per vertex at most.
+    """
+    _, _, lasso, _ = extended
+    s, _ = accepted(rules_text=rules_text, lasso=lasso)
+    assert all(list(x.breaks) == sorted(set(x.breaks)) for x in s.model.slopes.values())
+    ids = sorted(s.model.nodes)
+    runs = runs_of(model=s.model, index={n: k for k, n in enumerate(ids)})
+    left = crossings(
+        search=search_of(runs=runs, nodes=s.model.lonlats(ids=ids)), spacing=s.rules.calibration.grid_route_m
+    )
+    assert left.on_a.run.size == 0
 
 
 def test_no_generated_lift_top_is_reached_only_over_black_runs(

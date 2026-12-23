@@ -3,13 +3,12 @@ The planner's closed sets as the worker names them, and the shapes of everything
 The main thread only reads these; every value in them is computed by the planner.
 */
 
-export const COLOUR_HEX = Object.freeze({ green: "#2ec27e", blue: "#1f6feb", red: "#d1242f", black: "#111111" });
-export const COLOUR_EMOJI = Object.freeze({ green: "🟢", blue: "🔵", red: "🔴", black: "⚫" });
+export const COLOUR_HEX = Object.freeze({ blue: "#1f6feb", red: "#d1242f", black: "#111111" });
+export const COLOUR_EMOJI = Object.freeze({ blue: "🔵", red: "🔴", black: "⚫" });
 export const COLOUR_NAME = Object.freeze({
-  green: "Beginner",
   blue: "Easy",
   red: "Intermediate",
-  black: "Advanced and expert",
+  black: "Advanced",
 });
 
 /**
@@ -20,15 +19,13 @@ export const COLOUR_NAME = Object.freeze({
  * The difficulty colours in display order.
  * @type {readonly Colour[]}
  */
-export const COLOURS = Object.freeze(["green", "blue", "red", "black"]);
+export const COLOURS = Object.freeze(["blue", "red", "black"]);
 
 // Run class -> difficulty colour, the colour table of the difficulty classification.
 export const CLASS_COLOUR = Object.freeze({
-  novice: "green",
   easy: "blue",
   intermediate: "red",
   advanced: "black",
-  expert: "black",
 });
 
 /**
@@ -41,11 +38,9 @@ export const CLASS_COLOUR = Object.freeze({
  * @type {readonly (readonly [RunClass, string])[]}
  */
 export const CLASS_CHOICES = Object.freeze([
-  ["novice", "🟢 Beginner"],
   ["easy", "🔵 Easy"],
   ["intermediate", "🔴 Intermediate"],
   ["advanced", "⚫ Advanced"],
-  ["expert", "⚫ Expert"],
 ]);
 
 export const LIFT_EMOJI = Object.freeze({

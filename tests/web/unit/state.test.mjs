@@ -216,15 +216,17 @@ await test("a slope with heavy earthwork says how deep a side cut it needs and o
   assert.equal(fmtCut(cut), "🚜 Heavy earthwork: up to 4.8 m vertical side cut over 1,234 m");
 });
 
-await test("advanced and expert runs are both black; an unknown class is a broken contract", () => {
+await test("each of the three run classes has its own colour; any other class is a broken contract", () => {
+  assert.equal(colourOf("easy"), "blue");
+  assert.equal(colourOf("intermediate"), "red");
   assert.equal(colourOf("advanced"), "black");
-  assert.equal(colourOf("expert"), "black");
-  assert.deepEqual(kmByColour({ novice: 1, easy: 2, advanced: 0.5, expert: 0.25 }), {
-    green: 1,
+  assert.deepEqual(kmByColour({ easy: 2, intermediate: 0, advanced: 0.75 }), {
     blue: 2,
     red: 0,
     black: 0.75,
   });
+  assert.throws(() => colourOf("novice"));
+  assert.throws(() => colourOf("expert"));
   assert.throws(() => colourOf("freeride"));
 });
 
@@ -311,10 +313,10 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
   const state = /** @type {import("../../../docs/js/protocol.mjs").State} */ (
     /** @type {unknown} */ ({
       slopes: [
-        legSlope("s1", "Talabfahrt", "novice"),
+        legSlope("s1", "Talabfahrt", "easy"),
         legSlope("s2", "Talabfahrt", "intermediate"),
         legSlope("s3", "Velillscharte", "advanced"),
-        legSlope("s4", "Höllenkar", "expert"),
+        legSlope("s4", "Höllenkar", "advanced"),
       ],
       lifts: [{ id: "l1", name: "Silvrettabahn", type: "gondola" }],
     })
@@ -334,7 +336,7 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
       },
       state,
     ),
-    "⛷️ 🟢 Talabfahrt · 🔴 Talabfahrt · 🚶 Walk",
+    "⛷️ 🔵 Talabfahrt · 🔴 Talabfahrt · 🚶 Walk",
   );
   // A leg of more slopes than it names ends in an ellipsis.
   assert.equal(
@@ -350,7 +352,7 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
       },
       state,
     ),
-    "⛷️ 🟢 Talabfahrt · 🔴 Talabfahrt · ⚫ Velillscharte …",
+    "⛷️ 🔵 Talabfahrt · 🔴 Talabfahrt · ⚫ Velillscharte …",
   );
   // A leg naming an object the state does not hold is a broken contract.
   assert.throws(() => routeLegText({ kind: "lift", id: "gone" }, state));

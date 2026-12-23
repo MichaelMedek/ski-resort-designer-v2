@@ -17,16 +17,26 @@ from test_graph import rejoined_slopes
 from test_propose import hand_ctx, lasso_of, lifts_without_own_way_down, pair_session
 
 from skicore.api import Session
-from skicore.connect import ChainSearch, SystemEdges, all_system_edges, components, stations
+from skicore.connect import (
+    ChainSearch,
+    SystemEdges,
+    all_system_edges,
+    components,
+    design_belts,
+    run_belts,
+    shared_pistes,
+    stations,
+)
 from skicore.constants import VALID_CONNECT_SEEDS
 from skicore.fields import PLAN_VALUES, STEPS, lasso_fits
 from skicore.geo import frame_for
 from skicore.glide import can_glide
-from skicore.jsonvalue import json_obj, json_str
+from skicore.jsonvalue import json_arr, json_obj, json_str
 from skicore.kinds import GENERATABLE, Outcome, RefusalReason
 from skicore.polyline import mean_deviation, points_to_polyline
 from skicore.propose import horizon
 from skicore.route_plan import plan
+from skicore.rules import load_rules
 
 
 @pytest.mark.timeout(1800)
@@ -439,3 +449,80 @@ def test_a_more_common_lift_decides_between_joins_of_equally_many_lifts() -> Non
         found = search.next(banned=set(), liftless=set())
         assert found is not None
         assert found[0].systems == want
+
+
+def test_the_arlberg_kappl_join_holds_no_two_runs_side_by_side_and_splits_one_piste_into_branches(
+    rules_text: str,
+) -> None:
+    """Owner finding: two runs of the join ran side by side as one piste, touching and braiding, down to two stations.
+
+    Two runs whose built belts overlap longer than the short window anywhere along them are one piste, so the shorter
+    one ends where it meets the other and leaves it again as a branch: one piste that splits near its end into branches
+    to two stations, as the owner's Hintergebirge Run, never two pistes side by side; and the join still joins.
+    """
+    case = CONNECT_CASES[1]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
+    assert "state" in out
+    frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
+    runs = [r for p in s.proposals for r in p.runs]
+    design = design_belts(model=s.model, window=s.win(), rules=s.rules, cache=s.cache, frame=frame)
+    belts = run_belts(runs=runs, rules=s.rules, frame=frame)
+    merge = s.rules.hubs.merge_m
+    assert shared_pistes(belts=belts, design=design, merge=merge) == 0
+    # The Hintergebirge shape: a run starts on a longer run of the join, at a node on that line, and branches off it
+    # to a station of its own.
+    nodes = {k: v for p in s.proposals for k, v in p.nodes.items()} | dict(s.model.nodes)
+    branches = [
+        (b, t)
+        for b, (b_xy, _) in zip(runs, belts, strict=True)
+        for t, (t_xy, _) in zip(runs, belts, strict=True)
+        if ":m" in b.start
+        and t.run.m.length > b.run.m.length
+        and b.end != t.end
+        and points_to_polyline(points_xy=frame.xy_of(lonlat=nodes[b.start].lonlat[None, :]), line_xy=t_xy)[0].item(0)
+        <= merge
+        and points_to_polyline(points_xy=b_xy[-1:], line_xy=t_xy)[0].item(0) > merge
+    ]
+    assert branches
+
+
+def test_runs_side_by_side_anywhere_are_one_piste_and_a_branch_or_a_fan_from_one_top_two(rules_text: str) -> None:
+    """Two runs whose belts overlap beyond the short window anywhere along them are one piste; a branch is two.
+
+    A run doubled beside a run from its start, or meeting it mid-way and running beside it, is one piste; the same run
+    split near its end, or fanning out from the same top, is two.
+    """
+    merge = load_rules(text=rules_text).hubs.merge_m
+    line = np.column_stack((np.zeros(41), -np.linspace(0.0, 1000.0, 41)))
+    half = np.full(41, 15.0)
+    away = np.concatenate((np.zeros(30), np.linspace(0.0, 400.0, 11)))[:, None] * [1.0, 0.0]
+    beside = line + np.asarray([10.0, 0.0]) + away
+    branch = (line + away)[25:]
+    side = np.abs(np.linspace(-1.0, 1.0, 41))[:, None] * [300.0, 0.0]
+    mid_way = line + np.asarray([10.0, 0.0]) + np.maximum(side - 120.0, 0.0)
+    fan = line + np.linspace(0.0, 400.0, 41)[:, None] * [1.0, 0.0]
+    assert shared_pistes(belts=[(line, half), (beside, half)], design=[], merge=merge) == 1
+    assert shared_pistes(belts=[(line, half), (branch, half[25:])], design=[], merge=merge) == 0
+    assert shared_pistes(belts=[(line, half)], design=[(mid_way, half)], merge=merge) == 1
+    assert shared_pistes(belts=[(line, half), (fan, half)], design=[], merge=merge) == 0
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(900)
+def test_a_joined_core_counts_every_lift_of_both_resorts_and_names_them_both(rules_text: str) -> None:
+    """Regression (owner): after See and Serfaus Fiss Ladis were joined, the one core bore Serfaus's name alone."""
+    case = next(c for c in CONNECT_CASES if "See" in [e[0] for e in c.ends])
+    s = connect_session(rules_text=rules_text, case=case)
+    before = {g.id: len(g.lifts) for g in s.der().cores}
+    assert len(before) == 2  # the two resorts are two cores before the join
+    _, lasso = tops_and_lasso(s=s, case=case)
+    call(s=s, method="connect", args={"lasso": lasso}, buf=None)
+    new = sum(len(p.lifts) for p in s.proposals)
+    out = call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
+    summary = json_obj(value=json_obj(value=out["state"], where="state")["summary"], where="summary")
+    cores = [json_obj(value=c, where="core") for c in json_arr(value=summary["cores"], where="cores")]
+    assert [c["name"] for c in cores] == ["Serfaus Fiss Ladis + See"]
+    figures = json_obj(value=cores[0]["figures"], where="figures")
+    assert figures["n_lifts"] == sum(before.values()) + new == len(s.model.lifts)

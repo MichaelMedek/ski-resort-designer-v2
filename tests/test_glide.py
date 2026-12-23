@@ -48,6 +48,7 @@ def _line(*, s: F64, z: F64) -> LineMeasure:
         grade=np.zeros(n - 1),
         steepness=zeros,
         cross=zeros,
+        bend=zeros,
         fall_bearing=zeros,
         length=float(s[-1]),
         drop=float(z[0] - z[-1]),
@@ -106,6 +107,11 @@ def _node(*, nid: str, x: float, z: float) -> Node:
     return Node(id=nid, lon=10.0 + x / 76000.0, lat=47.0, z=z)
 
 
+def _straight(*, n: int) -> F64:
+    """N vertices about 7 m apart along a parallel, the line of a synthetic slope."""
+    return np.column_stack((10.0 + 1e-4 * np.arange(n), np.full(n, 47.0), np.zeros(n)))
+
+
 def _slope(*, sid: str, nodes: tuple[str, str], n: int) -> Slope:
     return Slope(
         id=sid,
@@ -113,8 +119,8 @@ def _slope(*, sid: str, nodes: tuple[str, str], n: int) -> Slope:
         source=None,
         nodes=nodes,
         breaks=(0, n - 1),
-        coords=np.zeros((n, 3)),
-        sketch=np.zeros((2, 2)),
+        coords=_straight(n=n),  # the glide reads the measures given; the line only needs real segments
+        sketch=_straight(n=2)[:, :2],
         difficulty=None,
     )
 

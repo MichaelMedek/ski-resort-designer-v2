@@ -121,21 +121,48 @@ class Derived:
 
 
 def _slope_key(*, slope: Slope) -> bytes:
-    return np.ascontiguousarray(slope.coords[:, :2]).tobytes()
+    return _line_key(coords=slope.coords)
+
+
+def _line_key(*, coords: F64) -> bytes:
+    return np.ascontiguousarray(coords[:, :2]).tobytes()
 
 
 def measure_slope(*, slope: Slope, window: DemWindow, rules: Rules, cache: DeriveCache) -> LineMeasure:
     """The slope's line measure on the terrain, memoised by its plan line."""
-    key = _slope_key(slope=slope)
+    return measure_line(coords=slope.coords, window=window, rules=rules, cache=cache)
+
+
+def measure_line(*, coords: F64, window: DemWindow, rules: Rules, cache: DeriveCache) -> LineMeasure:
+    """A run line's measure on the terrain, memoised by its plan line, so the slope it becomes is measured once.
+
+    Args:
+        coords: The line, one row per vertex with lon and lat first.
+        window: The loaded terrain window.
+        rules: The learned rules.
+        cache: The session's derivation cache.
+    """
+    key = _line_key(coords=coords)
     if key not in cache.measures:
-        frame = frame_for(lonlat=slope.coords[:, :2])
+        frame = frame_for(lonlat=coords[:, :2])
         cache.measures[key] = measure(
             window=window,
             frame=frame,
-            xy=frame.xy_of(lonlat=slope.coords[:, :2]),
+            xy=frame.xy_of(lonlat=coords[:, :2]),
             gradient_h=rules.calibration.learn_gradient_m,
         )
     return cache.measures[key]
+
+
+def slope_class(*, slope: Slope, m: LineMeasure, rules: Rules) -> RunClass:
+    """The slope's class: its published or set difficulty where there is one, otherwise the terrain's.
+
+    Args:
+        slope: The slope.
+        m: Its line measure.
+        rules: The learned rules with the class boundaries.
+    """
+    return slope.run_class(terrain=classify(steep300=m.steep300, rules=rules))
 
 
 def _lift_key(*, lift: Lift, model: Model) -> tuple[str, bytes]:
@@ -362,8 +389,7 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     """
     slopes = list(model.slopes.values())
     measures = _measures(slopes=slopes, window=window, rules=rules, cache=cache, progress=progress)
-    # The published or user-set class where there is one, otherwise the terrain's.
-    classes = {s.id: s.run_class(terrain=classify(steep300=measures[s.id].steep300, rules=rules)) for s in slopes}
+    classes = {s.id: slope_class(slope=s, m=measures[s.id], rules=rules) for s in slopes}
     geos = _geometries(model=model, window=window, rules=rules, cache=cache, progress=progress)
     graph = build_graph(model=model, window=window, rules=rules)
     the_core = core(graph=graph, model=model)

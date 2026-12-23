@@ -22,7 +22,6 @@ from typing import TYPE_CHECKING, TypeVar, assert_never, cast
 import numpy as np
 import scipy
 from calibrate import Calibration, derived, entry, fit_all, r
-from learn_names import name_rules
 from scipy.optimize import minimize
 from scipy.spatial import ConvexHull, cKDTree
 from sets import (
@@ -67,7 +66,6 @@ from skicore.extension import design_classes
 from skicore.fields import lasso_fits, plan_grid, run_field, skiable_cells
 from skicore.geo import (
     F64,
-    Arr,
     LocalFrame,
     common_stretch_separation,
     compass_sector,
@@ -75,12 +73,11 @@ from skicore.geo import (
     pair_distance,
     segments_cross_many,
 )
-from skicore.graph import SkiGraph, build_graph, core, strong_labels
+from skicore.graph import SkiGraph, build_graph
 from skicore.jsonvalue import Json, json_num, json_obj, load_json
 from skicore.kinds import (
     CARRIER,
     COMPASS_ORDER,
-    EXTENSION_CLASSES,
     GENERATABLE,
     PROFILES,
     RUN_CLASS_ORDER,
@@ -97,12 +94,9 @@ from skicore.lifts import lower_first, profile_sag
 from skicore.loading import AreaLoad, Identity, identity, import_areas, lift_stations, mapped_uphill
 from skicore.model import Lift, Model, Source, empty_model
 from skicore.patterns import (
-    Adjacency,
     edge_adjacency,
-    is_black,
     is_summit,
     is_valley,
-    non_black_edges,
     purposes,
     reached_each,
     ski_edges,
@@ -140,7 +134,6 @@ UNLEARNED_LIFTS_PER_KM2 = 1.0
 # Stand in likewise for the design patterns, which are measured on the finished network scales.
 UNLEARNED_PURPOSE_WEIGHT = 1.0
 UNLEARNED_TOP_CLASSES = 1.0
-UNLEARNED_SHARE = 1.0
 # The carrier-interval fit: a Nelder-Mead start (headway, boarding time per person, s), its tolerance and the rounding.
 INTERVAL_START_S = (4.0, 0.7)
 INTERVAL_TOL = 1e-8
@@ -424,7 +417,7 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
             assert_never(uphill)
         xy, z_ends = xy[order], z_ends[order]
         out.endpoints += _ends(key=key, xy=xy[[0, -1], :], z=z_ends, is_lift=False)
-        if run.diff in LABEL:  # topology and k count every classified run piece, whatever its shape
+        if run.diff in LABEL:  # k counts every classified run piece, whatever its shape
             out.pieces.append(RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run.diff]))
         why = run_exclusion(run=run)
         m = measure(window=window, frame=frame, xy=resample(xy=xy, step=steps.step), gradient_h=steps.h)
@@ -747,7 +740,7 @@ def _skiable_xy(*, smp: AreaSample, rules: Rules) -> tuple[F64, float] | None:
         sources = np.unique(cells[cells >= 0])
         fields = [
             run_field(pg=pg, sources=sources, run_class=c, reverse=rev)
-            for c in EXTENSION_CLASSES
+            for c in RUN_CLASS_ORDER
             for rev in (True, False)
         ]
         skiable = skiable_cells(pg=pg, fields=fields)
@@ -811,63 +804,9 @@ class LiftContext:
 
 @dataclass(frozen=True)
 class DomainPatterns:
-    """The design patterns of one learning domain: per generatable lift, then over its strongly connected core."""
+    """The design patterns of one learning domain, per generatable lift."""
 
     lifts: dict[Identity, LiftContext]  # each generatable lift by its feature identity, with its context here
-    non_black: float | None  # the share of the core's lifts a skier circulates on without a black run; None: no core
-    connections: tuple[int, int]  # (black-only, all) lift-to-lift connections on skis within the core
-
-
-def _core_lifts(*, graph: SkiGraph, model: Model) -> list[Lift]:
-    """The lifts of the largest core area of the whole network, by its number of lifts."""
-    areas = core(graph=graph, model=model)
-    own = [
-        (areas.labels.item(graph.index(node_id=x.bottom)), x)
-        for x in model.lifts.values()
-        if areas.in_core(u=graph.index(node_id=x.bottom), v=graph.index(node_id=x.top))
-    ]
-    if not own:
-        return []
-    elif own:
-        biggest = Counter(lab for lab, _ in own).most_common(1)[0][0]
-        return [x for lab, x in own if lab == biggest]
-    else:
-        msg = "unreachable: a core holds lifts or not"
-        raise ValueError(msg)
-
-
-def _circulating(*, graph: SkiGraph, lifts: list[Lift], edges: Arr) -> float:
-    """The share of the lifts whose stations lie in the largest strongly connected component of the given edges."""
-    labels = strong_labels(graph=graph, keep=edges)
-    held = Counter(
-        labels.item(graph.index(node_id=x.bottom))
-        for x in lifts
-        if labels.item(graph.index(node_id=x.bottom)) == labels.item(graph.index(node_id=x.top))
-    )
-    if not held:
-        return 0.0
-    elif held:
-        return held.most_common(1)[0][1] / len(lifts)
-    else:
-        msg = "unreachable: a component holds lifts or not"
-        raise ValueError(msg)
-
-
-def _connections(*, graph: SkiGraph, lifts: list[Lift], ski: Adjacency, clean: Adjacency) -> tuple[int, int]:
-    """(black-only, all) ordered pairs of distinct lifts whose second's bottom the first's top reaches on skis.
-
-    Args:
-        graph: The network graph.
-        lifts: The lifts.
-        ski: The adjacency of the runs and walks.
-        clean: The adjacency of the walks and the runs that are not black.
-    """
-    tops = np.asarray([graph.index(node_id=x.top) for x in lifts], dtype=np.intp)
-    bottoms = np.asarray([graph.index(node_id=x.bottom) for x in lifts], dtype=np.intp)
-    by_ski = reached_each(adj=ski, sources=tops)[:, bottoms]
-    by_clean = reached_each(adj=clean, sources=tops)[:, bottoms]
-    np.fill_diagonal(by_ski, val=False)
-    return int(np.count_nonzero(by_ski & ~by_clean)), int(np.count_nonzero(by_ski))
 
 
 def _lift_profiles(*, graph: SkiGraph, model: Model, window: DemWindow, rules: Rules) -> dict[Identity, LiftContext]:
@@ -939,28 +878,7 @@ def domain_patterns(*, area_id: str, rules: Rules) -> DomainPatterns:
         progress=Recorder(events=[]),
     )
     graph = build_graph(model=model, window=window, rules=rules)
-    lifts = _lift_profiles(graph=graph, model=model, window=window, rules=rules)
-    core = _core_lifts(graph=graph, model=model)
-    if not core:
-        return DomainPatterns(lifts=lifts, non_black=None, connections=(0, 0))
-    elif core:
-        classes = design_classes(model=model, window=window, rules=rules, cache=new_cache())
-        black = frozenset(s for s, c in classes.items() if is_black(run_class=c))
-        ski = ski_edges(graph=graph)
-        clean = non_black_edges(graph=graph, black=black)
-        return DomainPatterns(
-            lifts=lifts,
-            non_black=_circulating(graph=graph, lifts=core, edges=clean),
-            connections=_connections(
-                graph=graph,
-                lifts=core,
-                ski=edge_adjacency(graph=graph, edges=ski, reverse=False),
-                clean=edge_adjacency(graph=graph, edges=ski & clean, reverse=False),
-            ),
-        )
-    else:
-        msg = "unreachable: a domain has a core or not"
-        raise ValueError(msg)
+    return DomainPatterns(lifts=_lift_profiles(graph=graph, model=model, window=window, rules=rules))
 
 
 def combined_lifts(*, per: list[DomainPatterns]) -> list[LiftContext]:
@@ -992,18 +910,18 @@ def _merged(*, merged: dict[Identity, LiftContext], key: Identity, ctx: LiftCont
         raise ValueError(msg)
 
 
-def pattern_rules(*, rows: tuple[IndexRow, ...], rules: Rules) -> tuple[Json, float, Json]:
+def pattern_rules(*, rows: tuple[IndexRow, ...], rules: Rules) -> tuple[Json, float]:
     """The design patterns of real lifts and networks, each generatable lift once with all its domains' contexts.
 
     Profile shares, add-one smoothed (Laplace) so none is impossible, relative to the commonest; the median run classes
-    a top serves; the median share of core lifts skied without a black run; the pooled share of lift links needing one.
+    a top serves.
 
     Args:
         rows: The learning domains.
         rules: The finished rules, whose network scales the networks are built with.
 
     Returns:
-        The profile weights, the top's median class count and the two network shares.
+        The profile weights and the top's median class count.
     """
     per = [domain_patterns(area_id=row.id, rules=rules) for row in rows]
     contexts = combined_lifts(per=per)
@@ -1014,14 +932,8 @@ def pattern_rules(*, rows: tuple[IndexRow, ...], rules: Rules) -> tuple[Json, fl
     smoothed = {k: counts[k] + 1 for k in PROFILES}
     top = max(smoothed.values())
     weights: dict[str, Json] = {k: r(x=v / top) for k, v in smoothed.items()}
-    shares = [d.non_black for d in per if d.non_black is not None]
-    bad, total = (sum(d.connections[k] for d in per) for k in (0, 1))
-    network: dict[str, Json] = {
-        "non_black_share": r(x=float(np.median(np.asarray(shares, dtype=np.float64)))),
-        "black_only_share": r(x=bad / total),
-    }
     classes = float(np.median(np.asarray([len(c.classes) for c in contexts], dtype=np.float64)))
-    return weights, r(x=classes), network
+    return weights, r(x=classes)
 
 
 def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
@@ -1054,7 +966,6 @@ def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
         "lifts_per_km2": UNLEARNED_LIFTS_PER_KM2,
         "purpose": dict.fromkeys(PROFILES, UNLEARNED_PURPOSE_WEIGHT),
         "top_classes": UNLEARNED_TOP_CLASSES,
-        "network": {"non_black_share": UNLEARNED_SHARE, "black_only_share": UNLEARNED_SHARE},
     }
 
 
@@ -1088,24 +999,6 @@ def tram_rules(*, lifts: list[LearnLift], lift_table: dict[str, Json]) -> TramFi
     err = [float(np.median(np.abs(cycle_capacity(n=n, cycle=ride + d) - q) / q)) for d in range(TRAM_DWELLS_S)]
     best = int(np.argmin(np.asarray(err, dtype=np.float64)))
     return TramFit(rules={"dwell_s": float(best)}, n=len(trams), err=r(x=min(err)))
-
-
-def topology_rules(*, samples: list[AreaSample]) -> dict[str, Json]:
-    """Station-to-run distances, each lift against every domain holding it."""
-    top_d: list[Record] = []
-    bottom_d: list[Record] = []
-    for smp in (x for x in samples if x.pieces and x.lifts):
-        starts = np.asarray([p.start for p in smp.pieces], dtype=np.float64)
-        ends = np.asarray([p.end for p in smp.pieces], dtype=np.float64)
-        tops = np.asarray([x.top_xy for x in smp.lifts], dtype=np.float64)
-        bottoms = np.asarray([x.bottom_xy for x in smp.lifts], dtype=np.float64)
-        keys = [x.key for x in smp.lifts]
-        top_d += zip(keys, floats(a=nearest(points=tops, targets=starts)), strict=True)
-        bottom_d += zip(keys, floats(a=nearest(points=bottoms, targets=ends)), strict=True)
-    return {
-        "top_to_run_start_p75": pct(values=least(records=top_d), q=75),
-        "bottom_to_run_end_p75": pct(values=least(records=bottom_d), q=75),
-    }
 
 
 def _end_gaps(*, smp: AreaSample) -> list[Record]:
@@ -1720,7 +1613,6 @@ def learn_tables() -> Learned:
     runs = unique(items=[x for s in samples for x in s.runs])
     lifts = unique(items=[x for s in samples for x in s.lifts])
     bounds = class_bounds(runs=runs)
-    topology = topology_rules(samples=samples)
     lift_table = lift_rules(lifts=lifts)
     tram = tram_rules(lifts=lifts, lift_table=lift_table)
     report(line=f"tram dwell fitted on {tram.n} trams, median relative error {tram.err}")
@@ -1740,9 +1632,7 @@ def learn_tables() -> Learned:
         "aspect_weight": aspect_weights(runs=runs),
         "lifts": lift_table,
         "tram": tram.rules,
-        "topology": topology,
         "hubs": hub_rules(samples=samples, connections=connection_lengths(), level_eps_m=level_eps_m),
-        "names": name_rules(rows=rows),
     }
     facts = table_facts(rules_dict=rules)
     link_m = json_num(value=json_obj(value=rules["hubs"], where="hubs")["link_m"], where="link_m")
@@ -1776,7 +1666,7 @@ def build_rules(*, learned: Learned, calibration: Calibration) -> dict[str, Json
     common["serve_radius_m"], common["run_per_lift_m"], common["lifts_per_km2"] = serving(
         samples=learned.samples, rules=load_rules(text=rules_text(rules=rules))
     )
-    common["purpose"], common["top_classes"], common["network"] = pattern_rules(
+    common["purpose"], common["top_classes"] = pattern_rules(
         rows=learned.rows, rules=load_rules(text=rules_text(rules=rules))
     )
     load_rules(text=rules_text(rules=rules))

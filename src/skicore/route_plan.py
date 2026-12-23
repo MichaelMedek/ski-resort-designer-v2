@@ -23,12 +23,9 @@ from skicore.geo import F64, Arr
 from skicore.graph import EdgeKind, SkiGraph, adjacency
 from skicore.kinds import RUN_CLASS_ORDER, RefusalReason, RunClass
 
-# The caps the user picks, green, blue, red and black, and the classes each allows: black includes expert runs.
+# The caps the user picks, blue, red and black, and the classes each allows: every class up to the cap.
 CAPS: Mapping[RunClass, frozenset[RunClass]] = {
-    RunClass.NOVICE: frozenset(RUN_CLASS_ORDER[:1]),
-    RunClass.EASY: frozenset(RUN_CLASS_ORDER[:2]),
-    RunClass.INTERMEDIATE: frozenset(RUN_CLASS_ORDER[:3]),
-    RunClass.ADVANCED: frozenset(RUN_CLASS_ORDER),
+    cap: frozenset(RUN_CLASS_ORDER[: RUN_CLASS_ORDER.index(cap) + 1]) for cap in RUN_CLASS_ORDER
 }
 assert all(cap in allowed for cap, allowed in CAPS.items())
 # A route as its graph edges in order.

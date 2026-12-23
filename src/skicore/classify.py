@@ -8,7 +8,7 @@ from skicore.rules import Rules
 def classify(*, steep300: float, rules: Rules) -> RunClass:
     """A run exactly at a boundary belongs to the harder class.
 
-    Every run it labels is built within the expert cap, the steepest class cap, so expert is its last class.
+    Black, the steepest class, has no upper boundary here: a built run is held within black's cap by its emitter.
     """
     below = (cls for cls, bound in zip(RUN_CLASS_ORDER, rules.classify300, strict=False) if steep300 < bound)
-    return next(below, RunClass.EXPERT)
+    return next(below, RunClass.ADVANCED)

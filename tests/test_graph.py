@@ -59,8 +59,9 @@ def terrain(*, height: "Callable[[F64, F64], F64]") -> DemWindow:
     cols, rows = np.arange(col0, int(c1) + 1), np.arange(row0, int(r1) + 1)
     lon = (DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (cols + 0.5)) / ARCSEC_PER_DEG
     lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (rows + 0.5)) / ARCSEC_PER_DEG
-    x, y = FRAME.to_xy(lon=lon[None, :], lat=lat[:, None])
-    values = height(np.broadcast_to(x, (rows.size, cols.size)), np.broadcast_to(y, (rows.size, cols.size)))
+    glon, glat = np.meshgrid(lon, lat)
+    xy = FRAME.xy_of(lonlat=np.column_stack([glon.ravel(), glat.ravel()]))
+    values = height(xy[:, 0].reshape(glon.shape), xy[:, 1].reshape(glon.shape))
     return DemWindow(rects=(DemRect(values=np.asarray(values, dtype=np.float32), row0=row0, col0=col0),))
 
 
@@ -106,8 +107,8 @@ def cell_xy(*, col: float, row: float) -> tuple[float, float]:
     """The local metres of a fractional (col, row) of the DEM grid; a cell centre sits at col + 0.5, row + 0.5."""
     lon = (DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * col) / ARCSEC_PER_DEG
     lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * row) / ARCSEC_PER_DEG
-    x, y = FRAME.to_xy(lon=np.asarray(lon), lat=np.asarray(lat))
-    return float(x), float(y)
+    xy = FRAME.xy_of(lonlat=np.asarray([[lon, lat]], dtype=np.float64))
+    return float(xy[0, 0]), float(xy[0, 1])
 
 
 def net(
@@ -197,7 +198,8 @@ def test_one_lift_and_one_run_form_one_component_and_a_dead_end_is_one_way(rules
 def test_a_bidirectional_lift_is_never_one_way(rules: Rules, kind: LiftType) -> None:
     m, ids = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", kind)])
     g = build_graph(model=m, window=FLAT, rules=rules)
-    assert not core(graph=g, model=m).one_way(u=g.index(node_id=ids["bot"]), v=g.index(node_id=ids["top"]))
+    labels = scc_labels(graph=g)
+    assert labels[g.index(node_id=ids["bot"])] == labels[g.index(node_id=ids["top"])]
     assert EdgeKind.LIFT_DOWN in g.edge_kind
 
 
@@ -450,9 +452,9 @@ def test_unknown_terrain_on_the_way_gives_no_walk(rules: Rules) -> None:
 def test_a_steep_step_between_two_close_ends_is_no_cliff_within_the_noise(rules: Rules) -> None:
     """Regression: a run starting a few metres beside and below another run's end was cut off as a cliff.
 
-    The height difference over 5 m is steeper than the expert cap, but within the height noise of the terrain.
+    The height difference over 5 m is steeper than black's cap, but within the height noise of the terrain.
     """
-    d, eps, cap = 5.0, rules.hubs.level_eps_m, rules.runs[RunClass.EXPERT].cap100
+    d, eps, cap = 5.0, rules.hubs.level_eps_m, rules.runs[RunClass.ADVANCED].cap100
     step = 0.9 * eps
     assert PERCENT * step > cap * d
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0 + step), "b": (d, 0.0, 1000.0)}, ground=flat_at)
@@ -490,7 +492,7 @@ def test_two_stations_of_a_station_complex_transfer_both_ways_up_to_the_transfer
 
 
 def test_a_gentle_village_walk_beyond_the_link_distance_joins_and_a_steep_one_does_not(rules: Rules) -> None:
-    hubs, target = rules.hubs, rules.runs[RunClass.NOVICE].target
+    hubs, target = rules.hubs, rules.runs[RunClass.EASY].target
     far = 0.5 * (hubs.link_m + hubs.walk_m)
     gentle = min(0.5 * target * far / PERCENT, 0.9 * hubs.level_eps_m)
     m, ids = ends(places={"a": (0.0, 0.0, 1000.0), "b": (far, 0.0, 1000.0 - gentle)}, ground=flat_at)
@@ -514,7 +516,7 @@ def chain_climb(*, g: SkiGraph, rules: Rules) -> float:
     them too.
     """
     kind = _walk_kinds(g=g)
-    target = rules.runs[RunClass.NOVICE].target
+    target = rules.runs[RunClass.EASY].target
     walk = [e for e, k in enumerate(g.edge_kind) if k == EdgeKind.WALK]
     bounded = [
         e
@@ -534,7 +536,7 @@ def test_a_staircase_of_steep_level_walks_never_climbs_more_than_the_noise(rules
     """Regression: each step is level within the noise, but the whole staircase would climb far beyond it."""
     eps = rules.hubs.level_eps_m
     step = 0.3 * rules.hubs.link_m
-    assert PERCENT * 0.7 * eps > rules.runs[RunClass.NOVICE].target * step  # every step is steep
+    assert PERCENT * 0.7 * eps > rules.runs[RunClass.EASY].target * step  # every step is steep
     m, ids = ends(places={f"k{i}": (step * i, 0.0, 1000.0 + 0.7 * eps * i) for i in range(6)}, ground=flat_at)
     g = build_graph(model=m, window=FLAT, rules=rules)
     assert chain_climb(g=g, rules=rules) <= eps
@@ -667,15 +669,15 @@ def test_the_shortest_slope_route_skis_rather_than_riding_a_gondola_down(rules: 
     """Regression: the least-skiing route rode the gondola down, 0 m skied, instead of skiing the run beside it."""
     m, ids = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", LiftType.GONDOLA)])
     g = build_graph(model=m, window=FLAT, rules=rules)
-    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["top"], end=ids["bot"])
+    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.INTERMEDIATE), start=ids["top"], end=ids["bot"])
     assert res.kind == Outcome.DONE
     out = res.value
-    route = out[RunClass.EASY][Criterion.SHORTEST_SLOPE]
+    route = out[RunClass.INTERMEDIATE][Criterion.SHORTEST_SLOPE]
     assert route is not None
     assert [g.edge_kind[e] for e in route.edges] == [EdgeKind.SLOPE]
-    novice = out[RunClass.NOVICE][Criterion.SHORTEST_SLOPE]
-    assert novice is not None
-    assert [g.edge_kind[e] for e in novice.edges] == [EdgeKind.LIFT_DOWN]  # the easy run lies above the cap
+    easy = out[RunClass.EASY][Criterion.SHORTEST_SLOPE]
+    assert easy is not None
+    assert [g.edge_kind[e] for e in easy.edges] == [EdgeKind.LIFT_DOWN]  # the red run lies above the cap
 
 
 def test_the_shortest_slope_route_takes_the_least_distance_before_the_gentlest(rules: Rules) -> None:
@@ -697,7 +699,7 @@ def test_the_shortest_slope_route_takes_the_least_distance_before_the_gentlest(r
     res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["s"], end=ids["e"])
     assert res.kind == Outcome.DONE
     out = res.value
-    route = out[RunClass.EASY][Criterion.SHORTEST_SLOPE]
+    route = out[RunClass.INTERMEDIATE][Criterion.SHORTEST_SLOPE]
     assert route is not None
     assert route.slope_length == pytest.approx(1000.0, rel=1e-3)
     assert route.n_lifts == 1
@@ -793,7 +795,7 @@ def test_a_walk_only_route_shows_its_walk(hochzeiger: Session) -> None:
     g = hochzeiger.der().graph
     a, b = next((a, b) for a, b, _ in g.hub_links if a < g.n_model and b < g.n_model)
     out = call(session=hochzeiger, method="route_plan", args={"start": g.node_ids[a], "end": g.node_ids[b]}, buf=None)
-    route = out["routes"]["novice"]["shortest_slope"]
+    route = out["routes"]["easy"]["shortest_slope"]
     assert [x["kind"].text for x in route["steps"]] == ["walk"]
     leg = route["steps"][0]["coords"].floats
     np.testing.assert_allclose(leg[:, :2], g.lonlat[[a, b]], atol=1e-6)  # the dataset precision

@@ -115,9 +115,7 @@ def test_a_core_keeps_its_home_resort_name_after_a_rebuild_moves_its_lift_statio
         )
         for a in s.areas.values()
     ]
-    inputs = NameInputs(
-        model=s.model, areas=rebuilt, index=s.index, rules=s.rules.names, tol=same_object_tol(rules=s.rules)
-    )
+    inputs = NameInputs(model=s.model, areas=rebuilt, index=s.index, tol=same_object_tol(rules=s.rules))
     assert core_names(groups=s.der().cores, inputs=inputs) == ("Flumserberg", "Pizol")
 
 

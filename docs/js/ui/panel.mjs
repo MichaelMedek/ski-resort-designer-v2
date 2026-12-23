@@ -41,7 +41,7 @@ import { liftProfile, slopeProfile } from "./profile.mjs";
 /**
  * @type {readonly RunClass[]}
  */
-export const ROUTE_CAPS = ["novice", "easy", "intermediate", "advanced"];
+export const ROUTE_CAPS = ["easy", "intermediate", "advanced"];
 
 /**
  * The shown one of the planned routes: the route of the chosen difficulty cap and criterion, null where none reaches the end.

@@ -25,14 +25,12 @@ from skicore.places import (
     IndexPlaces,
     Taken,
     Tiers,
-    design_places,
     free_name,
     layer_places,
     name_candidates,
     name_parts,
     place_index,
 )
-from skicore.rules import NameRules
 
 CORE_ID_PREFIX: Final = "core-"  # a core's id names its lift of the lowest number, kept while that lift stays in it
 LOOSE: Final = -1  # the label of an object in no core
@@ -219,33 +217,25 @@ def _homes(*, model: Model, areas: Collection[AreaData], tol: float) -> dict[str
     }
 
 
-def _home(*, group: CoreGroup, model: Model, homes: Mapping[str, frozenset[str]]) -> str | None:
-    """The loaded resort most of a core's real lifts come from, the first loaded on a tie; None without real lifts.
+def _home_resorts(*, group: CoreGroup, model: Model, homes: Mapping[str, frozenset[str]]) -> list[str]:
+    """Every loaded resort a core's real lifts come from, most lifts first; none without real lifts.
 
-    A real lift whose feature the loaded resorts no longer list votes for none.
+    A tie goes to the first loaded; a real lift whose feature the loaded resorts no longer list votes for none.
     """
     votes: Counter[str] = Counter()
     for lid in group.lifts:
         if lid in homes:
             votes.update(homes[lid])
-    if not votes:
-        return None
-    elif votes:
-        best = max(votes.values())
-        return next(rid for rid in model.resort_ids if votes[rid] == best)
-    else:
-        msg = "unreachable: a core has votes or none"
-        raise ValueError(msg)
+    return sorted((rid for rid in model.resort_ids if votes[rid] > 0), key=lambda rid: -votes[rid])
 
 
 @dataclass(frozen=True, eq=False)
 class NameInputs:
-    """What names the cores: the design, its loaded resorts, the search index's places and the name rules."""
+    """What names the cores: the design, its loaded resorts and the search index's places."""
 
     model: Model
     areas: Collection[AreaData]
     index: IndexPlaces
-    rules: NameRules
     tol: float  # the same-object tolerance that matches a real object to its loaded feature, m
 
 
@@ -262,53 +252,67 @@ class _Namer:
         model = self.inputs.model
         if self.places is None:
             i = self.inputs
-            found = design_places(model=model, index=i.index, areas=i.areas, rules=i.rules, tol=i.tol)
             self.places = Tiers(
-                points=place_index(places=layer_places(areas=i.areas)),
-                names=place_index(places=[p for _, p in found]),
-                farther=place_index(places=i.index.places),
+                points=place_index(places=layer_places(areas=i.areas)), farther=place_index(places=i.index.places)
             )
         top = max((model.nodes[model.lifts[lid].top] for lid in group.lifts), key=lambda n: n.z)
         # A core is named like a place, never like a facility: the bare place.
         at = top.lonlat.reshape(1, 2)
-        texts = name_candidates(tiers=self.places, anchors=at, noun="", rules=self.inputs.rules)
-        name = free_name(candidates=texts, taken=self.taken, rules=self.inputs.rules)
+        texts = name_candidates(tiers=self.places, anchors=at, noun="")
+        name = free_name(candidates=texts, taken=self.taken)
         if isinstance(name, str):
             return name
         elif name is None:
             # Every place is taken by an earlier core: a core's name only labels the summary, so it shares the nearest.
-            return next(name_candidates(tiers=self.places, anchors=at, noun="", rules=self.inputs.rules))
+            return next(name_candidates(tiers=self.places, anchors=at, noun=""))
         else:
             assert_never(name)
 
     def free(self, *, name: str) -> bool:
         """Whether a resort's name is free: its place parts clash with no earlier core's and it holds no number."""
-        parts = name_parts(name=name, rules=self.inputs.rules)
+        parts = name_parts(name=name)
         return not self.taken.clashes(parts=parts) and not DIGIT.search(name)
 
     def take(self, *, name: str) -> str:
         """Hold a free resort's name."""
-        self.taken.own.update(name_parts(name=name, rules=self.inputs.rules))
+        self.taken.own.update(name_parts(name=name))
         return name
 
 
 def core_names(*, groups: tuple[CoreGroup, ...], inputs: NameInputs) -> tuple[str, ...]:
-    """Every core's name, unique and without a number: its home resort's name, else the nearest free place.
+    """Every core's name, unique and without a number: its home resorts' names joined by " + ", else the nearest place.
 
-    A core takes the name of the loaded resort most of its lifts come from unless an earlier core holds it; otherwise,
-    as a core without real lifts, it takes the nearest place to its highest lift station that no earlier core holds.
+    A core that joins several loaded resorts names them all, the one most of its lifts come from first, each unless an
+    earlier core holds it; a core none of whose home resorts is free, or one without real lifts, takes the nearest place
+    to its highest lift station that no earlier core holds.
     """
     homes = _homes(model=inputs.model, areas=inputs.areas, tol=inputs.tol)
     names = {a.id: a.name for a in inputs.areas}
     namer = _Namer(inputs=inputs, taken=Taken(real=set(), own=set()), places=None)
     out: list[str] = []
     for g in groups:
-        home = _home(group=g, model=inputs.model, homes=homes)
-        if home is not None and namer.free(name=names[home]):
-            out.append(namer.take(name=names[home]))
-        elif home is None or not namer.free(name=names[home]):
+        own = _home_names(group=g, homes=homes, names=names, namer=namer)
+        if own:
+            out.append(" + ".join(own))
+        elif not own:
             out.append(namer.place(group=g))
         else:
             msg = "unreachable: a core has a free home resort or none"
             raise ValueError(msg)
     return tuple(out)
+
+
+def _home_names(
+    *, group: CoreGroup, homes: Mapping[str, frozenset[str]], names: Mapping[str, str], namer: _Namer
+) -> list[str]:
+    """The free names of a core's home resorts, the largest first, each held as soon as it is free."""
+    out: list[str] = []
+    for rid in _home_resorts(group=group, model=namer.inputs.model, homes=homes):
+        free = namer.free(name=names[rid])
+        if free:
+            out.append(namer.take(name=names[rid]))
+        elif not free:
+            continue
+        else:
+            assert_never(free)
+    return out

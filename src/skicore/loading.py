@@ -24,7 +24,7 @@ from skicore.errors import ContractError
 from skicore.geo import F64, frame_for, pair_distance, row_blocks
 from skicore.junctions import frame_pad, terrain_height
 from skicore.kinds import Kind, LiftType, RunClass, Stage
-from skicore.landing import insert_node, nearest_slope
+from skicore.landing import insert_node, nearest_slope, push_at_rest
 from skicore.lifts import lower_first
 from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source
 from skicore.polyline import hausdorff, resample
@@ -551,7 +551,9 @@ def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules:
             split = insert_node(
                 model=out, slope_id=on, at=out.nodes[nid].lonlat, merge_m=rules.hubs.merge_m, window=window
             )
-            out = _substituted(model=split.model, old=nid, new=split.new_id, fresh=split.new_id not in out.nodes)
+            out = _substituted(
+                model=split.model, old=nid, new=split.new_id, fresh=split.new_id not in out.nodes, on=(window, rules)
+            )
         elif on is None:
             pass  # no slope line passes within the merge distance
         else:
@@ -559,11 +561,13 @@ def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules:
     return out
 
 
-def _substituted(*, model: Model, old: str, new: str, fresh: bool) -> Model:
+def _substituted(*, model: Model, old: str, new: str, fresh: bool, on: tuple[DemWindow, Rules]) -> Model:
     """The design with a node replaced by a new split node, unless a lift or a slope would then end on itself.
 
-    A slope keeps its vertices between its ends as mapped; its end vertex moves onto the new node.
+    A slope keeps its vertices between its ends as mapped; its end vertex moves onto the new node, unless that makes a
+    slope need more pushing than it did (Glide), and then the node stays where it is.
     """
+    window, rules = on
     lifts = {k: x for k, x in model.lifts.items() if old in {x.bottom, x.top}}
     slopes = {k: x for k, x in model.slopes.items() if old in x.nodes}
     loops = any(new in {x.bottom, x.top} for x in lifts.values()) or any(new in x.nodes for x in slopes.values())
@@ -572,18 +576,40 @@ def _substituted(*, model: Model, old: str, new: str, fresh: bool) -> Model:
     if stays:
         return model
     elif not stays:
-        b = Builder.of(model=model)
         node = model.nodes[new]
-        for k, x in lifts.items():
-            b.lifts[k] = replace(
-                x, bottom=_renamed(ref=x.bottom, old=old, new=new), top=_renamed(ref=x.top, old=old, new=new)
-            )
-        for k, slope in slopes.items():
-            b.slopes[k] = _joined_end(slope=slope, old=old, new=node)
-        del b.nodes[old]
-        return b.done()
+        moved = {k: _joined_end(slope=x, old=old, new=node) for k, x in slopes.items()}
+        eps = rules.hubs.level_eps_m
+        pushes = all(
+            push_at_rest(slope=moved[k], window=window, rules=rules)
+            <= max(push_at_rest(slope=x, window=window, rules=rules), eps)
+            for k, x in slopes.items()
+        )
+        return _if_gliding(pushes=pushes, model=model, done=(old, new, lifts, moved))
     else:
         assert_never(stays)
+
+
+def _if_gliding(*, pushes: bool, model: Model, done: tuple[str, str, Mapping[str, Lift], Mapping[str, Slope]]) -> Model:
+    """The design with the node replaced where no slope needs more pushing for it, else as it was."""
+    if pushes:
+        old, new, lifts, slopes = done
+        return _replaced(model=model, old=old, new=new, lifts=lifts, slopes=slopes)
+    elif not pushes:
+        return model
+    else:
+        assert_never(pushes)
+
+
+def _replaced(*, model: Model, old: str, new: str, lifts: Mapping[str, Lift], slopes: Mapping[str, Slope]) -> Model:
+    """The design with a node replaced at the lifts and by the slopes given."""
+    b = Builder.of(model=model)
+    for k, x in lifts.items():
+        b.lifts[k] = replace(
+            x, bottom=_renamed(ref=x.bottom, old=old, new=new), top=_renamed(ref=x.top, old=old, new=new)
+        )
+    b.slopes.update(slopes)
+    del b.nodes[old]
+    return b.done()
 
 
 def _joined_end(*, slope: Slope, old: str, new: Node) -> Slope:

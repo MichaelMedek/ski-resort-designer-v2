@@ -34,6 +34,8 @@ from skicore.rules import Calibration, Rules, RunRules, count
 from skicore.terrain import DemWindow, TerrainGrid, along_cross, elevation, grid
 
 Ints = TypeAliasType("Ints", NDArray[np.intp])
+# The index width the least-cost search takes, so it never copies a corridor's structure to narrow it per search.
+Index32 = TypeAliasType("Index32", NDArray[np.int32])
 
 # King and knight steps give the 16 headings.
 MOVES: Ints = np.asarray(
@@ -86,8 +88,8 @@ class Corridor:
     frame: LocalFrame
     sketch_xy: F64
     cell_xy: F64  # (cells, 2)
-    indptr: Ints  # the state graph's CSR structure, sorted by source state once per corridor
-    dst: Ints
+    indptr: Index32  # the state graph's CSR structure, sorted by source state once per corridor
+    dst: Index32
     move: Ints  # the move of each edge: the grade and cross-slope terms depend on the move alone
     ds: F64  # length per move
     g: F64  # along-grade per move (positive downhill)
@@ -399,8 +401,8 @@ def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calib
             frame=frame,
             sketch_xy=sketch_xy,
             cell_xy=cells.cell_xy,
-            indptr=np.concatenate(((0,), np.cumsum(count))),
-            dst=(moves.dst * N_HEAD + moves.head)[e_move],  # each move's arrival state, then per edge
+            indptr=np.concatenate(((0,), np.cumsum(count))).astype(np.int32),
+            dst=(moves.dst * N_HEAD + moves.head)[e_move].astype(np.int32),  # each move's arrival state, then per edge
             move=e_move,
             ds=moves.ds,
             g=moves.g,
@@ -659,7 +661,9 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
     best: float | None = None
     # Each move's terms once, then per edge: a move is the edge of every turn into it. Earthwork beyond the cut limit
     # costs the length of normally graded piste that moves as much earth, at its learned weight.
-    earth = cal.router_w_earth * class_excess(cross_slope=cor.c, run_class=run_class, rules=rules)
+    earth = cal.router_w_earth * class_excess(
+        cross_slope=cor.c, bend=np.zeros_like(cor.c), run_class=run_class, rules=rules
+    )
     fixed = cor.base + (cor.ds * (cal.router_w_cross * cross_penalty(c=cor.c, run=rr) + earth))[cor.move]
     graded = (cor.ds * grade_penalty(g=cor.g, run=rr, rules=rules))[cor.move]
     bound = math.inf  # the escalation's previous path, costed at the new weight, bounds the next search

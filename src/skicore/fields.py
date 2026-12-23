@@ -21,7 +21,7 @@ from scipy.spatial import cKDTree
 from skicore.constants import M2_PER_KM2, PERCENT, PLAN_ARRAY_BYTES
 from skicore.errors import ContractError
 from skicore.geo import F64, Arr, LocalFrame, polygon_mask
-from skicore.kinds import EXTENSION_CLASSES, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, RunClass
 from skicore.router import cross_penalty, grade_penalty
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, TerrainGrid, along_cross, grid
@@ -174,7 +174,7 @@ def _plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Ru
         ski=MappingProxyType({}),
     )
     ski: dict[RunClass, tuple[csr_array[np.float64, tuple[int, int]], csr_array[np.float64, tuple[int, int]]]] = {}
-    for cls in EXTENSION_CLASSES:  # built once per lasso: every field and every joining run searches them
+    for cls in RUN_CLASS_ORDER:  # built once per lasso: every field and every joining run searches them
         u, v, w = ski_edges(pg=pg, run_class=cls, rules=rules)
         ski[cls] = (csr_array((w, (u, v)), shape=(pg.n, pg.n)), csr_array((w, (v, u)), shape=(pg.n, pg.n)))
     return replace(pg, ski=MappingProxyType(ski))

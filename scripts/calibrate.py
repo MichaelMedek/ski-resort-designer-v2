@@ -213,7 +213,7 @@ def _text(*, rules_dict: dict[str, Json], cal: Calibration) -> str:
 
 
 def router_samples(*, runs: "list[LearnRun]", rng: np.random.Generator) -> tuple[list[Sample], list[Sample]]:
-    """The protocol's learning runs (400-2500 m, >= 60 m drop, not expert) drawn uniformly at random, with sketches.
+    """The protocol's learning runs (400-2500 m, >= 60 m drop) drawn uniformly at random, with sketches.
 
     Returns:
         The search runs and as many further runs for the report, as (area id, class, sketch, real run).
@@ -224,11 +224,7 @@ def router_samples(*, runs: "list[LearnRun]", rng: np.random.Generator) -> tuple
     pool = [
         x
         for x in runs
-        if (
-            VALID_ROUTER_LEN_M[0] <= x.m.length <= VALID_ROUTER_LEN_M[1]
-            and x.m.drop >= VALID_ROUTER_MIN_DROP_M
-            and x.label != RunClass.EXPERT
-        )
+        if (VALID_ROUTER_LEN_M[0] <= x.m.length <= VALID_ROUTER_LEN_M[1] and x.m.drop >= VALID_ROUTER_MIN_DROP_M)
     ]
     need = 2 * ROUTER_SEARCH_RUNS
     if len(pool) < need:

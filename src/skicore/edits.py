@@ -11,8 +11,8 @@ from typing import Final, assert_never
 import numpy as np
 
 from skicore.capacity import published_valid
-from skicore.constants import RESAMPLE_SKETCH_POINTS
-from skicore.derive import DeriveCache, lift_geometry
+from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
+from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.graph import SkiGraph
@@ -28,12 +28,30 @@ from skicore.polyline import (
     measure,
     resample_n,
 )
-from skicore.router import admitted, orient_sketch, route_auto
+from skicore.router import (
+    Corridor,
+    RoutedRun,
+    admitted,
+    build_corridor,
+    orient_sketch,
+    route_auto,
+    route_class,
+    sketch_fits,
+)
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation, gradient_at
 
 SKETCH_MIN_POINTS: Final = 2  # a sketch needs two distinct points
 SOLE_SEGMENT_NODES: Final = 2  # a slope of one segment has its two end nodes only
+
+
+@dataclass(frozen=True, eq=False)
+class EditContext:
+    """What a lift, node or chain edit plans on: the terrain window, the rules and the session's derive cache."""
+
+    window: DemWindow
+    rules: Rules
+    cache: DeriveCache
 
 
 def snapped_measure(*, window: DemWindow, frame: LocalFrame, xy: F64, rules: Rules) -> LineMeasure | None:
@@ -139,37 +157,53 @@ def segments(*, slope: Slope) -> list[F64]:
     return [slope.coords[a : b + 1] for a, b in zip(slope.breaks[:-1], slope.breaks[1:], strict=True)]
 
 
-def beyond_expert(*, before: Model, after: Model, steep300: Mapping[str, float], rules: Rules) -> Refusal | None:
-    """The refusal of an edit that leaves a new or changed slope steeper over 300 m than the expert cap.
+def beyond_black(
+    *, before: Model, after: Model, steep300: tuple[Mapping[str, float], Mapping[str, float]], rules: Rules
+) -> Refusal | None:
+    """The refusal of an edit that makes a new or changed slope steeper over 300 m than black's cap and than it was.
 
-    Such a slope is no safe piste of any class, so it is never built; a slope with a set or mapped difficulty kept its
-    geometry and is not judged.
+    Such a slope is no safe piste of any class, so no edit builds one, while a real run already that steep stays a
+    run as long as the edit makes it no steeper; a slope that kept its set or mapped difficulty is no steeper, and is
+    not judged.
 
     Args:
         before: The design before the edit.
         after: The design after it.
-        steep300: The steepest 300 m window of every slope after the edit, %.
-        rules: The learned rules with the expert cap.
+        steep300: The steepest 300 m window of every slope before and after the edit, %.
+        rules: The learned rules with black's cap and the terrain's height noise.
     """
-    cap = rules.runs[RunClass.EXPERT].cap300
+    cap = rules.runs[RunClass.ADVANCED].cap300
+    was, now = steep300
     steepest = next(
         (
             sid
             for sid in sorted(after.slopes)
             if _changed(before=before, sid=sid, coords=after.slopes[sid].coords)
             and after.slopes[sid].difficulty is None
-            and steep300[sid] > cap
+            and now[sid] > cap
+            and (sid not in was or steeper(now=now[sid], was=was[sid], rules=rules))
         ),
         None,
     )
     if steepest is None:
         return None
     elif isinstance(steepest, str):
-        return Refusal(
-            reason=RefusalReason.TOO_STEEP, detail={"steep": round(steep300[steepest], 1), "cap": round(cap, 1)}
-        )
+        return Refusal(reason=RefusalReason.TOO_STEEP, detail={"steep": round(now[steepest], 1), "cap": round(cap, 1)})
     else:
         assert_never(steepest)
+
+
+def steeper(*, now: float, was: float, rules: Rules) -> bool:
+    """Whether a line's steepest 300 m window drops more than it did by more than the terrain's height noise.
+
+    Two measures of one stretch of terrain differ by less than that, so only a larger rise is a steeper line.
+
+    Args:
+        now: The line's steep300 after the edit, %.
+        was: Its steep300 before, %.
+        rules: The learned rules with the height noise.
+    """
+    return (now - was) * STEEP_LONG_M / PERCENT > rules.hubs.level_eps_m
 
 
 def _changed(*, before: Model, sid: str, coords: F64) -> bool:
@@ -177,8 +211,17 @@ def _changed(*, before: Model, sid: str, coords: F64) -> bool:
     return sid not in before.slopes or not np.array_equal(before.slopes[sid].coords, coords)
 
 
-def assemble(*, b: Builder, base: Slope, nodes: list[str], segs: list[F64], keep_id: bool) -> str:
-    """Write a chain of segments as one slope; keep_id keeps the base slope's id, name and source."""
+def assemble(*, b: Builder, base: Slope, chain: tuple[list[str], list[F64]], keep_id: bool, ctx: EditContext) -> str:
+    """Write a chain of segments as one slope; keep_id keeps the base slope's id, name and source.
+
+    Args:
+        b: The builder, changed in place.
+        base: The slope the chain was edited from.
+        chain: The chain nodes and the segments between them, each including both end vertices.
+        keep_id: Whether the slope keeps the base slope's id, name and source.
+        ctx: The terrain window, rules and derive cache the kept difficulty is judged on.
+    """
+    nodes, segs = chain
     coords = np.vstack([segs[0]] + [s[1:] for s in segs[1:]])
     breaks = np.concatenate([[0], np.cumsum([len(s) - 1 for s in segs])]).astype(int)
     if keep_id:
@@ -195,26 +238,55 @@ def assemble(*, b: Builder, base: Slope, nodes: list[str], segs: list[F64], keep
         breaks=tuple(int(x) for x in breaks),
         coords=coords,
         sketch=base.sketch,
-        difficulty=_kept_difficulty(coords=coords, base=base),
+        difficulty=_kept_difficulty(coords=coords, base=base, ctx=ctx),
     )
     return sid
 
 
-def _kept_difficulty(*, coords: F64, base: Slope) -> RunClass | None:
-    """A set or published difficulty while the line is a stretch of the base line; else the terrain's."""
-    stretch = stretch_of(coords=coords, base=base.coords)
-    if stretch:
-        return base.difficulty
-    elif not stretch:
+def _kept_difficulty(*, coords: F64, base: Slope, ctx: EditContext) -> RunClass | None:
+    """A set or published difficulty while the edited line stays within it; else None, the terrain's class."""
+    if base.difficulty is None:
+        return None
+    elif isinstance(base.difficulty, RunClass):
+        stretch = stretch_of(coords=coords, base=base.coords)
+        if stretch:
+            return base.difficulty
+        elif not stretch:
+            return _within_class(coords=coords, base=base, run_class=base.difficulty, ctx=ctx)
+        else:
+            assert_never(stretch)
+    else:
+        assert_never(base.difficulty)
+
+
+def _within_class(*, coords: F64, base: Slope, run_class: RunClass, ctx: EditContext) -> RunClass | None:
+    """The class while the edited line keeps within the class's cap over 300 m or is no steeper than its line was.
+
+    So an edit changes the class only where the new line's terrain demands it: a mapped grade that its real line
+    already exceeds holds while the edit makes the line no steeper.
+
+    Args:
+        coords: The edited line.
+        base: The slope before the edit, with the line the class held on.
+        run_class: The set or published class.
+        ctx: The terrain window, rules and derive cache the lines are measured with.
+    """
+    rules = ctx.rules
+    now = measure_line(coords=coords, window=ctx.window, rules=rules, cache=ctx.cache).steep300
+    was = measure_slope(slope=base, window=ctx.window, rules=rules, cache=ctx.cache).steep300
+    within = now <= rules.runs[run_class].cap300 or not steeper(now=now, was=was, rules=rules)
+    if within:
+        return run_class
+    elif not within:
         return None
     else:
-        assert_never(stretch)
+        assert_never(within)
 
 
-def _assemble_pieces(*, b: Builder, base: Slope, pieces: list[tuple[list[str], list[F64]]]) -> None:
+def _assemble_pieces(*, b: Builder, base: Slope, pieces: list[tuple[list[str], list[F64]]], ctx: EditContext) -> None:
     """Write every non-empty piece of a split chain as a slope; the first keeps the base slope's id, name and source."""
     for i, (nodes, segs) in enumerate([piece for piece in pieces if piece[1]]):
-        assemble(b=b, base=base, nodes=nodes, segs=segs, keep_id=i == 0)
+        assemble(b=b, base=base, chain=(nodes, segs), keep_id=i == 0, ctx=ctx)
 
 
 def _node_at(*, b: Builder, node: str | None, lonlat: F64, z: float) -> str:
@@ -337,45 +409,72 @@ def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sk
     return Done(value=EditResult(model=b.done(), new_id=sid, detached=()))
 
 
-def route_segment(*, seg: F64, start: F64, end: F64, window: DemWindow, rules: Rules) -> F64 | None:
-    """Re-route one run segment from its previous line, resampled to the sketch points with the moved ends replaced."""
+def route_segment(*, seg: F64, start: F64, end: F64, run_class: RunClass, ctx: EditContext) -> F64 | None:
+    """Re-route one run segment from its previous line, resampled to the sketch points with the moved ends replaced.
+
+    It is routed as the slope's class and as the next steeper class only where that class cannot follow, so an edit
+    never trades the class for a line that merely follows the old one more closely; None where no class can.
+
+    Args:
+        seg: The previous segment, including both end vertices.
+        start: Its new top, lon and lat.
+        end: Its new bottom, lon and lat.
+        run_class: The class of the slope it belongs to.
+        ctx: The terrain window and rules it is routed with.
+    """
     frame = frame_for(lonlat=np.vstack([seg[:, :2], start[None, :], end[None, :]]))
     sk = resample_n(xy=frame.xy_of(lonlat=seg[:, :2]), n=RESAMPLE_SKETCH_POINTS)
     sk[0] = frame.xy_of(lonlat=start[None, :])[0]
     sk[-1] = frame.xy_of(lonlat=end[None, :])[0]
-    short = float(cumulative_length(xy=sk)[-1]) <= 0
-    if short:
+    cor = _segment_corridor(frame=frame, sketch_xy=sk, ctx=ctx)
+    if cor is None:
         return None
-    elif not short:
-        routed = route_auto(window=window, frame=frame, sketch_xy=sk, rules=rules, classes=RUN_CLASS_ORDER)
-        if routed.kind == Outcome.REFUSED:
-            return None
-        elif routed.kind == Outcome.DONE:
-            ll = frame.lonlat_of(xy=routed.value.xy)
-            ll[0], ll[-1] = start, end
-            final = _final_run(window=window, frame=frame, lonlat=ll, run_class=routed.value.routed_as, rules=rules)
-            if final.kind == Outcome.REFUSED:
-                return None
-            elif final.kind == Outcome.DONE:
-                return final.value
-            else:
-                assert_never(final)
-        else:
-            assert_never(routed)
+    elif isinstance(cor, Corridor):
+        classes = RUN_CLASS_ORDER[RUN_CLASS_ORDER.index(run_class) :]
+        # Lazily, so the steeper classes are routed only while the easier ones cannot follow.
+        lines = (_class_segment(cor=cor, run_class=c, start=start, end=end, ctx=ctx) for c in classes)
+        return next((x for x in lines if x is not None), None)
     else:
-        assert_never(short)
+        assert_never(cor)
+
+
+def _segment_corridor(*, frame: LocalFrame, sketch_xy: F64, ctx: EditContext) -> Corridor | None:
+    """The corridor of a re-routed segment; None for one of no length, beyond the planning budget or off the terrain."""
+    routable = float(cumulative_length(xy=sketch_xy)[-1]) > 0 and sketch_fits(sketch_xy=sketch_xy, rules=ctx.rules)
+    if routable:
+        return build_corridor(window=ctx.window, frame=frame, sketch_xy=sketch_xy, rules=ctx.rules)
+    elif not routable:
+        return None
+    else:
+        assert_never(routable)
+
+
+def _class_segment(*, cor: Corridor, run_class: RunClass, start: F64, end: F64, ctx: EditContext) -> F64 | None:
+    """The segment routed as one class on its final ends, held to that class's admission; None where it fails."""
+    routed = route_class(window=ctx.window, cor=cor, run_class=run_class, rules=ctx.rules, glide=False).run
+    if routed is None:
+        return None
+    elif isinstance(routed, RoutedRun):
+        ll = cor.frame.lonlat_of(xy=routed.xy)
+        ll[0], ll[-1] = start, end
+        final = _final_run(window=ctx.window, frame=cor.frame, lonlat=ll, run_class=run_class, rules=ctx.rules)
+        if final.kind == Outcome.REFUSED:
+            return None
+        elif final.kind == Outcome.DONE:
+            return final.value
+        else:
+            assert_never(final)
+    else:
+        assert_never(routed)
+
+
+def _class_now(*, slope: Slope, ctx: EditContext) -> RunClass:
+    """The slope's class before the edit, as the derivation gives it."""
+    m = measure_slope(slope=slope, window=ctx.window, rules=ctx.rules, cache=ctx.cache)
+    return slope_class(slope=slope, m=m, rules=ctx.rules)
 
 
 # --- lifts -----------------------------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, eq=False)
-class EditContext:
-    """What a lift or node edit plans on: the terrain window, the rules and the session's derive cache."""
-
-    window: DemWindow
-    rules: Rules
-    cache: DeriveCache
 
 
 def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditContext) -> Done[EditResult] | Refusal:
@@ -623,7 +722,7 @@ def delete_object(*, model: Model, object_id: str) -> Model:
 # --- node move -------------------------------------------------------------------------------------------------
 
 
-def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, rules: Rules) -> bool:
+def _reroute_chain(*, b: Builder, slope: Slope, moved: str, ctx: EditContext) -> bool:
     """Re-route the segments touching the moved node, and tell whether the slope detached.
 
     A segment that cannot follow keeps its exact geometry and ends on a new node at its old end, which detaches the
@@ -631,6 +730,7 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, r
     """
     segs = segments(slope=slope)
     nodes = list(slope.nodes)
+    run_class = _class_now(slope=slope, ctx=ctx)
     pieces: list[tuple[list[str], list[F64]]] = [([nodes[0]], [])]
     detached = False
     for i, seg in enumerate(segs):
@@ -638,7 +738,7 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, r
         touched = moved in {a, z}
         new: F64 | None
         if touched:
-            new = route_segment(seg=seg, start=b.nodes[a].lonlat, end=b.nodes[z].lonlat, window=window, rules=rules)
+            new = route_segment(seg=seg, start=b.nodes[a].lonlat, end=b.nodes[z].lonlat, run_class=run_class, ctx=ctx)
         elif not touched:
             new = seg
         else:
@@ -659,7 +759,7 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, window: DemWindow, r
         else:
             assert_never(new)
     del b.slopes[slope.id]
-    _assemble_pieces(b=b, base=slope, pieces=pieces)
+    _assemble_pieces(b=b, base=slope, pieces=pieces, ctx=ctx)
     return detached
 
 
@@ -711,7 +811,6 @@ def move_node(*, model: Model, graph: SkiGraph, node_id: str, to: F64, ctx: Edit
 
 def _move_to(*, model: Model, graph: SkiGraph, node: Node, ctx: EditContext) -> Done[EditResult] | Refusal:
     """The node at its new place: its lifts rebuilt, refused when one loses its layout; then its slopes re-routed."""
-    window, rules = ctx.window, ctx.rules
     node_id = node.id
     b = Builder.of(model=model)
     b.nodes[node_id] = node
@@ -727,10 +826,10 @@ def _move_to(*, model: Model, graph: SkiGraph, node: Node, ctx: EditContext) -> 
         detached = [
             s.id
             for s in list(b.slopes.values())
-            if node_id in s.nodes and _reroute_chain(b=b, slope=s, moved=node_id, window=window, rules=rules)
+            if node_id in s.nodes and _reroute_chain(b=b, slope=s, moved=node_id, ctx=ctx)
         ]
         linked = _hub_linked_ends(model=model, graph=graph, node_id=node_id)
-        detached += _follow_hub_links(b=b, linked=linked, node_id=node_id, window=window, rules=rules)
+        detached += _follow_hub_links(b=b, linked=linked, node_id=node_id, ctx=ctx)
         return Done(value=EditResult(model=b.done(), new_id=node_id, detached=tuple(dict.fromkeys(detached))))
     else:
         assert_never(refused)
@@ -756,9 +855,7 @@ def _rebuild_moved(*, b: Builder, lift: Lift, model: Model, moved_model: Model, 
     return _rebuild_ok(lift=rebuilt, model=moved_model, window=window, rules=rules, had_solution=had)
 
 
-def _follow_hub_links(
-    *, b: Builder, linked: list[tuple[str, int]], node_id: str, window: DemWindow, rules: Rules
-) -> list[str]:
+def _follow_hub_links(*, b: Builder, linked: list[tuple[str, int]], node_id: str, ctx: EditContext) -> list[str]:
     """Slopes whose end is hub-linked to the moved node re-route to it; those that cannot keep their geometry.
 
     Returns:
@@ -777,7 +874,7 @@ def _follow_hub_links(
         else:
             msg = f"unreachable: slope end {end}"
             raise ValueError(msg)
-        new = route_segment(seg=seg, start=start, end=stop, window=window, rules=rules)
+        new = route_segment(seg=seg, start=start, end=stop, run_class=_class_now(slope=s, ctx=ctx), ctx=ctx)
         if new is None:
             detached.append(sid)
         elif isinstance(new, np.ndarray):
@@ -785,7 +882,7 @@ def _follow_hub_links(
             chain[end] = node_id
             new_segs = list(segs)
             new_segs[end] = new
-            assemble(b=b, base=s, nodes=chain, segs=new_segs, keep_id=True)
+            assemble(b=b, base=s, chain=(chain, new_segs), keep_id=True, ctx=ctx)
         else:
             assert_never(new)
     return detached
@@ -838,7 +935,7 @@ def _closes_loop(*, slope: Slope, group: set[str]) -> bool:
     return len(idx) > 1 and (max(idx) - min(idx) > 1 or len(slope.nodes) == SOLE_SEGMENT_NODES)
 
 
-def _merge_slopes(*, b: Builder, group: set[str], target: str, window: DemWindow, rules: Rules) -> Refusal | None:
+def _merge_slopes(*, b: Builder, group: set[str], target: str, ctx: EditContext) -> Refusal | None:
     """Every chain through a merged node passes the target at its new place, re-routed like a node move.
 
     A segment whose ends stay where they are keeps its line, one between two merged nodes collapses, and every other
@@ -848,8 +945,7 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, window: DemWindow
         b: The builder holding the target at its new place, changed in place.
         group: The merged nodes.
         target: The node they become.
-        window: The loaded DEM window.
-        rules: The planner rules.
+        ctx: The terrain window, rules and derive cache the slopes are re-routed with.
 
     Returns:
         None, or the refusal when a slope cannot follow.
@@ -861,24 +957,23 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, window: DemWindow
             b=b,
             slope=s,
             chain=[_merged(node=n, group=group, target=target) for n in s.nodes],
-            window=window,
-            rules=rules,
+            ctx=ctx,
         )
         for s in through
     )
     return next((r for r in merges if r is not None), None)
 
 
-def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], window: DemWindow, rules: Rules) -> Refusal | None:
+def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], ctx: EditContext) -> Refusal | None:
     """One chain through a merged node written along its merged nodes, or the refusal when a segment cannot descend.
 
     Args:
         b: The builder holding the target at its new place, changed in place.
         slope: The slope through a merged node.
         chain: Its chain nodes after the merge.
-        window: The loaded DEM window.
-        rules: The planner rules.
+        ctx: The terrain window, rules and derive cache it is re-routed with.
     """
+    run_class = _class_now(slope=slope, ctx=ctx)
     nodes, segs = [chain[0]], []
     # The segment between two merged nodes collapses into the target.
     kept = [(seg, chain[i], chain[i + 1]) for i, seg in enumerate(segments(slope=slope)) if chain[i] != chain[i + 1]]
@@ -886,7 +981,7 @@ def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], window: DemWindo
         start, end = b.nodes[a].lonlat, b.nodes[z].lonlat
         new: F64 | None = seg
         if not (np.array_equal(seg[0, :2], start) and np.array_equal(seg[-1, :2], end)):
-            new = route_segment(seg=seg, start=start, end=end, window=window, rules=rules)
+            new = route_segment(seg=seg, start=start, end=end, run_class=run_class, ctx=ctx)
         if new is None:
             return Refusal(reason=RefusalReason.MERGE_NO_DESCENT, detail={})
         elif isinstance(new, np.ndarray):
@@ -894,7 +989,7 @@ def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], window: DemWindo
             segs.append(new)
         else:
             assert_never(new)
-    assemble(b=b, base=slope, nodes=nodes, segs=segs, keep_id=True)
+    assemble(b=b, base=slope, chain=(nodes, segs), keep_id=True, ctx=ctx)
     return None
 
 
@@ -987,7 +1082,7 @@ def _merge_at(*, model: Model, node_ids: list[str], med: F64, z: float, ctx: Edi
     }
     b = Builder.of(model=model)
     b.nodes[target] = Node(id=target, lon=float(med[0]), lat=float(med[1]), z=z)
-    refused = _merge_slopes(b=b, group=group, target=target, window=window, rules=rules)
+    refused = _merge_slopes(b=b, group=group, target=target, ctx=ctx)
     if isinstance(refused, Refusal):
         return refused
     elif refused is None:
@@ -1005,14 +1100,14 @@ def _users(*, model: Model, node_id: str) -> tuple[list[str], list[str]]:
     ]
 
 
-def delete_nodes(*, model: Model, node_ids: list[str]) -> Done[Model] | Refusal:
+def delete_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Done[Model] | Refusal:
     """Delete nodes: an interior node fuses its two segments, a clean end of a multi-segment path trims it.
 
     Stations, shared junctions and sole segments cannot be deleted this way.
     """
     b = Builder.of(model=model)
     # Lazily, so the nodes are deleted in order and the first refusal stops the deletion, as each one writes b.
-    refusals = (_delete_node(b=b, node_id=nid) for nid in node_ids)
+    refusals = (_delete_node(b=b, node_id=nid, ctx=ctx) for nid in node_ids)
     refused = next((r for r in refusals if r is not None), None)
     if isinstance(refused, Refusal):
         return refused
@@ -1022,7 +1117,7 @@ def delete_nodes(*, model: Model, node_ids: list[str]) -> Done[Model] | Refusal:
         assert_never(refused)
 
 
-def _delete_node(*, b: Builder, node_id: str) -> Refusal | None:
+def _delete_node(*, b: Builder, node_id: str, ctx: EditContext) -> Refusal | None:
     """Delete one node from the builder's design, or refuse a station or a shared junction."""
     current = b.done()
     slopes, lifts = _users(model=current, node_id=node_id)
@@ -1031,13 +1126,13 @@ def _delete_node(*, b: Builder, node_id: str) -> Refusal | None:
     elif len(slopes) != 1:
         return Refusal(reason=RefusalReason.NODE_NOT_DELETABLE, detail={"why": "shared junction"})
     elif len(slopes) == 1:
-        return _delete_chain_node(b=b, slope=current.slopes[slopes[0]], node_id=node_id)
+        return _delete_chain_node(b=b, slope=current.slopes[slopes[0]], node_id=node_id, ctx=ctx)
     else:
         msg = f"unreachable: {len(slopes)} slopes at node {node_id}"
         raise ValueError(msg)
 
 
-def _delete_chain_node(*, b: Builder, slope: Slope, node_id: str) -> Refusal | None:
+def _delete_chain_node(*, b: Builder, slope: Slope, node_id: str, ctx: EditContext) -> Refusal | None:
     """Trim a clean end of the one slope through the node or fuse its two segments there; a sole segment refuses."""
     s = slope
     k = s.nodes.index(node_id)
@@ -1047,17 +1142,17 @@ def _delete_chain_node(*, b: Builder, slope: Slope, node_id: str) -> Refusal | N
     elif len(segs) != 1:
         nodes = list(s.nodes)
         if k == 0:
-            assemble(b=b, base=s, nodes=nodes[1:], segs=segs[1:], keep_id=True)
+            assemble(b=b, base=s, chain=(nodes[1:], segs[1:]), keep_id=True, ctx=ctx)
         elif k == len(nodes) - 1:
-            assemble(b=b, base=s, nodes=nodes[:-1], segs=segs[:-1], keep_id=True)
+            assemble(b=b, base=s, chain=(nodes[:-1], segs[:-1]), keep_id=True, ctx=ctx)
         elif 0 < k < len(nodes) - 1:
             fused = np.vstack([segs[k - 1], segs[k][1:]])
             assemble(
                 b=b,
                 base=s,
-                nodes=nodes[:k] + nodes[k + 1 :],
-                segs=[*segs[: k - 1], fused, *segs[k + 1 :]],
+                chain=(nodes[:k] + nodes[k + 1 :], [*segs[: k - 1], fused, *segs[k + 1 :]]),
                 keep_id=True,
+                ctx=ctx,
             )
         else:
             msg = f"unreachable: chain index {k}"
@@ -1068,7 +1163,7 @@ def _delete_chain_node(*, b: Builder, slope: Slope, node_id: str) -> Refusal | N
         raise ValueError(msg)
 
 
-def cut_connection(*, model: Model, a: str, b_node: str) -> Done[Model] | Refusal:
+def cut_connection(*, model: Model, a: str, b_node: str, ctx: EditContext) -> Done[Model] | Refusal:
     """Remove the segment joining two adjacent nodes; the path splits into the chains before and after it."""
     hit = next(
         (
@@ -1082,12 +1177,12 @@ def cut_connection(*, model: Model, a: str, b_node: str) -> Done[Model] | Refusa
     if hit is None:
         return Refusal(reason=RefusalReason.NOT_ADJACENT, detail={})
     elif isinstance(hit, tuple):
-        return _cut(model=model, slope=hit[0], i=hit[1])
+        return _cut(model=model, slope=hit[0], i=hit[1], ctx=ctx)
     else:
         assert_never(hit)
 
 
-def _cut(*, model: Model, slope: Slope, i: int) -> Done[Model]:
+def _cut(*, model: Model, slope: Slope, i: int, ctx: EditContext) -> Done[Model]:
     """The slope split at its segment i, which goes; a slope of that sole segment goes as a whole."""
     s = slope
     segs = segments(slope=s)
@@ -1096,7 +1191,7 @@ def _cut(*, model: Model, slope: Slope, i: int) -> Done[Model]:
     remains = any(ss for _, ss in pieces)
     if remains:
         del bld.slopes[s.id]
-        _assemble_pieces(b=bld, base=s, pieces=pieces)
+        _assemble_pieces(b=bld, base=s, pieces=pieces, ctx=ctx)
     elif not remains:  # its sole segment: the slope goes, and a real one is remembered as deleted
         bld.remove_slope(slope_id=s.id)
     else:

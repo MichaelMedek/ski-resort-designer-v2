@@ -8,7 +8,6 @@ import itertools
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
-from functools import cached_property
 from types import MappingProxyType
 from typing import Final, assert_never
 
@@ -19,8 +18,6 @@ from skicore.kinds import (
     CARRIER,
     COMPASS_ORDER,
     GENERATABLE,
-    NAME_GROUPS,
-    NAME_KINDS,
     PROFILES,
     RANGE_MEASURES,
     RUN_CLASS_ORDER,
@@ -49,7 +46,7 @@ META_KEYS = frozenset(
 )
 CAL_ENTRY_KEYS = frozenset({"value", "objective", "fitted_on"})
 PAIR_SIZE: Final = 2  # a [lo, hi] range
-CLASSIFY_BOUNDS: Final = 4  # the steep300 boundaries between the five run classes
+CLASSIFY_BOUNDS: Final = 2  # the steep300 boundaries between the three run classes, blue|red and red|black
 SHARE_SUM_TOL: Final = 1e-6  # float rounding of the stored shares, not a modelling tolerance
 
 
@@ -148,8 +145,6 @@ class Commonness:
     lifts_per_km2: float  # median over the same domains of their lift count per skiable area, per km2
     purpose: Mapping[str, float]  # per purpose profile: its smoothed share of real lifts, relative to the commonest
     top_classes: float  # median number of run classes a real lift's top serves
-    non_black_share: float  # median over real domains of their lifts a skier circulates on without a black run
-    black_only_share: float  # share of real lift-to-lift connections on skis that need a black run
 
 
 @dataclass(frozen=True)
@@ -157,14 +152,6 @@ class TramRules:
     """Aerial-tram dwell time at the stations."""
 
     dwell_s: float
-
-
-@dataclass(frozen=True)
-class Topology:
-    """Learned distances between lift stations and run ends."""
-
-    top_to_run_start_p75: float
-    bottom_to_run_end_p75: float
 
 
 @dataclass(frozen=True)
@@ -176,33 +163,6 @@ class HubRules:
     walk_m: float  # the longest walk, on gentle ground only beyond link_m
     level_eps_m: float  # the terrain's height noise
     transfer_dz_m: float  # the height a walk between two lift stations may climb
-
-
-@dataclass(frozen=True)
-class NameRules:
-    """The learned words of real names: facility words and suffixes, generics, common words and reach."""
-
-    facility_words: Mapping[str, tuple[str, ...]]  # per name kind: every lift type and the slope
-    facility_suffixes: Mapping[str, tuple[str, ...]]  # per name group: the lift and the slope
-    generics: tuple[str, ...]
-    common_words: tuple[str, ...]  # words the names of many areas hold: they describe, a place is local
-    reach_m: float  # how far a real name typically reaches for its place, m
-    word_min_letters: int  # a word is a run of at least this many letters (a definition)
-
-    @cached_property
-    def common_set(self) -> frozenset[str]:
-        """The common words as a set."""
-        return frozenset(self.common_words)
-
-    @cached_property
-    def facility_word_set(self) -> frozenset[str]:
-        """Every facility word, whatever its kind."""
-        return frozenset(w for ws in self.facility_words.values() for w in ws)
-
-    @cached_property
-    def suffixes_longest_first(self) -> tuple[str, ...]:
-        """Every facility suffix, the longest first, so a word loses the longest suffix it ends in."""
-        return tuple(sorted({s for ss in self.facility_suffixes.values() for s in ss}, key=lambda s: (-len(s), s)))
 
 
 @dataclass(frozen=True)
@@ -315,15 +275,13 @@ class Rules:
 
     meta: Meta
     runs: Mapping[RunClass, RunRules]
-    classify300: tuple[float, float, float, float]
+    classify300: tuple[float, float]
     aspect_weight: Mapping[Compass, float]
     lifts: Mapping[LiftType, LiftRules]
     commonness: Commonness
     sites: SiteRules
     tram: TramRules
-    topology: Topology
     hubs: HubRules
-    names: NameRules
     calibration: Calibration
 
 
@@ -538,15 +496,18 @@ def _meta(*, v: Json, runs: Mapping[RunClass, RunRules]) -> Meta:
     return out
 
 
-def _classify300(*, v: Json, runs: Mapping[RunClass, RunRules]) -> tuple[float, float, float, float]:
+def _classify300(*, v: Json, runs: Mapping[RunClass, RunRules]) -> tuple[float, float]:
     bounds = json_arr(value=v, where="rules.json classify300")
-    _need(ok=len(bounds) == CLASSIFY_BOUNDS, where="classify300", rule="expected four boundaries")
+    _need(ok=len(bounds) == CLASSIFY_BOUNDS, where="classify300", rule="expected two boundaries")
     b = [_f(v=x, where="classify300") for x in bounds]
     _need(ok=b[0] > 0 and all(x < y for x, y in itertools.pairwise(b)), where="classify300", rule="must increase")
     # cap300 = min(p75, upper boundary): a class's cap never lies above its upper boundary.
     for c, upper in zip(RUN_CLASS_ORDER, b, strict=False):
         _need(ok=runs[c].cap300 <= upper, where=f"runs.{c.value}.cap300", rule="must not exceed its upper boundary")
-    return b[0], b[1], b[2], b[3]
+    # Black has no upper boundary; its cap, the steepest a piste may be, lies within black terrain.
+    black = RUN_CLASS_ORDER[-1]
+    _need(ok=runs[black].cap300 > b[-1], where=f"runs.{black.value}.cap300", rule="must exceed the red|black boundary")
+    return b[0], b[1]
 
 
 def _aspect(*, v: Json) -> Mapping[Compass, float]:
@@ -593,7 +554,6 @@ def _commonness(*, v: Json) -> Commonness:
                 "lifts_per_km2",
                 "purpose",
                 "top_classes",
-                "network",
             }
         ),
         where="commonness",
@@ -621,9 +581,6 @@ def _commonness(*, v: Json) -> Commonness:
     purpose = _purpose(v=d["purpose"])
     top_classes = _f(v=d["top_classes"], where="commonness.top_classes")
     _need(ok=top_classes >= 1, where="commonness.top_classes", rule=">= 1 required")
-    net = _obj(v=d["network"], keys=frozenset({"non_black_share", "black_only_share"}), where="commonness.network")
-    shares = {k: _f(v=net[k], where=f"commonness.network.{k}") for k in sorted(net)}
-    _need(ok=all(0 <= x <= 1 for x in shares.values()), where="commonness.network", rule="shares in [0, 1] required")
     return Commonness(
         lifts=MappingProxyType(out),
         joint=MappingProxyType(
@@ -634,8 +591,6 @@ def _commonness(*, v: Json) -> Commonness:
         lifts_per_km2=density,
         purpose=purpose,
         top_classes=top_classes,
-        non_black_share=shares["non_black_share"],
-        black_only_share=shares["black_only_share"],
     )
 
 
@@ -678,63 +633,13 @@ def _tram(*, v: Json) -> TramRules:
     return out
 
 
-def _hubs_and_topology(*, hubs_v: Json, topo_v: Json) -> tuple[HubRules, Topology]:
-    hubs = _obj(v=hubs_v, keys=frozenset(f.name for f in fields(HubRules)), where="hubs")
-    topo = _obj(v=topo_v, keys=frozenset(f.name for f in fields(Topology)), where="topology")
+def _hubs(*, v: Json) -> HubRules:
+    hubs = _obj(v=v, keys=frozenset(f.name for f in fields(HubRules)), where="hubs")
     h = HubRules(**{k: _f(v=hubs[k], where=f"hubs.{k}") for k in hubs})
-    t = Topology(**{k: _f(v=topo[k], where=f"topology.{k}") for k in topo})
     _need(ok=0 < h.merge_m <= h.link_m <= h.walk_m, where="hubs", rule="0 < merge_m <= link_m <= walk_m required")
     _need(ok=h.level_eps_m >= 0, where="hubs.level_eps_m", rule="must not be negative")
     _need(ok=h.transfer_dz_m >= h.level_eps_m, where="hubs.transfer_dz_m", rule="must not be below level_eps_m")
-    _need(ok=all(getattr(t, k) >= 0 for k in topo), where="topology", rule="distances are non-negative")
-    return h, t
-
-
-NAMES_KEYS = frozenset(f.name for f in fields(NameRules))
-DEFINITION_KEYS = frozenset({"value", "objective"})  # a defined value and the definition it states
-
-
-def _name_words(*, v: Json, where: str, min_letters: int) -> tuple[str, ...]:
-    """A learned word list: distinct lower-case words of at least a word's letters, in sorted order."""
-    out = tuple(_s(v=x, where=where) for x in json_arr(value=v, where=f"rules.json {where}"))
-    ok = all(w.isalpha() and w == w.lower() and len(w) >= min_letters for w in out)
-    _need(ok=ok, where=where, rule="every entry is a lower-case word of at least a word's letters")
-    _need(ok=list(out) == sorted(set(out)), where=where, rule="distinct words in sorted order")
-    return out
-
-
-def _word_table(*, v: Json, keys: tuple[str, ...], where: str, min_letters: int) -> Mapping[str, tuple[str, ...]]:
-    """Word lists per kind or group; a word belongs to at most one of them."""
-    d = _obj(v=v, keys=frozenset(keys), where=where)
-    out = {k: _name_words(v=d[k], where=f"{where}.{k}", min_letters=min_letters) for k in keys}
-    flat = [w for ws in out.values() for w in ws]
-    _need(ok=len(flat) == len(set(flat)), where=where, rule="a word belongs to one kind only")
-    return MappingProxyType(out)
-
-
-def _names(*, v: Json) -> NameRules:
-    d = _obj(v=v, keys=NAMES_KEYS, where="names")
-    word = _obj(v=d["word_min_letters"], keys=DEFINITION_KEYS, where="names.word_min_letters")
-    _s(v=word["objective"], where="names.word_min_letters.objective")
-    letters = _i(v=word["value"], where="names.word_min_letters.value")
-    _need(ok=letters >= 1, where="names.word_min_letters", rule="a word has at least one letter")
-    out = NameRules(
-        facility_words=_word_table(
-            v=d["facility_words"], keys=NAME_KINDS, where="names.facility_words", min_letters=letters
-        ),
-        facility_suffixes=_word_table(
-            v=d["facility_suffixes"], keys=NAME_GROUPS, where="names.facility_suffixes", min_letters=letters
-        ),
-        generics=_name_words(v=d["generics"], where="names.generics", min_letters=letters),
-        common_words=_name_words(v=d["common_words"], where="names.common_words", min_letters=letters),
-        reach_m=_f(v=d["reach_m"], where="names.reach_m"),
-        word_min_letters=letters,
-    )
-    _need(ok=out.reach_m > 0, where="names.reach_m", rule="a reach is a positive distance")
-    _need(ok=bool(out.generics), where="names.generics", rule="no generic names no place")
-    taken = out.facility_word_set | set(out.suffixes_longest_first)
-    _need(ok=not taken & set(out.generics), where="names.generics", rule="no generic is a facility word or suffix")
-    return out
+    return h
 
 
 def _summaries_agree(*, lifts: Mapping[LiftType, LiftRules], commonness: Commonness) -> None:
@@ -766,7 +671,7 @@ def load_rules(*, text: str) -> Rules:
     """
     d = _obj(v=load_json(text=text), keys=TOP_KEYS, where="$")
     runs = _runs(v=d["runs"])
-    hubs, topology = _hubs_and_topology(hubs_v=d["hubs"], topo_v=d["topology"])
+    hubs = _hubs(v=d["hubs"])
     lifts = _lifts(v=d["lifts"])
     commonness = _commonness(v=d["commonness"])
     _summaries_agree(lifts=lifts, commonness=commonness)
@@ -779,9 +684,7 @@ def load_rules(*, text: str) -> Rules:
         commonness=commonness,
         sites=_sites(v=d["sites"]),
         tram=_tram(v=d["tram"]),
-        topology=topology,
         hubs=hubs,
-        names=_names(v=d["names"]),
         calibration=_calibration(v=d["calibration"], runs=runs),
     )
 

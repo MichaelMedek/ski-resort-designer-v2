@@ -54,8 +54,8 @@ from skicore.graph import EdgeKind, SkiGraph, build_graph, scc_labels
 from skicore.junctions import ranks, slope_arc
 from skicore.kinds import (
     COMPASS_ORDER,
-    EXTENSION_CLASSES,
     GENERATABLE,
+    RUN_CLASS_ORDER,
     LiftMeasure,
     LiftOrigin,
     LiftType,
@@ -101,8 +101,6 @@ from skicore.width import run_widths
 
 T = TypeVar("T")
 
-# Generated runs are blue, red or black: the terrain decides, and black includes expert terrain.
-ADMITTED_LABELS = frozenset({RunClass.EASY, RunClass.INTERMEDIATE, RunClass.ADVANCED, RunClass.EXPERT})
 
 # A router sketch needs a start and an end cell; a slopeline of fewer cells has no run.
 _MIN_SKETCH_CELLS = 2
@@ -195,7 +193,6 @@ class Candidate:
     pattern: Pattern
     run_class: RunClass
     cell: int
-    typicality: float
 
 
 @dataclass
@@ -315,11 +312,9 @@ class Network:
 
     sources: NDArray[np.intp]  # active plan cells of the core's runs and lift stations
     dist_core: F64  # per active cell: distance to the core
-    dist_infra: F64  # per active cell: distance to any infrastructure
     stations_xy: F64
     station_nodes: tuple[Node, ...]  # every lift station of the grown design, each lift's bottom then its top
     lift_segments: tuple[F64, F64]
-    core_nodes: frozenset[str]
     fields: dict[tuple[RunClass, Pattern], RunField]  # per admitted class and pattern, from the sources
     served: NDArray[np.bool_]  # per active cell: within the learned serving radius of a run of the design
     skiable: NDArray[np.bool_]  # per active cell: reached by a run field of the networks, either way
@@ -446,7 +441,7 @@ def _fields(*, ctx: Ctx, sources: NDArray[np.intp], report: Report) -> dict[tupl
     Returns:
         The fields per class and pattern.
     """
-    keys = [(c, p) for c in EXTENSION_CLASSES for p in (Pattern.NEW_TOP, Pattern.NEW_VALLEY)]
+    keys = [(c, p) for c in RUN_CLASS_ORDER for p in (Pattern.NEW_TOP, Pattern.NEW_VALLEY)]
     fields: dict[tuple[RunClass, Pattern], RunField] = {}
     for i, (cls, pat) in enumerate(keys):
         fields[cls, pat] = run_field(pg=ctx.pg, sources=sources, run_class=cls, reverse=pat == Pattern.NEW_TOP)
@@ -557,11 +552,9 @@ def network(*, ctx: Ctx, model: Model, report: Report) -> Network | None:
         return Network(
             sources=sources,
             dist_core=_distances_to(pts=core_xy, act=act),
-            dist_infra=_distances_to(pts=np.vstack([np.zeros((0, 2)), *places.infra]), act=act),
             stations_xy=np.asarray(places.stations, dtype=np.float64).reshape(-1, 2),
             station_nodes=tuple(model.nodes[n] for x in model.lifts.values() for n in (x.bottom, x.top)),
             lift_segments=lift_segments(ctx=ctx, model=model),
-            core_nodes=in_core,
             fields=fields,
             served=runs_serve(pg=ctx.pg, frame=ctx.frame, model=model, rules=ctx.rules),
             skiable=skiable_cells(pg=ctx.pg, fields=fields.values()),
@@ -580,16 +573,15 @@ def network(*, ctx: Ctx, model: Model, report: Report) -> Network | None:
 
 @dataclass(frozen=True, eq=False)
 class _Places:
-    """The grown design's lines and stations in the frame, the core's, and the core's places without black."""
+    """The core's lines in the frame, the core's places without black, and every lift station of the grown design."""
 
-    infra: list[F64]
     core: list[F64]
     clean: list[F64]
     stations: list[F64]
 
 
 def _places(*, ctx: Ctx, model: Model, graph: SkiGraph, in_core: frozenset[str]) -> _Places:
-    """The grown design's runs and stations in the frame, those of the core, and the core's places without black.
+    """The core's runs and lift lines in the frame, the core's places without black, and every lift station.
 
     Args:
         ctx: The extension state.
@@ -597,19 +589,17 @@ def _places(*, ctx: Ctx, model: Model, graph: SkiGraph, in_core: frozenset[str])
         graph: Its graph.
         in_core: The nodes of the grown networks.
     """
-    out = _Places(infra=[], core=[], clean=[], stations=[])
+    out = _Places(core=[], clean=[], stations=[])
     black = black_runs(ctx=ctx, proposals=ctx.proposals)
     clean = non_black_reach(ctx=ctx, graph=graph, black=black)
     for s in model.slopes.values():
         pts = ctx.frame.xy_of(lonlat=s.coords[:, :2])
-        out.infra.append(pts)
         if s.nodes[0] in in_core and s.nodes[-1] in in_core:
             out.core.append(pts)
             out.clean.append(_clean_places(graph=graph, slope=s, pts=pts, black=black, clean=clean))
     for lift in model.lifts.values():
         a, b = (ctx.frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0, :] for n in (lift.bottom, lift.top))
         out.stations.extend((a, b))
-        out.infra.append(np.vstack((a, b)))
         if lift.bottom in in_core and lift.top in in_core:
             out.core.append(np.vstack((a, b)))
             out.clean.extend(
@@ -957,10 +947,7 @@ def _sited(*, ctx: Ctx, pattern: Pattern, run_class: RunClass, cells: NDArray[np
         ok = site_feasible(sites=sites, role=role, rules=ctx.rules)
         ranked = typ * np.exp(np.where(ok, site_log_commonness(sites=sites, role=role, rules=ctx.rules), 0.0))
         order = [k for k in np.argsort(-ranked, kind="stable").tolist() if ok.item(k)]
-        return [
-            Candidate(pattern=pattern, run_class=run_class, cell=cells.item(k), typicality=ranked.item(k))
-            for k in order
-        ]
+        return [Candidate(pattern=pattern, run_class=run_class, cell=cells.item(k)) for k in order]
     elif not any_peak:
         return []
     else:
@@ -980,8 +967,8 @@ def _fresh_role(*, pattern: Pattern) -> StationRole:
 # --- runs and systems ----------------------------------------------------------------------------------------------
 
 
-def gate_run(*, ctx: Ctx, run: RoutedRun, entry_head: float, labels: frozenset[RunClass]) -> bool:
-    """The router's admission of the line itself, its generated difficulty, and the lasso; nothing learned gates it.
+def gate_run(*, ctx: Ctx, run: RoutedRun, entry_head: float) -> bool:
+    """The router's admission of the line itself and the lasso; nothing learned gates it.
 
     The admission (descent, steep300 cap of its routed class, glide rule) is rechecked on this line, so moved ends meet
     the router's contract; length, terrain band and cross-slope never gate it.
@@ -990,16 +977,13 @@ def gate_run(*, ctx: Ctx, run: RoutedRun, entry_head: float, labels: frozenset[R
         ctx: The extension state.
         run: The routed run.
         entry_head: The head a skier enters the run with: its start node's, or the cruising head before it has one.
-        labels: The difficulties the run may have: those Extend plans, or every class for a connecting slope.
 
     Returns:
         Whether the run passes every gate.
     """
-    return (
-        generated_admitted(m=run.m, run_class=run.routed_as, rules=ctx.rules, entry_head=entry_head)
-        and run.label in labels
-        and polyline_inside_polygon(line_xy=run.m.xy, polygon_xy=ctx.lasso_xy)
-    )
+    return generated_admitted(
+        m=run.m, run_class=run.routed_as, rules=ctx.rules, entry_head=entry_head
+    ) and polyline_inside_polygon(line_xy=run.m.xy, polygon_xy=ctx.lasso_xy)
 
 
 def snapped_run(*, ctx: Ctx, run: RoutedRun, start: Node, end: Node, entry_head: float) -> GenRun | None:
@@ -1122,7 +1106,7 @@ def _snapped_line(
             m=m,
             deviation=run.deviation,
         )
-        passed = gate_run(ctx=ctx, run=final, entry_head=entry_head, labels=ADMITTED_LABELS)
+        passed = gate_run(ctx=ctx, run=final, entry_head=entry_head)
         if not passed:
             return None
         elif passed:
@@ -1188,7 +1172,7 @@ def _settle(*, ctx: Ctx, job: RouteJob, path: F64 | None) -> None:
             raise ContractError(msg)
         elif isinstance(m, LineMeasure):
             run = routed_run(m=m, run_class=job.run_class, sketch_xy=job.sketch_xy, rules=ctx.rules)
-            if not gate_run(ctx=ctx, run=run, entry_head=CRUISE_HEAD_M, labels=ADMITTED_LABELS):
+            if not gate_run(ctx=ctx, run=run, entry_head=CRUISE_HEAD_M):
                 run = None
         else:
             assert_never(m)
@@ -1986,22 +1970,6 @@ def _beside_runs(*, ctx: Ctx, segs: RunSegments, node: Node, boarding: bool) -> 
         assert_never(held)
 
 
-def unjoined(*, ctx: Ctx, segs: RunSegments, node: Node, boarding: bool) -> bool:
-    """Whether a station stands beside a run that the walk rules do not join to it.
-
-    Args:
-        ctx: The extension state.
-        segs: The runs.
-        node: The station.
-        boarding: Whether it is a bottom rather than a top.
-
-    Returns:
-        Whether one does.
-    """
-    b = beside_runs(ctx=ctx, segs=segs, node=node, boarding=boarding)
-    return b.linked or bool(len(b.down_from) or len(b.down_to))
-
-
 def connector_run(*, ctx: Ctx, start: Node, end: Node) -> GenRun | None:
     """A short slope from a node down to another: the straight line, finished, measured and gated as a generated run.
 
@@ -2043,7 +2011,7 @@ def _connector(*, ctx: Ctx, start: Node, end: Node, entry_head: float) -> GenRun
     if isinstance(m, LineMeasure):
         label = classify(steep300=m.steep300, rules=ctx.rules)
         run = RoutedRun(routed_as=label, label=label, xy=m.xy, m=m, deviation=0.0)
-        ok = gate_run(ctx=ctx, run=run, entry_head=entry_head, labels=frozenset(RunClass))
+        ok = gate_run(ctx=ctx, run=run, entry_head=entry_head)
         return _gated(ok=ok, run=GenRun(start=start.id, end=end.id, lonlat=frame.lonlat_of(xy=m.xy), run=run))
     elif m is None:
         return None
@@ -2669,7 +2637,7 @@ def _traces(*, fields: dict[tuple[RunClass, Pattern], RunField], cand: Candidate
     """
     own = fields[cand.run_class, cand.pattern]
     out: list[Trace] = [(own.trace(cell=cand.cell), cand.run_class)]
-    for cls in EXTENSION_CLASSES:
+    for cls in RUN_CLASS_ORDER:
         fld = fields[cls, cand.pattern]
         if cls != cand.run_class and np.isfinite(fld.dist.item(cand.cell)) and fld.source.item(cand.cell) >= 0:
             out.append((fld.trace(cell=cand.cell), cls))
@@ -2722,7 +2690,7 @@ def _further_traces(
     targets = np.unique(lower[lower != end])
     traces: list[Trace] = [
         (path, cls)
-        for cls in EXTENSION_CLASSES
+        for cls in RUN_CLASS_ORDER
         for path in bounded_slopelines(pg=pg, run_class=cls, source=cand.cell, targets=targets, searches=ctx.searches)
         if path is not None and path.size >= _MIN_SKETCH_CELLS
     ]

@@ -14,11 +14,10 @@ from backtest import (
     hidden_capacity_json,
     kept_area_json,
     main,
-    mapped,
     matched,
     session_for,
 )
-from conftest import load_area, load_window, loaded_session
+from conftest import load_area
 from learn import connection_rows, connection_ways, held_out_ids, learning_inputs
 from sets import area, area_json, area_path, area_window, feature_ids, full_area, learning_set, validation_set
 
@@ -80,7 +79,7 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
         (("lifts", "gondola", "interval", "per_person_s"), -0.5),
         (("lifts", "gondola", "interval"), None),
         (("lifts", "funicular", "interval"), {"headway_s": 5.0, "per_person_s": 0.5, "n": 3, "objective": "x"}),
-        (("classify300",), [20.1, 20.1, 36.3, 40.1]),
+        (("classify300",), [30.1, 30.1]),
         (("meta", "n_resorts"), 59),
         (("meta", "built_utc"), 20261221),
     ],
@@ -91,6 +90,15 @@ def test_a_parameter_outside_its_domain_is_a_contract_error(
     """Regression: zero steps and scales, equal bounds, unordered percentiles and coerced metadata loaded silently."""
     with pytest.raises(ContractError):
         load_rules(text=_mutated(rules_text=rules_text, path=path, value=value))
+
+
+@pytest.mark.parametrize("extra", ["novice", "expert"])
+def test_a_rules_file_with_a_class_beside_blue_red_and_black_is_a_contract_error(rules_text: str, extra: str) -> None:
+    """Owner rule: there are exactly three run classes, so a learned entry of a fourth is a broken rules file."""
+    doc = json_obj(value=load_json(text=rules_text), where="rules.json")
+    runs = json_obj(value=doc["runs"], where="runs")
+    with pytest.raises(ContractError, match=extra):
+        load_rules(text=_mutated(rules_text=rules_text, path=("runs", extra), value=runs["easy"]))
 
 
 @pytest.mark.parametrize(
@@ -178,21 +186,3 @@ def test_the_sets_tell_apart_distinct_features_that_share_an_alpinfans_id() -> N
     """Regression: the split knew a feature by kind and base id alone, so distinct features sharing an id merged."""
     ids = [feature_ids(area_id=row.id) for row in (*learning_set(), *validation_set())]
     assert any(len({(kind, base) for kind, base, _ in x}) < len(x) for x in ids)
-
-
-def test_the_naming_protocol_keeps_each_mapped_name_on_its_own_feature_when_two_share_an_id(rules_text: str) -> None:
-    """Regression: the map's names were looked up by base id, so an unnamed run sharing a named run's id kept a name."""
-    doc = load_area(name="hochzeiger")
-    feats = [json_obj(value=f, where="feature") for f in json_arr(value=doc["features"], where="features")]
-    props = [json_obj(value=f["properties"], where="properties") for f in feats]
-    a = importable(area=validate(geojson=doc))
-    named = next(r for r in a.runs if r.name)
-    unnamed = next(r for r in a.runs if not r.name)
-    for p in props:
-        if p["kind"] == "run" and p["id"] == unnamed.source_id:
-            p["id"] = named.source_id
-    shared = validate(geojson=doc)
-    s = loaded_session(rules_text=rules_text, areas=[doc], win=load_window(name="hochzeiger"))
-    model = mapped(s=s, a=shared)
-    names = sorted(str(x.name) for x in model.slopes.values() if x.source_id == named.source_id)
-    assert names == sorted([named.name, "None"])

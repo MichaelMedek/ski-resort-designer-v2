@@ -1,5 +1,6 @@
 // The slope panel's segment details: one row per segment between consecutive chain nodes, collapsed until clicked.
 import assert from "node:assert/strict";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import { segmentDetails } from "../../../docs/js/ui/panel.mjs";
 import { segmentRows } from "../../../docs/js/state.mjs";
 import { test } from "node:test";
@@ -9,6 +10,7 @@ import { test } from "node:test";
  */
 class FakeElement {
   /**
+   * A fresh element of a tag, closed and without attributes or children.
    * @param {string} tag - the tag
    */
   constructor(tag) {
@@ -21,6 +23,7 @@ class FakeElement {
   }
 
   /**
+   * Record an attribute.
    * @param {string} key - the attribute
    * @param {string} value - its value
    */
@@ -29,6 +32,7 @@ class FakeElement {
   }
 
   /**
+   * Record children in order.
    * @param {...(FakeElement | string)} children - the children
    */
   append(...children) {
@@ -51,7 +55,7 @@ const flat = {
   drop: 6,
   mean_grade: 2,
   steep100: 2.5,
-  class: "novice",
+  class: "easy",
   push: 12,
   earthwork: null,
 };
@@ -59,33 +63,42 @@ const flat = {
 await test("each segment row shows its figures, the colour its own terrain gives and its own warnings", () => {
   const rows = segmentRows({ segments: [segment, flat] });
   assert.equal(rows.length, 2);
-  assert.equal(rows[0]?.text, "1. 🔴 420 m · drop 95 m · 22.6 % · steepest 100 m 31.0 %");
-  assert.deepEqual(rows[0]?.warnings, ["🚜 Heavy earthwork: up to 4.8 m vertical side cut over 120 m"]);
-  assert.deepEqual(rows[1]?.warnings, ["Needs pushing: 12 m"]);
+  assert.equal(itemAt(rows, 0).text, "1. 🔴 420 m · drop 95 m · 22.6 % · steepest 100 m 31.0 %");
+  assert.deepEqual(itemAt(rows, 0).warnings, ["🚜 Heavy earthwork: up to 4.8 m vertical side cut over 120 m"]);
+  assert.deepEqual(itemAt(rows, 1).warnings, ["Needs pushing: 12 m"]);
 });
 
+/**
+ * The expander built for the two segments, with the page's document stood in by fake elements.
+ * @returns {FakeElement} the expander
+ */
+const builtDetails = () =>
+  /** @type {FakeElement} */ (
+    /** @type {unknown} */ (
+      segmentDetails(
+        /** @type {import("../../../docs/js/protocol.mjs").Slope} */ (
+          /** @type {unknown} */ ({ segments: [segment, flat] })
+        ),
+      )
+    )
+  );
+
 await test("the segment details start collapsed, one list item per segment", () => {
-  const saved = globalThis.document;
+  const saved = /** @type {Document} */ (Reflect.get(globalThis, "document"));
   globalThis.document = /** @type {Document} */ (
     /** @type {unknown} */ ({ createElement: (/** @type {string} */ tag) => new FakeElement(tag) })
   );
+  /** @type {FakeElement} */
+  let details;
   try {
-    const details = /** @type {FakeElement} */ (
-      /** @type {unknown} */ (
-        segmentDetails(
-          /** @type {import("../../../docs/js/protocol.mjs").Slope} */ (
-            /** @type {unknown} */ ({ segments: [segment, flat] })
-          ),
-        )
-      )
-    );
-    assert.equal(details.tag, "details");
-    assert.equal(details.open, false);
-    assert.equal(details.attributes.has("open"), false);
-    const [summary, list] = /** @type {FakeElement[]} */ (details.children);
-    assert.equal(summary?.children[0], "📋 Segment details (2)");
-    assert.equal(list?.children.length, 2);
+    details = builtDetails();
   } finally {
     globalThis.document = saved;
   }
+  assert.equal(details.tag, "details");
+  assert.equal(details.open, false);
+  assert.equal(details.attributes.has("open"), false);
+  const children = /** @type {FakeElement[]} */ (details.children);
+  assert.equal(itemAt(itemAt(children, 0).children, 0), "📋 Segment details (2)");
+  assert.equal(itemAt(children, 1).children.length, 2);
 });

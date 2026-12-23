@@ -184,8 +184,8 @@ def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rul
     hubs = rules.hubs
     known, up_ij, up_ji = ground_climbs(window=window, a=lonlat[pairs.i], b=lonlat[pairs.j])
     rise = z[pairs.j] - z[pairs.i]
-    gentle = PERCENT * np.abs(rise) <= rules.runs[RunClass.NOVICE].target * pairs.d
-    cliff = PERCENT * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.EXPERT].cap100 * pairs.d
+    gentle = PERCENT * np.abs(rise) <= rules.runs[RunClass.EASY].target * pairs.d
+    cliff = PERCENT * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.ADVANCED].cap100 * pairs.d
     far = pairs.d > hubs.link_m
     walk = ~pairs.transfer & known & ~cliff & (gentle | ~far)
     on_way = np.where(gentle, hubs.transfer_dz_m, hubs.level_eps_m)  # the climb a walk may meet on its way

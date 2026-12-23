@@ -47,18 +47,6 @@ class LocalFrame:
         """Metres per degree of longitude at the frame's latitude."""
         return float(lon_scale(lat=np.asarray(self.lat0)))
 
-    def to_xy(self, *, lon: F64, lat: F64) -> tuple[F64, F64]:
-        """Project longitudes and latitudes into the frame.
-
-        Args:
-            lon: Longitudes in degrees.
-            lat: Latitudes in degrees.
-
-        Returns:
-            The x (east) and y (north) coordinates in metres.
-        """
-        return (np.asarray(lon) - self.lon0) * self.kx, (np.asarray(lat) - self.lat0) * METRES_PER_DEG
-
     def to_lonlat(self, *, x: F64, y: F64) -> tuple[F64, F64]:
         """Unproject frame coordinates back to degrees.
 
@@ -80,7 +68,6 @@ class LocalFrame:
         Returns:
             The points as (x, y) rows in metres.
         """
-        # Both columns at once: the same arithmetic per coordinate as to_xy, without stacking two columns.
         return np.asarray((lonlat[:, :2] - (self.lon0, self.lat0)) * (self.kx, METRES_PER_DEG), dtype=np.float64)
 
     def lonlat_of(self, *, xy: F64) -> F64:

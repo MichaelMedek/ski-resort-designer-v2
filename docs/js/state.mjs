@@ -231,7 +231,7 @@ export const REFUSALS = Object.freeze({
   no_route: (detail) => lookup(NO_ROUTE, String(detail["why"]), "no_route reason"),
   same_node: () => "The start and the end of a route are the same node.",
   too_steep: (detail) =>
-    `This slope would be ${numberOf(detail, "steep").toFixed(1)} % steep over 300 m, beyond the expert limit of ${numberOf(detail, "cap").toFixed(1)} %; that is no safe piste, so it is not built.`,
+    `This slope would be ${numberOf(detail, "steep").toFixed(1)} % steep over 300 m, beyond the black limit of ${numberOf(detail, "cap").toFixed(1)} %; that is no safe piste, so it is not built.`,
   no_valid_extension: () => "No valid extension in this area",
   proposal_depends: () => "This proposal builds on another one; accept that one first.",
   nothing_to_undo: () => "Nothing to undo.",
@@ -377,7 +377,7 @@ export const objectWarnings = (object) => {
  * @param {Readonly<{push: number | null, earthwork: import("./protocol.mjs").SideCut | null}>} stretch - the stretch
  * @returns {string[]} the warnings
  */
-export const stretchWarnings = (stretch) => {
+const stretchWarnings = (stretch) => {
   const out = [];
   if (stretch.push !== null) {
     out.push(`Needs pushing: ${fmtM(stretch.push)}`);
@@ -458,7 +458,7 @@ export const canAccept = (proposal, proposals) => {
  */
 export const kmByColour = (kmByClass) => {
   /** @type {Record<Colour, number>} */
-  const out = { green: 0, blue: 0, red: 0, black: 0 };
+  const out = { blue: 0, red: 0, black: 0 };
   for (const [runClass, km] of Object.entries(kmByClass)) {
     out[colourOf(runClass)] += km;
   }

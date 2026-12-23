@@ -51,7 +51,7 @@ An **owner rule** is a rule or design value the owner sets where no data, norm o
 | $Q$ | Lift capacity | persons per hour (pph) |
 | $n$ | Persons per carrier (chair or cabin) | — |
 | $W$ | Slope width | m |
-| $\kappa$ | Run class (novice, easy, intermediate, advanced, expert) | — |
+| $\kappa$ | Run class (easy, intermediate, advanced) | — |
 
 Grades are percentages throughout: $100\%$ is $45°$.
 A **run** is a directed polyline $\mathbf{p}_0, \dots, \mathbf{p}_n$ in the plane with a class; a **lift** is a directed straight segment between two stations with a type.
@@ -125,7 +125,7 @@ A target grade $t$ on terrain of steepness $S > t$ therefore needs $\theta = \ar
 All learned values are order statistics of real lifts and runs of the **60 largest non-overlapping Alpine domains**, draped on the terrain of *Terrain model*.
 Domains are taken in order of descending piste length and kept if their country is AT, CH, FR, IT, DE or SI, their centre lies in 5.5–16.5° E and 44–48.2° N, they have at least 25 km of piste, their bounding box lies in 4.6–16.9° E and 42.8–48.4° N inside the terrain grid, they are not an umbrella pass (Dolomiti Superski, Ski amadé), and at least 60 % of their features, each identified by its kind, base id and geometry, are not yet taken by an earlier domain; selection stops at 60 (CHOICE).
 The 20 validation resorts (*Validation*) share no feature with the 60, and no learned value reads a feature of theirs, whichever other domain also holds it.
-Each domain is measured with every feature it holds, so a relationship between features (the nearest run start of a lift top, the gap to the nearest end of another object, the runs starting below one top, two lifts side by side) sees the whole neighbourhood the domain maps.
+Each domain is measured with every feature it holds, so a relationship between features (the gap to the nearest end of another object, the runs starting below one top, two lifts side by side) sees the whole neighbourhood the domain maps.
 A feature several domains hold is one feature, identified by its kind, base id and geometry: it enters every per-feature statistic once, and a relationship of a feature or a pair is its value over the union of the domains holding it, which for a nearest distance is the least distance in any of them; no learned value depends on the order in which the domains are taken.
 
 ### Sample of meaningful runs
@@ -184,11 +184,9 @@ Per lift type $\tau$ (*Types*), each rule is an order statistic over the real li
 | $\nu_{\text{run}}$ | Run length per lift length | the median over the same domains of the length of their runs divided by the length of their chairlifts, gondolas and aerial trams |
 | $n_{\text{lift}}$ | Lifts per skiable area | the median over the same domains of the number of their chairlifts, gondolas and aerial trams divided by the area of their skiable cells |
 
-**Topology.** The p75 distance from a lift top to the nearest run start and the p75 distance from a lift bottom to the nearest run end describe how real stations meet their runs (LRN); the two distances are compared with the merge distance $d_{\text{merge}}$ (*Imported runs and nodes*).
-
 ### Design patterns
 
-Each learning domain is imported as a design is imported and its directed graph built (*Directed graph*); $\mathcal{B}$ is the set of its black runs, those of class advanced or expert. A skier **reaches on skis** what runs and walks lead to, and a skier **without black** also rides lifts up and skis no run of $\mathcal{B}$. The runs a lift's top **serves** are the runs leaving a place the skier walks to from the top. A lift holds any number of four **purposes**:
+Each learning domain is imported as a design is imported and its directed graph built (*Directed graph*); $\mathcal{B}$ is the set of its black runs, those of class advanced. A skier **reaches on skis** what runs and walks lead to, and a skier **without black** also rides lifts up and skis no run of $\mathcal{B}$. The runs a lift's top **serves** are the runs leaving a place the skier walks to from the top. A lift holds any number of four **purposes**:
 
 - **repeat**: the runs its top serves that lead back to its own bottom on skis hold at least two classes;
 - **connect**: its top reaches the bottom of another lift on skis;
@@ -199,10 +197,6 @@ Each learning domain is imported as a design is imported and its directed graph 
 |---|---|---|
 | $\beta_P$ | Purpose weight | for each of the 16 sets $P$ of purposes, the number of real chairlifts, gondolas and aerial trams holding exactly $P$, plus one (W Laplace's rule of succession), divided by the largest such number, so each weight lies in $(0, 1]$ and no set is impossible |
 | $n_{\text{cls}}$ | Classes per top | the median, over the same lifts, of the number of classes among the runs their top serves |
-| $s_{\text{nb}}$ | Network without black | the median over the domains of the share of the lifts of their largest strongly connected component whose two stations lie in the largest strongly connected component of the lift rides up, walks and runs not in $\mathcal{B}$ |
-| $s_{\text{bo}}$ | Black-only connections | over the ordered pairs of distinct lifts of each domain's largest strongly connected component whose second's bottom the first's top reaches on skis, pooled over the domains, the share whose second's bottom a skier without black does not reach so from the first's top |
-
-$s_{\text{nb}}$ near 1 and $s_{\text{bo}}$ near 0 describe the owner rule that no connection between lifts is black only (*Build loop*): real domains are reached almost whole by blue and red runs, apart from black hills whose lift brings skiers back to the top they came from.
 
 ### Height tolerance $\varepsilon_z$
 
@@ -377,26 +371,24 @@ The bars these metrics must keep are the router row of *Regression thresholds*.
 
 ## Difficulty classification
 
-A run is classified by its **steepest 300 m window** (ENG), against boundaries learned as midpoints between neighbouring class medians $m_\kappa$ of steep300 (LRN):
+A run is classified by its **steepest 300 m window** (ENG) into exactly three classes (owner rule), against boundaries learned as midpoints between neighbouring class medians $m_\kappa$ of steep300 (LRN):
 
 ```math
-b_\kappa = \tfrac12\left(m_\kappa + m_{\kappa+1}\right), \qquad \kappa = 1, \dots, 4
+b_\kappa = \tfrac12\left(m_\kappa + m_{\kappa+1}\right), \qquad \kappa = 1, 2
 ```
 
-with the classes numbered from 1 (novice) to 5 (expert).
+with the classes numbered from 1 (easy) to 3 (advanced). The five alpinfans grades fold into these three for learning and import (owner rule): a novice run counts as easy and an expert run as advanced.
 
 | steep300 | Class | Colour |
 |---|---|---|
-| $< b_1$ | novice | 🟢 |
-| $b_1$ to $b_2$ | easy | 🔵 |
-| $b_2$ to $b_3$ | intermediate | 🔴 |
-| $b_3$ to $b_4$ | advanced | ⚫ |
-| $b_4$ to $\text{cap300}_{\text{expert}}$ | expert | ⚫ |
-| $> \text{cap300}_{\text{expert}}$ | no piste | — |
+| $< b_1$ | easy | 🔵 |
+| $b_1$ to $b_2$ | intermediate | 🔴 |
+| $b_2$ to $\text{cap300}_{\text{advanced}}$ | advanced | ⚫ |
+| $> \text{cap300}_{\text{advanced}}$ | no piste | — |
 
-The learned caps are $\text{cap300}_\kappa = \min(\text{p75}_\kappa,\ b_\kappa)$, with $b_\kappa$ the upper boundary of class $\kappa$, and the expert cap is $\text{cap300}_{\text{expert}} = \text{p75}_{\text{expert}}$.
+The learned caps are $\text{cap300}_\kappa = \min(\text{p75}_\kappa,\ b_\kappa)$, with $b_\kappa$ the upper boundary of class $\kappa$, and black, the steepest class, has no upper boundary, so its cap is $\text{cap300}_{\text{advanced}} = \text{p75}_{\text{advanced}}$.
 
-A run steeper over 300 m than the expert cap is no safe piste of any class: no sketch, extension, connection or edit ever builds one, because every built run is routed or checked within the cap of its class and the steepest cap is the expert one. A mapped real run of that steepness keeps its published difficulty; it is never classified by its terrain.
+A run steeper over 300 m than the black cap is no piste of any class, since there is no class above black (owner rule): no sketch, extension, connection or edit ever builds one, because every built run is routed or checked within the cap of its class and the steepest cap is the black one, and a sketch that only such a line can follow is refused. A mapped real run of that steepness keeps its published difficulty; it is never classified by its terrain, and an edit of it is refused only where it makes the run steeper than it was (*Graph edits*).
 
 The norms against which these boundaries are compared give these typical limits (W):
 
@@ -432,15 +424,13 @@ W = \min\!\left(W_{\text{terrain}},\ W_{\max,\kappa}\right) \le W_{\text{terrain
 
 | Class | $W_{\max,\kappa}$ (owner rule) | $W_{\min,\kappa}$ (W Medek) |
 |---|---|---|
-| novice | 25 m | 10 m |
 | easy | 35 m | 20 m |
 | intermediate | 40 m | 25 m |
 | advanced | 35 m | 20 m |
-| expert | 35 m | 20 m |
 
 The full widths $W_{\max,\kappa}$ are an owner rule, approved by the owner on a visual review of the widths they give real results: neither the grading norms (ÖNORM S 4611, SKUS) nor the mapped runs give a piste width, so none can be learned or cited, and no engineering source is claimed for them.
 
-$W_{\min,\kappa}$ is the narrowest piste of the class (W Medek); it never widens the width above, it fixes what building the class's narrowest piste costs where the terrain allows less (*Earthwork*). The width thus adapts to the side slope between the two bounds: the full width on gentle side slopes, narrower as the side slope steepens, down to the narrowest piste; a gentle run is skied straight, without the turns that widen a steeper one, so the novice class has the narrowest minimum.
+$W_{\min,\kappa}$ is the narrowest piste of the class (W Medek); it never widens the width above, it fixes what building the class's narrowest piste costs where the terrain allows less (*Earthwork*). The width thus adapts to the side slope between the two bounds: the full width on gentle side slopes, narrower as the side slope steepens, down to the narrowest piste.
 
 ### Earthwork
 
@@ -701,10 +691,10 @@ A blind merge closes those gaps, but it also makes steep gaps walkable *uphill*,
 | $\varepsilon_z$ | Height noise | *Height tolerance* |
 | $h_{\text{transfer}}$ | Transfer height | p95 of the height difference of two stations of different lifts at most $d_{\text{link}}$ apart |
 
-The candidates are every pair of nodes at most $d_{\text{walk}}$ apart and every node with its nearest place on each run within $d_{\text{walk}}$ that it is no stop of; a place at a chain node is that node. A place on a run takes the terrain height there. With $d$ the distance of a pair, $\Delta z$ the height of its end over its start, $t_{\text{novice}}$ the easiest class's target grade and $\text{cap100}_{\text{expert}}$ the steepest class cap, a pair is
+The candidates are every pair of nodes at most $d_{\text{walk}}$ apart and every node with its nearest place on each run within $d_{\text{walk}}$ that it is no stop of; a place at a chain node is that node. A place on a run takes the terrain height there. With $d$ the distance of a pair, $\Delta z$ the height of its end over its start, $t_{\text{easy}}$ the easiest class's target grade and $\text{cap100}_{\text{advanced}}$ the steepest class cap, a pair is
 
-- **gentle** when $100\,\lvert\Delta z\rvert \le t_{\text{novice}}\, d$, a mean grade at most the median along-grade of the easiest runs;
-- a **cliff** when $100\,(\lvert\Delta z\rvert - \varepsilon_z) > \text{cap100}_{\text{expert}}\, d$: only the height beyond the noise counts, since two places a few metres apart differ by noise and relief within one cell, not by a cliff;
+- **gentle** when $100\,\lvert\Delta z\rvert \le t_{\text{easy}}\, d$, a mean grade at most the median along-grade of the easiest runs;
+- a **cliff** when $100\,(\lvert\Delta z\rvert - \varepsilon_z) > \text{cap100}_{\text{advanced}}\, d$: only the height beyond the noise counts, since two places a few metres apart differ by noise and relief within one cell, not by a cliff;
 - a **transfer** when both ends are stations of lifts that no single lift joins and $d \le d_{\text{link}}$: a walk through one station complex.
 
 With $h(t)$, $t \in [0, 1]$, the bilinear terrain height along the straight line from start to end, the climb on the way is $c = \max_{0 \le t_1 \le t_2 \le 1} \big(h(t_2) - h(t_1)\big)$. Between the edges of the bilinear patches it crosses, the line meets one patch, on which $h$ is a quadratic in $t$; so $h$ is monotone between its ends, the patch edges and the stationary point of each piece, and its values there give $c$ exactly, however short the line. A line over unknown terrain is no walk.
@@ -800,10 +790,9 @@ The slopeline is traced and **re-routed with the router of *Sketch → slope rou
 | steep300 | ≤ class cap300 |
 | Glide | push $P \le \varepsilon_z$ (*Glide*) |
 | Earthwork | no stretch of unrealistic earthwork longer than $w_{\text{short}} = 100$ m (*Earthwork*) |
-| Label | blue, red or black: the class its terrain gives is one a generated run may have; a connecting slope (*Lift and system*) takes any class |
 | Inside $A$ | the whole run |
 
-The first four rows are the router's own admission of a generated run of its class, applied again to the final line, since moving an end onto its station can change the drop, the steepest 300 m window, the push and the cross-slopes; the cap is the definition of the class and the expert cap the owner's limit, nothing steeper is built, the glide is physics, no skier stops on a generated run, and the earthwork gate is the owner's rule that no generated run is built across a sidehill that needs unrealistic earthwork over more than a short stretch.
+The first four rows are the router's own admission of a generated run of its class, applied again to the final line, since moving an end onto its station can change the drop, the steepest 300 m window, the push and the cross-slopes; the cap is the definition of the class and the black cap the owner's limit, nothing steeper is built, the glide is physics, no skier stops on a generated run, and the earthwork gate is the owner's rule that no generated run is built across a sidehill that needs unrealistic earthwork over more than a short stretch.
 
 **Other run measures.** Its length, cross-slope and steepest climb neither reject nor rank a run beyond the push and the earthwork they cost: a system ranks by what it opens per metre of its lift (*Lift and system*).
 
@@ -815,7 +804,7 @@ The first four rows are the router's own admission of a generated run of its cla
 2. **Lift constraints.** Both stations and the whole line lie inside $A$. It must not cross existing lifts, its new station must lie farther than the merge distance $d_{\text{merge}}$ (*Imported runs and nodes*) from every other station, since ends that close are one node, so a station nearer than that is the other station and no new one (definition, no parameter; a fresh end that falls on an existing node is no new station); how close real stations stand to one another, the station separation $s_{\text{sep}}$ (LRN: the median distance from a real lift top to the other lifts' stations), is a median and never rejects a station: a station near another serves little new terrain, which the score ranks, and it must have a strict pylon solution (*Pylon placement*).
 3. **More runs.** Further runs of other classes from or to the same new station are added when distinct (mean gap > $\delta_{\text{run}}$, LRN: the p5 mean gap between distinct real runs starting within the walk-link distance of one lift top) and admitted by the gates, and the first one that is not black is added at a station whose runs are all black even when it is not distinct (owner rule: a blue or red way wherever one routes); from a new top also, per class, the cheapest slopeline to every node of the grown networks below it (a run to any other node never reaches the network), kept when its mean gap to every run and slopeline kept before exceeds $\delta_{\text{run}}$, so a new top opens more than its own run. Real domains hold the run length $\nu_{\text{run}}$ per length of lift (*Learned lift rules*, LRN), so a station whose lift spans the plane distance $\ell$ between its slopeline's ends holds about $\nu_{\text{run}} \ell$ of run: its own runs count as routed, its own run and the distinct runs of the other classes the gates admit, and then the further slopelines are taken one after another while the length held is below $\nu_{\text{run}} \ell$: first the shortest slopeline of each class the station's own runs lack, as many as bring it to the $n_{\text{cls}}$ classes real tops serve (*Design patterns*), then the rest shortest first, each counted only when it is distinct from the runs and slopelines taken before and passed over when it would overshoot $\nu_{\text{run}} \ell$ by more than the length still lacking, so the length held comes nearest $\nu_{\text{run}} \ell$. A further slopeline that another class also finds, on the same cells, is the same line: it counts once and is routed as each of those classes, since the gates may admit it as one class and not as another; every further run the gates admit and that is distinct from the runs kept before it is kept. A system fails on its own run, its line or its lift whatever further runs it holds, so further slopelines are offered only to a station whose own run and lift give a system.
    **Stations beside a run.** A new station whose nearest place on a run of the grown design lies farther than $d_{\text{merge}}$ and at most $d_{\text{link}}$ from it, the distance real stations lie from their runs (*Walks*), and that the walk rules (*Walks*) do not join to that place, from the place to a bottom or from a top to the place, is moved onto that place, so skiers on the run board the lift or leave it onto the run; the station takes the nearest such run, and the system is built on the moved station only (owner rule: a station near a slope snaps to it and is reachable there). A station that stays beside a run within $d_{\text{link}}$ that the walk rules do not join to it in its role places no system.
-   **Connecting slopes.** Within the longest walk $d_{\text{walk}}$ (*Walks*) a skier gets from a place on a run down to a station, or from a station down to a run, wherever the ground between has no cliff (a grade beyond the expert cap $g_{100,\text{expert}}$ over the distance less the noise $\varepsilon_z$) and climbs nowhere more than $\varepsilon_z$ on the way; beyond $d_{\text{link}}$ the walk rules walk such a pair only on gentle ground. Every such pair inside $A$ that no walk joins gets a connecting slope from the upper end down to the lower: the straight line between them, finished, draped, measured and gated as every generated run (*Run gates*), at the class its own steep300 gives, a green one included, the place becoming a node of its run (owner rule: no unjoined dead end beside a new station). This holds for the new stations against the runs of the grown design, for every new run against every station of the grown design and of its system, and a further run whose connecting slope fails is not proposed, while a station or an own run whose connecting slope fails places no system. In the round that plans them, a system whose new station stands beside a run of an admitted system, or the reverse, waits for the next round, which plans it on the grown design and joins them.
+   **Connecting slopes.** Within the longest walk $d_{\text{walk}}$ (*Walks*) a skier gets from a place on a run down to a station, or from a station down to a run, wherever the ground between has no cliff (a grade beyond the black cap $\text{cap100}_{\text{advanced}}$ over the distance less the noise $\varepsilon_z$) and climbs nowhere more than $\varepsilon_z$ on the way; beyond $d_{\text{link}}$ the walk rules walk such a pair only on gentle ground. Every such pair inside $A$ that no walk joins gets a connecting slope from the upper end down to the lower: the straight line between them, finished, draped, measured and gated as every generated run (*Run gates*), at the class its own steep300 gives, blue, red or black, the place becoming a node of its run (owner rule: no unjoined dead end beside a new station). This holds for the new stations against the runs of the grown design, for every new run against every station of the grown design and of its system, and a further run whose connecting slope fails is not proposed, while a station or an own run whose connecting slope fails places no system. In the round that plans them, a system whose new station stands beside a run of an admitted system, or the reverse, waits for the next round, which plans it on the grown design and joins them.
 4. **Capacity.** The lift carries the capacity of *Ride time and capacity* at the median occupancy $n_{p50,\tau}$ of its type; capacity never rejects or ranks a system.
    **Station sites.** A station's site is every DEM cell whose centre lies within $d_{\text{link}}$ of the centre of the cell the station stands in, the grade of each cell taken by central differences on the DEM grid. Its measures are the steepest grade $g_{\max}$ of the site, its relief $h_{\text{rel}} = \max z - z_{\text{station}}$, the height the site rises above the station, and its rock share $\rho$, the share of its cells steeper than the rock grade $g_{\text{rock}}$ (LRN: the steepest DEM-cell grade any real run of the learning set crosses, so rock is ground no real run crosses). Their distributions over every station of the generatable real lifts of the learning set, each lift once, per role (top or bottom), are learned (LRN). A proposed station, of Extend or Connect, whose site lies beyond the observed maximum of any measure for its role, or whose site is not wholly loaded, is not buildable (owner rule: a station stands only on ground some real station of its role stands on; the support, not a percentile); within the support the commonness of its site ranks a candidate fresh station, the one-sided upper tail of $g_{\max}$ times the two-sided tail of $h_{\text{rel}}$ (*Commonness of a lift line*), so a col or a shoulder ranks before a rock summit, while $\rho$ only gates. A station the user places is never refused for its site.
 5. **Score.** What a system opens for what its lift costs (*Build loop*): the area it newly serves per length of its lift, since a lift costs with its length, times the vertical its lift gives that area, the aspect weight of its main run and the purpose weight of its lift,
@@ -857,6 +846,7 @@ A join is a set of **systems**, each a lift up from a bottom station to a top st
 - A system fails **on its own** when no admitted class gives it a run, or its run with its ends on the stations fails *Run gates*; it leaves the graph. Its lift fails on its own when its line leaves $A$, conflicts with a lift of the design or has no strict pylon solution; it loses its lift arc. A lift whose line conflicts with a lift of an earlier join loses its lift arc for this join only. Either way the next systems of its groups come into view; a system coming into view may make a chain cheaper or shallower than a bound the search holds, so every bound of the search restarts from depth 0 and cost 0 and is raised again on its next evaluation.
 - **One run per line.** The slopelines from one top share their search, so the run of one system or a run skied alone is often the start of a longer run from the same top. A run of a built join that a longer run of the join from the same start follows within the run gap $\delta_{\text{run}}$ (*Lift and system*) on average, and passes at its end within the merge distance $d_{\text{merge}}$, is that longer run: it is left out of the join, and its end, within $d_{\text{merge}}$ of the longer run's interior, becomes a stop of it (*Walks*), so its way down remains. Runs are compared longest first, each against the longer runs kept, so a left-out run's way down never depends on another left-out run.
 - **No braids.** Two runs routed down one fall line from different places braid: they cross at every bend, as no two real runs do, since real runs that meet merge into one. A run of a built join braids with a line, a longer run of the join or a run of the design, that it properly crosses at least twice (a definition: a line crossed a second time is crossed again) beyond $d_{\text{merge}}$ from its start, each crossing lying farther down both lines. It then ends at the first of those crossings, a stop of the other line (*Walks*), and starts again at the last one down to its own end; the piece above is left out where the other line passes the run's start within $d_{\text{merge}}$ above the first crossing, and the piece below where it passes the run's end within $d_{\text{merge}}$ below the last, since the other line carries the skier there. Every piece is held to *Run gates* on its own line, and a run whose pieces do not all pass keeps its whole line. Runs are taken longest first, each against the lines kept before it, and every piece is examined again, so no kept run braids with any line before it.
+- **One piste per run** (owner rule). Two pistes whose belts overlap are one piste to a skier: the belt of a run is its centreline widened by half its built width $B = \max(W, W_{\min,\kappa})$ (*Width*) each side, and two belts overlap where the centrelines lie closer than the sum of the two half-widths, the distance taken from every vertex of each line to the nearest point of the other line's segments, so the overlap of two lines is exact at their vertices whatever their spacing. A run of a built join and a longer run of the join or a run of the design lie side by side where their belts overlap, both lines running down, over a stretch longer than the short window of 100 m anywhere along them; within $d_{\text{merge}}$ of a run end that lies within $d_{\text{merge}}$ of the other line the two meet at one place, a junction, so that part of the stretch does not count, which exempts runs that fan out from one top. Such a run is one piste with the other one on that stretch: it ends where its belt first meets the other belt, at a stop of the other run (*Walks*), and starts again where they part, a branch of the other run down to its own end, so the shared piste exists once and one piste splits into branches near its end instead of two pistes running down side by side; the piece above is left out where the stretch starts at the run's start and the piece below where it ends at the run's end, since the other run carries the skier there. Every piece is held to *Run gates* on its own line; where the branch to the run's end does not pass, the run ends where it meets the other one and the skier continues on it, and where another piece does not pass the run keeps its whole line. Runs are taken longest first and every piece is examined again. The rule shapes runs and never makes a join fail: where the merged runs leave the networks apart, the join keeps its runs as built.
 - **Shared stations.** A built join's new lift station that is a transfer to a station of another lift, of the join or of the design, both ways by the walk rules (within $d_{\text{link}}$ and climbing at most the station-transfer height $h_{\text{transfer}}$, *Walks*), the nearest first, moves onto that station, and the join is built again on the moved stations, its lifts laid out and its runs gated anew; it keeps them only when every system still builds and the networks are joined (owner rule: lifts ending close together share one station).
 - Two systems of one chain whose lift lines conflict with each other fail only **as a pair**: they exclude the chains that ride both lifts, not either system, and an excluded system keeps its run arc, so its run still serves a chain that does not ride its lift. The search keeps a set of branches, each the systems it excludes, and takes the chain of the least depth and then the least cost over all of them; a chain that holds an excluded pair replaces its branch by two, one without each of the two systems (W Lawler 1972), each starting at depth 0 since its exclusion may bring weaker systems into view. The chain built is thus the cheapest one that holds no excluded pair, and either system of a pair still serves in a chain without the other.
 - A branch leaves the search only when no chain is left even with every system it holds in view; systems only leave the graph and exclusions only grow, so such a branch never has a chain again. Every search step removes a system or excludes a pair held by the chain before it, so the search ends.
@@ -869,12 +859,12 @@ The networks are joined pair by pair, the largest pair first, until one remains.
 
 ## Graph edits
 
-All derived quantities (route, class, width, capacity, pylons, core membership) are functions of the geometry alone, so every edit determines them anew. A real slope's mapped difficulty (novice, easy, intermediate, advanced or expert; only confirmed downhill pistes of these grades are imported) and a real lift's published capacity and occupancy are taken as given instead, and so is a difficulty or capacity the user sets; such a value holds until an edit changes the object's geometry or a lift's type, and a slope without a set difficulty takes its class from the terrain.
+All derived quantities (route, class, width, capacity, pylons, core membership) are functions of the geometry alone, so every edit determines them anew. A real slope's mapped difficulty (its alpinfans grade folded into the three classes, novice as easy and expert as advanced; only confirmed downhill pistes of these grades are imported) and a real lift's published capacity and occupancy are taken as given instead, and so is a difficulty or capacity the user sets. A published or set capacity or occupancy holds until an edit changes the lift's geometry or type. An edit makes a line of steep300 $s$ steeper when its new steep300 $s'$ satisfies $(s' - s) \cdot 300\ \text{m} / 100 > \varepsilon_z$: its steepest 300 m window drops by more than the height tolerance $\varepsilon_z$ (*Height tolerance*) beyond what it dropped, since two measures of one stretch of terrain differ by less. A mapped or set class $\kappa$ holds through every edit of the slope's line while the edited line keeps $s' \le \text{cap300}_\kappa$ or is not made steeper, and beyond both the slope takes its class from the terrain (owner rule): an edit thus changes a class only where the terrain of the new line demands it, and a mapped grade whose real line already exceeds its class's cap holds while the edit makes the line no steeper. An edit is refused where it leaves a line beyond the black cap that it made steeper or newly built, so a mapped run beyond the black cap stays as it is under an edit that makes it no steeper (owner rule). A slope without a set difficulty takes its class from the terrain.
 
 **Node move.** A node is an endpoint cluster, and every endpoint in it moves with it:
 
 - each lift ending there is rebuilt by *Lifts: types, catenary, pylons, capacity*;
-- each run ending there or at a node a walk within the link distance joins to it is re-routed by *Sketch → slope routing*, with its previous line resampled to the 6 points of the sketches the router is fitted and its corridor learned on (*Validation*), so the fitted weights and the learned corridor hold for it, and only the moved end replaced.
+- each run ending there or at a node a walk within the link distance joins to it is re-routed by *Sketch → slope routing*, with its previous line resampled to the 6 points of the sketches the router is fitted and its corridor learned on (*Validation*), so the fitted weights and the learned corridor hold for it, and only the moved end replaced. It is routed as the slope's class (*Graph edits*), and as the next steeper class only where that class has no admitted route, so an edit never trades the class for a line that merely follows the previous one more closely.
 
 A moved run is therefore exactly as realistic as a drawn one. A run for which no descending route to the new position exists keeps its previous geometry exactly and detaches: its end stays at its old position as a node of its own, ready to be reconnected, for example by a lift. Nothing is interpolated.
 
@@ -893,7 +883,7 @@ A moved run is therefore exactly as realistic as a drawn one. A run for which no
 
 ## Route planning
 
-For a difficulty cap $\kappa_{\max}$, slopes harder than the cap are **removed from the graph before searching**, so "shortest, max red" is a true optimum over green/blue/red slopes, not a filtered result; walks and lifts are never removed.
+For a difficulty cap $\kappa_{\max}$, slopes harder than the cap are **removed from the graph before searching**, so "shortest, max red" is a true optimum over blue and red slopes, not a filtered result; walks and lifts are never removed.
 Each criterion is a lexicographic order of whole-number costs per edge, most important first:
 
 | Criterion | Costs, most important first |
@@ -910,65 +900,24 @@ A route needs two different nodes; a route from a node to itself is refused. Whe
 
 ## Names
 
-Every generated slope and lift is named after a real place near it, the named terrain points of the map first, followed by the neutral noun of its kind, with a place no other generated name holds and never with a number.
-Every word and form the rule reads is learned from the real names of the learning set (LRN), and each statistic is a one-sided binomial test at the 1 % level (W statistical convention):
+Every generated slope and lift is named after a real point of the map near it, followed by the neutral noun of its kind, with a place no other generated name holds and never with a number (owner rule); no word of a real lift or run name is ever read into a place.
 
-```math
-\operatorname{sig}(x, n, p) \iff P\left[\operatorname{Bin}(n, p) \ge x\right] \le 0.01
-```
+### Segments
 
-### Words of a name
-
-A name is read in Unicode canonical composition (NFC) without its invisible format characters (category Cf, such as the zero-width space), which no reader sees and which are no part of any word.
+A name is read in Unicode canonical composition (NFC) without its invisible format characters (category Cf, such as the zero-width space), which no reader sees.
 A name splits into station segments at a spaced hyphen, en dash or em dash, and a segment that lists places separated by commas splits into one segment per place; a trailing Arabic or Roman number of a segment is its ordinal and no part of it.
-A word is a maximal run of at least two letters, compared in lower case; a single letter is a label or an initial, not a word (a definition, shared by learning and naming).
-The learning statistics count presences, never repetitions: a word on one kind of object in one learning area, or a distinct word or segment of one area, so a name repeated along a mapped tour and a local place that names many objects of one area count once.
-The kinds are the five lift types and the slope; the groups are the lift, of any type, and the slope.
-Learning reads only the features the planner designs with: operating lifts and operating, confirmed downhill pistes.
 
-### Facility words and suffixes
+### Places
 
-With $x_k$ the presences of an item on kind (or group) $k$, $n = \sum_k x_k$ and $p_k$ the share of kind $k$ among all word presences, the item is **almost only** on $k$ when
-
-```math
-\operatorname{sig}(x_k, n, p_k) \;\wedge\; \operatorname{sig}(x_k, n, \tfrac12)
-```
-
-so it is both more frequent on $k$ than the kind's share predicts and present there more often than on all other kinds together, which needs presences in many areas.
-A **facility word** is a word almost only on one kind (LRN).
-A cut of a word into a stem and an ending, each at least a word long, joins a compound when the stem is a free word, one the names write on their own; with $p_{\text{free}}$ the share of free stems among all cuts of all words, an ending $e$ closing $n_e$ words, $c_e$ of them after a free stem, is **productive** when $\operatorname{sig}(c_e, n_e, p_{\text{free}})$.
-A **facility suffix** is a productive ending whose closed words are almost only on one group, counted as distinct words per area (LRN); a suffix that ends in another suffix of its group is no new suffix.
-
-### Toponymic generics
-
-A **function word** is a word written in lower case after the first word of a segment significantly more often than not, $\operatorname{sig}(x_{\text{lower}}, n, \tfrac12)$.
-A **head word** heads segments of several words more often than the share of heads among all word positions predicts.
-A **toponymic generic** is a productive ending or a head word that is no facility word, no function word and is or ends in no facility suffix, whose forms (the distinct words it closes and the distinct segments it heads, per area) lie on lifts and on slopes alike, almost only on neither group, in so many areas $m$ that the sign test of presence alone is significant, $\operatorname{sig}(m, m, \tfrac12)$ (LRN).
-
-### Common words
-
-A place names one spot: a word, cut before any facility suffix, that the names of so many learning areas $m$ hold that the sign test of presence alone is significant, $\operatorname{sig}(m, m, \tfrac12)$, describes rather than places ("Panoramabahn", "Les Chamois", "Nordabfahrt"); it is a **common word** (LRN), and every other word is **local**.
-
-### Places and anchors
-
-A segment loses its facility words, every word loses the longest facility suffix it ends in, and words starting in lower case or shorter than a word at either end of what remains are dropped as the name's function words and labels; what remains, as written, is a **place** when one of its words is or ends in a toponymic generic, or when one of its words of at least a word's letters is local ("Fimbabahn" names Fimba).
-A place sits where its name puts it: the first and the last segment of a lift name at its bottom and top station, the single segment of a lift name at its top station, every segment of a run name at its start, and every segment of a resort name at the resort's point.
-The names and positions are those of the source data: a real slope or lift names places by the name of its source feature, the feature of its kind, id and ends whose line lies nearest the source line (*Same object*), at that source line, whatever name or geometry the object has since, so a name that is not a source name is never a place.
-Every segment of the name of a resort of the design, ordinal removed, is a place at the resort's point too, with or without a generic: a resort is always a place for its own objects.
 A **real point** is a named terrain point of the map within the terrain window of a resort of the design: a peak, saddle, col, ridge, valley, hut, lake or locality, at its mapped position (a mapped line or outline at its vertex nearest the mean of its vertices), with its name as written; it is a place as it stands, whatever words it holds.
-A generated object is named after the real points and the places of the design's real slopes and lifts only; a resort's name, its own or another's, names a core area of the summary but never a slope or lift.
-
-### Reach
-
-For every place a real name of a learning area puts somewhere, its reach is the plain distance to the nearest place of the same text that another feature of the area or a resort's name puts elsewhere; the **reach** $r$ of real names is the upper typical percentile, p90 (W statistical convention), of these distances (LRN).
+The real points are the only places of a generated slope or lift; every segment of a resort's name, ordinal removed, is a place at the resort's point that names a core area of the summary but never a slope or lift.
 
 ### Choice and uniqueness
 
-A lift is named from its top station and a slope from its start and its end; the places are ordered by plain distance from the nearest anchor, the chord between the two points on the sphere whose degree of arc is derived from the frame's metres per degree (W equirectangular), and a place holding a digit names nothing.
-The places come in three tiers, each nearest first: the real points no farther than the reach $r$; the places of real names no farther than $r$; and every one of these beyond $r$.
+A lift is named from its top station and a slope from its start and its end; the real points are ordered by plain distance from the nearest anchor, nearest first, the chord between the two points on the sphere whose degree of arc is derived from the frame's metres per degree (W equirectangular), and a place holding a digit names nothing.
 Each place gives one candidate, the place followed by the neutral noun of the object's kind, the one pattern of a generated name (owner rule): Lift for a lift of any type, which keeps its name through a type change, and Run for a slope, whose name holds no difficulty ("Furgler Lift", "Furgler Run").
-The **place part** of a name is what its segments keep once a trailing type noun, facility words, facility suffixes and the function words and labels at either end are dropped, in lower case; "Plötzabahn", "Skiweg Plötza" and "Plötza Lift" all have the place part plötza.
-The name is the first candidate whose place parts are free: none equals a place part of a real name of the design, and none contains or is contained in a place part of any other generated or user-set name; real names share parts among themselves (Furglersee, Furglerblick) and so block only their own part, while two generated names never share one ("Plötza" beside "Plötzabahn").
+The **place parts** of a name are its segments once a trailing type noun and the ordinals are dropped, in lower case; "Plötza Lift" and "Plötza Run" both have the place part plötza.
+The name is the first candidate whose place parts are free: none equals a place part of a real name of the design, and none contains or is contained in a place part of any other generated or user-set name; real names share parts among themselves (Furglersee, Furglerblick) and so block only their own part, while two generated names never share one ("Plötza" beside "Plötzaboden").
 When every place is taken, the object keeps its placeholder until a later naming finds a free one.
 Unnamed lifts, then unnamed slopes, are named in id order, each against the names the design holds so far; a name, once given, is the object's own, and a name the user sets is never replaced.
 
@@ -1013,7 +962,7 @@ What matters is:
 3. Generated runs fall where real runs exist (precision).
 4. Where the inputs pass the opportunity screen, it usually proposes something (usefulness); since the screen proves no feasibility, the bar is a share below one.
 
-**Failure modes:** hidden halves that lie low produce little, since their small drops rank their candidate stations low and their gentle terrain labels a run novice, a class no generated run may have, so the label gate rejects it; on steep flanks a run that cannot keep within the 300 m cap of its class is rejected by the steep300 gate.
+**Failure modes:** hidden halves that lie low produce little, since their small drops rank their candidate stations low; on steep flanks a run that cannot keep within the 300 m cap of its class is rejected by the steep300 gate.
 
 **Connecting resorts.** Each must-join pair names one top station in each of two resorts: Piz Val Grondabahn in Ischgl and Champatsch I in Scuol, Gampbergbahn in Ski Arlberg and Alblittkopfbahn in Kappl, and Furglerblick in See and Pezidbahn in Serfaus Fiss Ladis. The network is that of both whole resorts, the lasso is the axis-aligned box around the two named top stations padded by 0.02°, 0.01° and 0.02° respectively (CHOICE), and the connect on that lasso adds every element it proposes. The pair is *joined* when afterwards both top stations lie in one strongly connected component of the graph without downhill lift rides, so a skier gets from either top to the other by skiing, walking and riding up alone. Each pair is also connected on 6 lassos (CHOICE) whose four sides each shift by a uniform share of up to a tenth of its padding (CHOICE), drawn from the seeds 0 to 5, since a lasso a user draws lies anywhere around the stations. The metrics are the share of joined pairs over every lasso and the *route rounds* of each connect, the batches of runs it routes one after another (MEAS).
 
@@ -1029,8 +978,8 @@ These thresholds are the minimum bar every re-learning and model change must kee
 | Connectivity | SCC gate cases; no walk ever rises beyond its rule and no chain of walks over steeper ground climbs more than $\varepsilon_z$ |
 | Automatic extension | usefulness ≥ 0.85: at least 85 % of the opportunity half-rebuild attempts propose a system, empty attempts counted apart; SCC gate in every non-empty attempt, never violated; every generated element strictly inside $A$; every generated lift strict, inside the extreme range of its type and at the carrier capacity of its type, with capacity never a gate; generated type mix within the room $m_\tau(n) = \min\{k : P(X_\tau \le k) \ge 0.99\}$ of the learned shares (*Build loop*) over the generated lifts whose line both a chairlift and a gondola may serve, the only lines the mix chooses a type for, measured and never enforced |
 | Capacity | with every published capacity hidden: median $\lvert \ln(\hat Q / Q) \rvert \le 0.16$, at least 65 % within ±25 % and 88 % within ±50 %, $\lvert$bias$\rvert \le 8$ %; per type median $\lvert \ln \rvert$ ≤ 0.13 for chairlifts and ≤ 0.14 for gondolas; surface lifts take their type's learned median, so they are bounded only by the type-median baseline below; aerial trams and funiculars reported, not gated, since their validation lifts are too few for a median to be stable; every gated median at most that of the type-median baseline of the same run, the type median rounded as every derived capacity is |
-| Names | every generated object of the half rebuilds and the connect cases is named after a place followed by the noun of its kind, and holds no digit and no place part that equals a real name's or contains or lies inside another generated name's; every extracted place holds a word that is or ends in a generic, or a local word, and only words of its name, cut before a facility suffix |
-| Connecting resorts | for each of the three must-join pairs of the validation of connecting resorts, the connect lasso around its two top stations and each of its jittered lassos joins them into one network a skier crosses both ways without riding a lift down, every time; every one of those connects takes at most 20 route rounds |
+| Names | every generated object of the half rebuilds and the connect cases is named after a real point followed by the noun of its kind, and holds no digit and no place part that equals a real name's or contains or lies inside another generated name's |
+| Connecting resorts | for each of the three must-join pairs of the validation of connecting resorts, the connect lasso around its two top stations and each of its jittered lassos joins them into one network a skier crosses both ways without riding a lift down, every time; every one of those connects takes at most 20 route rounds; no two runs it proposes lie side by side as one piste, and no run it proposes lies so beside a run of the design (*One piste per run*), 0 such pairs |
 
 ---
 

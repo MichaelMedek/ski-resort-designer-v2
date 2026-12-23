@@ -5,13 +5,16 @@ The blue run from the new top by the Bidnerspitze bent past the top of a new lif
 from it and 55 m above it, and joined it by nothing; a skier on that run could not reach the lift's runs.
 """
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import numpy as np
+import pytest
 from backtest import CONNECT_CASES, call, connect_session
 from test_propose import hand_ctx
 
 from skicore.constants import COORD_STEP_M
+from skicore.errors import ContractError
 from skicore.geo import pair_distance
 from skicore.junctions import Crossings, crossings, runs_of, search_of
 from skicore.kinds import GENERATABLE, SiteMeasure, StationRole
@@ -137,3 +140,32 @@ def _crossings(*, model: Model, rules: Rules) -> Crossings:
     ids = sorted(model.nodes)
     runs = runs_of(model=model, index={n: k for k, n in enumerate(ids)})
     return crossings(search=search_of(runs=runs, nodes=model.lonlats(ids=ids)), spacing=rules.calibration.grid_route_m)
+
+
+def test_a_crossing_on_a_vertex_reuses_it_and_no_chain_segment_has_zero_length(rules_text: str) -> None:
+    """Regression: the Connect backtest crashed after accept on a chain segment of no length (a mean grade of 0 / 0).
+
+    A crossing or landing within the coordinate step of a vertex is that vertex; a slope whose chain segment has no
+    length breaks the slope's contract.
+    """
+    s = connect_session(rules_text=rules_text, case=CONNECT_CASES[0])
+    for x in s.model.slopes.values():
+        for i, j in zip(x.breaks[:-1], x.breaks[1:], strict=True):
+            assert not np.all(x.coords[i : j + 1, :2] == x.coords[i, :2]), x.id
+    x = next(iter(s.model.slopes.values()))
+    twice = np.vstack((x.coords[:1], x.coords))
+    with pytest.raises(ContractError):
+        replace(
+            x, coords=twice, breaks=(0, 1, *(k + 1 for k in x.breaks[1:])), nodes=(x.nodes[0], "n_extra", *x.nodes[1:])
+        )
+
+
+def test_ski_arlberg_and_kappl_load_with_every_free_end_on_its_own_chain_once(rules_text: str) -> None:
+    """Regression: loading Ski Arlberg and Kappl crashed when a free run end landed on a node its own slope holds.
+
+    A free end never lands on its own slope or on its own place, so every slope joins distinct nodes in turn.
+    """
+    s = connect_session(rules_text=rules_text, case=CONNECT_CASES[1])
+    assert s.model.slopes
+    for x in s.model.slopes.values():
+        assert all(a != b for a, b in zip(x.nodes[:-1], x.nodes[1:], strict=True)), x.id

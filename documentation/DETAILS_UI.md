@@ -42,10 +42,10 @@ The loading card shows each step with a progress bar driven by real progress: ru
 
 | Element | Appearance | Meaning |
 |---|---|---|
-| **Slopes** | Coloured ribbons: 🟢 green, 🔵 blue, 🔴 red, ⚫ black | Ribbon width is the slope's real computed width |
+| **Slopes** | Coloured ribbons: 🔵 blue, 🔴 red, ⚫ black | Ribbon width is the slope's real computed width |
 | **Lifts** | Purple 3D cable with pylons and station markers | The cable hangs in a true catenary between pylons |
 | **Nodes** | White circles; purple for lift stations | Junctions where slopes and lifts meet |
-| **Walk connections** | Thin lines: green where walkable both ways, blue where downhill only | Walking or skating links between stations and slopes: short ones over level ground, longer ones only where the ground is as gentle as the easiest slopes, like a village street, and between two stations of one station complex like its stairs; never across a ridge or a hollow, however narrow, never steeply uphill, and walking on from one link to the next never climbs a slope either |
+| **Walk connections** | Thin lines: dark green where walkable both ways, blue where downhill only | Walking or skating links between stations and slopes: short ones over level ground, longer ones only where the ground is as gentle as the easiest slopes, like a village street, and between two stations of one station complex like its stairs; never across a ridge or a hollow, however narrow, never steeply uphill, and walking on from one link to the next never climbs a slope either |
 | **Proposals** | Dashed lines | Auto-extension suggestions you can accept |
 | **Selected object** | Highlighted outline | The object shown in the right panel |
 
@@ -59,12 +59,12 @@ The loading card shows each step with a progress bar driven by real progress: ru
 
 Type a resort name into 🔍 at the top of the sidebar and choose a match: **click** it, or press **Enter** for the highlighted one.
 
-- The map flies to the resort and loads exactly that resort from alpinfans: every operating lift except children's lifts (rope tows and moving carpets), material ropeways and railways, which are never imported, and every operating, confirmed downhill piste graded novice, easy, intermediate, advanced or expert that alpinfans lists for it. A lift or slope that alpinfans assigns to no ski area comes with the resort only where it continues the resort's own network, its end meeting one of the resort's slopes or lift stations directly or through other such lifts and slopes; one that meets nothing of the resort is never loaded, however close to it it lies. Another resort, even a bordering or overlapping one, loads only when you search and choose it too. A lift or slope that two chosen resorts share is loaded once.
+- The map flies to the resort and loads exactly that resort from alpinfans: every operating lift except children's lifts (rope tows and moving carpets), material ropeways and railways, which are never imported, and every operating, confirmed downhill piste graded novice, easy, intermediate, advanced or expert that alpinfans lists for it, a novice piste shown blue and an expert piste black. A lift or slope that alpinfans assigns to no ski area comes with the resort only where it continues the resort's own network, its end meeting one of the resort's slopes or lift stations directly or through other such lifts and slopes; one that meets nothing of the resort is never loaded, however close to it it lies. Another resort, even a bordering or overlapping one, loads only when you search and choose it too. A lift or slope that two chosen resorts share is loaded once.
 - Search again to add more resorts; you can load as many as you like and connect them yourself with slopes and lifts, or let 🤝 Connect join them.
 - The terrain is loaded around them: each resort with a margin of about 5 km. Resorts far apart get a terrain patch each instead of one large rectangle spanning the empty land between them, so the browser holds no more terrain than the resorts need. The 3D terrain you see is exactly the terrain the planner computes on, with OpenTopoMap tiles draped over it; outside the loaded terrain the map shows nothing, no base map and no flat map, so no invented terrain or wall appears.
 - **More terrain:** move the mouse onto an edge of the loaded terrain, and the edge lights up as a green line under a hand cursor. Click it to load the next stretch beyond it, 0.05° further (about 5.5 km north or south, about 3.8 km east or west); the work card shows its download and then the planner's steps (classifying slopes, building lifts, building the network) while the design is worked out again on the larger terrain, and its bar only ever moves forward. An edge where the terrain reaches the end of the data does not light up. This click is the only way to add terrain: a sketch, lift or lasso beyond the loaded terrain is refused, and the panel says so.
 - Everything loaded is fully editable: real objects behave exactly like the ones you draw.
-- Real slopes keep their mapped difficulty and real lifts their published capacity until an edit changes them, as ✏️ Edit describes. A real lift without a published capacity has its capacity estimated from its carriers, with the persons per chair or cabin it is mapped with where the map gives them, and otherwise exactly like the ones you draw.
+- Real slopes keep their mapped difficulty and real lifts their published capacity through edits, as ✏️ Edit describes. A real lift without a published capacity has its capacity estimated from its carriers, with the persons per chair or cabin it is mapped with where the map gives them, and otherwise exactly like the ones you draw.
 
 ![The lit south edge of Ischgl's terrain](images/terrain-edge.jpg)
 
@@ -82,7 +82,7 @@ The sidebar's **📊 Resort summary** shows one connected resort at a time. Each
 
 *Ischgl/Samnaun – Silvretta Arena and Scuol Motta Naluns loaded, not yet joined: the open picker lists both, Ischgl first as the larger, and the summary below shows Ischgl's figures and its unconnected slopes.*
 
-- **Resort picker:** the pill at the top names the shown resort; click it to open the list of every connected resort, the largest by lift length first, each with the share of its slope and lift length that is unconnected ("Ischgl · 20 % unconnected"), and click one to show it. It shows the largest one until you choose another, and again once the one you chose is joined into another or removed, or a loaded design replaces the current one. This picker is the only way to choose the shown resort.
+- **Resort picker:** the pill at the top names the shown resort; click it to open the list of every connected resort, the largest by lift length first, each with the share of its slope and lift length that is unconnected ("Ischgl · 20 % unconnected"), and click one to show it. A connected resort that joins several loaded resorts is one entry that counts every slope and lift of all of them and of the slopes and lifts that join them, named after all of them, the one most of its lifts come from first ("Serfaus Fiss Ladis + See"). It shows the largest one until you choose another, and again once the one you chose is joined into another or removed, or a loaded design replaces the current one. This picker is the only way to choose the shown resort.
 - **Counts:** its slopes and lifts.
 - **Elevation range** across its nodes.
 - **Slopes:** total length and drop, km per difficulty, greatest descent.
@@ -117,15 +117,14 @@ You do not pick a colour while drawing. The planner tries every difficulty and k
 
 If no difficulty can produce a slope near your sketch, no slope is created and the right panel names the least steep 300 m section the planner found, for example "the least steep 300 m section found is 30.4 %, cap 20.0 %".
 A sketch too long to route in the browser is refused, and the panel asks for a shorter one.
-No slope is ever built steeper over 300 m than the expert limit, because such a slope is no safe piste: an edit that would leave one (for example a drag of a steep mapped run) is refused, and the right panel names its steepness and the limit.
-A mapped run keeps its mapped line and difficulty however steep it is.
+No slope is ever built steeper over 300 m than the black limit, because there is no difficulty above black and such a slope is no piste: a sketch that only such a line can follow creates no slope and the right panel names the least steep 300 m section found and the cap, and an edit that would make a slope steeper than the black limit and steeper than it was is refused, and the right panel names its steepness and the limit.
+A mapped run keeps its mapped line and difficulty however steep it is, and a drag that leaves a mapped run beyond the black limit no steeper than it was is applied, so real runs stay as they are.
 
 | Colour | Meaning |
 |---|---|
-| 🟢 Green | Beginner |
 | 🔵 Blue | Easy |
 | 🔴 Red | Intermediate |
-| ⚫ Black | Advanced and expert |
+| ⚫ Black | Advanced |
 
 The class boundaries are learned from the runs of the real Alpine learning resorts and are consistent with the Austrian, German and Swiss piste norms (see [ALGORITHM.md](ALGORITHM.md)).
 
@@ -146,7 +145,7 @@ Wherever an end snaps, the slope on its final ends is checked again exactly like
 
 ![Slope details panel](images/slope-details.jpg)
 
-*The real Ischgl slope 14a seen closer, its panel open: mapped black (advanced and expert), with its elevations, length, drop, gradients, cross-slope, width and profile.*
+*The real Ischgl slope 14a seen closer, its panel open: mapped black (advanced), with its elevations, length, drop, gradients, cross-slope, width and profile.*
 
 Click any slope to open the right panel:
 
@@ -178,11 +177,11 @@ The connectivity warnings stay silent until the design has a core network, a lif
 | | |
 |---|---|
 | ![A slope that needs pushing](images/slope-needs-pushing.jpg) | ![A slope that needs heavy earthwork](images/slope-earthwork.jpg) |
-| *A sketch along the nearly level floor of the Paznaun above Ischgl: a green slope of 2.7 % average gradient, which a skier pushes along for 34 m of height.* | *A sketch down the steep flank below the Pardatschgrat: the sidehill makes even the narrowest piste of its difficulty cut a vertical side cut far deeper than real pistes cut.* |
+| *A sketch along the nearly level floor of the Paznaun above Ischgl: a blue slope of 2.7 % average gradient, which a skier pushes along for 34 m of height.* | *A sketch down the steep flank below the Pardatschgrat: the sidehill makes even the narrowest piste of its difficulty cut a vertical side cut far deeper than real pistes cut.* |
 
 ### Actions
 
-- **✏️ Edit:** set its name, and its difficulty (a slope) or its capacity in persons per hour (a lift); **✔️ Apply** or Enter keeps the changes, and Apply is offered while the name is not empty. What you type stays in the fields until you apply it or close the panel. A difficulty or capacity you choose is set even when it equals the value the planner worked out, and one you leave untouched stays worked out by the planner. A mapped, published or set difficulty or capacity holds until you move one of its nodes, and a capacity also until you change the lift's type; then it is worked out again from the new geometry and type, as for an object you draw, while a drag that puts a node back exactly where it stood, or a change to the type the lift already has, keeps it. The panel shows whether a value is mapped or edited, or worked out by the planner, and a mapped or set capacity exactly as given. A capacity is a whole positive number of persons per hour; any other is refused with its reason in the panel, while the new name is saved all the same.
+- **✏️ Edit:** set its name, and its difficulty (a slope) or its capacity in persons per hour (a lift); **✔️ Apply** or Enter keeps the changes, and Apply is offered while the name is not empty. What you type stays in the fields until you apply it or close the panel. A difficulty or capacity you choose is set even when it equals the value the planner worked out, and one you leave untouched stays worked out by the planner. A mapped or set difficulty holds when you move one of the slope's nodes as long as the moved slope stays within that difficulty's steepness limit or gets no steeper than it was; only beyond both, the difficulty is worked out again from the terrain. A published or set capacity holds until you move one of the lift's stations or change its type; then it is worked out again from the new geometry and type, as for a lift you draw, while a drag that puts a station back exactly where it stood, or a change to the type the lift already has, keeps it. The panel shows whether a value is mapped or edited, or worked out by the planner, and a mapped or set capacity exactly as given. A capacity is a whole positive number of persons per hour; any other is refused with its reason in the panel, while the new name is saved all the same.
 - **🗑️ Delete:** remove it after you confirm (undoable).
 - **✖️ Close:** back to the map.
 
@@ -190,9 +189,9 @@ The connectivity warnings stay silent until the design has a core network, a lif
 
 Real slopes and lifts keep their alpinfans names.
 Every slope and lift you draw or accept, and every real one the map leaves unnamed, is named after the real place nearest to it and the neutral noun of its kind: a lift after the place nearest its top station, a slope after the place nearest its start or its end, for example **Furgler Lift** for a lift to the top of the Furgler, **Fuorcla da Tasna Lift** or **Piz Tasna Run**.
-The places are first the named peaks, saddles, cols, ridges, valleys, huts, lakes and localities of OpenStreetMap around the loaded resorts, which the dataset holds next to the alpinfans slopes and lifts; then the map's names of the loaded slopes and lifts, where the map puts them (a lift named "Nockalmbahn" puts the place Nockalm at its top station), a name that lists several places separated by commas giving each of them on its own; a resort's name never names a slope or lift.
+The places are only the named peaks, saddles, cols, ridges, valleys, huts, lakes and localities of OpenStreetMap around the loaded resorts, which the dataset holds next to the alpinfans slopes and lifts; the names of real slopes and lifts and the resorts' names never name a slope or lift.
 The noun is Lift for every lift, so a type change keeps the name, and Run for every slope, so the name never states a difficulty; a name you give an object with ✏️ Edit stays its own and never names a place for anything else.
-No two generated names share a place: a new name never repeats the place of another generated or renamed object, not even inside a longer word (**Plötza Lift** never stands beside **Plötzaboden Run**), and never the place a real name is made of (no **Plötza Lift** beside the real Plötzaabfahrt); the noun may repeat, and a generated name never carries a number.
+No two generated names share a place: a new name never repeats the place of another generated or renamed object, not even inside a longer word (**Plötza Lift** never stands beside **Plötzaboden Run**), and never equals a real name in its place (no **Plötza Lift** beside a real lift named Plötza or Plötza Lift); the noun may repeat, and a generated name never carries a number.
 Proposals carry no names: the right panel describes them by kind and size. On ✅ Accept or ✅ Accept all each new slope and lift is created at once with a friendly placeholder, such as **New funny bear Lift** or **New quiet otter Run**, a combination no other object holds, and a moment later the planner renames it after its place, while you go on working; a name you set with ✏️ Edit before that stays yours. A design saved before the names arrived keeps its placeholders, and they are named when the design is loaded again.
 Where every place is already taken, which only a design of very many objects on very few places meets, a new object keeps its placeholder, and the next naming after an accept or a load gives it a place that has become free.
 An object keeps the name it got when it was created, through drags, type changes, saving and loading, and you can change it with ✏️ Edit at any time.
@@ -368,7 +367,7 @@ Click **🔗 Node editor** to show every node.
 
 ### Drag a node
 
-Drag any station or junction with the left mouse button (the right button still rotates the map); a drag released outside the map, or interrupted when the window loses focus, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a short walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one.
+Drag any station or junction with the left mouse button (the right button still rotates the map); a drag released outside the map, or interrupted when the window loses focus, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a short walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one. It is re-routed as its own difficulty, and as a harder one only where no slope of its difficulty reaches the new position, so a small drag keeps its colour unless the terrain along the new line demands another.
 A lift whose station is merely linked by a walk connection stays where it is, and so does a slope linked only by a longer walk.
 A slope that can no longer run downhill to the new position stays exactly as it was and detaches from the node, so you can reconnect it, for example with a lift. Dragging never crashes the app.
 Drop a node near another node, such as a slope end or a lift station, or near another slope's line, and it snaps there by the snap rule of building slopes, so what you dragged connects there. Such a drop is a connection, so where no slope at the dragged node can follow it there and nothing would connect, the panel refuses the whole drag and nothing changes.
@@ -405,7 +404,7 @@ Click anywhere on a slope to drop a new node there, for example to branch a new 
 
 1. Click **🧭 Route planner**.
 2. Click a **start node**, then an **end node**; the end must be another node than the start, or the panel says so.
-3. The best routes appear for each **maximum difficulty** (🟢 🔵 🔴 ⚫), under two criteria:
+3. The best routes appear for each **maximum difficulty** (🔵 🔴 ⚫), under two criteria:
 
 | Criterion | Picks the route with |
 |---|---|
@@ -413,7 +412,7 @@ Click anywhere on a slope to drop a new node there, for example to branch a new 
 | **Shortest slope** | the least distance skied and walked, never by riding a lift down where it could ski instead, and among equally short routes the gentlest descent |
 
 A route never leaves a slope to come back to it farther down: where two slopes cross or touch, it stays on the slope it is on.
-The difficulty selector means "use only slopes up to this colour". So "shortest, max red" really is the shortest route over green, blue and red slopes.
+The difficulty selector means "use only slopes up to this colour". So "shortest, max red" really is the shortest route over blue and red slopes.
 Browse routes with **◀ ▶**.
 The map draws the selected route as one thick, semi-transparent line that traces its slopes and lifts, 60 m wide and never thinner than 6 pixels with rounded ends, so it reads as an overlay wider than any piste, floating 100 m above the pistes and lifts it follows.
 Its colour names its criterion: bright cyan for the fewest lifts and bright gold for the shortest slope; a route that wins both criteria is cyan.

@@ -11,9 +11,8 @@ from typing import assert_never
 
 import numpy as np
 
-from skicore.classify import classify
 from skicore.connect import MIN_NETWORKS, components, connect_networks
-from skicore.derive import DeriveCache, measure_slope
+from skicore.derive import DeriveCache, measure_slope, slope_class
 from skicore.errors import Done, Refusal
 from skicore.fields import PlanGrid, lasso_fits, plan_grid
 from skicore.geo import F64, LocalFrame, frame_for
@@ -193,11 +192,7 @@ def design_classes(*, model: Model, window: DemWindow, rules: Rules, cache: Deri
         The class of every slope, by id.
     """
     return {
-        s.id: s.run_class(
-            terrain=classify(
-                steep300=measure_slope(slope=s, window=window, rules=rules, cache=cache).steep300, rules=rules
-            )
-        )
+        s.id: slope_class(slope=s, m=measure_slope(slope=s, window=window, rules=rules, cache=cache), rules=rules)
         for s in model.slopes.values()
     }
 

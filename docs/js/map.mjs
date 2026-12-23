@@ -102,7 +102,7 @@ const LAYERS = [
     type: "line",
     source: "hub-links",
     paint: {
-      "line-color": ["case", ["get", "both"], COLOUR_HEX.green, COLOUR_HEX.blue],
+      "line-color": ["case", ["get", "both"], ACCENT, COLOUR_HEX.blue],
       "line-width": 1.5,
       "line-dasharray": [2, 1],
     },

@@ -32,10 +32,10 @@ from skicore.width import cut_limit, slope_width
 # The side-gradient regression: its traverses, and the share of their earthwork the learned weights keep at most.
 SIDE_SKETCHES = 60
 SIDE_EARTH_SHARE = 0.97
-# The original app's constants: a 2.5 m excavator threshold and its (min, max) belt widths per colour.
+# The original app's constants: a 2.5 m excavator threshold and its (min, max) belt widths per colour of the three.
 OLD_THRESHOLD_M = 2.5
-OLD_BELTS = {"green": (10.0, 25.0), "blue": (20.0, 35.0), "red": (25.0, 40.0), "black": (20.0, 35.0)}
-OLD_WARNS_ABOVE = {"green": 50.0, "blue": 25.0, "red": 20.0, "black": 25.0}  # its documented side-slope triggers
+OLD_BELTS = {"blue": (20.0, 35.0), "red": (25.0, 40.0), "black": (20.0, 35.0)}
+OLD_WARNS_ABOVE = {"blue": 25.0, "red": 20.0, "black": 25.0}  # its documented side-slope triggers
 
 
 def _line(*, s: list[float], cross: list[float]) -> LineMeasure:
@@ -50,6 +50,7 @@ def _line(*, s: list[float], cross: list[float]) -> LineMeasure:
         grade=np.zeros(n - 1),
         steepness=np.asarray(cross, dtype=np.float64),
         cross=np.asarray(cross, dtype=np.float64),
+        bend=zeros,
         fall_bearing=zeros,
         length=float(ss[-1]),
         drop=0.0,
@@ -59,7 +60,7 @@ def _line(*, s: list[float], cross: list[float]) -> LineMeasure:
 
 
 def _e(*, cross: float, band: WidthBand, c_ok: float) -> float:
-    return excess_ratio(cross_slope=np.asarray([cross]), band=band, c_ok=c_ok).item()
+    return excess_ratio(cross_slope=np.asarray([cross]), bend=np.zeros(1), band=band, c_ok=c_ok).item()
 
 
 def test_the_excavation_beyond_the_cut_limit_matches_the_old_belt_formulas_by_hand() -> None:
@@ -121,7 +122,9 @@ def test_the_side_cut_is_the_edge_cut_at_the_built_width_of_the_worst_point(rule
     built = max(float(slope_width(cross_slope=np.asarray([worst]), band=band, c_ok=c_ok).item()), band.w_min)
     cut = side_cut(m=line, run_class=k, rules=rules)
     assert cut.height == pytest.approx(worst * built / 200.0)
-    assert cut.height == pytest.approx(float(np.max(edge_cut(cross_slope=np.asarray(cross), band=band, c_ok=c_ok))))
+    assert cut.height == pytest.approx(
+        float(np.max(edge_cut(cross_slope=np.asarray(cross), bend=np.zeros(len(cross)), band=band, c_ok=c_ok)))
+    )
     assert cut.length == pytest.approx(160.0)  # the four segments around the three unrealistic points
 
 
@@ -253,3 +256,22 @@ def test_the_router_prefers_the_lower_side_gradient_its_learned_weights_give(rul
     le_on, le_off = (sum(x[k][1] for k in same) for x in (on, off))
     assert le_on < SIDE_EARTH_SHARE * le_off
     assert float(np.median([on[k][2] for k in same])) < float(np.median([off[k][2] for k in same]))
+
+
+def test_a_level_piste_along_a_crest_fills_both_edges_and_on_a_planar_sidehill_cuts_as_before(rules: Rules) -> None:
+    """Regression: the edge depth read the centreline cross-slope alone, about 0 on a knife-edge crest.
+
+    A run along such a ridge looked free although its belt hangs in the air on both sides. The terrain across the line
+    is z + c x / 100 + k x^2 / 2: on a planar sidehill (k = 0) the edge lies c B / 200 off as before, on a crest (c = 0,
+    k < 0) both edges lie |k| B^2 / 8 below the level belt.
+    """
+    band = WIDTH_BAND[RunClass.INTERMEDIATE]
+    c_ok = rules.runs[RunClass.INTERMEDIATE].cross_ok
+    planar = edge_cut(cross_slope=np.asarray([30.0]), bend=np.zeros(1), band=band, c_ok=c_ok).item()
+    built = max(float(slope_width(cross_slope=np.asarray([30.0]), band=band, c_ok=c_ok).item()), band.w_min)
+    assert planar == pytest.approx(30.0 * built / 200.0)
+    crest = edge_cut(cross_slope=np.zeros(1), bend=np.asarray([-0.02]), band=band, c_ok=c_ok).item()
+    assert crest == pytest.approx(0.02 * band.w_max**2 / 8.0)
+    assert crest > 0.0
+    gully = edge_cut(cross_slope=np.zeros(1), bend=np.asarray([0.02]), band=band, c_ok=c_ok).item()
+    assert gully == pytest.approx(crest)

@@ -76,6 +76,12 @@ class Slope:
         elif loop := any(a == b for a, b in zip(self.nodes[:-1], self.nodes[1:], strict=True)):
             msg = f"slope {self.id}: a segment joins a node to itself"
             raise ContractError(msg)
+        elif any(
+            bool(np.all(self.coords[i : j + 1, :2] == self.coords[i, :2]))
+            for i, j in zip(self.breaks[:-1], self.breaks[1:], strict=True)
+        ):
+            msg = f"slope {self.id}: a segment between chain nodes has no length"
+            raise ContractError(msg)
         elif not loop:
             return
         else:
