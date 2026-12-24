@@ -24,6 +24,7 @@ env:
 
 jobs:
   pre-commit:
+    name: pre-commit · lint, types, architecture
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -41,6 +42,7 @@ jobs:
       - run: uv run pre-commit run --all-files --show-diff-on-failure
 
   data:
+    name: data · download EuroDEM + dataset from Hugging Face
     # Only what the tests read: the published EuroDEM file and the dataset snapshot, cached by their Hugging Face revisions.
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -68,6 +70,7 @@ jobs:
           uvx --from huggingface_hub==2.8.0 hf download MichaelMedek/alpinfans_ski_areas --repo-type dataset --local-dir data/hf
 
   unit-js:
+    name: unit · JS (node --test)
     # The tests that need no data run as soon as pre-commit passed, while the data may still download.
     needs: pre-commit
     runs-on: ubuntu-latest
@@ -83,6 +86,7 @@ jobs:
       - run: npm test --prefix tests/web
 
   pytest:
+    name: pytest · shard ${{ matrix.group }}/8
     needs: [pre-commit, data]
     runs-on: ubuntu-latest
     timeout-minutes: 40
@@ -102,10 +106,12 @@ jobs:
             data/hf
           key: ${{ needs.data.outputs.key }}
           fail-on-cache-miss: true
-      - run: uv sync --extra dev
+      # The data extra too: the data-build tests import scripts/build_data and its tile readers.
+      - run: uv sync --extra dev --extra data
       - run: uv run pytest --splits 8 --group ${{ matrix.group }}
 
   e2e:
+    name: e2e · Playwright shard ${{ matrix.shard }}/3
     needs: [pre-commit, data]
     runs-on: ubuntu-latest
     timeout-minutes: 30
