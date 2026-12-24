@@ -111,5 +111,5 @@ jobs:
           fail-on-cache-miss: true
       # The data extra too: the data-build tests import scripts/build_data and its tile readers.
       - run: uv sync --extra dev --extra data
-      # The shards balance by the test durations stored in .test_durations (`pytest --store-durations` refreshes them).
-      - run: uv run pytest --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration
+      # The 8 shards split the suite by test count.
+      - run: uv run pytest --splits 8 --group ${{ matrix.group }}
