@@ -89,7 +89,7 @@ const RESTRICTED = [
     selector: "AssignmentExpression[operator='??=']",
     message: "No `??=` default: access strictly and let a broken invariant throw.",
   },
-  // CLAUDE.md core principle 6: every case is an explicit if or else-if, and the final else only throws the unreachable error: `throw unreachable(subject);` where the type checker narrows the subject to never, else `throw new Error("unreachable: ...");`.
+  // CLAUDE.md's closed-sets principle: every case is an explicit if or else-if, and the final else only throws the unreachable error: `throw unreachable(subject);` where the type checker narrows the subject to never, else `throw new Error("unreachable: ...");`.
   {
     selector: "IfStatement > BlockStatement.alternate:not([body.length=1]:has(> ThrowStatement))",
     message: "An else that does work: name the case with else-if; the final else only throws the unreachable error.",

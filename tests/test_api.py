@@ -43,6 +43,7 @@ from skicore.constants import (
     COORD_STEP_M,
     EXTENSION_MARGIN_DEG,
     PERCENT,
+    PROJECT_VERSION,
     STEEP_LONG_M,
     WIDTH_BAND,
 )
@@ -331,7 +332,7 @@ def test_a_slope_with_two_four_and_eight_points_routes_with_one_class(hochzeiger
     info = hochzeiger.der().slopes[sid]
     assert sl["class"].text == info.run_class.value
     assert info.run_class == classify(steep300=info.m.steep300, rules=hochzeiger.rules)
-    assert info.m.steep300 <= hochzeiger.rules.runs[RunClass.ADVANCED].cap300
+    assert info.m.steep300 <= hochzeiger.rules.runs[RunClass.BLACK].cap300
 
 
 def test_the_route_job_finds_the_same_path_as_a_search_without_the_potential(
@@ -553,6 +554,36 @@ def test_a_project_file_that_breaks_the_schema_is_a_contract_error(hochzeiger: S
         )
 
 
+@pytest.mark.parametrize("version", ["previous", "current"])
+def test_a_project_file_naming_a_class_easy_intermediate_or_advanced_is_a_contract_error(
+    hochzeiger: Session, rules_text: str, version: str
+) -> None:
+    """Regression: the classes were stored as easy, intermediate and advanced; only blue, red and black exist.
+
+    A file of the version before the rename fails on its version, one of the current version on the class name.
+    """
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    doc = json_obj(value=load_json(text=text), where="project")
+    assert doc["version"] == PROJECT_VERSION
+    slopes = json_obj(value=doc["slopes"], where="project.slopes")
+    json_obj(value=slopes[next(iter(slopes))], where="project.slopes[0]")["difficulty"] = "intermediate"
+    if version == "previous":
+        doc["version"] = PROJECT_VERSION - 1
+        expected = "unknown format or version"
+    elif version == "current":
+        expected = "expected a run class or null"
+    else:
+        msg = f"unreachable: unknown version {version}"
+        raise ValueError(msg)
+    with pytest.raises(ContractError, match=expected):
+        call(
+            session=new_session(rules_json=rules_text, progress=no_progress),
+            method="design_summary",
+            args={"project_json": json.dumps(doc)},
+            buf=None,
+        )
+
+
 def test_the_route_planner_rides_a_lift_from_its_bottom_to_its_top(hochzeiger: Session) -> None:
     st_ = state(s=hochzeiger)
     lift = next(x for x in st_["lifts"] if x["type"].text != "surface_lift")
@@ -562,7 +593,7 @@ def test_the_route_planner_rides_a_lift_from_its_bottom_to_its_top(hochzeiger: S
         args={"start": lift["bottom"].text, "end": lift["top"].text},
         buf=None,
     )
-    assert out["routes"].keys() == {"easy", "intermediate", "advanced"}
+    assert out["routes"].keys() == {"blue", "red", "black"}
     for cls in sorted(out["routes"].keys()):
         for criterion in sorted(out["routes"][cls].keys()):
             route = out["routes"][cls][criterion]
@@ -830,7 +861,7 @@ def test_a_derived_capacity_is_rounded_to_100_and_a_published_one_stays_as_given
 def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_them(hochzeiger: Session) -> None:
     st = state(s=hochzeiger)
     slope = next(x for x in st["slopes"] if not x["source_id"].is_null)
-    other = next(c for c in ("advanced", "easy") if c != slope["class"].text)
+    other = next(c for c in ("black", "blue") if c != slope["class"].text)
     out = call(
         session=hochzeiger,
         method="edit",
@@ -1066,14 +1097,19 @@ def test_a_non_finite_number_in_a_request_is_a_contract_error(hochzeiger: Sessio
             call(session=hochzeiger, method="place_lift", args={"a": [bad, a[1]], "b": b, "type": "gondola"}, buf=None)
 
 
-def test_a_slope_is_never_wider_than_its_terrain_allows(hochzeiger: Session) -> None:
-    """Regression: neither traffic nor a class width ever widens a slope beyond its class's cut limit."""
+def test_a_slope_is_never_wider_than_its_terrain_allows_nor_narrower_than_its_class(hochzeiger: Session) -> None:
+    """Regression: neither traffic nor a class width ever widens a slope beyond its class's cut limit.
+
+    Regression: the shown width fell below the class's narrowest piste, which the earthwork was costed at; the width
+    shown is the width built, the terrain's within the class band.
+    """
     d = hochzeiger.der()
     short = 0
     for info in d.slopes.values():
         band = WIDTH_BAND[info.run_class]
         limit = terrain_width(cross_slope=info.m.cross, band=band, c_ok=hochzeiger.rules.runs[info.run_class].cross_ok)
-        assert np.all(info.width <= limit)
+        assert np.all(info.width <= np.maximum(limit, band.w_min))
+        assert np.all(info.width >= band.w_min)
         short += int(np.any(limit < band.w_max))
     assert short > 0  # the fixture has terrain narrower than a class maximum, where the terrain sets the width
 
@@ -1146,11 +1182,11 @@ def _slight_drag_keeps(*, s: Session, sid: str) -> bool:
 def test_a_slight_drag_keeps_blue_on_a_real_run_steeper_than_blues_cap(fresh: "Callable[[], Session]") -> None:
     """Regression: a 5 m drag dropped the mapped grade, so a blue run whose real line exceeds blue's cap turned red."""
     probe = fresh()
-    cap = probe.rules.runs[RunClass.EASY].cap300
+    cap = probe.rules.runs[RunClass.BLUE].cap300
     steep_blue = [
         k
         for k, x in sorted(probe.model.slopes.items())
-        if x.source is not None and x.difficulty == RunClass.EASY and probe.der().slopes[k].m.steep300 > cap
+        if x.source is not None and x.difficulty == RunClass.BLUE and probe.der().slopes[k].m.steep300 > cap
     ]
     assert steep_blue
     applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in steep_blue]
@@ -1160,9 +1196,7 @@ def test_a_slight_drag_keeps_blue_on_a_real_run_steeper_than_blues_cap(fresh: "C
 def test_a_slight_drag_keeps_red_on_a_real_red_run(fresh: "Callable[[], Session]") -> None:
     """Regression: the re-route of a slight drag took the class whose line followed the old one most closely."""
     s = fresh()
-    red = [
-        k for k, x in sorted(s.model.slopes.items()) if x.source is not None and x.difficulty == RunClass.INTERMEDIATE
-    ]
+    red = [k for k, x in sorted(s.model.slopes.items()) if x.source is not None and x.difficulty == RunClass.RED]
     assert red
     applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in red]
     assert any(applied)
@@ -1174,7 +1208,7 @@ def test_a_drag_re_routes_a_slope_as_its_own_class_and_never_steeper_than_it(fre
     The steeper line followed the old one more closely; the re-route now keeps its class and that class's cap.
     """
     s = fresh()
-    black = RunClass.ADVANCED
+    black = RunClass.BLACK
     sid = next(
         k
         for k, x in sorted(s.model.slopes.items())
@@ -1193,7 +1227,7 @@ def test_no_edit_builds_a_slope_steeper_than_the_black_cap(fresh: "Callable[[], 
     A real run already beyond the cap stays a run while an edit makes it no steeper than it was.
     """
     probe = fresh()
-    cap = probe.rules.runs[RunClass.ADVANCED].cap300
+    cap = probe.rules.runs[RunClass.BLACK].cap300
     steep = sorted(probe.der().slopes, key=lambda k: -probe.der().slopes[k].m.steep300)[:4]
     assert probe.der().slopes[steep[0]].m.steep300 > cap  # the fixture holds a real slope beyond the cap
     built = 0
@@ -1216,7 +1250,8 @@ def test_no_edit_builds_a_slope_steeper_than_the_black_cap(fresh: "Callable[[], 
                     if now[k] > cap
                 )
             elif "refused" in out:
-                assert out["refused"]["reason"].text == "too_steep", (sid, end, out.value)
+                # Refused as too steep, or as a drop whose every slope kept its line: the design stays as it was.
+                assert out["refused"]["reason"].text in {"too_steep", "drop_not_followed"}, (sid, end, out.value)
                 assert state(s=s).value == before.value
             else:
                 msg = f"unreachable: move_node answered {out.value}"
@@ -1230,7 +1265,7 @@ def test_a_sketch_only_a_line_steeper_than_black_can_follow_is_refused_and_chang
     The step is twice black's cap over one 300 m window and one cell wide, so no line down it keeps within any cap.
     """
     s = booted_session(rules_text=rules_text)
-    cap = s.rules.runs[RunClass.ADVANCED].cap300
+    cap = s.rules.runs[RunClass.BLACK].cap300
     step = 2.0 * cap * STEEP_LONG_M / PERCENT  # twice black's cap over one 300 m window, a single cell high
 
     def stepped(x: F64, y: F64) -> F64:
@@ -1933,4 +1968,4 @@ def test_a_slopes_segments_between_its_chain_nodes_add_up_to_the_slope(fresh: "C
         assert len(x["segments"]) == len(s.model.slopes[sid].nodes) - 1
         assert sum(g.m.length for g in info.segments) == pytest.approx(info.m.length, rel=1e-12)
         assert sum(g.m.drop for g in info.segments) == pytest.approx(info.m.drop, abs=1e-9)
-        assert {g["class"].value for g in x["segments"]} <= {"easy", "intermediate", "advanced"}
+        assert {g["class"].value for g in x["segments"]} <= {"blue", "red", "black"}

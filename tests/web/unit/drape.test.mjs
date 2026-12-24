@@ -1,5 +1,5 @@
-// The drape of the topo tiles on MapLibre's terrain mesh: flat where the window holds no data, draped where it holds data, cleared over the wall the mesh draws between them, after the real validity of every DEM cell, holes inside the window included.
-import { TILE_PX, demZoomOf, drapeOf, tileLat, tileLon } from "../../../docs/js/drape.mjs";
+// The terrain mesh MapLibre draws and the drape of the topo tiles on it: the mesh runs on level beyond the loaded terrain and around its holes, and the drape shows exactly over data, after the real validity of every DEM cell, holes inside the window included.
+import { TILE_PX, drapeOf, meshHeights, tileHeights, tileLat, tileLon } from "../../../docs/js/drape.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -76,121 +76,71 @@ const shows = (lon, lat) => {
   }
 };
 
-await test("tile geometry: edges of tile 0 and the DEM zoom two levels below, at most 12", () => {
+await test("tile geometry: edges of tile 0", () => {
   assert.equal(tileLon(0, 0), -180);
   assert.equal(tileLon(1, 0), 180);
   assert.ok(Math.abs(tileLat(0.5, 0)) < 1e-12);
-  assert.equal(demZoomOf(13), 11);
-  assert.equal(demZoomOf(1), 0);
-  assert.equal(demZoomOf(17), 12);
 });
 
 await test("a tile wholly over data shows whole, and outside the loaded terrain nothing shows", () => {
   assert.equal(drapeOf(pixelOf(10.04, 47.04).tile, heightAt).kind, "whole");
-  // Far beyond the window MapLibre lays the mesh flat at 0 m, and nothing shows there.
   assert.equal(drapeOf(pixelOf(9.5, 46.5).tile, heightAt).kind, "none");
   // Without any loaded terrain nothing holds data, so no tile shows.
   assert.equal(drapeOf(pixelOf(10.1, 47.1).tile, () => NaN).kind, "none");
 });
 
-await test("the drape shows only over data: cleared beyond the edge, over the wall to 0 m and inside an interior hole", () => {
+await test("the drape shows exactly over data: cleared beyond the edge and inside an interior hole, shown right up to both", () => {
   const lat = 47.04;
-  // Across the west edge: nothing beyond and on the edge, terrain inside.
   assert.equal(shows(WINDOW.west - 0.01, lat), false);
   assert.equal(shows(WINDOW.west - 0.0005, lat), false);
-  assert.equal(shows(WINDOW.west, lat), false);
-  assert.equal(shows(WINDOW.west + 0.0005, lat), false);
+  assert.equal(shows(WINDOW.west + 0.0005, lat), true);
   assert.equal(shows(WINDOW.west + 0.01, lat), true);
-  // Across the hole: terrain around it, nothing on its rim and at its floor; the hole's real cells decide, not a rectangle of the window.
+  // The hole's real cells decide, not a rectangle of the window.
   const holeLat = (HOLE.south + HOLE.north) / 2;
-  assert.equal(shows(HOLE.west - 0.01, holeLat), true);
-  assert.equal(shows(HOLE.west, holeLat), false);
+  assert.equal(shows(HOLE.west - 0.0005, holeLat), true);
+  assert.equal(shows(HOLE.west + 0.0005, holeLat), false);
   assert.equal(shows((HOLE.west + HOLE.east) / 2, holeLat), false);
-  assert.equal(shows(HOLE.east, holeLat), false);
-  assert.equal(shows(HOLE.east + 0.01, holeLat), true);
+  assert.equal(shows(HOLE.east + 0.0005, holeLat), true);
 });
 
-await test("inside the edge the cleared strip is as narrow as the mesh support at the coarsest DEM zoom the tile may lie on", () => {
-  const { tile, pixel } = pixelOf(WINDOW.west, 47.04);
-  const drape = drapeOf(tile, heightAt);
-  assert.equal(drape.kind, "masked");
-  const row = Math.floor(pixel / TILE_PX);
-  const edge = pixel % TILE_PX;
-  const line = [...drape.keep.subarray(row * TILE_PX, (row + 1) * TILE_PX)];
-  const firstShown = line.indexOf(1);
-  // Nothing shows west of the edge; at zoom 13 the tile may lie on DEM zooms 10 to 12, and a texel of zoom 10 spans 8 pixels, so terrain shows again within three such texels of the edge.
-  assert.ok(line.slice(0, edge + 1).every((flag) => flag === 0));
-  assert.ok(
-    firstShown > edge && firstShown - edge <= 3 * 8,
-    `first shown pixel ${String(firstShown)}, edge ${String(edge)}`,
-  );
-});
-
-await test("seen from far out, where the loaded terrain spans only a few coarse DEM texels, the terrain still shows", () => {
-  // At zoom 7 the mesh lies on DEM zooms 4 to 6, whose texels are 0.02 to 0.09 degrees wide: the window spans fewer than eight of them.
+await test("seen from far out, where the loaded terrain spans only a few coarse DEM texels, the terrain still shows on a mesh without a wall", () => {
+  // Regression: at coarse zooms the drape of a small window kept every pixel over data, so the topo tile hung on the wall the mesh dropped to 0 m beyond it.
   const scale = 2 ** 7;
   const phi = (47.1 * Math.PI) / 180;
-  const x = Math.floor(((10.1 + 180) / 360) * scale);
-  const y = Math.floor(((1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) / 2) * scale);
-  const drape = drapeOf({ z: 7, x, y }, heightAt);
+  const tile = {
+    z: 7,
+    x: Math.floor(((10.1 + 180) / 360) * scale),
+    y: Math.floor(((1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) / 2) * scale),
+  };
+  const drape = drapeOf(tile, heightAt);
   assert.equal(drape.kind, "masked");
   assert.ok(drape.keep.includes(1));
+  assert.ok(drape.keep.includes(0));
+  // Every sample, with data or without, lies at the height of the terrain.
+  assert.ok(meshHeights(tileHeights(tile, heightAt)).every((height) => height === HEIGHT_M));
 });
 
-await test("each tile decides from its own terrain whether it clears the wall, so a small rectangle elsewhere keeps no wall of a large one", () => {
-  // Regression: the wall was cleared only at DEM zooms where the smallest rectangle of the whole mosaic spanned eight texels, so a small rectangle anywhere left the walls of every large one standing at coarse zooms.
-  const wide = { west: 11, south: 46, east: 12, north: 47 };
-  const island = { west: 13, south: 46.5, east: 13.01, north: 46.51 };
+await test("the mesh runs on level from the nearest data sample beyond the edge and over a hole, and lies at 0 m in a tile without data", () => {
   /**
-   * The elevation of a large window and a tiny one far from it.
+   * Terrain rising eastward across the window, so the height of a sample tells its nearest data sample.
    * @param {number} lon - longitude
    * @param {number} lat - latitude
    * @returns {number} the elevation, NaN without data
    */
-  const mosaicHeight = (lon, lat) => {
-    const hasData = inside(wide, lon, lat) || inside(island, lon, lat);
-    const lacksData = !hasData;
-    if (hasData) {
-      return HEIGHT_M;
-    } else if (lacksData) {
-      return NaN;
-    } else {
-      throw new Error("unreachable: a point has data or not");
-    }
-  };
-  const zoom = 9;
-  /**
-   * The drape at a point at the coarse zoom and the pixel's index in it.
-   * @param {number} lon - longitude
-   * @param {number} lat - latitude
-   * @returns {boolean} whether the drape shows there
-   */
-  const showsAt = (lon, lat) => {
-    const scale = TILE_PX * 2 ** zoom;
-    const phi = (lat * Math.PI) / 180;
-    const column = Math.floor(((lon + 180) / 360) * scale);
-    const row = Math.floor(((1 - Math.log(Math.tan(phi) + 1 / Math.cos(phi)) / Math.PI) / 2) * scale);
-    const drape = drapeOf({ z: zoom, x: Math.floor(column / TILE_PX), y: Math.floor(row / TILE_PX) }, mosaicHeight);
-    const pixel = (row % TILE_PX) * TILE_PX + (column % TILE_PX);
-    switch (drape.kind) {
-      case "whole": {
-        return true;
-      }
-      case "none": {
-        return false;
-      }
-      case "masked": {
-        return drape.keep[pixel] === 1;
-      }
-      default: {
-        throw new Error("unreachable: a drape is whole, none or masked");
-      }
-    }
-  };
-  // On the large window's west edge the wall is cleared at this coarse zoom, and its inside shows.
-  assert.equal(showsAt(wide.west, 46.5), false);
-  assert.equal(showsAt(wide.west + 0.005, 46.5), false);
-  assert.equal(showsAt(wide.west + 0.3, 46.5), true);
-  // The tiny window covers less than a texel of these zooms, so it shows as draped.
-  assert.equal(showsAt((island.west + island.east) / 2, (island.south + island.north) / 2), true);
+  const rising = (lon, lat) => heightAt(lon, lat) + 10_000 * (lon - WINDOW.west);
+  const { tile, pixel } = pixelOf(WINDOW.west, 47.04);
+  const heights = tileHeights(tile, rising);
+  const mesh = meshHeights(heights);
+  const row = Math.floor(pixel / TILE_PX);
+  const line = [...heights.subarray(row * TILE_PX, (row + 1) * TILE_PX)];
+  const first = line.findIndex((height) => !Number.isNaN(height));
+  assert.ok(first > 0);
+  // West of the edge every sample takes the height of the first data sample of its row, the nearest one, and that sample keeps its own.
+  assert.ok(mesh.subarray(row * TILE_PX, row * TILE_PX + first + 1).every((height) => height === line[first]));
+  assert.ok(mesh.every((height) => Number.isFinite(height)));
+  // A hole takes the heights of its rim, never 0 m.
+  const hole = pixelOf((HOLE.west + HOLE.east) / 2, (HOLE.south + HOLE.north) / 2);
+  assert.ok(meshHeights(tileHeights(hole.tile, heightAt)).every((height) => height === HEIGHT_M));
+  // Far from the loaded terrain a tile holds no data and lies at the 0 m MapLibre lays beyond its DEM tiles.
+  assert.ok(meshHeights(tileHeights(pixelOf(9.5, 46.5).tile, heightAt)).every((height) => height === 0));
 });

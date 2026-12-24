@@ -247,7 +247,7 @@ def _python_sources() -> list[tuple[str, str]]:
 
 
 def test_every_else_is_the_unreachable_error_and_no_conditional_expression_exists() -> None:
-    """CLAUDE.md core principle 6, the gate over every Python source of the repo, embedded ones included."""
+    """CLAUDE.md's closed-sets principle, the gate over every Python source of the repo, embedded ones included."""
     found = [line for source, where in _python_sources() for line in _branch_violations(source=source, where=where)]
     assert not found, "\n".join(found)
 
@@ -273,7 +273,7 @@ def test_a_chain_without_its_final_else_and_embedded_python_are_judged() -> None
 
 
 def test_every_if_names_both_cases_or_guards() -> None:
-    """CLAUDE.md core principle 6 for a lone `if` over every project Python source but the hooks."""
+    """CLAUDE.md's closed-sets principle for a lone `if` over every project Python source but the hooks."""
     found = [
         line
         for source, where in _python_sources()
@@ -284,7 +284,7 @@ def test_every_if_names_both_cases_or_guards() -> None:
 
 
 def test_every_guard_is_closed_by_the_unreachable_error() -> None:
-    """CLAUDE.md core principle 6 for guards over every project Python source but the hooks."""
+    """CLAUDE.md's closed-sets principle for guards over every project Python source but the hooks."""
     found = [
         line
         for source, where in _python_sources()
@@ -485,8 +485,16 @@ def _library_names(*, tree: ast.Module, trees: dict[str, tuple[Path, ast.Module]
     return (plain | outside) - set(trees)
 
 
+def _chain_root(*, node: ast.expr) -> ast.expr:
+    """The expression an attribute chain starts from: `np` of `np.minimum.at`, so nested library names stay library."""
+    root = node
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    return root
+
+
 def _method_call_violations() -> list[str]:
-    """Every positional call of a project method, on any receiver but a library module.
+    """Every positional call of a project method, on any receiver but a library module or a name of one.
 
     A method shares its name with a builtin container's or a numpy array's only where the project defines no such
     method under that name for its own objects, so those names are left to the library.
@@ -510,7 +518,7 @@ def _method_call_violations() -> list[str]:
             and n.args
             and isinstance(n.func, ast.Attribute)
             and n.func.attr in methods
-            and not (isinstance(n.func.value, ast.Name) and n.func.value.id in library)
+            and not (isinstance(root := _chain_root(node=n.func.value), ast.Name) and root.id in library)
         ]
         out += [f"{path.relative_to(ROOT)}:{n.lineno}: positional call of {ast.unparse(n.func)}" for n in calls]
     return sorted(out)
@@ -535,7 +543,7 @@ def test_no_learning_script_reads_a_hand_design(name: str) -> None:
     assert not [v for v in VALIDATION_ONLY if v in text]
 
 
-# CLAUDE.md principle 7: every planning value is learned or derived; CHOICE tags only architecture and protocol values.
+# CLAUDE.md's provenance principle: every planning value is learned or derived; CHOICE tags architecture and protocol.
 HAND_SET = re.compile(r"CHOICE|hand-set|hand-tuned|not fitted", re.IGNORECASE)
 
 

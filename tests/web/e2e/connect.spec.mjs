@@ -1,5 +1,5 @@
 /*
-A lasso holding nodes of two resorts joins them by slopes: the three neighbouring pairs the owner named (shared with the Python test, which proves a skier crosses the join both ways without riding a lift down), on the local data build and the cached DEM, with real mouse input.
+A lasso holding nodes of two resorts joins them by slopes: the three neighbouring pairs the owner named (shared with the Python test, which proves a skier crosses the join both ways without riding a lift down), on the local data build and the cached DEM, with real mouse input. The Zugspitze and Ehrwald, which rock walls part, join only by lifts skiers ride down, with no slope.
 The lasso is the box around a named top station of each resort; the extension finishes within the budget from the closing double-click (loading the resorts is not timed), and the route planner finds a route from one top station to the other and back, each way at least one without riding a lift down.
 */
 import { HAS_DEM, LOCAL_HF } from "./routes.mjs";
@@ -130,7 +130,35 @@ for (const { ends, pad_deg: PAD_DEG } of CASES) {
       expect(found.length).toBeGreaterThan(0);
       expect(found.some((route) => ridesNoLiftDown(route))).toBe(true);
     }
+    // The connect time against the hard limit, reported with the result.
+    test.info().annotations.push({ type: "connect ms", description: String(elapsed) });
     expect(elapsed).toBeLessThanOrEqual(BUDGET_MS);
     await expectHealthy(page, errors);
   });
 }
+
+// The Zugspitze and Ehrwald: the Zugspitzplatt lies in a bowl that rock walls close inside the lasso, so nothing comes
+// down from it to Ehrwald by slope (owner rule). A box over both, west, south, east and north.
+const ZUGSPITZE = "Gletscher-Skigebiet Zugspitze, Ski resort Zugspitze";
+const EHRWALD = "Skigebiet Ehrwalder Wettersteinbahnen";
+/** @type {[number, number, number, number]} */
+const ZUGSPITZE_EHRWALD = [10.915, 47.39, 11.012, 47.462];
+
+test("a lasso from the Zugspitze to Ehrwald finds no slope and joins them by lifts skiers ride down within the budget", async ({
+  page,
+}) => {
+  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
+  test.setTimeout(900_000);
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
+  await loadRow(page, localRow(ZUGSPITZE));
+  await loadRow(page, localRow(EHRWALD));
+  const elapsed = await lassoBox(page, "🤝 Connect", ZUGSPITZE_EHRWALD, TIMEOUT_BUDGETS * BUDGET_MS);
+  const { proposals } = await appState(page);
+  expect(proposals.length).toBeGreaterThan(0);
+  // Hard: a single proposed slope, of a join by slopes and uphill lifts, fails at once.
+  expect(proposals.flatMap((proposal) => proposal.slopes)).toEqual([]);
+  expect(proposals.every((proposal) => proposal.ridden_down)).toBe(true);
+  test.info().annotations.push({ type: "connect ms", description: String(elapsed) });
+  expect(elapsed).toBeLessThanOrEqual(BUDGET_MS);
+  await expectHealthy(page, errors);
+});

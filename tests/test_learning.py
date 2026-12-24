@@ -119,11 +119,11 @@ def test_a_lift_two_learning_domains_share_counts_once_with_both_contexts() -> N
     shared = (Kind.LIFT.value, "shared", b"stations")
     alone = (Kind.LIFT.value, "alone", b"stations")
     first = LiftContext(
-        back=frozenset({RunClass.EASY}), classes=frozenset({RunClass.EASY}), connect=False, summit=True, valley=False
+        back=frozenset({RunClass.BLUE}), classes=frozenset({RunClass.BLUE}), connect=False, summit=True, valley=False
     )
     second = LiftContext(
-        back=frozenset({RunClass.INTERMEDIATE}),
-        classes=frozenset({RunClass.INTERMEDIATE}),
+        back=frozenset({RunClass.RED}),
+        classes=frozenset({RunClass.RED}),
         connect=True,
         summit=True,
         valley=False,
@@ -135,7 +135,7 @@ def test_a_lift_two_learning_domains_share_counts_once_with_both_contexts() -> N
     got = combined_lifts(per=per)
     assert len(got) == 2
     joined = got[[alone, shared].index(shared)]
-    assert joined.back == frozenset({RunClass.EASY, RunClass.INTERMEDIATE})
+    assert joined.back == frozenset({RunClass.BLUE, RunClass.RED})
     assert joined.connect
     assert len(joined.classes) == 2
 

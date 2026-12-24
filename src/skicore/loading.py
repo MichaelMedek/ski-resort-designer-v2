@@ -24,9 +24,9 @@ from skicore.errors import ContractError
 from skicore.geo import F64, ball_pairs, frame_for, pair_distance, row_blocks
 from skicore.junctions import frame_pad, terrain_height
 from skicore.kinds import Kind, LiftType, RunClass, Stage
-from skicore.landing import insert_node, nearest_slope, push_at_rest
+from skicore.landing import insert_node, line_through, nearest_slope, push_at_rest
 from skicore.lifts import lower_first
-from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source
+from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source, frozen_map
 from skicore.polyline import hausdorff, resample
 from skicore.progress import Progress
 from skicore.rules import Rules
@@ -567,19 +567,65 @@ def _landed(*, model: Model, nid: str, window: DemWindow, rules: Rules) -> Model
     """One end put on every slope line within the merge distance of it, nearest first.
 
     An end lands on each such line, not only the nearest, so landing the design once more changes nothing and a saved
-    design loads as it was saved. A line it landed on holds a node it lands with, so it is never landed on twice.
+    design loads as it was saved. A line it landed on holds a node it lands with, so it is never landed on twice. An
+    end that cannot move onto the line has the line led through it instead, and where neither glides the line keeps
+    no split node: the end beside it stays a stop of that run, which a node at its foot would take away, as no walk
+    joins two nodes neither of which is a station.
     """
     out, at, held = model, nid, frozenset({nid})
-    on = nearest_slope(model=out, lonlat=out.nodes[at].lonlat, within=rules.hubs.merge_m, besides=held)
+    apart: frozenset[str] = frozenset()
+    on = _line_beside(model=out, at=at, besides=(held, apart), rules=rules)
     while isinstance(on, str):
         split = insert_node(model=out, slope_id=on, at=out.nodes[at].lonlat, merge_m=rules.hubs.merge_m, window=window)
-        out = _substituted(
-            model=split.model, old=at, new=split.new_id, fresh=split.new_id not in out.nodes, on=(window, rules)
-        )
-        at = _now(model=out, old=at, new=split.new_id)
-        held |= {split.new_id, at}
-        on = nearest_slope(model=out, lonlat=out.nodes[at].lonlat, within=rules.hubs.merge_m, besides=held)
+        fresh = split.new_id not in out.nodes
+        landed = _substituted(model=split.model, old=at, new=split.new_id, fresh=fresh, on=(window, rules))
+        kept = at not in landed.nodes or not fresh
+        if kept:
+            out = landed
+            at = _now(model=out, old=at, new=split.new_id)
+            held |= {split.new_id, at}
+        elif not kept:
+            out = _through(model=out, slope_id=on, node_id=at, on=(window, rules))
+            apart |= {on}
+        else:
+            assert_never(kept)
+        on = _line_beside(model=out, at=at, besides=(held, apart), rules=rules)
     return out
+
+
+def _through(*, model: Model, slope_id: str, node_id: str, on: tuple[DemWindow, Rules]) -> Model:
+    """The design with the slope's line led through the node, unless that makes it need more push beyond the noise.
+
+    A real slope skied as mapped stays so: its line is led through the node only within the same-object distance.
+    """
+    window, rules = on
+    led = line_through(model=model, slope_id=slope_id, node_id=node_id, window=window)
+    was, now = model.slopes[slope_id], led.slopes[slope_id]
+    tol, end_tol = same_object_tol(rules=rules), mapped_end_tol(rules=rules)
+    mapped = now.on_mapped_line(tol=tol, end_tol=end_tol) or not was.on_mapped_line(tol=tol, end_tol=end_tol)
+    before = push_at_rest(slope=was, window=window, rules=rules)
+    glides = push_at_rest(slope=now, window=window, rules=rules) <= before + rules.hubs.level_eps_m
+    keeps = mapped and glides
+    if keeps:
+        return led
+    elif not keeps:
+        return model
+    else:
+        assert_never(keeps)
+
+
+def _line_beside(*, model: Model, at: str, besides: tuple[frozenset[str], frozenset[str]], rules: Rules) -> str | None:
+    """The nearest slope line within the merge distance of a node, but those through the held nodes or set apart.
+
+    Args:
+        model: The design.
+        at: The node.
+        besides: The nodes whose slopes it never lands on again, and the slopes it cannot land on.
+        rules: The learned merge distance.
+    """
+    held, apart = besides
+    view = replace(model, slopes=frozen_map(d={k: x for k, x in model.slopes.items() if k not in apart}))
+    return nearest_slope(model=view, lonlat=model.nodes[at].lonlat, within=rules.hubs.merge_m, besides=held)
 
 
 def _now(*, model: Model, old: str, new: str) -> str:
@@ -597,7 +643,8 @@ def _substituted(*, model: Model, old: str, new: str, fresh: bool, on: tuple[Dem
     """The design with a node replaced by a new split node, unless a lift or a slope would then end on itself.
 
     A slope keeps its vertices between its ends as mapped; its end vertex moves onto the new node, unless that makes a
-    slope need more pushing than it did (Glide), and then the node stays where it is.
+    slope need more pushing than it did beyond the height noise (Glide), and then the node stays where it is: no walk
+    joins two slope nodes, so a refusal within the noise would leave slopes that meet apart.
     """
     window, rules = on
     lifts = {k: x for k, x in model.lifts.items() if old in {x.bottom, x.top}}
@@ -613,7 +660,7 @@ def _substituted(*, model: Model, old: str, new: str, fresh: bool, on: tuple[Dem
         eps = rules.hubs.level_eps_m
         pushes = all(
             push_at_rest(slope=moved[k], window=window, rules=rules)
-            <= max(push_at_rest(slope=x, window=window, rules=rules), eps)
+            <= push_at_rest(slope=x, window=window, rules=rules) + eps
             for k, x in slopes.items()
         )
         return _if_gliding(pushes=pushes, model=model, done=(old, new, lifts, moved))

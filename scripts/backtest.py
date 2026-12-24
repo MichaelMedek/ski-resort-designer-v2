@@ -46,6 +46,7 @@ from skicore.connect import crossing_class
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
+    CONNECT_ROUNDS_MAX,
     M_PER_KM,
     PERCENT,
     PROTOCOL_SEED,
@@ -109,8 +110,6 @@ CAPACITY_WITHIN = (0.25, 0.5)
 # Per type; aerial trams and funiculars have fewer than 10 validation lifts and are reported, not gated.
 # A surface lift's estimate is its type's learned median, so only the type-median baseline bounds it.
 CAPACITY_TYPE_MEDIAN_MAX = {LiftType.CHAIRLIFT: 0.13, LiftType.GONDOLA: 0.14}
-# Connecting resorts: the route rounds of one connect, on every lasso of the protocol.
-CONNECT_ROUNDS_MAX = 20
 PROTOCOLS = ("router", "pylons", "half", "connect", "capacity", "naming", "learning")
 
 Box = tuple[float, float, float, float]

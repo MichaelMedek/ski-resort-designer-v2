@@ -45,7 +45,7 @@ const segment = {
   drop: 95,
   mean_grade: 22.6,
   steep100: 31,
-  class: "intermediate",
+  class: "red",
   push: null,
   earthwork: { height: 4.8, length: 120 },
 };
@@ -55,7 +55,7 @@ const flat = {
   drop: 6,
   mean_grade: 2,
   steep100: 2.5,
-  class: "easy",
+  class: "blue",
   push: 12,
   earthwork: null,
 };

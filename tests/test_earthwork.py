@@ -64,14 +64,14 @@ def _e(*, cross: float, band: WidthBand, c_ok: float) -> float:
 
 
 def test_the_excavation_beyond_the_cut_limit_matches_the_old_belt_formulas_by_hand() -> None:
-    """H = c B / 200 at B = max(W, W_min); V = B (H - H_th)^2 / (4 H) against V_ok = H_th W_max / 4."""
+    """H = c W / 200 at the width W, never below W_min; V = W (H - H_th)^2 / (4 H) against V_ok = H_th W_max / 4."""
     band = WidthBand(w_max=40.0, w_min=25.0)
     c_ok = 10.0  # H_th = 10 * 40 / 200 = 2 m, V_ok = 2 * 40 / 4 = 20 m^3/m
     assert cut_limit(band=band, c_ok=c_ok) == pytest.approx(2.0)
     assert _e(cross=0.0, band=band, c_ok=c_ok) == pytest.approx(0.0)  # level ground
     assert _e(cross=5.0, band=band, c_ok=c_ok) == pytest.approx(0.0)  # full width, H = 1 m
     assert _e(cross=16.0, band=band, c_ok=c_ok) == pytest.approx(0.0)  # W = 25 m = W_min, H = 2 m: exactly at the limit
-    # c = 32: B = W_min = 25, H = 4, V = 25 * 2^2 / 16 = 6.25, e = 0.3125
+    # c = 32: W = W_min = 25, H = 4, V = 25 * 2^2 / 16 = 6.25, e = 0.3125
     np.testing.assert_allclose(_e(cross=32.0, band=band, c_ok=c_ok), 6.25 / 20.0)
     # c = 80: H = 10, V = 25 * 8^2 / 40 = 40, e = 2; a cut beyond the limit is the same on either side
     np.testing.assert_allclose(_e(cross=80.0, band=band, c_ok=c_ok), 2.0)
@@ -91,7 +91,7 @@ def test_the_cut_limit_starts_where_the_old_app_warned() -> None:
 
 def test_a_generated_line_may_cross_unrealistic_earthwork_only_on_a_short_stretch(rules: Rules) -> None:
     """The gate: a stretch where the cut beyond the limit exceeds a whole normal grading may be 100 m long, not more."""
-    k = RunClass.INTERMEDIATE
+    k = RunClass.RED
     s = [0.0, 50.0, 100.0, 150.0, 200.0, 250.0, 300.0]
     short = _line(s=s, cross=[0.0, 200.0, 200.0, 200.0, 0.0, 0.0, 0.0])
     long = _line(s=s, cross=[0.0, 200.0, 200.0, 200.0, 200.0, 0.0, 0.0])
@@ -111,15 +111,16 @@ def test_a_generated_line_may_cross_unrealistic_earthwork_only_on_a_short_stretc
 def test_the_side_cut_is_the_edge_cut_at_the_built_width_of_the_worst_point(rules: Rules) -> None:
     """Owner rule: the heavy-earthwork warning reads as the old app's excavator warning, H = |c| B / 200.
 
-    H is taken at the worst point, with B = max(W, W_min) the width the piste is built at.
+    H is taken at the worst point, with W the one width the piste is shown and built at.
     """
-    k = RunClass.EASY
+    k = RunClass.BLUE
     band, c_ok = WIDTH_BAND[k], rules.runs[k].cross_ok
     s = [0.0, 40.0, 80.0, 120.0, 160.0, 200.0]
     cross = [10.0, 150.0, -230.0, 180.0, 20.0, 5.0]
     line = _line(s=s, cross=cross)
     worst = abs(cross[2])
-    built = max(float(slope_width(cross_slope=np.asarray([worst]), band=band, c_ok=c_ok).item()), band.w_min)
+    built = float(slope_width(cross_slope=np.asarray([worst]), band=band, c_ok=c_ok).item())
+    assert built == band.w_min  # the steep sidehill narrows the piste to its class minimum, never below
     cut = side_cut(m=line, run_class=k, rules=rules)
     assert cut.height == pytest.approx(worst * built / 200.0)
     assert cut.height == pytest.approx(
@@ -263,10 +264,10 @@ def test_a_level_piste_along_a_crest_fills_both_edges_and_on_a_planar_sidehill_c
     is z + c x / 100 + k x^2 / 2: on a planar sidehill (k = 0) the edge lies c B / 200 off as before, on a crest (c = 0,
     k < 0) both edges lie |k| B^2 / 8 below the level belt.
     """
-    band = WIDTH_BAND[RunClass.INTERMEDIATE]
-    c_ok = rules.runs[RunClass.INTERMEDIATE].cross_ok
+    band = WIDTH_BAND[RunClass.RED]
+    c_ok = rules.runs[RunClass.RED].cross_ok
     planar = edge_cut(cross_slope=np.asarray([30.0]), bend=np.zeros(1), band=band, c_ok=c_ok).item()
-    built = max(float(slope_width(cross_slope=np.asarray([30.0]), band=band, c_ok=c_ok).item()), band.w_min)
+    built = float(slope_width(cross_slope=np.asarray([30.0]), band=band, c_ok=c_ok).item())
     assert planar == pytest.approx(30.0 * built / 200.0)
     crest = edge_cut(cross_slope=np.zeros(1), bend=np.asarray([-0.02]), band=band, c_ok=c_ok).item()
     assert crest == pytest.approx(0.02 * band.w_max**2 / 8.0)

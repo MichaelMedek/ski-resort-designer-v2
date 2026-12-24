@@ -275,36 +275,6 @@ class Near:
     d: F64
     t: F64
 
-    def within(self, *, radius: float) -> "Near":
-        """The pairs at most a distance apart; a pair's distance is the same whatever radius found it.
-
-        Args:
-            radius: The distance, m, at most the one the pairs were found within.
-
-        Returns:
-            Those pairs, in order.
-        """
-        return self._kept(keep=self.d <= radius)
-
-    def of(self, *, points: Arr) -> "Near":
-        """The pairs of the given points only.
-
-        Args:
-            points: Per point whether its pairs count.
-
-        Returns:
-            Those pairs, in order.
-        """
-        return self._kept(keep=points[self.p])
-
-    def _kept(self, *, keep: Arr) -> "Near":
-        """The pairs where keep holds, in order.
-
-        Args:
-            keep: Per pair whether it stays.
-        """
-        return Near(p=self.p[keep], g=self.g[keep], d=self.d[keep], t=self.t[keep])
-
 
 def near_segments(*, search: Search, points: F64, radius: float) -> Near:
     """Every (point, segment) pair at most `radius` apart, measured at the point's latitude.
@@ -407,8 +377,8 @@ def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64
 def crossings(*, search: Search, spacing: float) -> Crossings:
     """Every place where two runs meet between their chain nodes, once per place.
 
-    A meeting at a chain node of either run is that node: the runs share it, the node is a stop of the other run, or
-    a walk joins the two nodes there, so only meetings between the chain nodes of both runs make a crossing.
+    A meeting at a chain node of either run is that node: the runs share it or the node is a stop of the other run (no
+    walk joins two run nodes), so only meetings between the chain nodes of both runs make a crossing.
 
     Args:
         search: The runs and their frame.

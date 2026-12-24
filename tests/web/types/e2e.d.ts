@@ -59,6 +59,7 @@ interface PlannerProposal {
   id: string;
   slopes: PlannerSlope[];
   lifts: PlannerLift[];
+  ridden_down: boolean;
 }
 
 /**
@@ -170,5 +171,6 @@ type ProgressValue = number | "end";
 interface HarnessGlobals {
   harnessApp: HarnessApp;
   harnessLongTasks: LongTask[];
+  harnessDialogs: LongTask[];
   harnessProgress: { loading: ProgressValue[]; work: ProgressValue[] };
 }

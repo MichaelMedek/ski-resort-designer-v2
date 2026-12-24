@@ -15,7 +15,6 @@ from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
 from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
-from skicore.graph import SkiGraph
 from skicore.kinds import RUN_CLASS_ORDER, LiftOrigin, LiftType, Outcome, RefusalReason, RunClass
 from skicore.landing import EditResult, point_z, points_z
 from skicore.lifts import LiftGeometry, LiftLine, build, lower_first
@@ -172,7 +171,7 @@ def beyond_black(
         steep300: The steepest 300 m window of every slope before and after the edit, %.
         rules: The learned rules with black's cap and the terrain's height noise.
     """
-    cap = rules.runs[RunClass.ADVANCED].cap300
+    cap = rules.runs[RunClass.BLACK].cap300
     was, now = steep300
     steepest = next(
         (
@@ -796,26 +795,13 @@ def _left_end(*, b: Builder, node: str, moved: str, at: F64) -> str:
         raise ValueError(msg)
 
 
-def _hub_linked_ends(*, model: Model, graph: SkiGraph, node_id: str) -> list[tuple[str, int]]:
-    """(slope id, end index 0 or -1) of slopes whose end node a walk within the link distance joins to the node."""
-    linked = graph.link_partners(node_id=node_id)
-    return [
-        (s.id, end)
-        for s in model.slopes.values()
-        if node_id not in s.nodes
-        for end in (0, -1)
-        if s.nodes[end] in linked
-    ]
-
-
-def move_node(*, model: Model, graph: SkiGraph, node_id: str, to: F64, ctx: EditContext) -> Done[EditResult] | Refusal:
-    """Move a node: every lift at it is rebuilt, every slope ending there or hub-linked to it is re-routed.
+def move_node(*, model: Model, node_id: str, to: F64, ctx: EditContext) -> Done[EditResult] | Refusal:
+    """Move a node: every lift at it is rebuilt, every slope through it is re-routed, and nothing else moves.
 
     Slopes that cannot follow keep their geometry and detach. The move is refused only if a lift would lose its layout.
 
     Args:
         model: The design.
-        graph: The derived graph, whose walks within the link distance tell which slope ends follow the node.
         node_id: The node to move.
         to: Its new place, lon and lat.
         ctx: The terrain window, rules and derive cache the edit plans on.
@@ -826,12 +812,12 @@ def move_node(*, model: Model, graph: SkiGraph, node_id: str, to: F64, ctx: Edit
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
     elif isinstance(z, float):
         node = Node(id=node_id, lon=float(to[0]), lat=float(to[1]), z=z)
-        return _move_to(model=model, graph=graph, node=node, ctx=ctx)
+        return _move_to(model=model, node=node, ctx=ctx)
     else:
         assert_never(z)
 
 
-def _move_to(*, model: Model, graph: SkiGraph, node: Node, ctx: EditContext) -> Done[EditResult] | Refusal:
+def _move_to(*, model: Model, node: Node, ctx: EditContext) -> Done[EditResult] | Refusal:
     """The node at its new place: its lifts rebuilt, refused when one loses its layout; then its slopes re-routed."""
     node_id = node.id
     b = Builder.of(model=model)
@@ -850,8 +836,6 @@ def _move_to(*, model: Model, graph: SkiGraph, node: Node, ctx: EditContext) -> 
             for s in list(b.slopes.values())
             if node_id in s.nodes and _reroute_chain(b=b, slope=s, moved=node_id, ctx=ctx)
         ]
-        linked = _hub_linked_ends(model=model, graph=graph, node_id=node_id)
-        detached += _follow_hub_links(b=b, linked=linked, node_id=node_id, ctx=ctx)
         return Done(value=EditResult(model=b.done(), new_id=node_id, detached=tuple(dict.fromkeys(detached))))
     else:
         assert_never(refused)
@@ -875,39 +859,6 @@ def _rebuild_moved(*, b: Builder, lift: Lift, model: Model, moved_model: Model, 
     )
     b.lifts[rebuilt.id] = rebuilt
     return _rebuild_ok(lift=rebuilt, model=moved_model, window=window, rules=rules, had_solution=had)
-
-
-def _follow_hub_links(*, b: Builder, linked: list[tuple[str, int]], node_id: str, ctx: EditContext) -> list[str]:
-    """Slopes whose end is hub-linked to the moved node re-route to it; those that cannot keep their geometry.
-
-    Returns:
-        The slopes that detached, in order.
-    """
-    detached: list[str] = []
-    # Lazily, as each re-route writes b: a slope whose other end already follows the node is passed by, since a chain
-    # never joins a node to itself.
-    for sid, end in ((sid, end) for sid, end in linked if node_id not in b.slopes[sid].nodes):
-        s = b.slopes[sid]
-        segs = segments(slope=s)
-        if end == 0:
-            seg, start, stop = segs[0], b.nodes[node_id].lonlat, b.nodes[s.nodes[1]].lonlat
-        elif end == -1:
-            seg, start, stop = segs[-1], b.nodes[s.nodes[-2]].lonlat, b.nodes[node_id].lonlat
-        else:
-            msg = f"unreachable: slope end {end}"
-            raise ValueError(msg)
-        new = route_segment(seg=seg, start=start, end=stop, run_class=_class_now(slope=s, ctx=ctx), ctx=ctx)
-        if new is None:
-            detached.append(sid)
-        elif isinstance(new, np.ndarray):
-            chain = list(s.nodes)
-            chain[end] = node_id
-            new_segs = list(segs)
-            new_segs[end] = new
-            assemble(b=b, base=s, chain=(chain, new_segs), keep_id=True, ctx=ctx)
-        else:
-            assert_never(new)
-    return detached
 
 
 # --- chain operations ------------------------------------------------------------------------------------------

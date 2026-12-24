@@ -1,13 +1,5 @@
 // The right panel: the selected object's statistics, profile, warnings, notes and actions; the refusal sentence of the last action; and the per-mode content (node editor, route planner, extension proposals).
-import {
-  CLASS_CHOICES,
-  CLASS_COLOUR,
-  COLOUR_EMOJI,
-  LIFT_EMOJI,
-  ROUTE_CRITERIA,
-  colourLabel,
-  lookup,
-} from "../planner.mjs";
+import { CLASS_CHOICES, COLOURS, COLOUR_EMOJI, LIFT_EMOJI, ROUTE_CRITERIA, colourLabel, lookup } from "../planner.mjs";
 import {
   capacityBasis,
   canAccept,
@@ -49,7 +41,7 @@ import { liftProfile, slopeProfile } from "./profile.mjs";
  * Route-planner caps in display order: the maximum class of each difficulty colour.
  * @type {readonly RunClass[]}
  */
-export const ROUTE_CAPS = Object.freeze(/** @type {RunClass[]} */ (Object.keys(CLASS_COLOUR)));
+export const ROUTE_CAPS = COLOURS;
 
 /**
  * The shown one of the planned routes: the route of the chosen difficulty cap and criterion, null where none reaches the end.

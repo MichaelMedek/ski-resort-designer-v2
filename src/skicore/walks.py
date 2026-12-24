@@ -147,17 +147,9 @@ def ground_climbs(*, window: DemWindow, a: F64, b: F64) -> tuple[Arr, F64, F64]:
 
 
 def _kinds(*, transfer: Arr, far: Arr) -> tuple[WalkKind, ...]:
-    out: list[WalkKind] = []
-    for t, f in zip(map(bool, transfer.tolist()), map(bool, far.tolist()), strict=True):
-        if t:
-            out.append(WalkKind.TRANSFER)
-        elif f:
-            out.append(WalkKind.LONG)
-        elif not f:
-            out.append(WalkKind.LINK)
-        else:
-            assert_never(f)
-    return tuple(out)
+    """Each pair's kind: a transfer between stations, else a long walk beyond the link distance, else a link."""
+    kind = np.select([transfer, far], [WalkKind.TRANSFER, WalkKind.LONG], default=WalkKind.LINK)
+    return tuple(WalkKind(k) for k in kind.tolist())
 
 
 def _skied(*, sound: Arr, climbs: tuple[F64, F64], rise: F64, eps: float) -> tuple[Arr, Arr]:
@@ -182,8 +174,8 @@ def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rul
     hubs = rules.hubs
     known, up_ij, up_ji = ground_climbs(window=window, a=lonlat[pairs.i], b=lonlat[pairs.j])
     rise = z[pairs.j] - z[pairs.i]
-    gentle = PERCENT * np.abs(rise) <= rules.runs[RunClass.EASY].target * pairs.d
-    cliff = PERCENT * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.ADVANCED].cap100 * pairs.d
+    gentle = PERCENT * np.abs(rise) <= rules.runs[RunClass.BLUE].target * pairs.d
+    cliff = PERCENT * (np.abs(rise) - hubs.level_eps_m) > rules.runs[RunClass.BLACK].cap100 * pairs.d
     far = pairs.d > hubs.link_m
     walk = ~pairs.transfer & known & ~cliff & (gentle | ~far)
     on_way = np.where(gentle, hubs.transfer_dz_m, hubs.level_eps_m)  # the climb a walk may meet on its way

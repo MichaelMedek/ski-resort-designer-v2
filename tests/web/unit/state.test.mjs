@@ -22,7 +22,7 @@ import {
   slopeWarnings,
   union,
 } from "../../../docs/js/state.mjs";
-import { CLIENT_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
+import { BOOT_STAGES, GROW_STAGES, LASSO_STAGES, LOAD_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
 import { itemAt } from "../../../docs/js/strict.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -113,7 +113,7 @@ const byCodeUnits = (left, right) => {
 
 await test("every refusal reason has its sentence, and the extension refusal reads exactly as the guide says", () => {
   const details = {
-    no_feasible_class: { best: 30.42, cap: 20, class: "easy" },
+    no_feasible_class: { best: 30.42, cap: 20, class: "blue" },
     sketch_too_short: {},
     sketch_too_large: {},
     sketch_loop: {},
@@ -163,16 +163,15 @@ await test("every refusal reason has its sentence, and the extension refusal rea
   assert.throws(() => refusalSentence({ reason: "node_not_deletable", detail: { why: "unknown" } }));
 });
 
-await test("every progress stage of the planner has its label, and every other label is a stage of the app itself", () => {
+await test("every label is a stage of an operation, every progress stage of the planner among them, and booting is the app's own", () => {
   const planner = pythonEnum("Stage");
-  assert.deepEqual(
-    Object.keys(STAGE_LABEL).toSorted(byCodeUnits),
-    [...planner, ...CLIENT_STAGES].toSorted(byCodeUnits),
-  );
-  assert.deepEqual(
-    planner.filter((stage) => CLIENT_STAGES.some((own) => own === stage)),
-    [],
-  );
+  /** @type {readonly string[]} */
+  const operations = [BOOT_STAGES, LOAD_STAGES, GROW_STAGES, LASSO_STAGES.connect, LASSO_STAGES.extend].flat();
+  /** @type {readonly string[]} */
+  const boot = BOOT_STAGES;
+  assert.deepEqual(Object.keys(STAGE_LABEL).toSorted(byCodeUnits), [...new Set(operations)].toSorted(byCodeUnits));
+  assert.ok(planner.every((stage) => operations.includes(stage)));
+  assert.ok(planner.every((stage) => !boot.includes(stage)));
 });
 
 await test("lift notes and warnings compare with real lifts of the type", () => {
@@ -225,14 +224,18 @@ await test("a slope with heavy earthwork says how deep a side cut it needs and o
 });
 
 await test("each of the three run classes has its own colour; any other class is a broken contract", () => {
-  assert.equal(colourOf("easy"), "blue");
-  assert.equal(colourOf("intermediate"), "red");
-  assert.equal(colourOf("advanced"), "black");
-  assert.deepEqual(kmByColour({ easy: 2, intermediate: 0, advanced: 0.75 }), {
+  assert.equal(colourOf("blue"), "blue");
+  assert.equal(colourOf("red"), "red");
+  assert.equal(colourOf("black"), "black");
+  assert.deepEqual(kmByColour({ blue: 2, red: 0, black: 0.75 }), {
     blue: 2,
     red: 0,
     black: 0.75,
   });
+  // Regression: the classes were named easy, intermediate and advanced; only blue, red and black exist.
+  assert.throws(() => colourOf("easy"));
+  assert.throws(() => colourOf("intermediate"));
+  assert.throws(() => colourOf("advanced"));
   assert.throws(() => colourOf("novice"));
   assert.throws(() => colourOf("expert"));
   assert.throws(() => colourOf("freeride"));
@@ -273,7 +276,7 @@ await test("slopes become one feature per segment carrying that segment's real w
   /** @type {Parameters<typeof slopeSegments>[0][number]} */
   const slope = {
     id: "s1",
-    class: "intermediate",
+    class: "red",
     coords: [
       [10, 47, 2000],
       [10.001, 47, 1990],
@@ -321,10 +324,10 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
   const state = /** @type {import("../../../docs/js/protocol.mjs").State} */ (
     /** @type {unknown} */ ({
       slopes: [
-        legSlope("s1", "Talabfahrt", "easy"),
-        legSlope("s2", "Talabfahrt", "intermediate"),
-        legSlope("s3", "Velillscharte", "advanced"),
-        legSlope("s4", "Höllenkar", "advanced"),
+        legSlope("s1", "Talabfahrt", "blue"),
+        legSlope("s2", "Talabfahrt", "red"),
+        legSlope("s3", "Velillscharte", "black"),
+        legSlope("s4", "Höllenkar", "black"),
       ],
       lifts: [{ id: "l1", name: "Silvrettabahn", type: "gondola" }],
     })
@@ -371,10 +374,10 @@ await test("a route's colour and best-for sentence follow the first criterion it
   assert.deepEqual(routeRgba(wonRoute(["fewest_lifts", "shortest_slope"])), [0, 200, 210, 150]);
   assert.deepEqual(routeRgba(wonRoute(["shortest_slope"])), [240, 200, 20, 150]);
   assert.equal(
-    routeBestFor(wonRoute(["fewest_lifts", "shortest_slope"]), "intermediate"),
+    routeBestFor(wonRoute(["fewest_lifts", "shortest_slope"]), "red"),
     "Best for: fewest lifts, shortest slope · max red",
   );
-  assert.equal(routeBestFor(wonRoute(["shortest_slope"]), "advanced"), "Best for: shortest slope · max black");
+  assert.equal(routeBestFor(wonRoute(["shortest_slope"]), "black"), "Best for: shortest slope · max black");
 });
 
 await test("extrema and box unions stream over any number of values and refuse an empty input", () => {

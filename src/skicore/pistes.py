@@ -72,6 +72,10 @@ class Braid:
 
     first: tuple[float, F64]
     last: tuple[float, F64]
+    other: F64  # the kept piste's line, (m, 2) in the frame
+    other_half: F64  # its built half-width per vertex, m
+    meets: float  # the arc along it where the run meets it: the foot of the run's first contact
+    parts: float  # the arc along it where the run leaves it: the foot of the run's last contact
     leaves: bool  # the other line passes the run's start within the merge distance above the first crossing
     rejoins: bool  # the other line passes the run's end within the merge distance below the last crossing
 
@@ -163,16 +167,19 @@ def shared_with(*, run: tuple[F64, F64], other: tuple[F64, F64], gauge: PisteGau
         return own
     elif own is None:
         back = _shared_along(run=other, other=run, near=overlaps(run=other, other=run), gauge=gauge)
-        return _carried(run=run, ends=near[2], braid=back, gauge=gauge)
+        return _carried(run=run, other=other, ends=near[2], braid=back, gauge=gauge)
     else:
         assert_never(own)
 
 
-def _carried(*, run: tuple[F64, F64], ends: F64, braid: Braid | None, gauge: PisteGauge) -> Braid | None:
+def _carried(
+    *, run: tuple[F64, F64], other: tuple[F64, F64], ends: F64, braid: Braid | None, gauge: PisteGauge
+) -> Braid | None:
     """A braid along the other line as the run's own: from the first to the last foot on the run of its two contacts.
 
     Args:
         run: The run's line in the frame and its built half-width per vertex, m.
+        other: The other run's line and half-widths, along which the braid was measured.
         ends: The distances of the run's start and end to the other line, m.
         braid: The braid along the other line, if any.
         gauge: What tells one piste from two.
@@ -188,6 +195,10 @@ def _carried(*, run: tuple[F64, F64], ends: F64, braid: Braid | None, gauge: Pis
         return Braid(
             first=(first, at[0]),
             last=(last, at[1]),
+            other=other[0],
+            other_half=other[1],
+            meets=braid.first[0],
+            parts=braid.last[0],
             leaves=bool(first <= gauge.merge and ends.item(0) <= gauge.merge),
             rejoins=bool(arc.item(-1) - last <= gauge.merge and ends.item(1) <= gauge.merge),
         )
@@ -227,6 +238,7 @@ def _shared_along(
         return _first_shared(
             braids=(first, last),
             points=(points_at(xy=line, arc=arc, at=first), points_at(xy=line, arc=arc, at=last)),
+            on=(other, [(a[0], b[0]) for a, b in feet]),
             junction=junction,
             shared=(span > STEEP_SHORT_M) & down,
         )
@@ -247,6 +259,7 @@ def _first_shared(
     *,
     braids: tuple[F64, F64],
     points: tuple[F64, F64],
+    on: tuple[tuple[F64, F64], list[tuple[float, float]]],
     junction: tuple[Arr, Arr],
     shared: Arr,
 ) -> Braid | None:
@@ -263,6 +276,10 @@ def _first_shared(
         return Braid(
             first=(braids[0].item(i), points[0][i]),
             last=(braids[1].item(i), points[1][i]),
+            other=on[0][0],
+            other_half=on[0][1],
+            meets=on[1][i][0],
+            parts=on[1][i][1],
             leaves=bool(junction[0][i]),
             rejoins=bool(junction[1][i]),
         )

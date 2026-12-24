@@ -110,14 +110,16 @@ class Session:
             assert_never(self.derived)
 
     def _crossed(self, *, model: Model) -> Model:
-        """The design with every lift station beside a slope line on it, and one shared node at every slope crossing.
+        """The design with every station and slope end beside a slope line on it, and a shared node at every crossing.
 
-        Owner rules: a station near a slope stands on it, and crossing slopes share a node, whoever drew, imported or
-        proposed them; both are nodes of the slopes' chains, so every slope stays one slope with its name.
+        Owner rules: a station near a slope stands on it, slopes join only by a shared node, and crossing slopes share a
+        node, whoever drew, imported or proposed them; all are nodes of the slopes' chains, so every slope stays one
+        slope with its name. Only what lies within the merge distance of a line lands on it; farther apart, two slopes
+        stay apart, as no walk joins two nodes neither of which is a station.
         """
-        stations = sorted({n for x in model.lifts.values() for n in (x.bottom, x.top)})
-        on = landed_on_lines(model=model, nodes=stations, window=self.win(), rules=self.rules)
-        on = landing.ends_on_slopes(model=on, window=self.win(), rules=self.rules)
+        stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
+        ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
+        on = landed_on_lines(model=model, nodes=sorted(stations | ends), window=self.win(), rules=self.rules)
         return landing.shared_crossings(model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m)
 
     def _derive_named(self, *, model: Model, areas: Mapping[str, AreaData]) -> tuple[Model, Derived]:
@@ -499,7 +501,6 @@ class Session:
         )
         res = edits.move_node(
             model=base,
-            graph=self.der().graph,
             node_id=node_id,
             to=target,
             ctx=self._edit_ctx(window=self.win()),
@@ -521,15 +522,13 @@ class Session:
     def _merge_drop(self, *, model: Model, node_id: str, near: str | None) -> Done[Model] | Refusal:
         """The moved design with the dragged node merged into the node it was dropped on: a drop is a connection.
 
-        A drag whose every slope detached has nothing left to connect and is refused; a node dropped on that followed
-        the drag as a walk partner is gone, the two already joined.
+        A drag whose every slope detached has nothing left to connect and is refused; only the dragged node's own
+        objects move, so the node dropped on is still there.
         """
         if near is None:
             return Done(value=model)
         elif node_id not in model.nodes:
             return Refusal(reason=RefusalReason.DROP_NOT_FOLLOWED, detail={})
-        elif near not in model.nodes:
-            return Done(value=model)
         elif isinstance(near, str):
             return edits.merge_nodes(model=model, node_ids=[near, node_id], ctx=self._edit_ctx(window=self.win()))
         else:
@@ -686,7 +685,8 @@ class Session:
             named = with_names(model=crossed, names=_placeholder_names(model=crossed))
             derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
             self._keep(model=named, derived=derived, undoable=True, proposals=remaining)
-            self._open(proposals=remaining, accepted=mapping)  # later proposals stay acceptable after their basis
+            # Later proposals stay acceptable after their basis, on the nodes the crossing merged their nodes into.
+            self._open(proposals=remaining, accepted=followed(mapping=mapping, before=model, after=crossed))
             return self._ok()
         else:
             assert_never(res)
@@ -1155,8 +1155,8 @@ def _object(*, model: Model, object_id: str) -> Slope | Lift:
 
 def _placeholder_names(*, model: Model) -> ObjectNames:
     """A placeholder for every unnamed object of an accepted model, unique among the names the model holds."""
-    kinds = {k: Kind.SLOPE.value for k, s in model.slopes.items() if s.name is None}
-    kinds.update({k: x.lift_type.value for k, x in model.lifts.items() if x.name is None})
+    kinds = {k: Kind.SLOPE for k, s in model.slopes.items() if s.name is None}
+    kinds.update({k: Kind.LIFT for k, x in model.lifts.items() if x.name is None})
     held = [s.name for s in model.slopes.values() if s.name is not None]
     held += [x.name for x in model.lifts.values() if x.name is not None]
     given = placeholders(kinds=kinds, held=held)
@@ -1186,6 +1186,42 @@ class PendingEdit:
     kept: list[Proposal]  # the open proposals the edit leaves as they were
     then: Callable[[], Response]
     version: int
+
+
+def followed(*, mapping: dict[str, str], before: Model, after: Model) -> dict[str, str]:
+    """The accepted nodes of a mapping, each a node the crossing merged into another one followed to that node.
+
+    Landing an end on a line beside it and sharing crossings replace a node by another one everywhere it is
+    referenced; every accepted node ends a slope or is a lift's station, whose ids stay, so its successor is read there.
+
+    Args:
+        mapping: Proposal-local node ids to the accepted model's node ids.
+        before: The model with the proposals accepted.
+        after: The same model once crossed.
+
+    Raises:
+        ValueError: A node gone from the model was replaced by more than one node.
+    """
+    gone = set(before.nodes) - set(after.nodes)
+    ends = [(x.nodes[j], after.slopes[k].nodes[j]) for k, x in before.slopes.items() for j in (0, -1)]
+    stations = [
+        pair
+        for k, x in before.lifts.items()
+        for pair in ((x.bottom, after.lifts[k].bottom), (x.top, after.lifts[k].top))
+    ]
+    into: dict[str, set[str]] = {}
+    for old, new in (pair for pair in [*ends, *stations] if pair[0] in gone):
+        into.setdefault(old, set()).add(new)
+    unclear = sorted(old for old, news in into.items() if len(news) != 1)
+    if unclear:
+        msg = f"unreachable: nodes {unclear} replaced by more than one node"
+        raise ValueError(msg)
+    elif not unclear:
+        renamed = {old: news.pop() for old, news in into.items()}
+        return {**mapping, **{k: renamed[v] for k, v in mapping.items() if v in renamed}}
+    else:
+        msg = "unreachable: some node is replaced unclearly or none is"
+        raise ValueError(msg)
 
 
 def attachments(*, proposal: Proposal, accepted: Mapping[str, str]) -> set[str]:

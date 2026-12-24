@@ -104,7 +104,8 @@ def log_joint_density(*, sample: LineSample, length: F64, vertical: F64) -> F64:
     log_norm = -math.log(n) - JOINT_MEASURES / 2 * math.log(2 * math.pi) - float(np.sum(np.log(np.diag(chol))))
     out = np.empty(len(query), dtype=np.float64)
     for block in row_blocks(rows=len(query), values_per_row=JOINT_MEASURES * n):
-        e = -0.5 * np.sum((query[block, None, :] - white[None, :, :]) ** 2, axis=2)
+        # The two whitened coordinates' squared differences, added as the sum over them adds a pair.
+        e = -0.5 * ((query[block, 0, None] - white[None, :, 0]) ** 2 + (query[block, 1, None] - white[None, :, 1]) ** 2)
         top = np.max(e, axis=1)
         out[block] = top + np.log(np.sum(np.exp(e - top[:, None]), axis=1))
     return out + log_norm

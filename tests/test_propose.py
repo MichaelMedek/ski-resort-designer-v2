@@ -5,13 +5,13 @@ import itertools
 import json
 import math
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
 from dataclasses import fields, replace
-from typing import assert_never
+from typing import TypeVar, assert_never, cast
 
 import numpy as np
 import pytest
-from backtest import mix_most
+from backtest import mix_most, proposed_shared_pistes
 from conftest import J, call, load_area, load_window, loaded_session
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import shortest_path
@@ -35,6 +35,7 @@ from skicore.errors import Done, Refusal
 from skicore.extension import design_black
 from skicore.fields import cells_near, local_maxima, plan_grid
 from skicore.geo import (
+    F64,
     LocalFrame,
     common_stretch_separation,
     frame_for,
@@ -61,7 +62,6 @@ from skicore.kinds import (
 from skicore.lifts import LiftLine, Lines, build, crest_top, measure_lines
 from skicore.model import Builder, Lift, Model, Node, Slope
 from skicore.patterns import edge_adjacency, non_black_edges, reached, ski_edges
-from skicore.pistes import run_belts
 from skicore.polyline import measure
 from skicore.progress import Recorder
 from skicore.propose import (
@@ -71,12 +71,12 @@ from skicore.propose import (
     GenRun,
     Network,
     Proposal,
+    RouteBatch,
     System,
     admit,
     beside_runs,
     depends,
     design_networks,
-    design_pistes,
     distinct_within,
     gate_run,
     gated,
@@ -90,6 +90,7 @@ from skicore.propose import (
     networks_kept,
     node_entry,
     node_of,
+    one_piste,
     onto_run,
     preferred_masks,
     preferred_types,
@@ -103,17 +104,19 @@ from skicore.propose import (
     score,
     segments_of,
     served_by,
-    shares_a_piste,
     skis_to_a_bottom,
     snapped_run,
     stop_places,
     ways_on,
+    with_crossings,
     with_runs,
     working_model,
 )
-from skicore.router import RoutedRun
+from skicore.router import RoutedRun, class_path
 from skicore.rules import Quantiles, Rules, generated_share
 from skicore.terrain import DemRect, DemWindow, elevation
+
+T = TypeVar("T")
 
 
 def lasso_of(*, name: str, shrink: float) -> list[list[float]]:
@@ -194,25 +197,42 @@ def test_generated_lifts_are_typical_real_types_within_the_quota(
         assert types.count(t.value) <= mix_most(rules=s.rules, lift_type=t, n=len(types))
 
 
-def test_no_two_generated_runs_of_one_class_are_one_piste(
+def test_no_two_generated_runs_of_any_classes_are_one_piste(
     extended: tuple[Session, J, list[list[float]], Recorder],
 ) -> None:
-    """Regression (owner review of the Fimbatal Extend): runs of one class piled up side by side at a lift's bottom.
+    """Regression (owner review of the Fimbatal Extend): runs piled up side by side, a red a few metres from a blue.
 
-    One piste per run: no generated run lies beside another generated run of its class, or a design slope of its class,
-    as one piste longer than the short window, the same rule Connect merges its runs by.
+    One piste per run, whatever the classes: no generated run lies beside another generated run or a design slope as
+    one piste longer than the short window, the same rule and measure Connect merges its runs by (backtest bar: 0).
+    """
+    s, _, lasso, _ = extended
+    assert s.proposals
+    assert proposed_shared_pistes(s=s, lasso=[[np.float64(x) for x in v] for v in lasso]) == 0
+
+
+def test_a_system_whose_own_run_rides_a_design_piste_wholly_is_no_system(
+    extended: tuple[Session, J, list[list[float]], Recorder],
+) -> None:
+    """Regression (browser crash in Extend): an own run merged wholly onto a piste left a system with no run to score.
+
+    One piste per run merges a run lying on a design piste into that piste; an own run that does so from its top to
+    its bottom leaves its lift no slope of its own, so there is no system, and nothing raises.
     """
     s, _, lasso, _ = extended
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
-    assert s.proposals
-    design = design_pistes(ctx=ctx, model=s.model)
-    before: list[GenRun] = []
-    for p in s.proposals:  # each system's runs as it kept them: its own run first, then the longer ones first
-        for run in [p.runs[0], *sorted(p.runs[1:], key=lambda r: -r.run.m.length)]:
-            mine = [o for o in before if o.run.label == run.run.label]
-            others = run_belts(runs=mine, rules=s.rules, frame=ctx.frame) + design[run.run.label]
-            assert not shares_a_piste(ctx=ctx, run=run, others=others), p.id
-            before.append(run)
+    p = s.proposals[0]
+    design = grown_design(ctx=ctx, proposals=[p])
+    net = network(ctx=ctx, design=design, report=unwatched)
+    assert net is not None
+    merged = in_process(
+        ctx=ctx,
+        steps=with_crossings(
+            ctx=ctx,
+            make=lambda missing: one_piste(ctx=ctx, model=design.model, net=net, nodes={}, runs=([p.runs[0]], missing)),
+            report=unwatched,
+        ),
+    )
+    assert merged[0] is None
 
 
 def test_extension_progress_is_monotonic_and_ends_at_its_total(
@@ -291,8 +311,14 @@ def test_a_lasso_without_room_has_no_valid_extension(hochzeiger: Session) -> Non
     assert hochzeiger.state() == before
 
 
-def test_a_connect_lasso_over_two_resorts_joins_every_network_it_touches_by_slopes(rules_text: str) -> None:
-    """The owner's rule: the networks a connect lasso holds end as one a skier crosses without riding a lift down."""
+def test_a_connect_lasso_over_two_resorts_joins_every_network_it_touches(rules_text: str) -> None:
+    """The owner's rule: the networks a connect lasso holds end as one, by slopes where the bounded search finds one.
+
+    Where Connect's search, bounded by the route rounds its time limit allows, finds no chain by slopes inside the
+    lasso, two-way lifts skiers ride down join the networks, and then no slope crosses between them.
+    """
+    # Not a must-join pair: about 90 % of its slopelines get no router path, and the search without a budget needed
+    # about 1,091 route jobs to find a chain, far beyond the time limit's rounds, so it may take the two-way exception.
     s = loaded_session(
         rules_text=rules_text,
         areas=[load_area(name="lermoos"), load_area(name="biberwier")],
@@ -302,9 +328,9 @@ def test_a_connect_lasso_over_two_resorts_joins_every_network_it_touches_by_slop
     frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
     poly = frame.xy_of(lonlat=np.asarray(lasso, dtype=np.float64))
 
-    def touched() -> set[int]:
+    def touched(*, riding_down: bool) -> set[int]:
         g = build_graph(model=s.model, window=s.win(), rules=s.rules)
-        labels = skiable_labels(graph=g)
+        labels = components(graph=g, riding_down=riding_down)
         with_lift = {
             int(labels[g.index(node_id=x.bottom)])
             for x in s.model.lifts.values()
@@ -315,10 +341,28 @@ def test_a_connect_lasso_over_two_resorts_joins_every_network_it_touches_by_slop
         inside = points_in_polygon(points_xy=frame.xy_of(lonlat=ll), polygon_xy=poly)
         return {int(labels[i]) for i in range(len(ids)) if inside[i]} & with_lift
 
-    assert len(touched()) >= 2
+    apart = len(touched(riding_down=False))
+    assert apart >= 2
     out = call(session=s, method="connect", args={"lasso": lasso}, buf=None)
+    ridden = any(p.ridden_down for p in s.proposals)
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
-    assert len(touched()) == 1
+    assert len(touched(riding_down=True)) == 1
+    if ridden:
+        assert len(touched(riding_down=False)) == apart  # the two-way lifts carry skiers across, no slope does
+    elif not ridden:
+        assert len(touched(riding_down=False)) == 1
+    else:
+        assert_never(ridden)
+
+
+def components(*, graph: SkiGraph, riding_down: bool) -> NDArray[np.int32]:
+    """The strongly connected components of a graph, with the lifts ridden down or without."""
+    if riding_down:
+        return scc_labels(graph=graph)
+    elif not riding_down:
+        return skiable_labels(graph=graph)
+    else:
+        assert_never(riding_down)
 
 
 def test_a_connect_lasso_over_one_resort_has_nothing_to_connect(hochzeiger: Session) -> None:
@@ -435,12 +479,14 @@ def test_every_proposed_lift_has_its_own_way_down_riding_no_lift(
 ) -> None:
     """Owner rule, non-negotiable: every lift Extend or Connect proposes leads from its top to its bottom on skis.
 
-    Its top reaches its bottom over runs and walks alone, never riding another lift up or any lift down.
+    Its top reaches its bottom over runs and walks alone, never riding another lift up or any lift down; only a
+    two-way lift of Connect's exception, ridden down, has no way down of its own.
     """
     for s, out in ((extended[0], extended[1]), (connected[0], connected[1])):
         assert "state" in out, out.value
         assert any(p.lifts for p in s.proposals)
-        assert not lifts_without_own_way_down(s=s)
+        ridden = {lift_id(proposal_id=p.id, k=k) for p in s.proposals if p.ridden_down for k in range(len(p.lifts))}
+        assert set(lifts_without_own_way_down(s=s)) == ridden
 
 
 def test_a_connect_lasso_over_part_of_each_network_joins_them(rules_text: str) -> None:
@@ -729,6 +775,7 @@ def test_a_retyped_system_carries_the_lift_and_score_of_its_final_type(
     first = System(
         nodes=p.nodes,
         runs=p.runs,
+        own=1,
         lift=lift,
         score=score(ctx=ctx, runs=list(p.runs), geo=lift.geo, opens=opens, weight=1.0),
         weight=1.0,
@@ -929,6 +976,23 @@ def unwatched(*, done: int, total: int) -> None:
     del done, total
 
 
+def in_process(*, ctx: Ctx, steps: Generator[RouteBatch, list[F64 | None], T]) -> T:
+    """What planning steps give with every route batch they hand out routed in this process."""
+
+    def paths(*, batch: RouteBatch) -> list[F64 | None]:
+        w, f, r = ctx.window, ctx.frame, ctx.rules
+        return [
+            class_path(window=w, frame=f, sketch_xy=j.sketch_xy, run_class=j.run_class, rules=r) for j in batch.jobs
+        ]
+
+    try:
+        batch = next(steps)
+        while True:
+            batch = steps.send(paths(batch=batch))
+    except StopIteration as stop:
+        return cast("T", stop.value)
+
+
 def design_network(*, ctx: Ctx) -> Network:
     """The design's own networks on the extension's planning grid, before any proposal."""
     net = network(ctx=ctx, design=grown_design(ctx=ctx, proposals=[]), report=unwatched)
@@ -945,6 +1009,7 @@ def system_of(*, ctx: Ctx, net: Network, p: Proposal, fitting: tuple[LiftType, .
     return System(
         nodes=p.nodes,
         runs=p.runs,
+        own=1,
         lift=lift,
         score=value,
         weight=1.0,

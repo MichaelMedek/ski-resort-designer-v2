@@ -1,5 +1,6 @@
 # The tests on every push and pull request; it never deploys (GitHub Pages serves main /docs as is).
 # pre-commit gates every test; the Hugging Face data downloads meanwhile, so the tests without data start first.
+# Playwright runs on the laptop only, where a GPU renders the map; a runner without one renders WebGL in software.
 name: Tests
 
 on:
@@ -16,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # The DEM cache and the dataset snapshot live in the workspace, where the tests and the e2e routes read them.
+  # The DEM cache and the dataset snapshot live in the workspace, where the tests read them.
   SKIRESORT_DATA_ROOT: ${{ github.workspace }}/.skiresort-data
   # One BLAS thread per test worker, so the xdist workers do not compete for the cores.
   OMP_NUM_THREADS: "1"
@@ -62,11 +63,13 @@ jobs:
             data/hf
           key: ${{ steps.revisions.outputs.key }}
       - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: steps.cache.outputs.cache-hit != 'true'
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - if: steps.cache.outputs.cache-hit != 'true'
+        # The DEM through the planner's own download routine, into $SKIRESORT_DATA_ROOT where the tests read it.
         run: |
-          mkdir -p .skiresort-data/data
-          curl -sfL --retry 3 -o .skiresort-data/data/alps_dem.tif https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif
+          uv run python -c 'from skicore.terrain_file import ensure_cached; ensure_cached()'
           uvx --from huggingface_hub==2.8.0 hf download MichaelMedek/alpinfans_ski_areas --repo-type dataset --local-dir data/hf
 
   unit-js:
@@ -108,37 +111,5 @@ jobs:
           fail-on-cache-miss: true
       # The data extra too: the data-build tests import scripts/build_data and its tile readers.
       - run: uv sync --extra dev --extra data
-      - run: uv run pytest --splits 8 --group ${{ matrix.group }}
-
-  e2e:
-    name: e2e · Playwright shard ${{ matrix.shard }}/3
-    needs: [pre-commit, data]
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2, 3]
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "26"
-          cache: npm
-          cache-dependency-path: tests/web/package-lock.json
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            .skiresort-data
-            data/hf
-          key: ${{ needs.data.outputs.key }}
-          fail-on-cache-miss: true
-      - run: npm ci
-        working-directory: tests/web
-      - run: npx playwright test --shard=${{ matrix.shard }}/3
-        working-directory: tests/web
-      - if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-${{ matrix.shard }}
-          path: tests/web/test-results
+      # The shards balance by the test durations stored in .test_durations (`pytest --store-durations` refreshes them).
+      - run: uv run pytest --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration

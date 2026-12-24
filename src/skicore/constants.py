@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
-from skicore.kinds import LiftType, PlaceKind, RunClass
+from skicore.kinds import Kind, LiftType, PlaceKind, RunClass
 
 # --- terrain: the published EuroDEM file, used exactly as it is (MEAS) -----------------------------------------
 DEM_URL: Final = "https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif"
@@ -53,15 +53,15 @@ PLAN_ARRAY_BYTES: Final = 16 * 2**20
 class WidthBand(NamedTuple):
     """The width bounds of a run class, m: its widest piste, and the narrowest piste it is built at."""
 
-    w_max: float  # owner rule, approved on a visual review of real results; no norm or mapped run gives a width
+    w_max: float  # W FIS ICR course widths, about 30 m (downhill, super-G) to 40 m (slalom, giant slalom)
     w_min: float  # W the original app's minimum belt width
 
 
 WIDTH_BAND: Final[Mapping[RunClass, WidthBand]] = MappingProxyType(
     {
-        RunClass.EASY: WidthBand(w_max=35.0, w_min=20.0),
-        RunClass.INTERMEDIATE: WidthBand(w_max=40.0, w_min=25.0),
-        RunClass.ADVANCED: WidthBand(w_max=35.0, w_min=20.0),
+        RunClass.BLUE: WidthBand(w_max=35.0, w_min=20.0),
+        RunClass.RED: WidthBand(w_max=40.0, w_min=25.0),
+        RunClass.BLACK: WidthBand(w_max=35.0, w_min=20.0),
     }
 )
 assert set(WIDTH_BAND) == set(RunClass)
@@ -120,11 +120,11 @@ ALPINFANS_EXCLUDED_LIFT_TYPES: Final = frozenset({"railway", "rope_tow", "magic_
 # expert into black, so every class is the image of a grade.
 ALPINFANS_DIFFICULTY: Final[Mapping[str, RunClass]] = MappingProxyType(
     {
-        "novice": RunClass.EASY,
-        "easy": RunClass.EASY,
-        "intermediate": RunClass.INTERMEDIATE,
-        "advanced": RunClass.ADVANCED,
-        "expert": RunClass.ADVANCED,
+        "novice": RunClass.BLUE,
+        "easy": RunClass.BLUE,
+        "intermediate": RunClass.RED,
+        "advanced": RunClass.BLACK,
+        "expert": RunClass.BLACK,
     }
 )
 assert set(ALPINFANS_DIFFICULTY.values()) == set(RunClass)
@@ -152,6 +152,20 @@ STITCH_TOL_M: Final = 3.0  # ENG endpoint chaining tolerance of the data build
 UNASSIGNED_CELL_DEG: Final = 0.25  # CHOICE architecture: dataset grid of the features alpinfans assigns to no area
 BUILD_LIFT_LENGTH_MIN: Final = 0.99  # MEAS data-build gate: median stitched length / alpinfans length
 BUILD_FRAGMENTED_MAX: Final = 0.02  # MEAS data-build gate: share of lifts with more than one part
+
+# CHOICE architecture: the route rounds of one connect, the batches handed to the route workers one after another,
+# that every connect of the must-join regression keeps within; a worker budget, so it stays out of the algorithm.
+CONNECT_ROUNDS_MAX: Final = 20
+# Owner rule: the search budget the hard 15 s Connect limit implies, in route batches of the slope-chain
+# search, each one round trip to the route workers; every must-join connect finds its join within it on every lasso
+# of the validation, and where the search finds no chain within it, the two-way lifts join.
+CONNECT_CHAIN_BATCHES: Final = 9
+# CHOICE architecture: the route batches one verifying round of the slope-chain search hands out at most, one for
+# each system's most promising class and one for the other classes of those whose run failed.
+CONNECT_VERIFY_BATCHES: Final = 2
+# Owner rule: the station pairs within the longest lift line one Connect plans within the hard 15 s limit, above
+# those of every must-join lasso; a lasso whose finer station lattice holds more is planned on the coarser one.
+CONNECT_PAIRS_MAX: Final = 2**20
 
 # --- learning and validation protocol (CHOICE protocol constants) -------------------------------------------------
 LEARN_N_RESORTS: Final = 60
@@ -215,8 +229,9 @@ SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
-PROJECT_VERSION: Final = 5  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
-# 4: real lifts keep their published occupancy; 5: every object stores whether its name is a placeholder
+PROJECT_VERSION: Final = 6  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
+# 4: real lifts keep their published occupancy; 5: every object stores whether its name is a placeholder;
+# 6: a set difficulty is named blue, red or black
 
 # --- glide: a skier on a run never comes to a stop --------------------------------------------------------------
 GRAVITY_M_S2: Final = 9.81  # ENG standard gravity
@@ -326,8 +341,8 @@ PLACEHOLDER_NOUNS: Final = (
 )
 assert len(set(PLACEHOLDER_ADJECTIVES)) == len(PLACEHOLDER_ADJECTIVES)
 assert len(set(PLACEHOLDER_NOUNS)) == len(PLACEHOLDER_NOUNS)
-# Owner rule: the one pattern of a generated name and of a placeholder, a place (or "New <adjective> <noun>") followed
-# by a neutral noun of the object's kind, as a type change keeps the name and a run's name holds no difficulty:
-# "Furgler Lift", "Furgler Run", "New funny bear Lift".
-NAME_TYPE_NOUNS: Final[Mapping[str, str]] = MappingProxyType({**{t.value: "Lift" for t in LiftType}, "slope": "Run"})
-assert set(NAME_TYPE_NOUNS) == {*(t.value for t in LiftType), "slope"}
+# Owner rule: the one pattern of a generated name and of a placeholder, a place (or "New <adjective> <animal>") followed
+# by the neutral noun of the object's kind, a lift "Lift" and a slope "Run", as a type change keeps the name and a
+# run's name holds no difficulty: "Furgler Lift", "Furgler Run", "New funny bear Lift".
+NAME_TYPE_NOUNS: Final[Mapping[Kind, str]] = MappingProxyType({Kind.LIFT: "Lift", Kind.SLOPE: "Run"})
+assert set(NAME_TYPE_NOUNS) == {Kind.LIFT, Kind.SLOPE}

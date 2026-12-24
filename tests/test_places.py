@@ -12,6 +12,7 @@ from skicore.api import Session, new_session
 from skicore.constants import NAME_TYPE_NOUNS, PLACEHOLDER_ADJECTIVES, PLACEHOLDER_NOUNS
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, load_json
+from skicore.kinds import Kind
 from skicore.placeholders import placeholders
 from skicore.places import (
     Place,
@@ -283,7 +284,7 @@ def _stem(*, name: str) -> str:
 
 
 def test_placeholders_are_unique_deterministic_and_never_numbered() -> None:
-    kinds = {f"l{k}": "gondola" for k in range(40)} | {f"s{k}": "slope" for k in range(40)}
+    kinds = {f"l{k}": Kind.LIFT for k in range(40)} | {f"s{k}": Kind.SLOPE for k in range(40)}
     held = ["New funny bear Lift"]
     got = placeholders(kinds=kinds, held=held)
     assert got == placeholders(kinds=kinds, held=held)  # seeded by the design, never by the clock
@@ -300,7 +301,7 @@ def test_placeholders_never_run_out_and_never_take_a_number() -> None:
     # Regression: the vocabulary of one adjective and one animal was an undocumented object limit, a ContractError
     # once the design held every combination; longer combinations now follow, without any number.
     held = [f"New {a} {n} Lift" for a in PLACEHOLDER_ADJECTIVES for n in PLACEHOLDER_NOUNS]
-    kinds = {f"s{k}": "slope" for k in range(50)}
+    kinds = {f"s{k}": Kind.SLOPE for k in range(50)}
     got = placeholders(kinds=kinds, held=held)
     stems = {_stem(name=n) for n in got.values()}
     assert len(stems) == len(kinds)

@@ -20,7 +20,7 @@ import {
   unionRects,
   withinCoverage,
 } from "./eurodem.mjs";
-import { TILE_PX, drapeOf, tileLat, tileLon } from "./drape.mjs";
+import { TILE_PX, drapeOf, meshHeights, tileHeights } from "./drape.mjs";
 import { lookup } from "./planner.mjs";
 import { messageOf, unreachable } from "./strict.mjs";
 
@@ -53,8 +53,6 @@ const RGBA = 4;
 const GREEN = 1;
 const BLUE = 2;
 const ALPHA = 3;
-// Pixels are sampled at their centres.
-const PIXEL_CENTRE = 0.5;
 
 /**
  * The DEM file at its pinned revision and the file header, each set once, and the rectangles of the planner's current mosaic, none while it holds no terrain.
@@ -261,29 +259,13 @@ const boxMosaic = (boxes, keep) => {
 };
 
 /**
- * The height MapLibre lays the mesh at: the elevation, or its own 0 m without data.
- * @param {number} height - the elevation, NaN without data
- */
-const meshHeight = (height) => {
-  const isNoData = Number.isNaN(height);
-  const isHeight = !isNoData;
-  if (isNoData) {
-    return 0;
-  } else if (isHeight) {
-    return height;
-  } else {
-    throw new Error("unreachable: an elevation is a number or NaN");
-  }
-};
-
-/**
- * Write one terrarium pixel. MapLibre knows no elevation without data: it decodes every pixel's RGB to a height and lays the terrain beyond a DEM source's tiles at 0 m, so a cell without data takes that same 0 m here, and the drape of the topo tiles is cleared wherever the mesh joins such cells to cells with data, so the map draws no wall to 0 m.
+ * Write one terrarium pixel. MapLibre knows no elevation without data: it decodes every pixel's RGB to a height, so the tile encodes the mesh heights of drape.mjs, every sample without data at the height of its nearest sample with data, and the mesh never drops into a wall beyond the loaded terrain.
  * @param {Uint8ClampedArray} rgba - the tile pixels
  * @param {number} pixel - the pixel's byte offset
- * @param {number} height - the elevation, NaN without data
+ * @param {number} height - the mesh height, finite
  */
 const encodePixel = (rgba, pixel, height) => {
-  const value = meshHeight(height) + TERRARIUM_OFFSET;
+  const value = height + TERRARIUM_OFFSET;
   rgba[pixel] = Math.floor(value / BYTE_BASE);
   rgba[pixel + GREEN] = Math.floor(value) % BYTE_BASE;
   rgba[pixel + BLUE] = Math.floor((value - Math.floor(value)) * BYTE_BASE);
@@ -302,20 +284,16 @@ const elevation = (lon, lat) => sampleMosaic(session.current, lon, lat);
  * @param {{z: number, x: number, y: number}} tileId - the tile
  * @returns {Promise<ImageBitmap>} the tile image
  */
-const tile = async ({ z, x, y }) => {
+const tile = async (tileId) => {
   const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
-  for (let row = 0; row < TILE_PX; row += 1) {
-    const lat = tileLat(y + (row + PIXEL_CENTRE) / TILE_PX, z);
-    for (let col = 0; col < TILE_PX; col += 1) {
-      const lon = tileLon(x + (col + PIXEL_CENTRE) / TILE_PX, z);
-      encodePixel(rgba, RGBA * (row * TILE_PX + col), elevation(lon, lat));
-    }
+  for (const [pixel, height] of meshHeights(tileHeights(tileId, elevation)).entries()) {
+    encodePixel(rgba, RGBA * pixel, height);
   }
   return createImageBitmap(new ImageData(rgba, TILE_PX, TILE_PX));
 };
 
 /**
- * The drape of one topo tile on the mesh of the current mosaic: whole, or an alpha mask that keeps the pixels over terrain with data and over the flat map without data, and clears those over a wall between them.
+ * The drape of one topo tile on the mesh of the current mosaic: whole, none, or an alpha mask that keeps exactly the pixels over terrain with data.
  * @param {{z: number, x: number, y: number}} tileId - the topo tile
  * @returns {Promise<OpResult>} the drape, with its mask transferred
  */

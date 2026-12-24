@@ -5,8 +5,9 @@ Candidates come from the run fields. Everything generated lies strictly inside t
 estimated from its type's carriers and never decides which system is proposed.
 """
 
+import itertools
 import math
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass, replace
 from operator import itemgetter
 from typing import Final, Protocol, TypeAliasType, TypeVar, assert_never
@@ -21,7 +22,7 @@ from skicore.capacity import LiftCapacity, lift_capacity
 from skicore.classify import classify
 from skicore.commonness import log_low, log_type_posterior, log_upper
 from skicore.constants import M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
-from skicore.derive import DeriveCache, measure_slope, memoized, slope_class
+from skicore.derive import DeriveCache, measure_slope, memoized
 from skicore.earthwork import graded_share
 from skicore.edits import nearest_node, snapped_measure
 from skicore.errors import ContractError, Done, Refusal
@@ -52,8 +53,8 @@ from skicore.geo import (
     segment_inside_polygon,
     segments_cross_many,
 )
-from skicore.glide import AT_REST, CRUISE_HEAD_M, can_glide, entry_heads, node_head, push_head
-from skicore.graph import EdgeKind, SkiGraph, build_graph, core_labels, scc_labels
+from skicore.glide import AT_REST, CRUISE_HEAD_M, NO_JOINS, can_glide, entry_heads, glide, node_head, push_head
+from skicore.graph import EdgeKind, SkiGraph, build_graph, core_labels, scc_labels, walks_from
 from skicore.junctions import ranks, slope_arc, starts
 from skicore.kinds import (
     COMPASS_ORDER,
@@ -93,11 +94,21 @@ from skicore.patterns import (
     reached,
     ski_edges,
 )
-from skicore.pistes import Braid, FrameGround, PisteGauge, design_belts, in_reach, run_belts, shared_with
+from skicore.pistes import (
+    Braid,
+    FrameGround,
+    PisteGauge,
+    design_belts,
+    in_reach,
+    run_belts,
+    run_half,
+    shared_with,
+)
 from skicore.polyline import (
     LineMeasure,
     cumulative_length,
     mean_deviation,
+    points_at,
     points_to_polyline,
     resample_n,
     segment_lengths,
@@ -115,9 +126,11 @@ T = TypeVar("T")
 
 # A router sketch needs a start and an end cell; a slopeline of fewer cells has no run.
 _MIN_SKETCH_CELLS = 2
+_CROSSING = b"crossing"  # the key prefix of a crossing's route job, apart from every slopeline's
 
 # The id prefix of a station a system creates, until admission renames it into its proposal.
 _NEW_PREFIX = "new"
+_MERGE_PREFIX: Final = f"{_NEW_PREFIX}:m"  # a system's nodes where a run meets a run it braids with
 _BRAID_CROSSINGS: Final = 2  # a line crossed a second time is crossed again: the least braid
 
 # A lift leads somewhere when its top offers a second way beside the slope it brings skiers to (owner rule).
@@ -193,10 +206,12 @@ class Report(Protocol):
 
 # A planning step that hands out route batches and receives each batch's paths, in job order.
 Routing = Generator[RouteBatch, list[F64 | None], None]
+# One settling of slopelines: at most one batch of route jobs, returning how many batches it handed out.
+Settling = Generator[RouteBatch, list[F64 | None], int]
 
 # A slopeline: its plan cells in skiing order, and the class it is routed as.
 Trace = tuple[NDArray[np.intp], RunClass]
-PistesByClass = dict[RunClass, list[tuple[F64, F64]]]  # every piste by class: its line and its half-widths
+Pistes = list[tuple[F64, F64]]  # every piste of any class: its line and its half-widths
 
 
 @dataclass(frozen=True, eq=False)
@@ -342,7 +357,7 @@ class Network:
     standing: "dict[tuple[str, float, float, float], Node | None]"  # memo: per station, where it stands on a run
     segs: "RunSegments"  # every run of the grown design as segments
     stops: "RunStops"  # where a new station on a run meets the graph
-    pistes: dict[RunClass, list[tuple[F64, F64]]]  # every slope of the grown design as its piste, by class
+    pistes: Pistes  # every slope of the grown design as its piste, whatever its class
 
 
 def design_networks(*, model: Model, window: DemWindow, rules: Rules) -> tuple[frozenset[str], ...]:
@@ -578,7 +593,7 @@ def network(*, ctx: Ctx, design: "_Grown", report: Report) -> Network | None:
             standing={},
             segs=run_segments(ctx=ctx, model=model),
             stops=run_stops(model=model, graph=graph),
-            pistes=design_pistes(ctx=ctx, model=model),
+            pistes=design_belts(model=model, window=ctx.window, rules=ctx.rules, cache=ctx.cache, frame=ctx.frame),
         )
     else:
         msg = "unreachable: the network has sources or not"
@@ -1135,8 +1150,7 @@ def _snapped_line(
 def _job(*, ctx: Ctx, cells: NDArray[np.intp], run_class: RunClass) -> RouteJob | None:
     """The route job of a slopeline, or None when it is settled already.
 
-    A slopeline of one cell settles as None, and so does one whose ends no gliding run joins (the energy bound of the
-    glide rule: friction alone takes more head over their straight distance than they drop), so it is never routed.
+    A slopeline of one cell settles as None, and so does one whose ends no gliding run joins (`_sketch_job`).
 
     Args:
         ctx: The extension state.
@@ -1151,20 +1165,86 @@ def _job(*, ctx: Ctx, cells: NDArray[np.intp], run_class: RunClass) -> RouteJob 
         return None
     elif key not in ctx.routed:
         xy = ctx.pg.xy(cells=cells)
-        ends = cells[[0, -1]]
-        z = ctx.pg.z(cells=ends)
-        chord = np.hypot(*(xy[-1, :] - xy[0, :]))
-        glides = bool(can_glide(drop=z[:1] - z[1:], horizontal=np.asarray([chord]), rules=ctx.rules).item(0))
-        if len(xy) < _MIN_SKETCH_CELLS or not glides:
+        long = len(xy) >= _MIN_SKETCH_CELLS
+        if not long:
             ctx.routed[key] = None
             return None
-        elif len(xy) >= _MIN_SKETCH_CELLS and glides:
-            return RouteJob(key=key, sketch_xy=resample_n(xy=xy, n=RESAMPLE_SKETCH_POINTS), run_class=run_class)
+        elif long:
+            return _sketch_job(ctx=ctx, key=key, sketch=(xy, ctx.pg.z(cells=cells[[0, -1]])), run_class=run_class)
         else:
-            msg = "unreachable: a sketch is long and glides or not"
-            raise ValueError(msg)
+            assert_never(long)
     else:
         msg = "unreachable: the job is routed or not"
+        raise ValueError(msg)
+
+
+def _sketch_job(
+    *, ctx: Ctx, key: tuple[RunClass, bytes], sketch: tuple[F64, F64], run_class: RunClass
+) -> RouteJob | None:
+    """The route job of a sketch not settled yet, or None when no gliding run joins its ends, which settles it.
+
+    The energy bound of the glide rule: friction alone takes more head over their straight distance than they drop.
+    """
+    xy, z = sketch
+    chord = np.hypot(*(xy[-1, :] - xy[0, :]))
+    glides = bool(can_glide(drop=z[:1] - z[1:], horizontal=np.asarray([chord]), rules=ctx.rules).item(0))
+    if not glides:
+        ctx.routed[key] = None
+        return None
+    elif glides:
+        return RouteJob(key=key, sketch_xy=resample_n(xy=xy, n=RESAMPLE_SKETCH_POINTS), run_class=run_class)
+    else:
+        assert_never(glides)
+
+
+def crossing(*, ctx: Ctx, state: "Merging", ends: tuple[F64, F64], run_class: RunClass) -> F64 | None:
+    """The line of a crossing between two points of the frame, from the upper to the lower, if it is routed yet.
+
+    The router's line on its grid; ends closer than one routing step, which the grid cannot resolve, cross straight.
+    One not routed yet is noted in the state's missing jobs and is None for now: the caller routes the missing jobs
+    and examines the runs again, until none is missing.
+
+    Args:
+        ctx: The extension state.
+        state: The merging; collects the crossings not routed yet.
+        ends: The crossing's upper and lower point.
+        run_class: The class it is routed as, its run's.
+
+    Returns:
+        The crossing's line, (n, 2) in the frame, or None where it has no route or is not routed yet.
+    """
+    xy: F64 = np.vstack(ends)
+    short = float(np.hypot(*(xy[1, :] - xy[0, :]))) < ctx.rules.calibration.grid_route_m
+    if short:
+        return xy
+    elif not short:
+        routed = _routed_crossing(ctx=ctx, state=state, xy=xy, run_class=run_class)
+        if routed is None:
+            return None
+        elif isinstance(routed, RoutedRun):
+            return routed.xy
+        else:
+            assert_never(routed)
+    else:
+        assert_never(short)
+
+
+def _routed_crossing(*, ctx: Ctx, state: "Merging", xy: F64, run_class: RunClass) -> RoutedRun | None:
+    """The routed run of a crossing's straight sketch, or None where it has none or is not routed yet (then noted).
+
+    A skier enters a crossing moving, off a run, so no energy bound from rest settles it before it is routed: the
+    router holds it to the cruising head, and the piece it joins is gated on its own entry head.
+    """
+    key = (run_class, _CROSSING + xy.tobytes())
+    if key in ctx.routed:
+        return ctx.routed[key]
+    elif key not in ctx.routed:
+        state.missing.append(
+            RouteJob(key=key, sketch_xy=resample_n(xy=xy, n=RESAMPLE_SKETCH_POINTS), run_class=run_class)
+        )
+        return None
+    else:
+        msg = "unreachable: the crossing is routed or not"
         raise ValueError(msg)
 
 
@@ -1225,15 +1305,36 @@ def route_trace(*, ctx: Ctx, cells: NDArray[np.intp], run_class: RunClass) -> Ro
     return ctx.routed[run_class, cells.tobytes()]
 
 
-def route_all(*, ctx: Ctx, traces: list[Trace], report: Report) -> Routing:
+def route_all(*, ctx: Ctx, traces: list[Trace], report: Report) -> Settling:
     """Settle every slopeline in one batch of distinct jobs, so they can be routed in parallel.
-
-    `report(done, total)` follows the completed jobs; a batch with nothing to route is complete at once.
 
     Args:
         ctx: The extension state.
         traces: The slopelines with the class each is routed as.
         report: The progress callback.
+
+    Returns:
+        The route batches handed out: 1, or 0 when every slopeline was settled already.
+
+    Yields:
+        The one batch of route jobs, answered with their paths in job order.
+    """
+    found = (_job(ctx=ctx, cells=cells, run_class=cls) for cells, cls in traces)
+    return (yield from route_jobs(ctx=ctx, jobs=[job for job in found if job is not None], report=report))
+
+
+def route_jobs(*, ctx: Ctx, jobs: list[RouteJob], report: Report) -> Settling:
+    """Settle route jobs in one batch of the distinct ones; `report(done, total)` follows the completed jobs.
+
+    A batch with nothing to route is complete at once.
+
+    Args:
+        ctx: The extension state.
+        jobs: The jobs, not settled yet.
+        report: The progress callback.
+
+    Returns:
+        The route batches handed out: 1, or 0 when there was no job.
 
     Yields:
         The one batch of route jobs, answered with their paths in job order.
@@ -1241,30 +1342,70 @@ def route_all(*, ctx: Ctx, traces: list[Trace], report: Report) -> Routing:
     Raises:
         ContractError: The answer does not hold one path per job.
     """
-    found = (_job(ctx=ctx, cells=cells, run_class=cls) for cells, cls in traces)
     # A job found twice is the same job: its key fixes its sketch and class.
-    jobs = list({job.key: job for job in found if job is not None}.values())
-    if not jobs:
+    distinct = list({job.key: job for job in jobs}.values())
+    if not distinct:
         report(done=1, total=1)
-        return
-    elif jobs:
+        return 0
+    elif distinct:
 
         def tick(done: int) -> None:
-            report(done=done, total=len(jobs))
+            report(done=done, total=len(distinct))
 
-        paths = yield RouteBatch(frame=ctx.frame, jobs=tuple(jobs), tick=tick)
-        if len(paths) != len(jobs):
-            msg = f"{len(paths)} paths answer {len(jobs)} route jobs"
+        paths = yield RouteBatch(frame=ctx.frame, jobs=tuple(distinct), tick=tick)
+        if len(paths) != len(distinct):
+            msg = f"{len(paths)} paths answer {len(distinct)} route jobs"
             raise ContractError(msg)
-        elif len(paths) == len(jobs):
-            for job, path in zip(jobs, paths, strict=True):
+        elif len(paths) == len(distinct):
+            for job, path in zip(distinct, paths, strict=True):
                 _settle(ctx=ctx, job=job, path=path)
+            return 1
         else:
             msg = "unreachable: every job has a path or not"
             raise ValueError(msg)
     else:
         msg = "unreachable: there are route jobs or not"
         raise ValueError(msg)
+
+
+def with_crossings(
+    *, ctx: Ctx, make: "Callable[[list[RouteJob]], T]", report: Report
+) -> "Generator[RouteBatch, list[F64 | None], tuple[T, int]]":
+    """What `make` gives once every crossing its runs need is routed: it runs again after each batch of missing ones.
+
+    `make` notes the crossings not routed yet in the list it is given; each batch settles them, so the loop ends.
+
+    Args:
+        ctx: The extension state.
+        make: The step that merges runs into one piste per run, given the list of missing crossings to fill.
+        report: The progress callback.
+
+    Returns:
+        What `make` gives with every crossing routed, and the route batches handed out.
+
+    Yields:
+        One batch of crossing jobs per round.
+    """
+    batches = 0
+    while True:
+        missing: list[RouteJob] = []
+        out = make(missing)
+        if not missing:
+            return out, batches
+        elif missing:
+            batches += yield from route_jobs(ctx=ctx, jobs=missing, report=_batch_share(report=report, k=batches))
+        else:
+            msg = "unreachable: crossings are missing or not"
+            raise ValueError(msg)
+
+
+def _batch_share(*, report: Report, k: int) -> Report:
+    """A report over batch k of a run of batches of unknown length: each fills half of what remains of the bar."""
+
+    def out(*, done: int, total: int) -> None:
+        report(done=round_tick(k=k, done=done, total=total), total=ROUND_TICKS)
+
+    return out
 
 
 def _min_distance(*, points_xy: F64, xy: F64) -> float:
@@ -1498,6 +1639,7 @@ class System:
 
     nodes: dict[str, Node]
     runs: tuple[GenRun, ...]
+    own: int  # its leading runs that are its lift's own way down: the own run's pieces and the runs they ride
     lift: GenLift
     score: float
     weight: float  # the learned weight of its purposes
@@ -1904,7 +2046,7 @@ def onto_run(*, ctx: Ctx, net: Network, node: Node) -> Node | None:
 
     Within the merge distance a station is a stop of the run. Beyond it no walk joins a station to a run passing by
     (the resort graph's walk rule), so a station stands on a run within the link distance, and on one within the longest
-    walk where the connecting slope to it would be one piste with a run of its class (*One piste per run*).
+    walk where the connecting slope to it would be one piste with a run (*One piste per run*).
 
     Args:
         ctx: The extension state.
@@ -1948,7 +2090,7 @@ def _one_piste_join(*, ctx: Ctx, net: Network, station: Node, place: Node) -> bo
     if run is None:
         return False
     elif isinstance(run, GenRun):
-        return shares_a_piste(ctx=ctx, run=run, others=net.pistes[run.run.label])
+        return shares_a_piste(ctx=ctx, run=run, others=net.pistes)
     else:
         assert_never(run)
 
@@ -2070,17 +2212,17 @@ def _gated(*, ok: bool, run: T) -> T | None:
 
 
 def joins_of(
-    *, ctx: Ctx, grown: tuple[Model, PistesByClass], nodes: dict[str, Node], station: Node, near: Beside
+    *, ctx: Ctx, grown: tuple[Model, Pistes], nodes: dict[str, Node], station: Node, near: Beside
 ) -> list[GenRun] | None:
     """The connecting slopes that join a station to the runs beside it (owner rule: no unjoined dead end beside it).
 
     Each place a skier skis down from gets a slope from there down to the station, each place below one from the
-    station down to it; the place becomes a node of its run. A slope that would be one piste with a run of its class
-    is none: the station stands on that run (onto_run), so it is not joined here.
+    station down to it; the place becomes a node of its run. A slope that would be one piste with a run is none: the
+    station stands on that run (onto_run), so it is not joined here.
 
     Args:
         ctx: The extension state.
-        grown: The grown model and its pistes by class.
+        grown: The grown model and its pistes.
         nodes: The system's own nodes, extended in place.
         station: The station.
         near: The runs beside it it is not joined to.
@@ -2100,7 +2242,7 @@ def joins_of(
         ends[a.id, b.id] = (a, b)
     runs = [connector_run(ctx=ctx, start=a, end=b) for a, b in ends.values()]
     whole = not near.linked and all(
-        isinstance(r, GenRun) and not shares_a_piste(ctx=ctx, run=r, others=pistes[r.run.label]) for r in runs
+        isinstance(r, GenRun) and not shares_a_piste(ctx=ctx, run=r, others=pistes) for r in runs
     )
     if whole:
         return [r for r in runs if isinstance(r, GenRun)]
@@ -2156,10 +2298,8 @@ def run_joins(
         if node.id not in {run.start, run.end} and inside and passed
     ]
     model, net = grown
-    # The run it joins is a piste of its class too: a connecting slope beside it would be one piste with it.
-    pistes = net.pistes | {
-        run.run.label: [*net.pistes[run.run.label], *run_belts(runs=[run], rules=ctx.rules, frame=ctx.frame)]
-    }
+    # The run it joins is a piste too: a connecting slope beside it would be one piste with it.
+    pistes = [*net.pistes, *run_belts(runs=[run], rules=ctx.rules, frame=ctx.frame)]
     parts = [
         joins_of(
             ctx=ctx,
@@ -2277,8 +2417,7 @@ def _placed_at(
                 end=node_of(nodes=nodes, model=model, ref=bottom),
                 entry_head=AT_REST,  # its lift's top, where a skier leaves the lift at rest
             )
-            # Owner rule, one piste per run: an own run on a slope of the design adds no piste of its own.
-            if own is None or shares_a_piste(ctx=ctx, run=own, others=net.pistes[own.run.label]):
+            if own is None:
                 return None
             elif isinstance(own, GenRun):
                 joins = _station_joins(ctx=ctx, grown=(model, net), nodes=nodes, lift=(bottom, top), own=own)
@@ -2388,15 +2527,21 @@ def stations_beside(*, net: Network, nodes: dict[str, Node], lift: tuple[str, st
     return [*net.station_nodes, *(nodes[ref] for ref in lift if ref in nodes)]
 
 
-def system_of(*, ctx: Ctx, model: Model, net: Network, placed: Placed, further: list[RoutedRun]) -> System:
-    """The placed system with the further runs that hold on their final lines, scored.
+def system_of(
+    *, ctx: Ctx, model: Model, net: Network, placed: Placed, further: tuple[list[RoutedRun], list[RouteJob]]
+) -> System | None:
+    """The placed system with the further runs that hold on their final lines, one run per piste, scored.
 
     Args:
         ctx: The extension state.
         model: The grown model.
         net: The grown networks.
         placed: The system's lift and own run.
-        further: The further routed runs at its fresh station.
+        further: The further routed runs at its fresh station, and the list that collects the crossings its runs need
+            that are not routed yet.
+
+    Returns:
+        The system, or None when its own run is one piste with a line it cannot ride or rides the design wholly.
     """
     nodes = dict(placed.nodes)
     stations = placed.stations
@@ -2404,56 +2549,215 @@ def system_of(*, ctx: Ctx, model: Model, net: Network, placed: Placed, further: 
     around = stations_beside(net=net, nodes=nodes, lift=(bottom, top))
     joined = [
         (r, run_joins(ctx=ctx, grown=(model, net), nodes=nodes, stations=around, run=r))
-        for r in further_runs(ctx=ctx, model=model, nodes=nodes, runs_in=further, stations=stations)
+        for r in further_runs(ctx=ctx, model=model, nodes=nodes, runs_in=further[0], stations=stations)
     ]
     # A further run that leaves a station beside it unjoined is not proposed; the others bring their connecting slopes.
-    gen_runs = one_piste(
-        ctx=ctx,
-        net=net,
-        runs=[placed.own, *placed.joins, *(x for r, j in joined if isinstance(j, list) for x in (r, *j))],
-    )
-    drafted = System(
-        nodes=nodes,
-        runs=(),
-        lift=GenLift(
-            bottom=bottom, top=top, geo=placed.geo, capacity=generated_capacity(geo=placed.geo, rules=ctx.rules)
-        ),
-        score=0.0,
-        weight=0.0,
-        fitting=placed.fitting,
-        opens=0,
-        near=np.zeros(ctx.pg.n, dtype=np.bool_),
-    )
-    return with_runs(ctx=ctx, net=net, sys=drafted, runs=tuple(gen_runs))
+    runs = [placed.own, *placed.joins, *(x for r, j in joined if isinstance(j, list) for x in (r, *j))]
+    merged = one_piste(ctx=ctx, model=model, net=net, nodes=nodes, runs=(runs, further[1]))
+    if merged is None:
+        return None
+    elif isinstance(merged, OnePiste):
+        drafted = System(
+            nodes=merged.nodes,
+            runs=(),
+            own=len(merged.own),
+            lift=GenLift(
+                bottom=bottom, top=top, geo=placed.geo, capacity=generated_capacity(geo=placed.geo, rules=ctx.rules)
+            ),
+            score=0.0,
+            weight=0.0,
+            fitting=placed.fitting,
+            opens=0,
+            near=np.zeros(ctx.pg.n, dtype=np.bool_),
+        )
+        return with_runs(ctx=ctx, net=net, sys=drafted, runs=(*merged.own, *merged.rest))
+    else:
+        assert_never(merged)
 
 
-def one_piste(*, ctx: Ctx, net: Network, runs: list[GenRun]) -> list[GenRun]:
-    """A system's runs without one that is one piste with a run of its class kept before it or with a design slope.
+@dataclass(frozen=True, eq=False)
+class OnePiste:
+    """A system's runs as one run per piste: its own way down first, then the others, and every node they end at."""
 
-    Owner rule, one piste per run: the own run is kept first, then the longer runs first; a run whose belt lies beside
-    a kept one longer than the short window would be a second piste beside it, and is left out.
+    nodes: dict[str, Node]
+    own: tuple[GenRun, ...]  # the own run's pieces and the runs they ride between them
+    rest: tuple[GenRun, ...]
+
+
+def piste_order(*, run: GenRun, first: frozenset[int]) -> tuple[int, bool, float]:
+    """The order runs claim a piste in: easier classes first, then the runs given first, then longer runs first.
+
+    Owner rule, one piste per run: runs of any classes whose belts are one piste are one piste of the easier class, so
+    the easier run keeps the shared stretch and the harder one rides it between its pieces.
+
+    Args:
+        run: The run.
+        first: The identities of the runs that claim their piste before the others of their class.
+    """
+    return RUN_CLASS_ORDER.index(run.run.label), id(run) not in first, -run.run.m.length
+
+
+@dataclass(frozen=True, eq=False)
+class Merged:
+    """Runs merged into one run per piste: the merging, each run's pieces by its identity, and the runs left out."""
+
+    state: "Merging"
+    pieces: dict[int, tuple[GenRun, ...]]
+    lost: frozenset[int]
+
+
+def merged_runs(*, ctx: Ctx, fresh: "Callable[[], Merging]", runs: list[GenRun]) -> "Iterator[Merged]":
+    """The runs merged in piste order, then, where some are left out, again with those first within their class.
+
+    A run that braids with or lies beside a line kept before it rides that line between its pieces; one of which the
+    run gates refuse a piece is left out whole, as if never examined, so no later run rides it. Where a kept run is
+    what refuses another's piece, the left-out run may claim the shared piste itself and the kept one ride it, so the
+    second order is the same rule with the roles of the two runs exchanged.
+
+    Args:
+        ctx: The extension context.
+        fresh: The merging before any run of these, made anew for each order.
+        runs: The runs.
+
+    Yields:
+        The merged runs in the first order, and in the second where the first leaves runs out.
+    """
+    once = _merged_once(ctx=ctx, state=fresh(), runs=runs, first=frozenset())
+    yield once
+    again = bool(once.lost)
+    if again:
+        yield _merged_once(ctx=ctx, state=fresh(), runs=runs, first=once.lost)
+    elif not again:
+        pass  # every run kept: there is no other order to try
+    else:
+        assert_never(again)
+
+
+def _merged_once(*, ctx: Ctx, state: "Merging", runs: list[GenRun], first: frozenset[int]) -> Merged:
+    """The runs merged in one piste order, each left out whole, its belts and merge nodes gone, where refused."""
+    pieces: dict[int, tuple[GenRun, ...]] = {}
+    lost: set[int] = set()
+    for r in sorted(runs, key=lambda r: piste_order(run=r, first=first)):
+        mark = (len(state.refused), len(state.belts), dict(state.merges))
+        made = unbraided(ctx=ctx, state=state, run=r)
+        refused = len(state.refused) > mark[0]
+        if refused:
+            del state.belts[mark[1] :]
+            state.merges.clear()
+            state.merges.update(mark[2])
+            lost.add(id(r))
+            pieces[id(r)] = ()
+        elif not refused:
+            pieces[id(r)] = made
+        else:
+            assert_never(refused)
+    return Merged(state=state, pieces=pieces, lost=frozenset(lost))
+
+
+def one_piste(
+    *, ctx: Ctx, model: Model, net: Network, nodes: dict[str, Node], runs: tuple[list[GenRun], list[RouteJob]]
+) -> OnePiste | None:
+    """A system's runs merged into one run per piste, as Connect merges a join's: braids and doubles ride one piste.
+
+    Each run, in piste order, braids with or lies beside the design's pistes and the runs kept before it, whatever
+    their classes, or stands alone; a run that braids rides the other between its pieces, and one of which the run
+    gates refuse a piece is left out.
 
     Args:
         ctx: The extension state.
+        model: The grown model.
         net: The grown networks, holding the design's pistes.
-        runs: The system's runs, its own run first.
+        nodes: The system's own nodes.
+        runs: The system's runs, its own run first, and the list that collects the crossings not routed yet.
 
     Returns:
-        The runs kept, in their order.
+        The runs, or None when the own run is left out or only pistes of the design carry it.
     """
-    kept = [runs[0]]
-    for r in sorted(runs[1:], key=lambda r: -r.run.m.length):
-        mine = [k for k in kept if k.run.label == r.run.label]
-        others = run_belts(runs=mine, rules=ctx.rules, frame=ctx.frame) + net.pistes[r.run.label]
-        alone = not shares_a_piste(ctx=ctx, run=r, others=others)
-        if alone:
-            kept.append(r)
-        elif not alone:
-            pass  # a second piste beside a kept one
+    listed, missing = runs
+    # Only a piste within reach of the system's runs can braid with or lie beside one of them.
+    xy = np.vstack([r.run.xy for r in listed])
+    near = in_reach(a=(xy, np.concatenate([run_half(run=r, rules=ctx.rules) for r in listed])), belts=net.pistes)
+    belts = [b for b, ok in zip(net.pistes, near.tolist(), strict=True) if ok]
+
+    def fresh() -> Merging:
+        return Merging(
+            model=model,
+            nodes=nodes,
+            merges={},
+            belts=list(belts),
+            gauge=piste_gauge(ctx=ctx),
+            prefix=_MERGE_PREFIX,
+            refused=[],
+            missing=missing,
+        )
+
+    orders = merged_runs(ctx=ctx, fresh=fresh, runs=listed)
+    # The system's own run must hold: the first order that keeps it is the system's.
+    merged = next((m for m in orders if id(listed[0]) not in m.lost), None)
+    if merged is None:
+        return None
+    elif isinstance(merged, Merged):
+        kept = [p for r in listed for p in merged.pieces[id(r)]]
+        state = merged.state
+        own = _own_way(ctx=ctx, run=listed[0], pieces=merged.pieces[id(listed[0])], kept=kept, merges=state.merges)
+        # An own run that rides a piste of the design from its top to its bottom leaves the lift no slope of its own.
+        lost = not own
+        if lost:
+            return None
+        elif not lost:
+            mine = {id(r) for r in own}
+            rest = tuple(r for r in kept if id(r) not in mine)
+            return OnePiste(nodes={**nodes, **state.merges}, own=own, rest=rest)
         else:
-            assert_never(alone)
-    held = {id(k) for k in kept}
-    return [r for r in runs if id(r) in held]
+            assert_never(lost)
+    else:
+        assert_never(merged)
+
+
+def _own_way(
+    *, ctx: Ctx, run: GenRun, pieces: tuple[GenRun, ...], kept: list[GenRun], merges: dict[str, Node]
+) -> tuple[GenRun, ...]:
+    """The own run's pieces and every kept run they ride: one that passes where a piece meets it, and so on.
+
+    An own run left in no piece rides another line from its start to its end: the kept runs passing both its ends.
+
+    Args:
+        ctx: The extension state.
+        run: The own run.
+        pieces: Its pieces.
+        kept: Every run of the system kept, the own run's pieces among them.
+        merges: The merge nodes the runs meet at.
+
+    Returns:
+        The own way down, empty where only pistes of the design carry it.
+    """
+    seen = {n for p in pieces for n in (p.start, p.end) if n in merges}
+    way = list(pieces)
+    todo = [*(merges[n].lonlat for n in seen), *_ends_ridden(run=run, pieces=pieces)]
+    while todo:
+        at = ctx.frame.xy_of(lonlat=todo.pop()[None, :])
+        ridden = [
+            r
+            for r in kept
+            if all(r is not w for w in way)
+            and points_to_polyline(points_xy=at, line_xy=r.run.xy)[0].item(0) <= ctx.rules.hubs.merge_m
+        ]
+        way += ridden
+        more = {n for r in ridden for n in (r.start, r.end) if n in merges} - seen
+        seen |= more
+        todo += [merges[n].lonlat for n in more]
+    return tuple(way)
+
+
+def _ends_ridden(*, run: GenRun, pieces: tuple[GenRun, ...]) -> list[F64]:
+    """The own run's two ends where it is left in no piece, riding another line between them; else none."""
+    if not pieces:
+        return [run.lonlat[0, :2], run.lonlat[-1, :2]]
+    elif pieces:
+        return []
+    else:
+        msg = "unreachable: an own run is left in pieces or none"
+        raise ValueError(msg)
 
 
 def shares_a_piste(*, ctx: Ctx, run: GenRun, others: list[tuple[F64, F64]]) -> bool:
@@ -2474,16 +2778,6 @@ def piste_gauge(*, ctx: Ctx) -> PisteGauge:
     return PisteGauge(merge=ctx.rules.hubs.merge_m, eps=ctx.rules.hubs.level_eps_m, ground=ground)
 
 
-def design_pistes(*, ctx: Ctx, model: Model) -> dict[RunClass, list[tuple[F64, F64]]]:
-    """Every slope of a design as its piste in the frame, its line and its built half-width per vertex, by class."""
-    belts = design_belts(model=model, window=ctx.window, rules=ctx.rules, cache=ctx.cache, frame=ctx.frame)
-    out: dict[RunClass, list[tuple[F64, F64]]] = {c: [] for c in RunClass}
-    for sl, belt in zip(model.slopes.values(), belts, strict=True):
-        m = measure_slope(slope=sl, window=ctx.window, rules=ctx.rules, cache=ctx.cache)
-        out[slope_class(slope=sl, m=m, rules=ctx.rules)].append(belt)
-    return out
-
-
 def with_runs(*, ctx: Ctx, net: Network, sys: System, runs: tuple[GenRun, ...]) -> System:
     """The system holding exactly these of its runs, with the nodes they use, the cells they serve and its score.
 
@@ -2491,7 +2785,7 @@ def with_runs(*, ctx: Ctx, net: Network, sys: System, runs: tuple[GenRun, ...]) 
         ctx: The extension state.
         net: The grown networks.
         sys: The system.
-        runs: The runs it holds, its own run first.
+        runs: The runs it holds, its own way down first.
     """
     used = {r.start for r in runs} | {r.end for r in runs} | {sys.lift.bottom, sys.lift.top}
     serves = served_by(ctx=ctx, net=net, runs=list(runs))
@@ -2926,13 +3220,13 @@ class Merging:
     """The lines a join's runs are compared with so far, the nodes they end at, and the merge nodes made."""
 
     model: Model
-    lines: list[F64]
     nodes: dict[str, Node]
     merges: dict[str, Node]
     belts: list[tuple[F64, F64]]  # the design's runs and the join's kept so far: line and built half-width, m
     gauge: PisteGauge
     prefix: str  # the id prefix of the merge nodes, local to the join or the system that makes them
     refused: list[GenRun]  # the runs one piste with a kept line of which the run gates refuse a piece
+    missing: list[RouteJob]  # the crossings not routed yet, which the caller routes before it merges again
 
 
 def braid_of(*, ctx: Ctx, state: Merging, run: GenRun) -> tuple[F64, Braid | None]:
@@ -2943,14 +3237,46 @@ def braid_of(*, ctx: Ctx, state: Merging, run: GenRun) -> tuple[F64, Braid | Non
         state: The lines and belts kept so far.
         run: The run.
     """
+    return _braid_of(ctx=ctx, state=state, run=run, joins=())
+
+
+def _braid_of(*, ctx: Ctx, state: Merging, run: GenRun, joins: tuple[F64, ...]) -> tuple[F64, Braid | None]:
+    """A run's built half-width and how it braids with a line kept before, other than the pistes it joins at a node.
+
+    A piece of a braiding run ends on a node of the piste it braided with: that junction is no braid of its own.
+    """
     half = belt_half(cross_slope=run.run.m.cross, run_class=run.run.label, runs=ctx.rules.runs)
-    crossed = _braid(line=run.run.xy, others=state.lines, merge=ctx.rules.hubs.merge_m)
+    belts = [b for b in state.belts if not any(b[0] is j for j in joins)]
+    crossed = _braid(line=run.run.xy, others=belts, merge=ctx.rules.hubs.merge_m)
     if crossed is None:
-        return half, _beside(line=run.run.xy, half=half, belts=state.belts, gauge=state.gauge)
+        return half, _beside(line=run.run.xy, half=half, belts=belts, gauge=state.gauge)
     elif isinstance(crossed, Braid):
-        return half, crossed
+        shared = shared_with(run=(run.run.xy, half), other=(crossed.other, crossed.other_half), gauge=state.gauge)
+        return half, _with_shared(crossed=crossed, shared=shared)
     else:
         assert_never(crossed)
+
+
+def _with_shared(*, crossed: Braid, shared: Braid | None) -> Braid:
+    """A braid of crossings widened by the stretch around them on which the two runs are one piste.
+
+    Owner rule, a run's approach to its own junction included: a run beside the other before its first crossing or
+    after its last is one piste there too, so it meets the other where that stretch begins and parts where it ends.
+    """
+    if shared is None:
+        return crossed
+    elif isinstance(shared, Braid):
+        around = shared.first[0] <= crossed.last[0] and shared.last[0] >= crossed.first[0]
+        if not around:
+            return crossed
+        elif around:
+            first, meets = min((crossed.first, crossed.meets), (shared.first, shared.meets), key=lambda x: x[0][0])
+            last, parts = max((crossed.last, crossed.parts), (shared.last, shared.parts), key=lambda x: x[0][0])
+            return replace(crossed, first=first, meets=meets, last=last, parts=parts)
+        else:
+            assert_never(around)
+    else:
+        assert_never(shared)
 
 
 def unbraided(*, ctx: Ctx, state: Merging, run: GenRun) -> tuple[GenRun, ...]:
@@ -2965,18 +3291,26 @@ def unbraided(*, ctx: Ctx, state: Merging, run: GenRun) -> tuple[GenRun, ...]:
         Its pieces, the run itself where it braids with nothing or a piece fails the run gates; such a run is one
         piste with the line it braids with and is refused, kept whole only where its join needs it.
     """
-    half, braid = braid_of(ctx=ctx, state=state, run=run)
+    return _unbraided(ctx=ctx, state=state, run=run, joins=())
+
+
+def _unbraided(*, ctx: Ctx, state: Merging, run: GenRun, joins: tuple[F64, ...]) -> tuple[GenRun, ...]:
+    """A run as its pieces, examined against every kept line but the pistes its pieces join at a node."""
+    half, braid = _braid_of(ctx=ctx, state=state, run=run, joins=joins)
     if braid is None:
         return _kept(state=state, run=run, half=half)
     elif isinstance(braid, Braid):
-        spec, pieces = _braided_pieces(ctx=ctx, state=state, run=run, braid=braid)
+        # The pistes its pieces join at a node are no braid of theirs, yet no piece may be one piste with them.
+        partners = [b for b in state.belts if any(b[0] is j for j in joins)]
+        spec, pieces = _braided_pieces(ctx=ctx, state=state, run=run, braids=(braid, partners))
         whole = [p for p in pieces if p is not None]
         if len(whole) < len(pieces):
             _note_refused(state=state, run=run, refused=True)
             return _kept(state=state, run=run, half=half)
         elif len(whole) >= len(pieces):
             state.merges.update({n.id: n for a, b, _, _ in spec for n in (a, b) if n.id.startswith(state.prefix)})
-            return tuple(q for p in whole for q in unbraided(ctx=ctx, state=state, run=p))
+            joined = (*joins, braid.other)
+            return tuple(q for p in whole for q in _unbraided(ctx=ctx, state=state, run=p, joins=joined))
         else:
             msg = "unreachable: a run braids into whole pieces or not"
             raise ValueError(msg)
@@ -2985,29 +3319,35 @@ def unbraided(*, ctx: Ctx, state: Merging, run: GenRun) -> tuple[GenRun, ...]:
 
 
 def _braided_pieces(
-    *, ctx: Ctx, state: Merging, run: GenRun, braid: Braid
+    *, ctx: Ctx, state: Merging, run: GenRun, braids: tuple[Braid, Pistes]
 ) -> tuple[list[tuple[Node, Node, tuple[float, F64], tuple[float, F64]]], list[GenRun | None]]:
     """The pieces of a run that braids, each snapped between its nodes; None where the run gates refuse one.
 
     A last branch the gates refuse is left out, the skier staying on the other line, which notes the run as refused;
-    so is one shorter than the short window, a piece no piste is.
+    so is one shorter than the short window, a piece no piste is. `braids` holds how the run braids and the pistes
+    the run's pieces joined before.
     """
+    braid, partners = braids
     known = state.nodes | state.merges
     ends = (
         node_of(nodes=known, model=state.model, ref=run.start),
         node_of(nodes=known, model=state.model, ref=run.end),
     )
-    spec = _pieces(ctx=ctx, run=run, braid=braid, ends=ends, at=(state.prefix, len(state.merges)))
-    pieces = [
-        snapped_run(
-            ctx=ctx,
-            run=replace(run.run, xy=piece(xy=run.run.xy, lo=lo, hi=hi)),
-            start=a,
-            end=b,
-            entry_head=node_entry(ctx=ctx, node_id=a.id),
-        )
-        for a, b, lo, hi in spec
+    k = len(state.merges)
+    # A run that does not leave the other line starts with its own stretch down to where it meets it, and one that
+    # does not rejoin it ends with its own stretch from where it leaves it on.
+    built = [
+        *(
+            _branch(ctx=ctx, state=state, run=run, braid=braid, at=(ends[0], k, partners))
+            for _ in range(int(not braid.leaves))
+        ),
+        *(
+            _branch(ctx=ctx, state=state, run=run, braid=braid, at=(ends[1], k + int(not braid.leaves), partners))
+            for _ in range(int(not braid.rejoins))
+        ),
     ]
+    spec = [s for s, _ in built]
+    pieces = [p for _, p in built]
     trimmed = _without_short_branch(braid=braid, spec=spec, pieces=pieces)
     _note_refused(state=state, run=run, refused=len(trimmed[1]) < len(pieces) and pieces[-1] is None)
     return trimmed
@@ -3024,8 +3364,7 @@ def _note_refused(*, state: Merging, run: GenRun, refused: bool) -> None:
 
 
 def _kept(*, state: Merging, run: GenRun, half: F64) -> tuple[GenRun, ...]:
-    """A run kept whole: the later runs are compared with its line and its belt."""
-    state.lines.append(run.run.xy)
+    """A run kept whole: the later runs are compared with its belt."""
     state.belts.append((run.run.xy, half))
     return (run,)
 
@@ -3060,48 +3399,294 @@ def _no_branch(*, piece: GenRun | None) -> bool:
         assert_never(piece)
 
 
-def _pieces(
-    *, ctx: Ctx, run: GenRun, braid: Braid, ends: tuple[Node, Node], at: tuple[str, int]
-) -> list[tuple[Node, Node, tuple[float, F64], tuple[float, F64]]]:
-    """The pieces a braiding run keeps, each with its nodes and its ends along the run.
+_Spec = tuple[Node, Node, tuple[float, F64], tuple[float, F64]]
 
-    From its start to the first crossing unless the other line leaves from there, and from the last crossing to its
-    end unless the other line passes that end.
+
+def _branch(
+    *, ctx: Ctx, state: Merging, run: GenRun, braid: Braid, at: tuple[Node, int, Pistes]
+) -> tuple[_Spec, GenRun | None]:
+    """A braiding run's own stretch between one of its ends and the kept piste, ending on a node of that piste.
+
+    Owner rules: slopes join only by sharing a node, and no braid stays. The run meets the kept piste at the foot of
+    its first contact and leaves it at the foot of its last, crossing to it on a routed line; where that piece fails
+    its gates, or a branch to the end is shorter than the short window, the point steps along the kept piste one
+    merge distance at a time, both ways for a meet and down for a part, within the short window, until a piece holds.
 
     Args:
         ctx: The extension context.
+        state: The merging: the merge nodes' id prefix, and the crossings not routed yet.
         run: The run.
-        braid: How it braids.
-        ends: Its start and end nodes.
-        at: The merge nodes' id prefix and its first free number, which name the new ones.
+        braid: How it braids with the kept piste.
+        at: The run's start node for the stretch above, its end node for the one below, the merge node's number,
+            and the pistes the run's pieces joined before, none of which the stretch may be one piste with either.
 
     Returns:
-        Per piece its start and end node and its ends along the run (arc length and point).
+        The piece's nodes and ends along the run, and the piece, or None when no point of the shared stretch holds
+        one, or a closer point's crossing is not routed yet.
+    """
+    end, k, partners = at
+    meet = end.id == run.start
+    heads = _entry_heads(ctx=ctx, braid=braid, meet=meet, start=run.start)
+    tries = (
+        _stretch(ctx=ctx, state=state, run=run, braid=braid, at=(end, k, s, float(np.interp(s, *heads))))
+        for s in _steps(ctx=ctx, braid=braid, meet=meet)
+    )
+    first = next(tries)
+    gauge = piste_gauge(ctx=ctx)
+    before = len(state.missing)
+    held = next(
+        (
+            x
+            for x in itertools.chain((first,), tries)
+            if _holds(ctx=ctx, piece=x[1], meet=meet, kept=(braid, gauge, partners))
+        ),
+        (first[0], None),
+    )
+    # Closest first: a piece farther along than a crossing not routed yet waits for it, refused for this round.
+    settled = len(state.missing) == before
+    if settled:
+        return held
+    elif not settled:
+        return first[0], None
+    else:
+        assert_never(settled)
+
+
+def _steps(*, ctx: Ctx, braid: Braid, meet: bool) -> list[float]:
+    """The arcs along the kept piste a branch may join it at, closest to the contact's foot first.
+
+    One merge distance at a time out to the short window from the foot: both ways for a meet, and only downstream for
+    a part, which never lies above where the two belts really part, so no station split follows a part up the piste.
+    """
+    merge = ctx.rules.hubs.merge_m
+    reach: F64 = np.arange(merge, STEEP_SHORT_M + merge, merge).clip(max=STEEP_SHORT_M)
+    offsets = [0.0, *(x for d in reach.tolist() for x in _ways(d=d, meet=meet))]
+    length = float(cumulative_length(xy=braid.other)[-1])
+    foot = _contact_on(braid=braid, meet=meet)
+    return [x for x in (foot + d for d in offsets) if 0.0 <= x <= length]
+
+
+def _ways(*, d: float, meet: bool) -> tuple[float, ...]:
+    """The offsets along the kept piste at a distance: down and up for a meet, down only for a part."""
+    if meet:
+        return d, -d
+    elif not meet:
+        return (d,)
+    else:
+        assert_never(meet)
+
+
+def _contact_on(*, braid: Braid, meet: bool) -> float:
+    """The arc along the kept piste of the foot of a braiding run's first contact, for a meet, or last, for a part."""
+    if meet:
+        return braid.meets
+    elif not meet:
+        return braid.parts
+    else:
+        assert_never(meet)
+
+
+def _entry_heads(*, ctx: Ctx, braid: Braid, meet: bool, start: str) -> tuple[F64, F64]:
+    """The head a stretch is entered with, by the arc along the kept piste of its node: (arcs, heads) to interpolate.
+
+    A stretch above starts at the run's start node, entered with that node's head; a branch below starts on the kept
+    piste, entered with the head a skier carries down it from rest at its start, none where its line meets unknown
+    terrain.
+    """
+    if meet:
+        return np.zeros(1), np.asarray([node_entry(ctx=ctx, node_id=start)])
+    elif not meet:
+        m = snapped_measure(window=ctx.window, frame=ctx.frame, xy=braid.other, rules=ctx.rules)
+        if m is None:
+            return np.zeros(1), np.asarray([AT_REST])
+        elif isinstance(m, LineMeasure):
+            return m.s, glide(m=m, entry_head=AT_REST, joins=NO_JOINS).heads
+        else:
+            assert_never(m)
+    else:
+        assert_never(meet)
+
+
+def _stretch(
+    *, ctx: Ctx, state: Merging, run: GenRun, braid: Braid, at: tuple[Node, int, float, float]
+) -> tuple[_Spec, GenRun | None]:
+    """The run's own stretch between an end and the node of the kept piste at an arc along it, snapped and gated.
+
+    The stretch is the run's own line to where it leaves it, then the routed crossing to the node; None where the
+    crossing has no route or is not routed yet. `at` holds the end, the merge node's number, the arc and the head the
+    stretch is entered with.
+    """
+    end, k, s, entry = at
+    node = _merge_node(ctx=ctx, state=state, on=(braid.other, s), k=k)
+    on = ctx.frame.xy_of(lonlat=node.lonlat[None, :])[0, :]
+    spec = _spec(run=run, braid=braid, end=end, node=(node, on))
+    return spec, _crossed(ctx=ctx, state=state, run=run, spec=spec, at=(end.id == run.start, on, entry))
+
+
+def _crossed(*, ctx: Ctx, state: Merging, run: GenRun, spec: _Spec, at: tuple[bool, F64, float]) -> GenRun | None:
+    """A stretch on its nodes: the run's own line and the crossing, snapped and gated.
+
+    None where its two nodes are one, a node of the kept piste being the run's own end within the merge distance, or
+    where the crossing has no route or is not routed yet. `at` holds whether it is a meet, the node's point in the frame
+    and the head the stretch is entered with.
+    """
+    a, b, lo, hi = spec
+    meet, on, entry = at
+    one = a.id == b.id
+    if one:
+        return None
+    elif not one:
+        own = piece(xy=run.run.xy, lo=lo, hi=hi)
+        across = crossing(ctx=ctx, state=state, ends=_across(meet=meet, own=own, on=on), run_class=run.run.routed_as)
+        if across is None:
+            return None
+        elif isinstance(across, np.ndarray):
+            line = _joined_line(meet=meet, own=own, across=across)
+            return snapped_run(ctx=ctx, run=replace(run.run, xy=line), start=a, end=b, entry_head=entry)
+        else:
+            assert_never(across)
+    else:
+        assert_never(one)
+
+
+def _across(*, meet: bool, own: F64, on: F64) -> tuple[F64, F64]:
+    """A crossing's upper and lower point: from where the run leaves its line to the node, or from the node to it."""
+    if meet:
+        return own[-1, :], on
+    elif not meet:
+        return on, own[0, :]
+    else:
+        assert_never(meet)
+
+
+def _joined_line(*, meet: bool, own: F64, across: F64) -> F64:
+    """A stretch's line: the run's own line then the routed crossing, or the crossing then the run's own line.
+
+    The crossing's end at the run's line gives way to the run's own point there, its end at the node to the node.
+    """
+    if meet:
+        return np.vstack((own, across[1:]))
+    elif not meet:
+        return np.vstack((across[:-1], own))
+    else:
+        assert_never(meet)
+
+
+def _spec(*, run: GenRun, braid: Braid, end: Node, node: tuple[Node, F64]) -> _Spec:
+    """A stretch's nodes and its ends along the run: its own line to where it leaves it, then across to the node.
+
+    The run leaves its own line at its point nearest the node within the window `_window` gives, so the crossing runs
+    as straight across to the kept piste as the run allows.
     """
     xy = run.run.xy
-    prefix, k = at
-    # A run that does not leave the other line starts with its own stretch down to the first crossing, and one that
-    # does not rejoin it ends with its own stretch from the last crossing on.
-    first = [
-        (ends[0], _merge_node(ctx=ctx, at=braid.first[1], prefix=prefix, k=k), (0.0, xy[0, :]), braid.first)
-        for _ in range(int(not braid.leaves))
-    ]
-    last = [
-        (
-            _merge_node(ctx=ctx, at=braid.last[1], prefix=prefix, k=k + len(first)),
-            ends[1],
-            braid.last,
-            (run.run.m.length, xy[-1, :]),
-        )
-        for _ in range(int(not braid.rejoins))
-    ]
-    return [*first, *last]
+    meet = end.id == run.start
+    ends = ((0.0, xy[0, :]), (run.run.m.length, xy[-1, :]))
+    cut = _cut(run=run, contact=_window(braid=braid, meet=meet, length=run.run.m.length), at=node[1])
+    return _oriented(meet=meet, end=end, node=node[0], contact=cut, ends=ends)
 
 
-def _merge_node(*, ctx: Ctx, at: F64, prefix: str, k: int) -> Node:
-    """A node where a run meets a run it braids with, at a point of the frame."""
-    ll = ctx.frame.lonlat_of(xy=at[None, :])[0, :]
-    return Node(id=f"{prefix}{k}", lon=ll.item(0), lat=ll.item(1), z=_height(ctx=ctx, lonlat=ll))
+def _window(*, braid: Braid, meet: bool, length: float) -> tuple[float, float]:
+    """The arcs along the run a crossing may leave it at: the short window around its first, after its last contact.
+
+    A meet may leave the run's line within the shared stretch, as long as the piece is no piste with the kept one;
+    a part leaves it only below the last contact, so it never parts above where the two belts really part.
+    """
+    if meet:
+        return max(braid.first[0] - STEEP_SHORT_M, 0.0), min(braid.first[0] + STEEP_SHORT_M, braid.last[0])
+    elif not meet:
+        return braid.last[0], min(braid.last[0] + STEEP_SHORT_M, length)
+    else:
+        assert_never(meet)
+
+
+def _cut(*, run: GenRun, contact: tuple[float, float], at: F64) -> tuple[float, F64]:
+    """The run's point nearest a point among its arcs in a window, as its arc length and position."""
+    xy = run.run.xy
+    arc = cumulative_length(xy=xy)
+    lo, hi = contact
+    sub = piece(
+        xy=xy,
+        lo=(lo, points_at(xy=xy, arc=arc, at=np.asarray([lo]))[0, :]),
+        hi=(hi, points_at(xy=xy, arc=arc, at=np.asarray([hi]))[0, :]),
+    )
+    _, t = points_to_polyline(points_xy=at[None, :], line_xy=sub)
+    s = lo + t.item(0)
+    return s, points_at(xy=xy, arc=arc, at=np.asarray([s]))[0, :]
+
+
+def _oriented(
+    *, meet: bool, end: Node, node: Node, contact: tuple[float, F64], ends: tuple[tuple[float, F64], tuple[float, F64]]
+) -> _Spec:
+    """A stretch's nodes and ends along the run: from the start down to the node above, from the node down below."""
+    if meet:
+        return end, node, ends[0], contact
+    elif not meet:
+        return node, end, contact, ends[1]
+    else:
+        assert_never(meet)
+
+
+def _holds(*, ctx: Ctx, piece: GenRun | None, meet: bool, kept: tuple[Braid, PisteGauge, Pistes]) -> bool:
+    """Whether a stretch holds: it passes its gates, is long enough, and is never one piste with the kept piste.
+
+    It crosses to the kept piste steeply enough to part from it within the short window, also at its own junction,
+    and is no piste with the pistes the run's pieces joined before either.
+    """
+    braid, gauge, partners = kept
+    if piece is None:
+        return False
+    elif isinstance(piece, GenRun):
+        belt = (piece.run.xy, belt_half(cross_slope=piece.run.m.cross, run_class=piece.run.label, runs=ctx.rules.runs))
+        others = [(braid.other, braid.other_half), *partners]
+        apart = all(shared_with(run=belt, other=o, gauge=gauge) is None for o in others)
+        return apart and _long_enough(piece=piece, meet=meet)
+    else:
+        assert_never(piece)
+
+
+def _long_enough(*, piece: GenRun, meet: bool) -> bool:
+    """Whether a stretch is long enough: a branch to the run's end is a piste of its own, a stretch above any."""
+    if meet:
+        return True
+    elif not meet:
+        return not _no_branch(piece=piece)
+    else:
+        assert_never(meet)
+
+
+def _merge_node(*, ctx: Ctx, state: Merging, on: tuple[F64, float], k: int) -> Node:
+    """The node where a run meets a run it braids with, at an arc along the kept piste's line.
+
+    Within the merge distance of an end of the kept piste it is the node at that end (*Graph edits*), so a run meeting
+    another at its end shares its node; elsewhere it is a new node on the line.
+    """
+    line, s = on
+    arc = cumulative_length(xy=line)
+    merge = ctx.rules.hubs.merge_m
+    ends = [xy for xy, near in ((line[0, :], s <= merge), (line[-1, :], s >= arc.item(-1) - merge)) if near]
+    found = next((n for n in (_node_near(ctx=ctx, state=state, xy=xy) for xy in ends) if n is not None), None)
+    if found is None:
+        ll = ctx.frame.lonlat_of(xy=points_at(xy=line, arc=arc, at=np.asarray([s])))[0, :]
+        return Node(id=f"{state.prefix}{k}", lon=ll.item(0), lat=ll.item(1), z=_height(ctx=ctx, lonlat=ll))
+    elif isinstance(found, Node):
+        return found
+    else:
+        assert_never(found)
+
+
+def _node_near(*, ctx: Ctx, state: Merging, xy: F64) -> Node | None:
+    """The node of the design, the join or its merges nearest a point of the frame within the merge distance."""
+    known = {**state.model.nodes, **state.nodes, **state.merges}
+    ll = ctx.frame.lonlat_of(xy=xy[None, :])[0, :]
+    ref = nearest_node(
+        model=replace(state.model, nodes=known), lonlat=ll, within=ctx.rules.hubs.merge_m, besides=frozenset()
+    )
+    if ref is None:
+        return None
+    elif isinstance(ref, str):
+        return known[ref]
+    else:
+        assert_never(ref)
 
 
 def piece(*, xy: F64, lo: tuple[float, F64], hi: tuple[float, F64]) -> F64:
@@ -3130,7 +3715,7 @@ def _crossings(*, a: F64, b: F64) -> tuple[F64, F64, F64]:
     return arc_a[order], arc_b[order], np.asarray((a[i] + t[:, None] * r)[order], dtype=np.float64)
 
 
-def _braid(*, line: F64, others: list[F64], merge: float) -> Braid | None:
+def _braid(*, line: F64, others: list[tuple[F64, F64]], merge: float) -> Braid | None:
     """How a line braids with the first line it braids with along it, if any.
 
     It braids with a line it crosses twice or more beyond the merge distance from its start, each crossing farther
@@ -3138,7 +3723,7 @@ def _braid(*, line: F64, others: list[F64], merge: float) -> Braid | None:
 
     Args:
         line: The run's line, (n, 2) in the frame.
-        others: The lines it is compared with.
+        others: The runs it is compared with, each its line and its built half-width per vertex.
         merge: The merge distance, m.
 
     Returns:
@@ -3146,7 +3731,7 @@ def _braid(*, line: F64, others: list[F64], merge: float) -> Braid | None:
     """
     lo, hi = np.min(line, axis=0), np.max(line, axis=0)
     best: Braid | None = None
-    boxed = (o for o in others if not (np.any(np.max(o, axis=0) < lo) or np.any(np.min(o, axis=0) > hi)))
+    boxed = (o for o in others if not (np.any(np.max(o[0], axis=0) < lo) or np.any(np.min(o[0], axis=0) > hi)))
     for other in boxed:
         braid = _braid_with(line=line, other=other, merge=merge)
         sooner = braid is not None and (best is None or braid.first[0] < best.first[0])
@@ -3159,19 +3744,28 @@ def _braid(*, line: F64, others: list[F64], merge: float) -> Braid | None:
     return best
 
 
-def _braid_with(*, line: F64, other: F64, merge: float) -> Braid | None:
-    """How a line braids with one other line: two or more crossings beyond the merge distance, farther down both."""
-    arc_a, arc_b, points = _crossings(a=line, b=other)
+def _braid_with(*, line: F64, other: tuple[F64, F64], merge: float) -> Braid | None:
+    """How a line braids with one other run: two or more crossings beyond the merge distance, farther down both."""
+    arc_a, arc_b, points = _crossings(a=line, b=other[0])
     beyond = np.flatnonzero(arc_a > merge)
     braids = beyond.size >= _BRAID_CROSSINGS and not arc_b.item(beyond.item(-1)) <= arc_b.item(beyond.item(0))
     if not braids:
         return None
     elif braids:
         i, j = beyond.item(0), beyond.item(-1)
-        d, s = points_to_polyline(points_xy=line[[0, -1], :], line_xy=other)
+        d, s = points_to_polyline(points_xy=line[[0, -1], :], line_xy=other[0])
         leaves = bool(d.item(0) <= merge and s.item(0) < arc_b.item(i))
         rejoins = bool(d.item(1) <= merge and s.item(1) > arc_b.item(j))
-        return Braid(first=(arc_a.item(i), points[i]), last=(arc_a.item(j), points[j]), leaves=leaves, rejoins=rejoins)
+        return Braid(
+            first=(arc_a.item(i), points[i]),
+            last=(arc_a.item(j), points[j]),
+            other=other[0],
+            other_half=other[1],
+            meets=arc_b.item(i),
+            parts=arc_b.item(j),
+            leaves=leaves,
+            rejoins=rejoins,
+        )
     else:
         assert_never(braids)
 
@@ -3535,6 +4129,13 @@ def _drafted(*, ctx: Ctx, sys: System) -> Proposal:
     return Proposal(id=pid, depends_on=(), nodes=nodes, runs=runs, lifts=(lift,), score=sys.score, ridden_down=False)
 
 
+def leads(*, ctx: Ctx, sys: System) -> bool:
+    """Whether the system's top leads somewhere on the proposals admitted before it (owner rule)."""
+    prop = _drafted(ctx=ctx, sys=sys)
+    model = working_model(base=ctx.model, proposals=[*ctx.proposals, prop])
+    return ways_on(ctx=ctx, model=model, lift=model.lifts[lift_id(proposal_id=prop.id, k=0)]) >= LEADS_SOMEWHERE
+
+
 def _passes(*, ctx: Ctx, sys: System) -> bool:
     """Whether the system passes the SCC gate on the proposals admitted before it."""
     return scc_gate(ctx=ctx, proposals=[*ctx.proposals, _drafted(ctx=ctx, sys=sys)])
@@ -3547,7 +4148,7 @@ def _proposal_of(*, ctx: Ctx, sys: System) -> Proposal:
 
 
 def gated(*, ctx: Ctx, net: Network, sys: System) -> System | None:
-    """The system with the runs the SCC gate admits: all of them, else its own run and each further one it admits.
+    """The system with the runs the SCC gate admits: all, else its own way down and each further one it admits.
 
     A further run that would join two networks or end off them is left out, as one whose line fails is: a system
     fails on its own run, its line or its lift whatever further runs it holds.
@@ -3559,9 +4160,9 @@ def gated(*, ctx: Ctx, net: Network, sys: System) -> System | None:
 
     Returns:
         The system itself when the gate admits it whole, else the system with the runs it admits, or None when it
-        refuses its own run.
+        refuses its own way down.
     """
-    kept = sys.runs[:1]
+    kept = sys.runs[: sys.own]
     if _passes(ctx=ctx, sys=sys):
         return sys
     elif not (own_ok := _passes(ctx=ctx, sys=with_runs(ctx=ctx, net=net, sys=sys, runs=kept))):
@@ -3573,8 +4174,8 @@ def gated(*, ctx: Ctx, net: Network, sys: System) -> System | None:
 
 
 def _with_passing(*, ctx: Ctx, net: Network, sys: System, kept: tuple[GenRun, ...]) -> System:
-    """The system with its own run and every further run the gate admits beside the ones kept before it."""
-    for r in sys.runs[1:]:
+    """The system with its own way down and every further run the gate admits beside the ones kept before it."""
+    for r in sys.runs[sys.own :]:
         passes = _passes(ctx=ctx, sys=with_runs(ctx=ctx, net=net, sys=sys, runs=(*kept, r)))
         if passes:
             kept = (*kept, r)
@@ -3663,11 +4264,34 @@ def _ranked(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> tuple[list[t
     return [(origin, sys) for _, origin, sys in order], serving
 
 
+def _leading_first(*, ctx: Ctx, ranked: list[tuple[System, System]]) -> Iterator[tuple[System, System]]:
+    """The ranked systems, those whose top leads somewhere first, each part in rank order and trams still last.
+
+    Lazy: a round admits its first system that passes, so whether a top leads is found only up to that one.
+
+    Args:
+        ctx: The extension state.
+        ranked: (system as pending, system as typed and rescored), best first.
+    """
+    for tram in (False, True):
+        later: list[tuple[System, System]] = []
+        for x in (x for x in ranked if (x[1].lift.geo.lift_type == LAST_RESORT_TYPE) == tram):
+            first = leads(ctx=ctx, sys=x[1])
+            if first:
+                yield x
+            elif not first:
+                later.append(x)
+            else:
+                assert_never(first)
+        yield from later
+
+
 def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> _Pick | None:
     """The best-scored system of the round that newly serves skiable cells and passes the SCC gate.
 
-    A system whose own run the SCC gate refuses waits for the next round; one the gate admits only without some
-    further runs is ranked again without them.
+    A system whose top leads somewhere comes first: one whose top leads nowhere stays only where a later system leads
+    on through it (prune_dead_ends). A system whose own run the SCC gate refuses waits for the next round; one the gate
+    admits only without some further runs is ranked again without them.
 
     Args:
         ctx: The extension state.
@@ -3678,7 +4302,7 @@ def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> _Pick | None:
         The pick, or None when no system of the round passes.
     """
     ranked, left = _ranked(ctx=ctx, pending=pending, adm=adm)  # one no type admits waits for later
-    for origin, sys in ranked:
+    for origin, sys in _leading_first(ctx=ctx, ranked=ranked):
         left.remove(origin)
         held = gated(ctx=ctx, net=adm.net, sys=sys)
         if held is None:
@@ -3719,6 +4343,7 @@ def admit(*, ctx: Ctx, net: Network, systems: list[System]) -> int:
 
 
 ROUND_TICKS = 1 << 20  # resolution of the rounds bar: round k spans [1 - 2^-k, 1 - 2^-(k+1)) of it
+_ROUND_STEPS: Final = 3  # a round routes its own slopelines, then the further ones, then the crossings it merges
 
 
 def round_tick(*, k: int, done: int, total: int) -> int:
@@ -3831,39 +4456,67 @@ def _with_further(*, ctx: Ctx, plan: _Round) -> _Round:
     return replace(plan, traces=traces, placed=tuple(placed))
 
 
-def _half(*, report: Report, second: bool) -> Report:
-    """A report over the first or the second of a round's two batches, each half of the round's bar."""
+def _third(*, report: Report, k: int) -> Report:
+    """A report over the k-th of a round's three steps (own slopelines, further ones, crossings), a third of its bar."""
 
     def out(*, done: int, total: int) -> None:
-        report(done=done + total * int(second), total=2 * total)
+        report(done=done + total * k, total=_ROUND_STEPS * total)
 
     return out
 
 
-def _admit_round(*, ctx: Ctx, plan: _Round) -> int:
-    """Systems from the routed slopelines of every candidate, then admission.
+def _round_systems(*, ctx: Ctx, plan: _Round, missing: list[RouteJob]) -> list[System]:
+    """The systems of the routed slopelines of every candidate, one run per piste.
 
     Args:
         ctx: The extension state.
         plan: The round's plan, its slopelines routed.
+        missing: Collects the crossings the systems' runs need that are not routed yet.
     """
     routed = (
         (route_trace(ctx=ctx, cells=ts[0][0], run_class=cand.run_class), ts, at)
         for cand, ts, at in zip(plan.cands, plan.traces, plan.placed, strict=True)
     )
-    systems = [
-        system_of(ctx=ctx, model=plan.model, net=plan.net, placed=at, further=extra_runs(ctx=ctx, traces=ts, run=run))
+    built = (
+        system_of(
+            ctx=ctx,
+            model=plan.model,
+            net=plan.net,
+            placed=at,
+            further=(extra_runs(ctx=ctx, traces=ts, run=run), missing),
+        )
         for run, ts, at in routed
         if run is not None and at is not None
-    ]
+    )
+    return [s for s in built if s is not None]
+
+
+def _admit_round(*, ctx: Ctx, plan: _Round) -> Generator[RouteBatch, list[F64 | None], int]:
+    """Systems from the routed slopelines of every candidate, their crossings routed, then admission.
+
+    Args:
+        ctx: The extension state.
+        plan: The round's plan, its slopelines routed.
+
+    Returns:
+        The number of systems admitted, one or none.
+
+    Yields:
+        One batch of crossing jobs per round of merging.
+    """
+    systems, _ = yield from with_crossings(
+        ctx=ctx,
+        make=lambda missing: _round_systems(ctx=ctx, plan=plan, missing=missing),
+        report=_third(report=plan.report, k=2),
+    )
     return admit(ctx=ctx, net=plan.net, systems=systems)
 
 
 def ways_on(*, ctx: Ctx, model: Model, lift: Lift) -> int:
     """The ways a skier has from a lift's top.
 
-    The top being a node of the design, every slope starting within the long-walk distance and every station of
-    another lift within it; the lift's own slope counts.
+    The top being a node of the design, every slope starting at a node the top is walked to and every station of
+    another lift it is walked to, by the resort graph's walk rule; the lift's own slope counts.
 
     Args:
         ctx: The extension state.
@@ -3872,13 +4525,17 @@ def ways_on(*, ctx: Ctx, model: Model, lift: Lift) -> int:
     """
     top = model.nodes[lift.top]
     at_design = lift.top in ctx.model.nodes
-    starts = [model.nodes[s.nodes[0]].lonlat for s in model.slopes.values()]
-    stations = [model.nodes[n].lonlat for x in model.lifts.values() if x.id != lift.id for n in (x.bottom, x.top)]
-    pts: F64 = np.asarray([*starts, *stations], dtype=np.float64).reshape(-1, 2)
-    xy = ctx.frame.xy_of(lonlat=pts)
-    t = ctx.frame.xy_of(lonlat=top.lonlat[None, :])[0, :]
-    near = int(np.count_nonzero(np.hypot(xy[:, 0] - t[0], xy[:, 1] - t[1]) <= ctx.rules.hubs.walk_m))
-    return int(at_design) + near
+    starts = [model.nodes[s.nodes[0]] for s in model.slopes.values()]
+    stations = [model.nodes[n] for x in model.lifts.values() if x.id != lift.id for n in (x.bottom, x.top)]
+    nodes: F64 = np.asarray([(n.lon, n.lat, n.z) for n in (*starts, *stations)], dtype=np.float64).reshape(-1, 3)
+    walked = walks_from(
+        station=np.asarray([top.lon, top.lat, top.z], dtype=np.float64),
+        nodes=nodes,
+        transfer=np.arange(len(starts) + len(stations)) >= len(starts),
+        window=ctx.window,
+        rules=ctx.rules,
+    )
+    return int(at_design) + int(np.count_nonzero(walked))
 
 
 def _refs(*, prop: Proposal) -> set[str]:
@@ -4033,13 +4690,13 @@ def build_loop(*, ctx: Ctx, progress: Progress) -> Routing:
     later = 0
     while plan is not None:
         yield from route_all(
-            ctx=ctx, traces=[t for ts in plan.traces for t in ts], report=_half(report=plan.report, second=False)
+            ctx=ctx, traces=[t for ts in plan.traces for t in ts], report=_third(report=plan.report, k=0)
         )
         plan = _with_further(ctx=ctx, plan=plan)
         yield from route_all(
-            ctx=ctx, traces=[t for ts in plan.traces for t in ts], report=_half(report=plan.report, second=True)
+            ctx=ctx, traces=[t for ts in plan.traces for t in ts], report=_third(report=plan.report, k=1)
         )
-        admitted = _admit_round(ctx=ctx, plan=plan)
+        admitted = yield from _admit_round(ctx=ctx, plan=plan)
         if not admitted:
             break
         elif admitted:

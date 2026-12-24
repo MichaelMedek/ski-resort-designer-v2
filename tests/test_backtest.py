@@ -71,8 +71,8 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
         (("commonness", "run_per_lift_m"), 0),
         (("commonness", "joint", "chairlift", "length"), [1000.0, 2000.0]),  # one vertical per length
         (("commonness", "joint", "gondola"), {"length": [900.0, 1800.0], "vertical": [300.0, 600.0]}),  # not its n
-        (("runs", "easy", "cap100"), 10.0),
-        (("runs", "easy", "cross_max"), 13.5),
+        (("runs", "blue", "cap100"), 10.0),
+        (("runs", "blue", "cross_max"), 13.5),
         (("lifts", "gondola", "capacity", "p10"), 9000),
         (("lifts", "gondola", "share"), -0.1),
         (("lifts", "chairlift", "interval", "headway_s"), 0),
@@ -92,13 +92,13 @@ def test_a_parameter_outside_its_domain_is_a_contract_error(
         load_rules(text=_mutated(rules_text=rules_text, path=path, value=value))
 
 
-@pytest.mark.parametrize("extra", ["novice", "expert"])
+@pytest.mark.parametrize("extra", ["novice", "easy", "intermediate", "advanced", "expert"])
 def test_a_rules_file_with_a_class_beside_blue_red_and_black_is_a_contract_error(rules_text: str, extra: str) -> None:
     """Owner rule: there are exactly three run classes, so a learned entry of a fourth is a broken rules file."""
     doc = json_obj(value=load_json(text=rules_text), where="rules.json")
     runs = json_obj(value=doc["runs"], where="runs")
     with pytest.raises(ContractError, match=extra):
-        load_rules(text=_mutated(rules_text=rules_text, path=("runs", extra), value=runs["easy"]))
+        load_rules(text=_mutated(rules_text=rules_text, path=("runs", extra), value=runs["blue"]))
 
 
 @pytest.mark.parametrize(

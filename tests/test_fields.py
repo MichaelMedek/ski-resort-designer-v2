@@ -29,7 +29,7 @@ def _ask(*, pg: PlanGrid, searches: Searches) -> Paths:
     order = np.argsort(pg.z(cells=np.arange(pg.n, dtype=np.intp)))
     tops, lows = order[-5:], order[:: max(pg.n // 40, 1)][:20]
     return [
-        bounded_slopelines(pg=pg, run_class=RunClass.EASY, source=int(top), targets=lows, searches=searches)
+        bounded_slopelines(pg=pg, run_class=RunClass.BLUE, source=int(top), targets=lows, searches=searches)
         for top in (*tops, *tops[::-1])
     ]
 

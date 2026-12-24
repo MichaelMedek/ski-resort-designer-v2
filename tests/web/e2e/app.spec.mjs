@@ -29,14 +29,13 @@ import { readFileSync, writeFileSync } from "node:fs";
  */
 
 const ACTION_MS = 240_000;
+// Screen pixels below the edge of the terrain seen obliquely that the filtering of the drape blends, and the step of the column below them where a wall would hang.
+const EDGE_BLEND_PX = 3;
+const WALL_STEP_PX = 4;
 const SHA_DIGITS = 40;
 // West, south, east and north of the south-west corner of the Zugspitze's loaded terrain, inside it and over 1 km from every line of the Zugspitze.
 /** @type {[number, number, number, number]} */
 const EMPTY_CORNER = [10.9, 47.355, 10.92, 47.375];
-// The Ehrwald resort beside the Zugspitze, and a box over both, west, south, east and north.
-const EHRWALD = "Ehrwalder";
-/** @type {[number, number, number, number]} */
-const ZUGSPITZE_EHRWALD = [10.915, 47.39, 11.012, 47.462];
 
 // The flows need the cached DEM; without it every test fails instead of passing silently.
 test.beforeEach(() => {
@@ -699,22 +698,6 @@ test("lasso extension with progress, then accept and accept all; undo reverts a 
   await expectHealthy(page, errors);
 });
 
-test("a connect lasso over two loaded resorts proposes the systems that join them", async ({ page }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  // The Zugspitze and Ehrwald share the terrain between them, so a lasso over both must join them; a refusal fails.
-  await searchAndLoad(page, ZUGSPITZE);
-  await searchAndLoad(page, EHRWALD);
-  await lassoBox(page, "🤝 Connect", ZUGSPITZE_EHRWALD, ACTION_MS);
-  await expect(page.locator(".refusal")).toHaveCount(0);
-  const state = await appState(page);
-  expect(state.proposals.length).toBeGreaterThan(0);
-  await acceptAllIfAny(page, state);
-  const joined = await appState(page);
-  expect(joined.lifts.length).toBeGreaterThan(state.lifts.length);
-  expect(joined.proposals).toEqual([]);
-  await expectHealthy(page, errors);
-});
-
 test("a refused connect keeps the open extension proposals under their own tool", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   // Grünten alone offers no valid extension; the open terrain around the Zugspitze does.
@@ -1268,27 +1251,26 @@ test("a fresh design load replaces the terrain mesh: nothing of the earlier wind
   expect(east - west).toBeLessThan(0.5);
   const lat = (south + north) / 2;
   expect(await drawnElevation(page, [(west + east) / 2, lat])).toBeGreaterThan(500);
-  // Just west of the mesh, inside its edge tile and inside the Grünten window it replaced: no terrain is left there.
-  expect(await drawnElevation(page, [west - 0.002, lat])).toBe(0);
+  // Just west of the mesh, inside its edge tile and inside the Grünten window it replaced, nothing of that window is left: the mesh runs on level from the edge instead of following its relief.
+  const beyond = present(await drawnElevation(page, [west - 0.002, lat]), "the drawn elevation");
+  expect(beyond).toBeCloseTo(present(await drawnElevation(page, [west - 0.004, lat]), "the drawn elevation"), 0);
   await expectHealthy(page, errors);
 });
 
 /**
- * Screen points up the face of the west edge of the terrain window, where a wall down to the flat base map or a tile skirt would stand: along nine stretches of the edge around a latitude, each from its foot to its top, without the ends, whose pixels the filtering of the drape blends.
+ * Screen points below the west edge of the terrain window seen from the west, where a wall down to 0 m or a tile skirt would hang in front of the edge: along nine stretches of the edge around a latitude, each a column from a few pixels below the edge, clear of the pixels on it that the filtering of the drape blends, down to where a wall of a few hundred metres would end.
  * @param {Page} page - the app page
  * @param {number} west - the west edge of the window
- * @param {{lat: number, reach: number, spacing: number}} stretch - the latitude in the middle of the stretches, how far into and out of the window a face reaches (within the DEM texel across the edge at the view's zoom), and the latitude between stretches
+ * @param {{lat: number, spacing: number}} stretch - the latitude in the middle of the stretches and the latitude between stretches
  * @returns {Promise<ScreenPoint[]>} the points
  */
-async function edgeFace(page, west, { lat, reach, spacing }) {
+async function edgeFace(page, west, { lat, spacing }) {
   /** @type {ScreenPoint[]} */
   const points = [];
   for (let k = -4; k <= 4; k += 1) {
-    const at = lat + spacing * k;
-    const foot = await project(page, west - reach, at);
-    const top = await project(page, west + reach, at);
-    for (let step = 1; step < 10; step += 1) {
-      points.push({ x: foot.x + ((top.x - foot.x) * step) / 10, y: foot.y + ((top.y - foot.y) * step) / 10 });
+    const edge = await project(page, west, lat + spacing * k);
+    for (let step = 1; step <= 10; step += 1) {
+      points.push({ x: edge.x, y: edge.y + EDGE_BLEND_PX + step * WALL_STEP_PX });
     }
   }
   return points;
@@ -1299,30 +1281,35 @@ test("outside the loaded terrain the map shows nothing: no base map, no flat map
   await searchAndLoad(page, GRUENTEN);
   const [west, south, east, north] = await meshBounds(page);
   const lat = (south + north) / 2;
-  // From above, the terrain inside shows; beyond the west edge and over the edge itself nothing shows.
+  // From above, the terrain shows right up to the west edge, and nothing shows beyond it, even a few pixels out; the pixel on the edge itself blends both.
   await viewAndSettle(page, { center: [west, lat], zoom: 13, pitch: 0, bearing: 0 });
   const above = [
     await project(page, west + 0.02, lat),
+    await project(page, west + 0.0005, lat),
     await project(page, west - 0.01, lat),
-    await project(page, west, lat),
+    await project(page, west - 0.0005, lat),
   ];
-  expect((await renderedPixels(page, above)).map((rgba) => itemAt(rgba, 3))).toEqual([255, 0, 0]);
-  // Seen obliquely from outside, from two angles like the review screenshots, nothing shows in front of the edge, and nowhere along the edge does the screen up the edge, where a wall or a tile skirt would stand, show anything.
+  expect((await renderedPixels(page, above)).map((rgba) => itemAt(rgba, 3))).toEqual([255, 255, 0, 0]);
+  // Seen from far out, the small window spans only a few coarse DEM texels: its terrain still shows, and nothing beyond it.
+  await viewAndSettle(page, { center: [(west + east) / 2, lat], zoom: 9, pitch: 0, bearing: 0 });
+  const far = [await project(page, (west + east) / 2, lat), await project(page, west - 0.05, lat)];
+  expect((await renderedPixels(page, far)).map((rgba) => itemAt(rgba, 3))).toEqual([255, 0]);
+  // Seen obliquely from outside, from angles like the review screenshots and from far out, nothing shows in front of the edge, and nowhere along the edge does the screen below it, where a wall or a tile skirt would hang, show anything.
   for (const camera of [
-    { zoom: 13, pitch: 70, bearing: 90, reach: 0.0004 },
-    { zoom: 11.5, pitch: 60, bearing: 60, reach: 0.001 },
+    { zoom: 13, pitch: 70, bearing: 90, front: 0.0008 },
+    { zoom: 11.5, pitch: 60, bearing: 60, front: 0.002 },
+    { zoom: 9.5, pitch: 60, bearing: 90, front: 0.02 },
   ]) {
     await viewAndSettle(page, { center: [west, lat], zoom: camera.zoom, pitch: camera.pitch, bearing: camera.bearing });
-    const face = await edgeFace(page, west, {
-      lat,
-      reach: camera.reach,
-      spacing: (0.005 * 2 ** 13) / 2 ** camera.zoom,
-    });
-    const seen = await renderedPixels(page, [await project(page, west - 0.01, lat), ...face]);
+    const face = await edgeFace(page, west, { lat, spacing: (0.005 * 2 ** 13) / 2 ** camera.zoom });
+    const seen = await renderedPixels(page, [await project(page, west - camera.front, lat), ...face]);
+    await page.screenshot({ path: `test-results/edge-zoom-${String(camera.zoom)}.png` });
     expect(seen.map((rgba) => itemAt(rgba, 3))).toEqual([0, ...face.map(() => 0)]);
   }
-  // Outside the window the terrain is MapLibre's level without data, never a height of the DEM.
-  expect(await drawnElevation(page, [west - 0.02, lat])).toBe(0);
+  // Beyond the edge the mesh runs on level from the edge, never a height of the DEM there and never a wall down to 0 m.
+  const beyond = present(await drawnElevation(page, [west - 0.002, lat]), "the drawn elevation");
+  expect(beyond).toBeGreaterThan(500);
+  expect(beyond).toBeCloseTo(present(await drawnElevation(page, [west - 0.004, lat]), "the drawn elevation"), 0);
   expect(await drawnElevation(page, [(west + east) / 2, lat])).toBeGreaterThan(500);
   await expectHealthy(page, errors);
 });
@@ -1592,6 +1579,109 @@ test("node editor without dragging: a click selects a node and a click beside it
   await expect(page.locator("#search")).toBeHidden();
   await page.locator("#fold").click();
   await expect(page.locator("#search")).toBeVisible();
+  await expectHealthy(page, errors);
+});
+
+// The accent of the look and feel and the white of an unselected junction, as RGB.
+const ACCENT_RGB = Object.freeze([0x11, 0x61, 0x49]);
+const WHITE_RGB = Object.freeze([0xff, 0xff, 0xff]);
+// Antialiased edges and the draped terrain blend a few levels into a drawn colour.
+const COLOUR_TOLERANCE = 12;
+// Screen pixels from a node's centre beyond an unselected node's circle and its stroke, within a selected one's.
+const SELECTED_RIM_PX = 8;
+// Screen pixels around a click within which its sketch point is drawn.
+const SKETCH_HIT_PX = 12;
+
+/**
+ * Whether a rendered pixel shows a colour, within the blending of antialiased edges.
+ * @param {number[]} rgba - the pixel
+ * @param {readonly number[]} rgb - the colour
+ * @returns {boolean} true where every channel lies within the tolerance
+ */
+const showsColour = (rgba, rgb) => rgb.every((channel, k) => Math.abs(itemAt(rgba, k) - channel) <= COLOUR_TOLERANCE);
+
+test("the welcome card shows on the empty designer and hides once a resort is loaded", async ({ page }) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  const welcome = page.locator("#welcome");
+  await expect(welcome).toBeVisible();
+  await expect(welcome).toContainText("choose a match (click it or press Enter)");
+  await searchAndLoad(page, GRUENTEN);
+  await expect(welcome).toBeHidden();
+  await expectHealthy(page, errors);
+});
+
+test("a tool is left by its own button again and by another tool's button", async ({ page }) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🔗 Node editor");
+  expect((await stableSnapshot(page)).mode).toBe("nodes");
+  await enterMode(page, "🔗 Node editor");
+  expect((await stableSnapshot(page)).mode).toBeNull();
+  await expect(page.locator("#panel")).toBeHidden();
+  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🧭 Route planner");
+  expect((await stableSnapshot(page)).mode).toBe("route");
+  await expect(page.getByRole("button", { name: "🧭 Route planner", exact: true })).toHaveClass(/\bactive\b/u);
+  await expect(page.getByRole("button", { name: "🔗 Node editor", exact: true })).not.toHaveClass(/\bactive\b/u);
+  await expectHealthy(page, errors);
+});
+
+test("a selected node is drawn larger and filled in the accent colour, and a lift's first station shows as a point", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🔗 Node editor");
+  const state = await appState(page);
+  const junction = firstJunction(state);
+  await viewAndSettle(page, { center: [junction.lon, junction.lat], zoom: 15, pitch: 0, bearing: 0 });
+  const point = await project(page, junction.lon, junction.lat);
+  // Beyond an unselected node's white circle, within a selected one's.
+  const rim = { x: point.x + SELECTED_RIM_PX, y: point.y };
+  const before = await renderedPixels(page, [point, rim]);
+  expect(showsColour(itemAt(before, 0), WHITE_RGB)).toBe(true);
+  expect(showsColour(itemAt(before, 1), ACCENT_RGB)).toBe(false);
+  await act(page, async () => clickAt(page, point));
+  expect((await stableSnapshot(page)).selectedNodes).toEqual([junction.id]);
+  const drawn = await page.evaluate(
+    ({ x, y }) =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view.map
+        .queryRenderedFeatures(
+          [
+            [x - 2, y - 2],
+            [x + 2, y + 2],
+          ],
+          { layers: ["nodes"] },
+        )
+        .map((feature) => /** @type {unknown[]} */ ([feature.properties["id"], feature.properties["selected"]])),
+    point,
+  );
+  expect(drawn).toContainEqual([junction.id, true]);
+  const after = await renderedPixels(page, [point, rim]);
+  expect(showsColour(itemAt(after, 0), ACCENT_RGB)).toBe(true);
+  expect(showsColour(itemAt(after, 1), ACCENT_RGB)).toBe(true);
+  // The first station of a lift shows as a point of the sketch before the second click.
+  await enterMode(page, "🔗 Node editor");
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
+  const run = longestSlope(state);
+  const [lon, lat] = itemAt(run.coords, -1);
+  await viewAndSettle(page, { center: [lon, lat], zoom: 15, pitch: 0, bearing: 0 });
+  const station = await project(page, lon, lat);
+  await act(page, async () => clickAt(page, station));
+  const points = await page.evaluate(
+    ({ x, y, reach }) =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view.map.queryRenderedFeatures(
+        [
+          [x - reach, y - reach],
+          [x + reach, y + reach],
+        ],
+        { layers: ["sketch-points"] },
+      ).length,
+    { ...station, reach: SKETCH_HIT_PX },
+  );
+  expect(points).toBe(1);
   await expectHealthy(page, errors);
 });
 

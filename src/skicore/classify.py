@@ -6,9 +6,9 @@ from skicore.rules import Rules
 
 
 def classify(*, steep300: float, rules: Rules) -> RunClass:
-    """A run exactly at a boundary belongs to the harder class.
+    """The class whose index counts the boundaries the run reaches, one fewer than the classes; at one, the harder.
 
     Black, the steepest class, has no upper boundary here: a built run is held within black's cap by its emitter.
     """
-    below = (cls for cls, bound in zip(RUN_CLASS_ORDER, rules.classify300, strict=False) if steep300 < bound)
-    return next(below, RunClass.ADVANCED)
+    reached = sum(steep300 >= bound for bound in rules.classify300)
+    return RUN_CLASS_ORDER[reached]

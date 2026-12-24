@@ -6,6 +6,7 @@ is estimated elsewhere.
 """
 
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Final, assert_never
 
 import numpy as np
@@ -556,16 +557,31 @@ def crest_top(*, window: DemWindow, bottom_ll: F64, top_ll: F64, rules: Rules) -
     return top
 
 
-def _sag(*, ground: F64, t: F64, valid: NDArray[np.bool_], top: F64) -> F64:
-    """The largest depth of the ground below the chord from bottom to top, as a share of the rise, per row.
+def _flat_profiles(*, ground: F64, n: NDArray[np.intp]) -> "Profiles":
+    """The overshoot, counter-descent and sag of lines whose evenly sampled profiles lie one after another.
 
-    A level line has no rise to share and an infinite sag: the rarest line there is.
+    Line i holds n_i + 1 heights, bottom to top. A level line has no rise to share and an infinite sag: the rarest line
+    there is.
+
+    Args:
+        ground: Every line's heights, line after line.
+        n: Each line's steps.
     """
-    chord = ground[:, :1] + t * (top - ground[:, 0])[:, None]
-    depth = np.max(np.where(valid, chord - ground, -np.inf), axis=1)
-    rise = top - ground[:, 0]
-    sag: F64 = np.divide(depth, rise, out=np.full(rise.shape, np.inf), where=rise > 0)
-    return sag
+    starts = np.concatenate(([0], np.cumsum(n + 1)[:-1])).astype(np.intp)
+    bottom, top = ground[starts], ground[starts + n]
+    k = np.arange(ground.size) - np.repeat(starts, n + 1)
+    share = k / np.repeat(n, n + 1).astype(np.float64)
+    chord = np.repeat(bottom, n + 1) + share * np.repeat(top - bottom, n + 1)
+    depth = np.maximum.reduceat(chord - ground, starts)
+    rise = top - bottom
+    # A step down within a line counts; the step from one line's top to the next line's bottom is no step.
+    down = np.minimum(np.diff(ground, append=ground[-1:]), 0.0)
+    down[starts + n] = 0.0
+    return Profiles(
+        overshoot=np.maximum.reduceat(ground, starts) - top,
+        counter=-np.add.reduceat(down, starts),
+        sag=np.divide(depth, rise, out=np.full(rise.shape, np.inf), where=rise > 0),
+    )
 
 
 def profile_sag(*, ground: F64) -> float:
@@ -577,8 +593,7 @@ def profile_sag(*, ground: F64) -> float:
     Returns:
         The largest depth below the chord as a share of the rise.
     """
-    t = np.linspace(0.0, 1.0, ground.size)[None, :]
-    return float(_sag(ground=ground[None, :], t=t, valid=np.ones(t.shape, dtype=np.bool_), top=ground[-1:]).item(0))
+    return float(_flat_profiles(ground=ground, n=np.asarray([ground.size - 1], dtype=np.intp)).sag.item(0))
 
 
 @dataclass(frozen=True, eq=False)
@@ -591,28 +606,21 @@ class Profiles:
 
 
 def _chunk_profiles(*, window: DemWindow, bottom_ll: F64, top_ll: F64, n: NDArray[np.intp]) -> Profiles:
-    """The profiles of a chunk of lines with n steps each, padded to its longest profile."""
-    k = np.arange(int(n.max()) + 1)
-    valid = k[None, :] <= n[:, None]
-    t = np.minimum(k[None, :] / n[:, None].astype(np.float64), 1.0)  # padding repeats the top
-    lon = bottom_ll[:, 0, None] + t * (top_ll[:, 0, None] - bottom_ll[:, 0, None])
-    lat = bottom_ll[:, 1, None] + t * (top_ll[:, 1, None] - bottom_ll[:, 1, None])
-    ground = np.empty(lon.shape)
-    ground[valid] = elevation(window=window, lon=lon[valid], lat=lat[valid])  # the padding is the top, sampled once
-    top = ground[np.arange(len(n)), n]
-    ground = np.where(valid, ground, top[:, None])
-    peak = np.max(np.where(valid, ground, -np.inf), axis=1)
-    down = np.where(valid[:, 1:], np.minimum(np.diff(ground, axis=1), 0.0), 0.0)
-    return Profiles(
-        overshoot=peak - top, counter=-np.sum(down, axis=1), sag=_sag(ground=ground, t=t, valid=valid, top=top)
+    """The profiles of a chunk of lines with n steps each, every line sampled at its own steps only."""
+    share = (
+        np.arange(int(np.sum(n + 1))) - np.repeat(np.concatenate(([0], np.cumsum(n + 1)[:-1])), n + 1)
+    ) / np.repeat(n, n + 1).astype(np.float64)
+    a, b = np.repeat(bottom_ll, n + 1, axis=0), np.repeat(top_ll, n + 1, axis=0)
+    ground = elevation(
+        window=window, lon=a[:, 0] + share * (b[:, 0] - a[:, 0]), lat=a[:, 1] + share * (b[:, 1] - a[:, 1])
     )
+    return _flat_profiles(ground=ground, n=n)
 
 
 def line_profiles(*, window: DemWindow, bottom_ll: F64, top_ll: F64, rules: Rules) -> Profiles:
     """The overshoot, counter-descent and sag of every line, sampled exactly as a lift's own profile.
 
-    Lines go in chunks whose candidate-by-sample matrices stay below the memory budget; each line's values do not
-    depend on the chunk.
+    Lines go in chunks whose samples stay below the memory budget; each line's values do not depend on the chunk.
 
     Args:
         window: The terrain window.
@@ -624,12 +632,13 @@ def line_profiles(*, window: DemWindow, bottom_ll: F64, top_ll: F64, rules: Rule
     if n.size == 0:
         return Profiles(overshoot=np.zeros(0), counter=np.zeros(0), sag=np.zeros(0))
     elif n.size != 0:
-        rows = max(1, PROFILE_MATRIX_BYTES // (np.dtype(np.float64).itemsize * (int(n.max()) + 1)))
+        # Each chunk ends where its samples would pass the budget, one line at least.
+        per = PROFILE_MATRIX_BYTES // np.dtype(np.float64).itemsize
+        cut = np.searchsorted(np.cumsum(n + 1), per * np.arange(1, int(np.sum(n + 1)) // per + 1), side="right")
+        bounds = np.unique(np.concatenate(([0], np.maximum(cut, 1), [n.size])))
         parts = [
-            _chunk_profiles(
-                window=window, bottom_ll=bottom_ll[i : i + rows], top_ll=top_ll[i : i + rows], n=n[i : i + rows]
-            )
-            for i in range(0, n.size, rows)
+            _chunk_profiles(window=window, bottom_ll=bottom_ll[i:j], top_ll=top_ll[i:j], n=n[i:j])
+            for i, j in pairwise(bounds.tolist())
         ]
         return Profiles(
             overshoot=np.concatenate([p.overshoot for p in parts]),

@@ -25,9 +25,9 @@ class Reach(StrEnum):
 class RunClass(StrEnum):
     """The three run classes, blue, red and black, easiest first; a run steeper than black's cap is no piste."""
 
-    EASY = "easy"
-    INTERMEDIATE = "intermediate"
-    ADVANCED = "advanced"
+    BLUE = "blue"
+    RED = "red"
+    BLACK = "black"
 
 
 RUN_CLASS_ORDER: tuple[RunClass, ...] = tuple(RunClass)
@@ -242,7 +242,8 @@ class SiteMeasure(StrEnum):
     ROCK = "rock"  # the share of that ground steeper than any real run crosses
 
 
-# The steepest ground ranks where it is large and the relief at both ends (a col over a summit); rock only gates.
+# The steepest ground ranks where it is large and the relief at both ends (a col over a summit); rock has no tail and
+# gates, and Connect ranks a top on a rocky crest apart.
 SITE_RANKED: tuple[SiteMeasure, ...] = (SiteMeasure.STEEPEST, SiteMeasure.RELIEF)
 SITE_TWO_SIDED: frozenset[SiteMeasure] = frozenset({SiteMeasure.RELIEF})
 assert set(SITE_RANKED) >= SITE_TWO_SIDED

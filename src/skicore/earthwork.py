@@ -16,7 +16,7 @@ from skicore.geo import F64
 from skicore.kinds import RunClass
 from skicore.polyline import LineMeasure
 from skicore.rules import Rules
-from skicore.width import HALVES, built_width, cut_limit
+from skicore.width import HALVES, cut_limit, slope_width
 
 
 def _wedge(*, width: F64 | float, depth: F64 | float) -> F64:
@@ -25,10 +25,10 @@ def _wedge(*, width: F64 | float, depth: F64 | float) -> F64:
 
 
 def edge_cut(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F64:
-    """H per point: the deeper of the two edges of the level piste as built, B = max(W, W_min), against the terrain, m.
+    """H per point: the deeper of the two edges of the level piste at its width W, against the terrain, m.
 
-    The terrain across the line is z + c x / 100 + k x^2 / 2, so the deeper edge at x = +-B/2 lies |c| B / 200 +
-    |k| B^2 / 8 from the level belt: a sidehill's cut, a crest's fill or a gully's cut.
+    The terrain across the line is z + c x / 100 + k x^2 / 2, so the deeper edge at x = +-W/2 lies |c| W / 200 +
+    |k| W^2 / 8 from the level belt: a sidehill's cut, a crest's fill or a gully's cut.
 
     Args:
         cross_slope: Cross-slope per point, %.
@@ -37,15 +37,15 @@ def edge_cut(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F6
         c_ok: The class's learned median cross-slope, %.
     """
     c = np.abs(np.asarray(cross_slope, dtype=np.float64))
-    built = built_width(cross_slope=c, band=band, c_ok=c_ok)
-    return np.asarray(c * built / (HALVES * PERCENT) + np.abs(bend) * built**2 / (4.0 * HALVES))
+    width = slope_width(cross_slope=c, band=band, c_ok=c_ok)
+    return np.asarray(c * width / (HALVES * PERCENT) + np.abs(bend) * width**2 / (4.0 * HALVES))
 
 
 def excess_ratio(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F64:
     """E = V / V_ok per point: the excavation beyond the cut limit in metres of normally graded piste per metre.
 
     The piste is built at its width, never narrower than the class minimum; V is the part of its cut wedge deeper than
-    the limit, B (H - H_th)^2 / (4 H), and V_ok the cut wedge of a full-width piste at the limit, H_th W_max / 4.
+    the limit, W (H - H_th)^2 / (4 H), and V_ok the cut wedge of a full-width piste at the limit, H_th W_max / 4.
 
     Args:
         cross_slope: Cross-slope per point, %.
@@ -57,13 +57,13 @@ def excess_ratio(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -
         e per point, zero wherever the edge cut keeps within the limit.
     """
     c = np.abs(np.asarray(cross_slope, dtype=np.float64))
-    built = built_width(cross_slope=c, band=band, c_ok=c_ok)
+    width = slope_width(cross_slope=c, band=band, c_ok=c_ok)
     h_th = cut_limit(band=band, c_ok=c_ok)
     depth = edge_cut(cross_slope=c, bend=bend, band=band, c_ok=c_ok)
     beyond = np.maximum(depth - h_th, 0.0)
     with np.errstate(divide="ignore", invalid="ignore"):  # level ground cuts nothing
         deep = np.where(depth > 0, beyond**2 / depth, 0.0)
-    return np.asarray(_wedge(width=built, depth=deep) / _wedge(width=band.w_max, depth=h_th))
+    return np.asarray(_wedge(width=width, depth=deep) / _wedge(width=band.w_max, depth=h_th))
 
 
 def class_excess(*, cross_slope: F64, bend: F64, run_class: RunClass, rules: Rules) -> F64:

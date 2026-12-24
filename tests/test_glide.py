@@ -452,13 +452,17 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
     """Regression: every derive re-walked the scalar glide of every slope up to once per slope.
 
     The memo keys each glide by the exact profile, joining heads and entry head, so after a drag only the slopes whose
-    line, joins or entry head changed are walked again, and every push equals the one an empty cache's derive gives.
+    line, joins or entry head changed are walked again, or a slope reading a node a changed slope passes, walked on the
+    way to its group's final heads, and every push equals the one an empty cache's derive gives.
     """
     s = hochzeiger
 
+    def measures_of() -> dict[str, LineMeasure]:
+        return {k: s.der().slopes[k].m for k in s.model.slopes}
+
     def glide_keys() -> dict[str, tuple[bytes, bytes, float]]:
         """Per slope what its glide is computed from: its profile, the heads joining it and its entry head."""
-        ms = {k: s.der().slopes[k].m for k in s.model.slopes}
+        ms = measures_of()
         heads = entry_heads(model=s.model, graph=s.der().graph, measures=ms, memo=new_glide_memo())
         passes = slope_passes(graph=s.der().graph, slopes=list(s.model.slopes.values()), measures=ms)
         joins = {k: joins_of(passes=passes[k], heads=heads) for k in ms}
@@ -492,8 +496,11 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
     walked = {line for line, _, _ in set(s.cache.glides.table) - known}
     # A slope is walked again where its profile, the heads joining it along the way or its entry head changed.
     changed = {k for k in keys1 if k not in keys0 or keys0[k] != keys1[k]}
+    passes = slope_passes(graph=s.der().graph, slopes=list(s.model.slopes.values()), measures=measures_of())
+    reads = {k: {x.nodes[0], *passes[k].nodes} for k, x in s.model.slopes.items()}
+    touched = {n for k in changed for n in reads[k]}
     assert walked
-    assert {k for k, key in keys1.items() if key[0] in walked} <= changed
+    assert {k for k, key in keys1.items() if key[0] in walked} <= changed | {k for k in keys1 if reads[k] & touched}
     assert len(walked) < len(keys1)
     fresh = derive(model=s.model, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
     assert {k: v.push for k, v in s.der().slopes.items()} == {k: v.push for k, v in fresh.slopes.items()}

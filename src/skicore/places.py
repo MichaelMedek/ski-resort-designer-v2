@@ -68,8 +68,14 @@ def name_parts(*, name: str) -> frozenset[str]:
 def without_noun(*, name: str) -> str:
     """A name without the type noun it ends in, compared in any letter case: the noun repeats across names."""
     folded = name.casefold()
-    noun = next((n for n in NAME_TYPE_NOUNS.values() if folded.endswith(" " + n.casefold())), "")
-    return name[: len(name) - len(noun)].rstrip()
+    nouns = [n for n in NAME_TYPE_NOUNS.values() if folded.endswith(" " + n.casefold())]
+    if not nouns:
+        return name.rstrip()  # a real or edited name need not end in a type noun
+    elif len(nouns) == 1:
+        return name[: len(name) - len(nouns[0])].rstrip()
+    else:
+        msg = f"unreachable: {name!r} ends in one type noun at most"
+        raise ValueError(msg)
 
 
 @dataclass(frozen=True, eq=False)
@@ -239,7 +245,7 @@ def name_candidates(*, tiers: Tiers, anchors: F64, noun: str) -> Iterator[str]:
         yield text + noun
 
 
-def type_noun(*, kind: str) -> str:
+def type_noun(*, kind: Kind) -> str:
     """What follows the place in an object's name: a space and the English noun of its kind (owner rule)."""
     return " " + NAME_TYPE_NOUNS[kind]
 
@@ -302,12 +308,12 @@ def object_names(*, model: Model, areas: Collection[AreaData]) -> ObjectNames:
         found: dict[str, str | None] = {}
         for x in lifts:
             at = model.nodes[x.top].lonlat.reshape(1, 2)
-            found[x.id] = namer.name(anchors=at, kind=x.lift_type.value, taken=taken)
+            found[x.id] = namer.name(anchors=at, kind=Kind.LIFT, taken=taken)
         for s in slopes:
-            found[s.id] = namer.name(anchors=s.coords[[0, -1], :2], kind=Kind.SLOPE.value, taken=taken)
+            found[s.id] = namer.name(anchors=s.coords[[0, -1], :2], kind=Kind.SLOPE, taken=taken)
         # Where every place is taken, an object keeps a placeholder, which a later naming replaces once a place frees.
-        kinds = {x.id: x.lift_type.value for x in lifts if found[x.id] is None}
-        kinds.update({s.id: Kind.SLOPE.value for s in slopes if found[s.id] is None})
+        kinds = {x.id: Kind.LIFT for x in lifts if found[x.id] is None}
+        kinds.update({s.id: Kind.SLOPE for s in slopes if found[s.id] is None})
         held = [*out.lifts.values(), *out.slopes.values(), *(n for n in found.values() if n is not None)]
         given = {**{k: n for k, n in found.items() if n is not None}, **placeholders(kinds=kinds, held=held)}
         out.lifts.update({x.id: given[x.id] for x in lifts})
@@ -331,7 +337,7 @@ class _ObjectNamer:
         tiers = Tiers(points=place_index(places=layer_places(areas=areas)), farther=place_index(places=[]))
         return _ObjectNamer(tiers=tiers, spent=[False])
 
-    def name(self, *, anchors: F64, kind: str, taken: Taken) -> str | None:
+    def name(self, *, anchors: F64, kind: Kind, taken: Taken) -> str | None:
         """The first free name at the anchors, which the design then holds; None once every place is taken."""
         spent = self.spent[0]
         if spent:

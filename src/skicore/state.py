@@ -290,7 +290,7 @@ def nodes_json(*, model: Model) -> list[dict[str, object]]:
 
 
 def hub_json(*, d: Derived) -> list[dict[str, object]]:
-    """Every hub link (a short walk between nodes) with its two ends."""
+    """Every walk connection, a lift station and a node it is walked to or from, with its two ends."""
     g = d.graph
     return [
         {

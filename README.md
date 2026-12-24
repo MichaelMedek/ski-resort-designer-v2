@@ -5,7 +5,7 @@ Pick a real resort, sketch a slope with a few clicks, drop in a lift, or let the
 
 ![Ischgl extended into the Fimbatal by 🪄 Extend](documentation/images/extend-fimbatal.jpg)
 
-*Ischgl/Samnaun – Silvretta Arena extended by 🪄 Extend over the whole Fimbatal, from the Gampenalp to the Fuorcla Tasna: 14 lifts (7 gondolas, 6 chairlifts, 1 aerial tram) and 33 slopes, planned in 37 s.*
+*Ischgl/Samnaun – Silvretta Arena extended by 🪄 Extend over the whole Fimbatal, from the Gampenalp to the Fuorcla Tasna: 14 lifts (10 chairlifts, 4 gondolas) and 36 slopes.*
 
 ## Open the app
 
@@ -18,9 +18,11 @@ Each example is one lasso drawn in the app on real resorts and real terrain; the
 | | |
 |---|---|
 | ![Flumserberg extended onto the Spitzmeilen plateau](documentation/images/extend-flumserberg.jpg) | ![Ischgl and Scuol joined](documentation/images/connect-ischgl-scuol.jpg) |
-| **🪄 Flumserberg onto the Spitzmeilen plateau:** from the Leist and the Maschgenkamm, 7 lifts (4 gondolas, 2 chairlifts, 1 aerial tram) and 14 slopes, planned in 19 s. | **🤝 Ischgl to Scuol:** Ischgl/Samnaun – Silvretta Arena and Scuol Motta Naluns joined by 4 gondolas and 4 slopes, skiable both ways, planned in 19 s. |
+| **🪄 Flumserberg onto the Spitzmeilen plateau:** from the Leist and the Maschgenkamm, 9 lifts (5 chairlifts, 4 gondolas) and 20 slopes. | **🤝 Ischgl to Scuol:** Ischgl/Samnaun – Silvretta Arena and Scuol Motta Naluns joined by 4 gondolas and 4 slopes, skiable both ways. |
 | ![Ski Arlberg and Kappl joined](documentation/images/connect-arlberg-kappl.jpg) | ![See and Serfaus Fiss Ladis joined](documentation/images/connect-see-serfaus.jpg) |
-| **🤝 Ski Arlberg to Kappl:** joined by 3 gondolas and 4 slopes, skiable both ways, planned in 19 s. | **🤝 See to Serfaus Fiss Ladis:** joined by 2 gondolas and 6 slopes, skiable both ways, planned in 11 s. |
+| **🤝 Ski Arlberg to Kappl:** joined by 2 chairlifts, 1 gondola and 3 slopes, skiable both ways. | **🤝 See to Serfaus Fiss Ladis:** joined by 2 gondolas and 7 slopes, skiable both ways. |
+| ![The Zugspitze and Ehrwald joined](documentation/images/connect-zugspitze-ehrwald.jpg) | |
+| **🤝 Zugspitze to Ehrwald:** rock walls leave no slope from the Zugspitzplatt down to Ehrwald, so 🤝 Connect joins them by 2 gondolas and 1 aerial tram that skiers ride down as well as up, with no slope. | |
 
 ## What you can do
 
@@ -78,7 +80,7 @@ tests/          pytest + node --test + Playwright
 rules.json      learned and theory-derived parameters
 ```
 
-Set up, test and run locally with uv (Python 3.14, the version the vendored Pyodide ships, and Node 26); every push and pull request runs the same gates in the test workflow on GitHub:
+Set up, test and run locally with uv (Python 3.14, the version the vendored Pyodide ships, and Node 26); every push and pull request runs pre-commit, the JS unit tests and pytest in the test workflow on GitHub, where pytest runs sharded in CI; Playwright runs on the laptop, where a GPU renders the map:
 
 ```bash
 uv sync --extra dev --extra data && source .venv/bin/activate   # the locked dependencies of uv.lock, as the test workflow installs them

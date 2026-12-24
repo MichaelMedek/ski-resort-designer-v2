@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Michael Medek
-"""Slope width: the terrain-feasible width (belt model, the class's cut limit) up to its maximum, never wider.
+"""Slope width: the terrain-feasible width (belt model, the class's cut limit) between the class's narrowest and widest.
 
 Traffic never widens a slope: demand does not make larger earthworks feasible.
 """
@@ -39,28 +39,18 @@ def terrain_width(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
 
 
 def slope_width(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
-    """Per-vertex width: the terrain-feasible width, bounded above by the class's maximum and never raised.
+    """W = min(max(W_terrain, W_min), W_max) per vertex: the one width a piste is shown and built at, m.
 
-    Args:
-        cross_slope: Cross-slope per vertex, %.
-        band: The class's width band.
-        c_ok: The class's learned median cross-slope, %.
-
-    Returns:
-        The width per vertex, m, at most the terrain-feasible width.
-    """
-    return np.asarray(np.minimum(terrain_width(cross_slope=cross_slope, band=band, c_ok=c_ok), band.w_max))
-
-
-def built_width(*, cross_slope: F64, band: WidthBand, c_ok: float) -> F64:
-    """B = max(W, W_min) per vertex: the width a piste is built at, never narrower than the class minimum, m.
+    The terrain-feasible width up to the class's maximum, and never narrower than the class's narrowest piste, whose
+    deeper cut there is the earthwork the piste costs.
 
     Args:
         cross_slope: Cross-slope per vertex, %.
         band: The class's width band.
         c_ok: The class's learned median cross-slope, %.
     """
-    return np.asarray(np.maximum(slope_width(cross_slope=cross_slope, band=band, c_ok=c_ok), band.w_min))
+    terrain = terrain_width(cross_slope=cross_slope, band=band, c_ok=c_ok)
+    return np.asarray(np.clip(terrain, band.w_min, band.w_max))
 
 
 def run_widths(
@@ -83,7 +73,7 @@ def run_widths(
 
 
 def belt_half(*, cross_slope: F64, run_class: RunClass, runs: Mapping[RunClass, RunRules]) -> F64:
-    """Half the built width B = max(W, W_min) per vertex: how far a piste's belt reaches from its centreline, m.
+    """Half the width W per vertex: how far a piste's belt reaches from its centreline, m.
 
     Args:
         cross_slope: Cross-slope per vertex, %.
@@ -91,4 +81,4 @@ def belt_half(*, cross_slope: F64, run_class: RunClass, runs: Mapping[RunClass, 
         runs: The learned run rules per class, holding each class's median cross-slope.
     """
     band = WIDTH_BAND[run_class]
-    return built_width(cross_slope=cross_slope, band=band, c_ok=runs[run_class].cross_ok) / HALVES
+    return slope_width(cross_slope=cross_slope, band=band, c_ok=runs[run_class].cross_ok) / HALVES

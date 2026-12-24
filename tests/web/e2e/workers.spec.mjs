@@ -1,6 +1,6 @@
 // A route worker answers every route job exactly as the planner answers it in-process, on the same terrain window: the jobs of Connect and Extend give the same result however they are spread over the workers.
 import { DEM_FILE, FIXTURE_HF, HAS_DEM } from "./routes.mjs";
-import { CLASS_COLOUR } from "../../../docs/js/planner.mjs";
+import { COLOURS } from "../../../docs/js/planner.mjs";
 import { itemAt } from "../../../docs/js/strict.mjs";
 import {
   cellRange,
@@ -17,7 +17,7 @@ import { readFileSync } from "node:fs";
 
 // The terrain around the Zugspitze's mapped runs, and route jobs along them: each run sketched by three points, in every extension class.
 const AREA = `${FIXTURE_HF}areas/9e/9e8a091097aeb5af7c87b5f53922e3db043a9849.geojson`;
-const CLASSES = Object.keys(CLASS_COLOUR);
+const CLASSES = COLOURS;
 // The local frame of a job: metres per degree of latitude, and of longitude by the cosine of the frame's latitude.
 const METRES_PER_DEG = 111_320;
 const DEG = Math.PI / 180;

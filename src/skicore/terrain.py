@@ -11,6 +11,7 @@ from typing import Final, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.ndimage import map_coordinates
 
 from skicore.constants import (
     DEM_CELL_ARCSEC,
@@ -284,7 +285,29 @@ def elevation(*, window: DemWindow, lon: F64, lat: F64) -> F64:
 
 
 def _bilinear(*, window: DemWindow, u: F64, v: F64) -> F64:
-    """Bilinear interpolation at fractional (column, row) positions of the cell centres; NaN where a corner is."""
+    """Bilinear interpolation at fractional (column, row) positions of the cell centres; NaN where a corner is.
+
+    A point whose four corners lie in one rectangle is interpolated there in one compiled pass; a point whose corners
+    lie in different rectangles of the mosaic reads them from the mosaic, the same bilinear weights either way.
+    """
+    j0, i0 = np.floor(u), np.floor(v)
+    j, i = j0.astype(np.intp), i0.astype(np.intp)
+    out = np.full(u.shape, np.nan, dtype=np.float64)
+    pending = np.ones(u.shape, dtype=np.bool_)
+    for r in window.rects:
+        rows, cols = r.values.shape
+        # A negative offset wraps to an unsigned value beyond every size, as in the cell lookup.
+        held = pending & ((i - r.row0).astype(np.uintp) < rows - 1) & ((j - r.col0).astype(np.uintp) < cols - 1)
+        out[held] = map_coordinates(
+            r.values, (v[held] - r.row0, u[held] - r.col0), output=np.float64, order=1, prefilter=False
+        )
+        pending &= ~held
+    out[pending] = _mosaic_bilinear(window=window, u=u[pending], v=v[pending])
+    return out
+
+
+def _mosaic_bilinear(*, window: DemWindow, u: F64, v: F64) -> F64:
+    """Bilinear interpolation with the four corners read from the whole mosaic, NaN where a corner is unloaded."""
     j0, i0 = np.floor(u), np.floor(v)
     fu, fv = u - j0, v - i0
     j, i = j0.astype(np.intp), i0.astype(np.intp)

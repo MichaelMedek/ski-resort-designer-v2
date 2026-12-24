@@ -3,36 +3,33 @@ The planner's closed sets as the worker names them, and the shapes of everything
 The main thread only reads these; every value in them is computed by the planner.
 */
 
+// The planner's run classes are the three difficulty colours, easiest first, exactly as its RunClass names them (a pytest compares the two).
+/**
+ * The difficulty colours in display order, the planner's run classes.
+ * @type {readonly ["blue", "red", "black"]}
+ */
+export const COLOURS = Object.freeze(/** @type {const} */ (["blue", "red", "black"]));
+
+/**
+ * A difficulty colour, the planner's run class.
+ * @typedef {(typeof COLOURS)[number]} Colour
+ */
+/**
+ * A run class of the difficulty classification: its colour.
+ * @typedef {Colour} RunClass
+ */
+
+/** @type {Readonly<Record<Colour, string>>} */
 export const COLOUR_HEX = Object.freeze({ blue: "#1f6feb", red: "#d1242f", black: "#111111" });
+/** @type {Readonly<Record<Colour, string>>} */
 export const COLOUR_EMOJI = Object.freeze({ blue: "🔵", red: "🔴", black: "⚫" });
 // The owner's three classes are named by their colour wherever the user reads them.
+/** @type {Readonly<Record<Colour, string>>} */
 const COLOUR_NAME = Object.freeze({
   blue: "Blue",
   red: "Red",
   black: "Black",
 });
-
-/**
- * A difficulty colour.
- * @typedef {keyof typeof COLOUR_HEX} Colour
- */
-/**
- * The difficulty colours in display order.
- * @type {readonly Colour[]}
- */
-export const COLOURS = Object.freeze(["blue", "red", "black"]);
-
-// Run class -> difficulty colour, the colour table of the difficulty classification.
-export const CLASS_COLOUR = Object.freeze({
-  easy: "blue",
-  intermediate: "red",
-  advanced: "black",
-});
-
-/**
- * A run class of the difficulty classification.
- * @typedef {keyof typeof CLASS_COLOUR} RunClass
- */
 
 /**
  * The label of a difficulty colour.
@@ -46,9 +43,7 @@ export const colourLabel = (colour) => `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[co
  * @type {readonly (readonly [RunClass, string])[]}
  */
 export const CLASS_CHOICES = Object.freeze(
-  /** @type {[RunClass, Colour][]} */ (Object.entries(CLASS_COLOUR)).map(
-    ([runClass, colour]) => /** @type {const} */ ([runClass, colourLabel(colour)]),
-  ),
+  COLOURS.map((colour) => /** @type {const} */ ([colour, colourLabel(colour)])),
 );
 
 export const LIFT_EMOJI = Object.freeze({
@@ -150,6 +145,13 @@ export const lookup = (table, key, what) => {
     throw new Error("unreachable: a closed table holds the key or not");
   }
 };
+
+/**
+ * Whether a string is one of the run classes, the difficulty colours.
+ * @param {string} key - the name to test
+ * @returns {key is Colour} true for a run class
+ */
+export const isColour = (key) => Object.hasOwn(COLOUR_HEX, key);
 
 /**
  * Whether a string is one of the lift types.

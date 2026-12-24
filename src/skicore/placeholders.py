@@ -1,5 +1,5 @@
 # Copyright (c) 2026 Michael Medek
-"""The placeholder names of accepted objects: "New <adjectives> <noun> <type>", until the place rule names them.
+"""The placeholder names of accepted objects: "New <adjective> <animal> Lift/Run", until the place rule names them.
 
 An accept never waits for names: each new object takes a free placeholder, drawn by a generator seeded from the design,
 until the background naming gives it its place name. Being a placeholder is the object's stored fact, never its text.
@@ -13,6 +13,7 @@ from typing import assert_never
 import numpy as np
 
 from skicore.constants import NAME_TYPE_NOUNS, PLACEHOLDER_ADJECTIVES, PLACEHOLDER_NOUNS, PLACEHOLDER_PREFIX
+from skicore.kinds import Kind
 
 
 def _words(*, count: int) -> Iterator[tuple[str, ...]]:
@@ -55,14 +56,14 @@ def _free_stems(*, need: int, held: set[str]) -> list[str]:
     raise ValueError(msg)
 
 
-def placeholders(*, kinds: dict[str, str], held: Iterable[str]) -> dict[str, str]:
+def placeholders(*, kinds: dict[str, Kind], held: Iterable[str]) -> dict[str, str]:
     """A placeholder for each new object, unique in the design, drawn from the combinations no object holds.
 
     The generator is seeded by the new objects' ids, so the same accept on the same design gives the same names; the
     vocabulary is unbounded, so any number of objects gets one.
 
     Args:
-        kinds: Object id -> its kind word key: a lift type or "slope", in the order the ids are named.
+        kinds: Object id -> its kind, a lift or a slope, in the order the ids are named.
         held: Every name the design holds.
     """
     free = _free_stems(need=len(kinds), held=set(held))

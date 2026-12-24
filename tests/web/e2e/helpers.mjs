@@ -29,7 +29,7 @@ const LASSO_PADDING = { top: 90, bottom: 90, left: 460, right: 480 };
 const FRAME_STEPS = 4;
 
 /**
- * Record in the page, before any app code runs, the main-thread long tasks and every progress-bar value.
+ * Record in the page, before any app code runs, the main-thread long tasks, the time each confirmation dialog waits for its answer, and every progress-bar value.
  * @throws {TypeError} when a progress panel holds no progress bar
  */
 function instrument() {
@@ -37,6 +37,15 @@ function instrument() {
     /** @type {typeof globalThis & HarnessGlobals} */
     (globalThis);
   harness.harnessLongTasks = [];
+  harness.harnessDialogs = [];
+  // A modal confirmation blocks the main thread until it is answered: that wait is the user's, not the app's work, so it is recorded to be taken out of the task that holds it.
+  const ask = confirm.bind(globalThis);
+  globalThis.confirm = (message) => {
+    const start = performance.now();
+    const answer = ask(message);
+    harness.harnessDialogs.push({ start, duration: performance.now() - start });
+    return answer;
+  };
   harness.harnessProgress = { loading: [], work: [] };
   new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
@@ -352,12 +361,26 @@ function expectMonotonic(seq) {
 export async function expectHealthy(page, errors) {
   await expect(page.locator("#crash")).toBeHidden();
   expect(errors).toEqual([]);
-  const long = await page.evaluate(
-    (ms) =>
+  const long = await page.evaluate((ms) => {
+    const { harnessLongTasks: tasks, harnessDialogs: dialogs } =
       /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessLongTasks.filter((task) => task.duration > ms),
-    LONG_TASK_MS,
-  );
+      (globalThis);
+    /**
+     * The time of a task spent waiting for the answer to a confirmation dialog.
+     * @param {LongTask} task - the task
+     * @returns {number} the milliseconds of every dialog wait inside it
+     */
+    const waited = (task) =>
+      dialogs
+        .map((dialog) =>
+          Math.max(
+            0,
+            Math.min(task.start + task.duration, dialog.start + dialog.duration) - Math.max(task.start, dialog.start),
+          ),
+        )
+        .reduce((sum, wait) => sum + wait, 0);
+    return tasks.filter((task) => task.duration - waited(task) > ms);
+  }, LONG_TASK_MS);
   expect(long).toEqual([]);
   const progress = await page.evaluate(
     () =>

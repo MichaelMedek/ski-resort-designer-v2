@@ -21,8 +21,9 @@ from skicore.kinds import GENERATABLE, SiteMeasure, StationRole
 from skicore.landing import shared_crossings
 from skicore.loading import AreaLoad, import_areas
 from skicore.model import Model, Node, empty_model
+from skicore.pistes import design_belts
 from skicore.progress import Recorder
-from skicore.propose import beside_runs, design_pistes, joins_of, segments_of
+from skicore.propose import beside_runs, joins_of, segments_of
 from skicore.rules import Rules
 from skicore.sites import Sites, site_feasible, site_measures
 from skicore.terrain import elevation
@@ -78,7 +79,11 @@ def test_a_run_bending_past_a_new_top_above_it_gets_a_connecting_slope_down_to_t
     assert s.rules.hubs.link_m < gap <= s.rules.hubs.walk_m  # beyond every walk on steeper ground
     nodes: dict[str, Node] = {}
     joins = joins_of(
-        ctx=ctx, grown=(s.model, design_pistes(ctx=ctx, model=s.model)), nodes=nodes, station=top, near=near
+        ctx=ctx,
+        grown=(s.model, design_belts(model=s.model, window=ctx.window, rules=s.rules, cache=s.cache, frame=ctx.frame)),
+        nodes=nodes,
+        station=top,
+        near=near,
     )
     assert joins is not None
     (slope,) = joins
@@ -106,7 +111,11 @@ def test_runs_meeting_at_a_node_beside_a_station_join_it_by_one_connecting_slope
     assert len(near.down_from) == len(RUNS_FROM_TOP)  # each run's nearest place, the same point twice
     nodes: dict[str, Node] = {LOWER_TOP.id: LOWER_TOP}
     joins = joins_of(
-        ctx=ctx, grown=(s.model, design_pistes(ctx=ctx, model=s.model)), nodes=nodes, station=LOWER_TOP, near=near
+        ctx=ctx,
+        grown=(s.model, design_belts(model=s.model, window=ctx.window, rules=s.rules, cache=s.cache, frame=ctx.frame)),
+        nodes=nodes,
+        station=LOWER_TOP,
+        near=near,
     )
     assert joins is not None
     (slope,) = joins

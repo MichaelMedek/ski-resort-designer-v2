@@ -338,6 +338,8 @@ def test_a_json_object_that_repeats_a_key_is_a_contract_error_not_its_last_value
 
 def test_json_nested_beyond_the_parser_limit_is_a_contract_error() -> None:
     """Regression: a deeply nested document raised RecursionError, not a data fault the crash screen names."""
-    depth = 100_000
+    # The parser's limit is the C stack, which differs by platform (macOS fails near 1e5, Linux parses 1e5 fine):
+    # ten million levels leave under one byte of an 8 MiB stack per level, beyond every platform's limit.
+    depth = 10_000_000
     with pytest.raises(ContractError, match="nests deeper than the parser allows"):
         load_json(text="[" * depth + "]" * depth)

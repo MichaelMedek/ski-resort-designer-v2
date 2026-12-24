@@ -88,6 +88,20 @@ class Sites:
         else:
             assert_never(measure)
 
+    def at(self, *, keep: NDArray[np.bool_]) -> "Sites":
+        """The sites of the stations a mask keeps, so a measure is only ever read where it is known."""
+        return Sites(steepest=self.steepest[keep], relief=self.relief[keep], rock=self.rock[keep])
+
+    def rocky_crest(self, *, eps: float) -> NDArray[np.bool_]:
+        """Per station whether its site is a rocky crest: it holds rock and no ground of it rises above it beyond eps.
+
+        Such ground falls away on every side, so a station there stands on a rock summit or a rocky crest (owner rule).
+
+        Args:
+            eps: The height tolerance, a rise the terrain heights cannot tell from none, m.
+        """
+        return np.asarray((self.rock > 0.0) & (self.relief <= eps), dtype=np.bool_)
+
 
 def site_measures(*, window: DemWindow, lonlat: F64, z: F64, radius: float, rock_grade: float) -> Sites:
     """The site of each station: its steepest ground, the ground rising above it and its share of rock.

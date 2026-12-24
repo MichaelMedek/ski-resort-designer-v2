@@ -56,7 +56,7 @@ META_KEYS = frozenset(
 )
 CAL_ENTRY_KEYS = frozenset({"value", "objective", "fitted_on"})
 PAIR_SIZE: Final = 2  # a [lo, hi] range
-CLASSIFY_BOUNDS: Final = 2  # the steep300 boundaries between the three run classes, blue|red and red|black
+CLASSIFY_BOUNDS: Final = len(RunClass) - 1  # the steep300 boundaries between neighbouring classes, blue|red, red|black
 SHARE_SUM_TOL: Final = 1e-6  # float rounding of the stored shares, not a modelling tolerance
 
 

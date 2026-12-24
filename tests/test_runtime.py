@@ -30,6 +30,7 @@ from skicore.constants import (
     WINDOW_MARGIN_DEG,
 )
 from skicore.jsonvalue import load_json
+from skicore.kinds import LiftType, RunClass
 
 
 def test_docs_rules_json_equals_the_learned_rules() -> None:
@@ -109,3 +110,22 @@ def test_the_browser_constants_equal_the_constants_module(module: str, name: str
     found = re.findall(rf"(?:export const {name} =|^  {name}:) ([\d_.]+)[;,]$", text, flags=re.MULTILINE)
     assert len(found) == 1, (module, name, found)
     assert float(found[0].replace("_", "")) == pytest.approx(value, rel=0.0, abs=0.0), (module, name)
+
+
+@pytest.mark.parametrize(
+    ("name", "values"),
+    [("COLOURS", tuple(c.value for c in RunClass)), ("LIFT_TYPES", tuple(t.value for t in LiftType))],
+)
+def test_the_browser_closed_sets_equal_the_planner_enums(name: str, values: tuple[str, ...]) -> None:
+    """Regression: the app held its own run-class table, unchecked against the planner's classes it renders.
+
+    The app's run classes are its difficulty colours and its lift types the lift-type table, in the planner's order.
+    """
+    text = (ROOT / "docs" / "js" / "planner.mjs").read_text(encoding="utf-8")
+    found = re.findall(
+        rf"^export const {name} = Object\.freeze\((?:/\*\* @type \{{const\}} \*/ \()?\[([^\]]*)\]",
+        text,
+        flags=re.MULTILINE,
+    )
+    assert len(found) == 1, (name, found)
+    assert tuple(re.findall(r'"([a-z_]+)"', found[0])) == values

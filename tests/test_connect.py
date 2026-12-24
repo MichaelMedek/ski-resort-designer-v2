@@ -5,6 +5,7 @@ A lasso around a named top station of each resort makes them one network a skier
 and riding lifts up, never down. A missing data build or DEM fails the test; it is never skipped.
 """
 
+import time
 from dataclasses import dataclass
 from itertools import permutations
 from typing import assert_never
@@ -13,7 +14,7 @@ import numpy as np
 import pytest
 from backtest import (
     CONNECT_CASES,
-    CONNECT_ROUNDS_MAX,
+    ConnectCase,
     call,
     connect_areas,
     connect_case,
@@ -37,20 +38,20 @@ from skicore.connect import (
     components,
     stations,
 )
-from skicore.constants import STEEP_SHORT_M, VALID_CONNECT_SEEDS
+from skicore.constants import CONNECT_ROUNDS_MAX, STEEP_SHORT_M, VALID_CONNECT_SEEDS
 from skicore.fields import PLAN_VALUES, STEPS, lasso_fits
 from skicore.geo import frame_for
 from skicore.glide import can_glide
 from skicore.graph import build_graph, skiable_labels
-from skicore.jsonvalue import json_arr, json_obj, json_str
-from skicore.kinds import GENERATABLE, Outcome, RefusalReason, RunClass
+from skicore.jsonvalue import json_arr, json_num, json_obj, json_str
+from skicore.kinds import BIDIRECTIONAL, GENERATABLE, LiftType, Outcome, RefusalReason, RunClass, StationRole
 from skicore.patterns import is_black
-from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, shared_pistes
-from skicore.polyline import mean_deviation, points_to_polyline
+from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, run_half, shared_pistes
+from skicore.polyline import cumulative_length, mean_deviation, points_to_polyline
 from skicore.propose import PREFERRED_TYPES, horizon
 from skicore.route_plan import plan
 from skicore.rules import load_rules
-from skicore.terrain import DemRect, DemWindow
+from skicore.terrain import CELL_NS_M, DemRect, DemWindow, elevation
 
 
 @pytest.mark.timeout(1800)
@@ -95,6 +96,35 @@ def test_a_jittered_arlberg_kappl_join_braids_with_no_piste_of_the_design(rules_
     """
     pair = connect_case(rules_text=rules_text, case=CONNECT_CASES[1], seed=2)
     assert pair["joined"]
+    assert pair["shared_pistes"] == 0
+
+
+def test_a_jittered_see_serfaus_join_keeps_no_run_beside_a_piste_of_the_design(rules_text: str) -> None:
+    """Regression (owner rule, strict): on the seed-2 lasso a red ran 146 m beside Furglerblick and its own junction.
+
+    Furglerblick lies uphill of it there, so no crossing to it holds and the run was kept whole beside it. Now a run
+    that is one piste with another along its approach to its junction too meets the other where that stretch begins,
+    a run no crossing joins is left out, and a join that then fails is none, so the search takes the next chain.
+    """
+    pair = connect_case(rules_text=rules_text, case=CONNECT_CASES[2], seed=2)
+    assert pair["joined"]
+    assert not pair["ridden_down"]
+    assert pair["shared_pistes"] == 0
+
+
+def test_a_jittered_ischgl_scuol_join_meets_a_piste_at_its_end_node_and_never_at_a_run_of_its_own(
+    rules_text: str,
+) -> None:
+    """Regression: on the seed-2 lasso a meet node snapped onto the run's own end, a slope from a node to itself.
+
+    A meet or part node within the merge distance of an end of the kept piste is that end's node, a point that is the
+    run's own end leaves its stretch no line and is skipped, and a station move that would make two runs one piste
+    does not hold, so the join builds, crossed on red, with one run per piste.
+    """
+    pair = connect_case(rules_text=rules_text, case=CONNECT_CASES[0], seed=2)
+    assert pair["joined"]
+    assert not pair["ridden_down"]
+    assert pair["crossed"] == RunClass.RED.value
     assert pair["shared_pistes"] == 0
 
 
@@ -521,11 +551,44 @@ def test_a_join_crossed_on_blue_and_red_wins_over_one_that_needs_black_and_a_lif
     assert first(hard=black, banned={5}) == ([0, 1], [0, 1])
 
 
-# The peaks no Arlberg-Kappl join needs (lon, lat): the crest below the Vordere Rendlspitze and the Riffelspitze; the
-# owner's review bar around them, m, and the highest top the Rossfallscharte crossing needs, m.
-_UNNEEDED_PEAKS = ((10.2892, 47.0977), (10.299, 47.0857))
-_PEAK_BAR_M = 300.0
-_SADDLE_TOP_MAX_M = 2760.0
+# The two saddles of the place layer between which the Arlberg-Kappl join crosses the crest, the Rossfallscharte.
+_SADDLES = ("N\u00f6rdliche Rossfallscharte", "S\u00fcdliche Rossfallscharte")
+
+
+def _at_place_m(*, s: Session) -> float:
+    """How near a station lies to a place to stand at it, m.
+
+    Half the station separation: the farthest any point of a lasso lies from its nearest station of the connect
+    lattice.
+    """
+    return s.rules.calibration.ext_station_sep_m / 2.0
+
+
+def _crest_m(*, s: Session, saddles: NDArray[np.float64]) -> float:
+    """The highest ground of the crest between two saddles, along their line at the DEM's cell size, m."""
+    frame = frame_for(lonlat=saddles[:, :2])
+    steps = int(np.ceil(float(np.linalg.norm(np.diff(frame.xy_of(lonlat=saddles[:, :2]), axis=0))) / CELL_NS_M))
+    line = saddles[0, :2] + np.linspace(0.0, 1.0, steps + 1)[:, None] * (saddles[1, :2] - saddles[0, :2])
+    return float(np.max(elevation(window=s.win(), lon=line[:, 0], lat=line[:, 1])))
+
+
+def _saddles(*, case: ConnectCase) -> NDArray[np.float64]:
+    """The Rossfallscharte saddles (lon, lat, ele) of the place layer of a case's two resorts, each once."""
+    found: dict[str, list[float]] = {}
+    for area in connect_areas(case=case):
+        for row in json_arr(value=json_obj(value=area, where="area")["places"], where="places"):
+            name, kind, lon, lat, ele = json_arr(value=row, where="place")
+            named = json_str(value=name, where="name") in _SADDLES and json_str(value=kind, where="kind") == "saddle"
+            if named:
+                found[json_str(value=name, where="name")] = [json_num(value=v, where="place") for v in (lon, lat, ele)]
+            elif not named:
+                pass  # another place of the layer
+            else:
+                assert_never(named)
+    assert sorted(found) == sorted(_SADDLES), found
+    return np.asarray([found[n] for n in _SADDLES], dtype=np.float64)
+
+
 # The exact lasso the app sends for the Arlberg-Kappl showcase, its corners rounded to the screen pixels clicked.
 _BROWSER_LASSO = (
     (10.267209201823732, 47.07470071189033),
@@ -561,23 +624,24 @@ def test_the_arlberg_kappl_join_tops_out_at_the_saddle_where_its_runs_part(rules
     A lift climbed to the crest below the Vordere Rendlspitze with a long run along its flank, and both gondolas then
     climbed to the Riffelspitze, whose runs ran down together to the Rossfallscharte before they parted east and west.
     Of the joins of equally many lifts the easiest and then the shortest is the join, and each new top sits where its
-    runs split, so on every review lasso no top climbs above the saddle crossing or near either peak, and the resorts
-    stay one network both ways.
+    runs split, so on every review lasso every new top stands at the Rossfallscharte, between its northern and its
+    southern saddle and no higher than the crest between them, and the resorts stay one network both ways.
     """
     case = CONNECT_CASES[1]
     s = connect_session(rules_text=rules_text, case=case)
     tops, _ = tops_and_lasso(s=s, case=case)
     out = call(s=s, method="connect", args={"lasso": _review_lasso(s=s, which=which)}, buf=None)
     assert "state" in out
-    lift_tops = np.asarray([x.geo.top for p in s.proposals for x in p.lifts], dtype=np.float64)
-    assert lift_tops.size
+    new_tops = np.asarray([x.geo.top for p in s.proposals for x in p.lifts if x.top in p.nodes], dtype=np.float64)
+    assert new_tops.size
     assert not any(p.ridden_down for p in s.proposals)
-    assert float(np.max(lift_tops[:, 2])) <= _SADDLE_TOP_MAX_M, lift_tops
-    peaks = np.asarray(_UNNEEDED_PEAKS, dtype=np.float64)
-    frame = frame_for(lonlat=np.vstack([lift_tops[:, :2], peaks]))
-    at = frame.xy_of(lonlat=lift_tops[:, :2])
-    near = np.linalg.norm(at[:, None, :] - frame.xy_of(lonlat=peaks)[None, :, :], axis=2)
-    assert float(np.min(near)) > _PEAK_BAR_M, lift_tops
+    saddles = _saddles(case=case)
+    frame = frame_for(lonlat=np.vstack([new_tops[:, :2], saddles[:, :2]]))
+    off, _ = points_to_polyline(
+        points_xy=frame.xy_of(lonlat=new_tops[:, :2]), line_xy=frame.xy_of(lonlat=saddles[:, :2])
+    )
+    assert float(np.max(off)) <= _at_place_m(s=s), new_tops
+    assert float(np.max(new_tops[:, 2])) <= _crest_m(s=s, saddles=saddles) + s.rules.hubs.level_eps_m, new_tops
     call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
     g = build_graph(model=s.model, window=s.win(), rules=s.rules)
     labels = skiable_labels(graph=g)
@@ -632,9 +696,20 @@ def test_the_see_serfaus_join_of_the_browser_lasso_keeps_its_approved_shape_with
     top = np.asarray([_FURGLER_TOP], dtype=np.float64)
     tops = np.asarray([x.geo.top[:2] for x in lifts], dtype=np.float64)
     frame = frame_for(lonlat=np.vstack([tops, top]))
-    assert float(np.max(np.linalg.norm(frame.xy_of(lonlat=tops) - frame.xy_of(lonlat=top), axis=1))) <= _PEAK_BAR_M
+    assert float(np.max(np.linalg.norm(frame.xy_of(lonlat=tops) - frame.xy_of(lonlat=top), axis=1))) <= _at_place_m(s=s)
     sides = {bool(x.geo.bottom[1] < _FURGLER_TOP[1]) for x in lifts}
     assert sides == {True, False}
+    _no_braid(s=s, lasso=lasso)
+    # Owner finding: lifts ending close together share one station, so both gondolas top out at one Furgler station,
+    # in the proposal and in the design once accepted.
+    assert len({x.top for x in lifts}) == 1, [x.top for x in lifts]
+    before = set(s.model.lifts)
+    call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
+    assert len({s.model.lifts[k].top for k in set(s.model.lifts) - before}) == 1
+
+
+def _no_braid(*, s: Session, lasso: list[list[float]]) -> None:
+    """Assert that the proposed runs are distinct pistes: no two share a belt, none is shorter than the short window."""
     runs = [r for p in s.proposals for r in p.runs]
     assert all(r.run.m.length >= STEEP_SHORT_M for r in runs), [round(r.run.m.length) for r in runs]
     frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
@@ -643,6 +718,134 @@ def test_the_see_serfaus_join_of_the_browser_lasso_keeps_its_approved_shape_with
     merge = s.rules.hubs.merge_m
     gauge = PisteGauge(merge=merge, eps=s.rules.hubs.level_eps_m, ground=FrameGround(window=s.win(), frame=frame))
     assert shared_pistes(belts=belts, design=design, gauge=gauge) == 0
+
+
+# The approved Ischgl-Scuol join on the case's own lasso (lon, lat of bottom and top): from Ischgl's Piz Val Gronda
+# side two gondolas climb from one bottom, to the Piz Val Gronda top and to a top shared with the Scuol side, and two
+# gondolas climb from one bottom on the Scuol side, to that shared top and to Champatsch.
+_ISCHGL_SCUOL_APPROVED = (
+    ((10.2929, 46.8718), (10.269, 46.8434)),
+    ((10.2929, 46.8718), (10.2677, 46.8784)),
+    ((10.2612, 46.9084), (10.2677, 46.8784)),
+    ((10.2612, 46.9084), (10.2912, 46.9235)),
+)
+
+
+@pytest.mark.timeout(900)
+def test_the_ischgl_scuol_join_keeps_its_approved_shape_without_a_braid(rules_text: str) -> None:
+    """Shape guard (owner review): the approved join is four gondolas, each with its own run, two from each bottom.
+
+    Every lift's stations stand where the approved lift's do, one lift each, and its four runs are distinct pistes: no
+    braid and no piece shorter than the short window.
+    """
+    case = CONNECT_CASES[0]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    ring = [[float(lon), float(lat)] for lon, lat in lasso]
+    out = call(s=s, method="connect", args={"lasso": ring}, buf=None)
+    assert "state" in out
+    lifts = [x for p in s.proposals for x in p.lifts]
+    assert [x.geo.lift_type for x in lifts] == [LiftType.GONDOLA] * len(_ISCHGL_SCUOL_APPROVED)
+    assert len([r for p in s.proposals for r in p.runs]) == len(_ISCHGL_SCUOL_APPROVED)
+    approved = np.asarray(_ISCHGL_SCUOL_APPROVED, dtype=np.float64)
+    frame = frame_for(lonlat=np.asarray(ring, dtype=np.float64))
+    want = frame.xy_of(lonlat=approved.reshape(-1, 2)).reshape(-1, 4)
+    got = np.asarray(
+        [frame.xy_of(lonlat=np.asarray([x.geo.bottom[:2], x.geo.top[:2]], dtype=np.float64)).ravel() for x in lifts]
+    )
+    off = np.maximum(
+        np.linalg.norm(got[:, None, :2] - want[None, :, :2], axis=2),
+        np.linalg.norm(got[:, None, 2:] - want[None, :, 2:], axis=2),
+    )
+    at = off <= _at_place_m(s=s)
+    assert bool(np.all(at.any(axis=0)) and np.all(at.any(axis=1))), np.round(off)
+    _no_braid(s=s, lasso=ring)
+
+
+def _overlap_end(
+    *, a: tuple[NDArray[np.float64], NDArray[np.float64]], b: tuple[NDArray[np.float64], NDArray[np.float64]]
+) -> float:
+    """The arc along line a, from its start on, of its last vertex whose belt still overlaps line b's, m."""
+    d, _ = points_to_polyline(points_xy=a[0], line_xy=b[0])
+    _, k = cKDTree(b[0]).query(a[0])
+    apart = np.flatnonzero(d > a[1] + b[1][k])
+    arc = cumulative_length(xy=a[0])
+    parted = bool(apart.size)
+    if parted:
+        return float(arc[max(int(apart[0]) - 1, 0)])
+    elif not parted:
+        return float(arc[-1])
+    else:
+        assert_never(parted)
+
+
+def _station_ways(
+    *, s: Session, lasso: list[list[float]], at: tuple[str, StationRole]
+) -> list[tuple[NDArray[np.float64], NDArray[np.float64]]]:
+    """The proposed runs leaving a top or reaching a bottom, each line and belt half-width oriented away from it."""
+    ref, role = at
+    frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
+    runs = [r for p in s.proposals for r in p.runs]
+    if role == StationRole.TOP:
+        return [(frame.xy_of(lonlat=r.lonlat), run_half(run=r, rules=s.rules)) for r in runs if r.start == ref]
+    elif role == StationRole.BOTTOM:
+        return [
+            (frame.xy_of(lonlat=r.lonlat)[::-1], run_half(run=r, rules=s.rules)[::-1]) for r in runs if r.end == ref
+        ]
+    else:
+        assert_never(role)
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("k", range(len(CONNECT_CASES)))
+def test_every_new_station_of_a_must_join_sits_where_its_runs_part_or_meet(rules_text: str, k: int) -> None:
+    """Owner rule: every new top moves down to where its runs split and every new bottom up to where its runs meet.
+
+    At every new station that two runs or more leave (top) or reach (bottom), the runs part within the merge distance
+    of it: a station farther above its split would leave them running down from it as one piste.
+    """
+    case = CONNECT_CASES[k]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    ring = [[float(lon), float(lat)] for lon, lat in lasso]
+    out = call(s=s, method="connect", args={"lasso": ring}, buf=None)
+    assert "state" in out
+    stations = {
+        (ref, role)
+        for p in s.proposals
+        for x in p.lifts
+        for ref, role in ((x.top, StationRole.TOP), (x.bottom, StationRole.BOTTOM))
+        if ref in p.nodes
+    }
+    ways = {at: _station_ways(s=s, lasso=ring, at=at) for at in sorted(stations)}
+    parting = {at: w for at, w in ways.items() if len(w) >= 2}
+    assert parting
+    splits = {at: min(_overlap_end(a=a, b=b) for a, b in permutations(w, 2)) for at, w in parting.items()}
+    assert max(splits.values()) <= s.rules.hubs.merge_m, splits
+
+
+@pytest.mark.timeout(900)
+def test_lifts_of_a_join_ending_close_together_share_one_station(rules_text: str) -> None:
+    """Regression (owner rule): lifts ending close together share one station.
+
+    On the Ischgl-Scuol lasso of seed 28 two lifts of the join topped out one lattice step apart, a short walk between
+    them; the later one's top moves onto the earlier one's, so no two stations of the join's lifts lie within the link
+    distance of each other and the two lifts share their top.
+    """
+    case = CONNECT_CASES[0]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    ring = [[float(lon), float(lat)] for lon, lat in jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=28)]
+    out = call(s=s, method="connect", args={"lasso": ring}, buf=None)
+    assert "state" in out
+    lifts = [x for p in s.proposals for x in p.lifts]
+    ends = {ref: end[:2] for x in lifts for ref, end in ((x.bottom, x.geo.bottom), (x.top, x.geo.top))}
+    frame = frame_for(lonlat=np.asarray(ring, dtype=np.float64))
+    xy = frame.xy_of(lonlat=np.asarray(list(ends.values()), dtype=np.float64))
+    gaps = np.linalg.norm(xy[:, None, :] - xy[None, :, :], axis=2)[np.triu_indices(len(ends), k=1)]
+    assert float(np.min(gaps)) > s.rules.hubs.link_m, sorted(np.round(gaps))
+    tops = [x.top for x in lifts]
+    assert len(set(tops)) < len(tops), tops
 
 
 # The terrain the app loads for the Arlberg-Kappl showcase: Ski Arlberg's box, then Kappl's parts beside it.
@@ -843,3 +1046,50 @@ def test_a_new_top_of_a_join_opens_further_blue_and_red_runs_each_a_piste_of_its
     assert len(opened) >= 3
     assert not any(is_black(run_class=r.run.label) for r in opened)
     assert proposed_shared_pistes(s=s, lasso=[[np.float64(a), np.float64(b)] for a, b in lasso]) == 0
+
+
+# Zugspitze and Ehrwald: the Zugspitzplatt lies in a bowl that, inside these lassos, rock walls close on every side
+# but the lasso's, so no slope comes down from it to Ehrwald. The app's box, one tight round the Zugspitzplatt rim, one
+# wide and three shifted west, east and south, each (west, south, east, north).
+_ZUGSPITZE_EHRWALD = ("9e8a091097aeb5af7c87b5f53922e3db043a9849", "f0287cd7d10f61a4bdce90120aa9055593b0f55f")
+_ZUGSPITZE_LASSOS = (
+    (10.915, 47.39, 11.012, 47.462),
+    (10.94, 47.40, 10.995, 47.45),
+    (10.90, 47.38, 11.03, 47.47),
+    (10.905, 47.395, 10.99, 47.46),
+    (10.93, 47.39, 11.02, 47.455),
+    (10.915, 47.385, 11.005, 47.445),
+)
+# CHOICE protocol: the CPU seconds one of these connects may take in CPython, which routes every job on one core
+# where the browser spreads them over its route workers.
+_ZUGSPITZE_CPU_S = 120.0
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("box", _ZUGSPITZE_LASSOS)
+def test_no_lasso_round_the_zugspitze_and_ehrwald_ever_proposes_a_slope_between_them(
+    rules_text: str, box: tuple[float, float, float, float]
+) -> None:
+    """Owner rule: from the high Zugspitzplatt nothing comes down by slope across the Zugspitze's rock face to Ehrwald.
+
+    Regression: Connect searched every chain of slopes across the walls before the two-way lifts and never finished.
+    Within the bounded search it ends, and its only join is the two-way gondola or tram skiers ride down.
+    """
+    rows = {r.id: r for r in index()}
+    s = session_for(
+        rules_text=rules_text,
+        areas=[area_json(area_id=i) for i in _ZUGSPITZE_EHRWALD],
+        win=area_window(boxes=tuple(rows[i].bbox for i in _ZUGSPITZE_EHRWALD)),
+    )
+    west, south, east, north = box
+    lasso = [[west, south], [east, south], [east, north], [west, north]]
+    started = time.process_time()
+    out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
+    spent = time.process_time() - started
+    proposed = [(p.ridden_down, [str(x.geo.lift_type) for x in p.lifts], len(p.runs)) for p in s.proposals]
+    assert "state" in out, (box, out)
+    assert proposed, box
+    # Hard: a single proposed slope of any join, a join of slopes and uphill lifts, fails at once.
+    assert all(ridden and runs == 0 for ridden, _, runs in proposed), (box, proposed)
+    assert all(x.geo.lift_type in BIDIRECTIONAL for p in s.proposals for x in p.lifts), (box, proposed)
+    assert spent <= _ZUGSPITZE_CPU_S, (box, spent, proposed)

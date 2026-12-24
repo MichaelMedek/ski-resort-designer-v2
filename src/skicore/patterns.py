@@ -107,7 +107,7 @@ def is_valley(*, window: DemWindow, lonlat: F64, z: float, rules: Rules) -> bool
 
 def is_black(*, run_class: RunClass) -> bool:
     """Whether a run class is black, the steepest class."""
-    return run_class == RunClass.ADVANCED
+    return run_class == RunClass.BLACK
 
 
 def ski_edges(*, graph: SkiGraph) -> Arr:

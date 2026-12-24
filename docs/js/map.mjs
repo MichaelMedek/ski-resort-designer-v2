@@ -321,7 +321,7 @@ const fetchTopo = async ({ z, x, y }, signal) => {
 };
 
 /**
- * Serve OpenTopoMap tiles through the topo:// protocol, draped as the terrain worker says: MapLibre lays its 3D terrain over the whole map, at 0 m wherever the loaded terrain holds no data, so the topo tile shows only where the mesh rests on data; outside the loaded terrain the map shows nothing, and a tile wholly outside it is never downloaded.
+ * Serve OpenTopoMap tiles through the topo:// protocol, draped as the terrain worker says: MapLibre lays its 3D terrain over the whole map, so the topo tile shows only where the loaded terrain holds data; outside the loaded terrain the map shows nothing, and a tile wholly outside it is never downloaded.
  * @param {(z: number, x: number, y: number) => Promise<Drape>} drape - the drape of one topo tile
  */
 const addTopoProtocol = (drape) => {

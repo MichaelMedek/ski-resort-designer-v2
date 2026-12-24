@@ -1,6 +1,6 @@
 /*
 The images of the README and the user guide, taken from the running app with real mouse input on the local data build (HF files from data/hf/, DEM ranges from the cached alps_dem.tif, live OpenTopoMap tiles).
-They tell one story in the same resorts: the guide's steps in Ischgl, the two extensions (the Fimbatal from Ischgl to the Fuorcla Tasna, Flumserberg onto the Spitzmeilen plateau) and the three must-join connections, then the crash screen.
+They tell one story in the same resorts: the guide's steps in Ischgl, the two extensions (the Fimbatal from Ischgl to the Fuorcla Tasna, Flumserberg onto the Spitzmeilen plateau), the three must-join connections and the Zugspitze to Ehrwald, which rock walls part, then the crash screen.
 For each extension and connection it prints the resorts, the lifts and slopes built and the seconds from the lasso's closing double-click to the proposals: the facts the captions state.
 Usage: node screenshots.mjs (from tests/web)
 */
@@ -723,7 +723,7 @@ const runShowcase = async (browser, showcase) => {
   });
   await shot(page, `${showcase.name}.jpg`);
   process.stdout.write(
-    `  ${seconds.toFixed(1)} s, ${String(proposals.length)} proposals, ${String(lifts.length)} lifts (${typeCounts(lifts)}), ${String(slopes.length)} slopes\n`,
+    `  ${seconds.toFixed(1)} s, ${String(proposals.length)} proposals (${String(proposals.filter((proposal) => proposal.ridden_down).length)} ridden down), ${String(lifts.length)} lifts (${typeCounts(lifts)}), ${String(slopes.length)} slopes\n`,
   );
   await showcase.afterAccept(page);
   await page.context().close();
@@ -925,6 +925,17 @@ const FLUMSERBERG = [
   [9.228, 47.074],
 ];
 
+/*
+The Zugspitze and Ehrwald: a box over both, from the Ehrwalder Alm across the rock walls of the Zugspitze to the Zugspitzplatt and north to the Eibsee.
+*/
+/** @type {LonLat[]} */
+const ZUGSPITZE_EHRWALD = [
+  [10.915, 47.39],
+  [11.012, 47.39],
+  [11.012, 47.462],
+  [10.915, 47.462],
+];
+
 /**
  * The lasso of an extension, a fixed polygon.
  * @param {LonLat[]} polygon - its vertices
@@ -986,6 +997,16 @@ const SHOWCASE = [
     resorts: ["See", "Serfaus Fiss Ladis"],
     lasso: pairLasso(pairOf("See", "Serfaus Fiss Ladis")),
     bearing: -20,
+    beforeTerrain: noStep,
+    beforeClose: noStep,
+    afterAccept: noStep,
+  },
+  {
+    name: "connect-zugspitze-ehrwald",
+    tool: "🤝 Connect",
+    resorts: ["Gletscher-Skigebiet Zugspitze, Ski resort Zugspitze", "Skigebiet Ehrwalder Wettersteinbahnen"],
+    lasso: fixedLasso(ZUGSPITZE_EHRWALD),
+    bearing: 20,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,

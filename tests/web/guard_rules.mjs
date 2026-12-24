@@ -1,7 +1,7 @@
 /*
 The guard and fetch selectors of the lint gate, apart so the unit test judges them on small examples without building the type-check programs.
 */
-// CLAUDE.md core principle 6 for guards: an if without else that leaves its block early by return, throw, continue or break.
+// CLAUDE.md's closed-sets principle for guards: an if without else that leaves its block early by return, throw, continue or break.
 const EXIT = ":matches(ReturnStatement, ThrowStatement, ContinueStatement, BreakStatement)";
 const GUARD = `IfStatement:not([alternate]):matches(:has(> ${EXIT}.consequent), :has(> BlockStatement.consequent:has(> ${EXIT}:last-child)))`;
 // The unreachable error a block of guards ends in: `throw unreachable(subject);` or `throw new Error("unreachable: ...");`.

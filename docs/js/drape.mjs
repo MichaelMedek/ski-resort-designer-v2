@@ -1,6 +1,7 @@
 /*
-Web-mercator tile geometry and the drape mask of the topo tiles: where the terrain mesh MapLibre draws rests on DEM cells with data alone.
-MapLibre lays every DEM sample without data, and the whole map beyond its DEM tiles, at 0 m, so the mesh drops to 0 m wherever the loaded terrain holds none; the topo tile therefore shows only where the mesh rests on data alone and is cleared over that wall and the flat mesh beyond.
+Web-mercator tile geometry, the heights of the terrain mesh MapLibre draws and the drape of the topo tiles on it.
+MapLibre lays every DEM sample at the height its terrarium pixel encodes, so a sample without data needs a height too: it takes the height of the nearest sample of its tile with data, so the mesh runs on level beyond the edge of the loaded terrain and around a hole in it instead of dropping to 0 m, and no wall stands there at any zoom, however few DEM texels the terrain spans.
+The topo tile shows exactly where the loaded terrain holds data and is cleared everywhere else, so the mesh beyond the terrain, which carries no terrain of its own, is never drawn.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
 import { numberAt } from "./strict.mjs";
@@ -12,16 +13,26 @@ export const TERRAIN_MAXZOOM = 12;
 const TILE_SPLIT = 2;
 const FULL_ROUND = 360;
 const HALF_ROUND = 180;
-// Pixels and DEM texels are sampled at their centres.
+// Pixels are sampled at their centres.
 const PIXEL_CENTRE = 0.5;
-// MapLibre's terrain draws tiles of twice the raster tile size from DEM tiles one zoom further out, so the mesh under a topo tile comes from DEM tiles two zooms below it.
-const MESH_ZOOM_DROP = 2;
-// Terrain and raster tiles choose their level of detail apart, so a topo tile may lie one zoom deeper or shallower on the mesh; its drape is cleared over a wall at any of these DEM zooms.
-const LOD_SLACK = 1;
-// A tile clears the wall down to 0 m at a DEM zoom where the terrain around it holds a square of at least this many texels a side with data, so the wall is a narrow strip at the edge of terrain that is wide there (CHOICE architecture); where the terrain around a tile covers only a few texels of a coarse zoom it shows as MapLibre drapes it. There every texel lies within the mesh support of a texel without data, so clearing the wall would clear the whole terrain, while the rim that slopes to 0 m spans at most that support, a few screen pixels of a terrain that is itself only a few dozen pixels across. Each tile decides this for itself, from the terrain within this many texels of it.
-const WALL_TEXELS = 8;
-// A mesh vertex blends the DEM texels around it and a mesh triangle spans its vertices, so the mesh under a pixel rests on the texels within two texels of it.
-const MESH_SUPPORT_TEXELS = 2;
+const TILE_SAMPLES = TILE_PX * TILE_PX;
+// MapLibre's own height of the map beyond its DEM tiles, which a tile without any data keeps.
+const MESH_FLOOR_M = 0;
+// The two sweeps of the nearest-sample transform: each takes over the nearest data sample of the four neighbours it has already visited, the first from the top left, the second from the bottom right (Danielsson 1980).
+const FORWARD = Object.freeze([
+  [-1, -1],
+  [-1, 0],
+  [-1, 1],
+  [0, -1],
+]);
+const BACKWARD = Object.freeze([
+  [1, 1],
+  [1, 0],
+  [1, -1],
+  [0, 1],
+]);
+const FORWARD_ORDER = Int32Array.from({ length: TILE_SAMPLES }, (_, pixel) => pixel);
+const BACKWARD_ORDER = FORWARD_ORDER.toReversed();
 
 /**
  * A web-mercator tile.
@@ -34,6 +45,10 @@ const MESH_SUPPORT_TEXELS = 2;
 /**
  * The drape of one topo tile as the terrain worker answers it: whole, none, or a mask of the pixels that show.
  * @typedef {{kind: "whole"} | {kind: "none"} | {kind: "masked", mask: ImageBitmap}} DrapeImage
+ */
+/**
+ * The nearest data sample of each sample of a tile found so far: its index, -1 for none, and its squared distance in pixels.
+ * @typedef {{source: Int32Array, distance: Float64Array}} NearestField
  */
 
 /**
@@ -52,171 +67,115 @@ export const tileLat = (y, z) =>
   (Math.atan(Math.sinh(Math.PI * (1 - (TILE_SPLIT * y) / TILE_SPLIT ** z))) * HALF_ROUND) / Math.PI;
 
 /**
- * The zoom of the DEM tiles MapLibre lays the mesh under a topo tile from.
- * @param {number} z - the topo tile's zoom
- */
-export const demZoomOf = (z) => Math.min(Math.max(z - MESH_ZOOM_DROP, 0), TERRAIN_MAXZOOM);
-
-/**
- * Whether each DEM texel around a topo tile has data, out to WALL_TEXELS beyond the tile's edges: the mesh support and the local terrain that decides whether the tile clears a wall at this zoom.
- * @param {Tile} tile - the topo tile
- * @param {number} demZoom - the zoom of the DEM tiles
+ * The elevation at the centre of every pixel of a tile, row by row.
+ * @param {Tile} tile - the tile
  * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data
- * @returns {{valid: Uint8Array, side: number, texels: number, ratio: number}} the validity grid (side by side texels, the tile's own texels starting WALL_TEXELS in), the tile's texels per side and the topo pixels per texel
+ * @returns {Float64Array} one elevation per pixel, NaN without data
  */
-const texelValidity = ({ z, x, y }, demZoom, heightAt) => {
-  const ratio = TILE_SPLIT ** (z - demZoom);
-  const texels = TILE_PX / ratio;
-  const side = texels + 2 * WALL_TEXELS;
-  const first = { column: x * texels - WALL_TEXELS, row: y * texels - WALL_TEXELS };
-  const valid = new Uint8Array(side * side);
-  for (let row = 0; row < side; row += 1) {
-    const lat = tileLat((first.row + row + PIXEL_CENTRE) / TILE_PX, demZoom);
-    for (let column = 0; column < side; column += 1) {
-      const lon = tileLon((first.column + column + PIXEL_CENTRE) / TILE_PX, demZoom);
-      valid[row * side + column] = Number(!Number.isNaN(heightAt(lon, lat)));
-    }
-  }
-  return { valid, side, texels, ratio };
-};
-
-/**
- * The summed-area table of a square grid, one row and column larger, so any box sum takes four reads.
- * @param {Uint8Array} grid - the grid, row by row
- * @param {number} side - its side
- * @returns {Int32Array} the table
- */
-const summedArea = (grid, side) => {
-  const width = side + 1;
-  const table = new Int32Array(width * width);
-  for (let row = 0; row < side; row += 1) {
-    let rowSum = 0;
-    for (let column = 0; column < side; column += 1) {
-      rowSum += numberAt(grid, row * side + column);
-      table[(row + 1) * width + column + 1] = numberAt(table, row * width + column + 1) + rowSum;
-    }
-  }
-  return table;
-};
-
-/**
- * The sum of a square box of a grid from its summed-area table.
- * @param {Int32Array} table - the summed-area table
- * @param {number} width - the table's width, one more than the grid's side
- * @param {number} row - the box's first row
- * @param {number} column - the box's first column
- * @param {number} span - the box's side
- */
-const boxSum = (table, width, row, column, span) =>
-  numberAt(table, (row + span) * width + column + span) -
-  numberAt(table, row * width + column + span) -
-  numberAt(table, (row + span) * width + column) +
-  numberAt(table, row * width + column);
-
-/**
- * Whether the mesh under each texel of the tile rests on data alone, so the drape may show there.
- * @param {{side: number, texels: number}} grid - the validity grid's side and the tile's texels
- * @param {Int32Array} table - the grid's summed-area table
- * @returns {Uint8Array} one byte per texel of the tile, 1 where the drape shows
- */
-const texelKeep = ({ side, texels }, table) => {
-  const width = side + 1;
-  const span = 2 * MESH_SUPPORT_TEXELS + 1;
-  const full = span * span;
-  const keep = new Uint8Array(texels * texels);
-  for (let row = 0; row < texels; row += 1) {
-    for (let column = 0; column < texels; column += 1) {
-      // The support box of texel (row, column) starts MESH_SUPPORT_TEXELS before it, in a grid that begins WALL_TEXELS before the tile.
-      keep[row * texels + column] = Number(
-        boxSum(
-          table,
-          width,
-          row + WALL_TEXELS - MESH_SUPPORT_TEXELS,
-          column + WALL_TEXELS - MESH_SUPPORT_TEXELS,
-          span,
-        ) === full,
-      );
-    }
-  }
-  return keep;
-};
-
-/**
- * Whether the terrain around a tile is wide at a DEM zoom: the validity grid holds a square of WALL_TEXELS texels a side with data, so a wall the mesh draws there is a narrow strip at its edge.
- * @param {{side: number}} grid - the validity grid's side
- * @param {Int32Array} table - the grid's summed-area table
- * @returns {boolean} true where the tile clears the wall at this zoom
- */
-const isWide = ({ side }, table) => {
-  const full = WALL_TEXELS * WALL_TEXELS;
-  // Every corner a square of WALL_TEXELS texels fits from, searched row by row as the square scans.
-  const corners = Array.from({ length: Math.max(0, side - WALL_TEXELS + 1) }, (_, k) => k);
-  return corners.some((row) => corners.some((column) => boxSum(table, side + 1, row, column, WALL_TEXELS) === full));
-};
-
-/**
- * Whether each pixel of a topo tile may show on the mesh laid from DEM tiles of one zoom: everywhere where the terrain around the tile is not wide at that zoom, otherwise where the mesh rests on data alone.
- * @param {Tile} tile - the topo tile
- * @param {number} demZoom - the zoom of the DEM tiles
- * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data
- * @returns {Uint8Array} one byte per pixel, 1 where it shows
- */
-const pixelKeep = (tile, demZoom, heightAt) => {
-  const grid = texelValidity(tile, demZoom, heightAt);
-  const keep = new Uint8Array(TILE_PX * TILE_PX).fill(1);
-  // One summed-area table of the grid serves both questions asked of it.
-  const table = summedArea(grid.valid, grid.side);
-  const wide = isWide(grid, table);
-  if (!wide) {
-    return keep;
-  } else if (wide) {
-    const keepTexel = texelKeep(grid, table);
-    for (let row = 0; row < TILE_PX; row += 1) {
-      const texelRow = Math.floor(row / grid.ratio) * grid.texels;
-      for (let column = 0; column < TILE_PX; column += 1) {
-        keep[row * TILE_PX + column] = numberAt(keepTexel, texelRow + Math.floor(column / grid.ratio));
-      }
-    }
-    return keep;
-  } else {
-    throw new Error("unreachable: the terrain around a tile is wide or not");
-  }
-};
-
-/**
- * Whether each pixel of a topo tile lies on data itself.
- * @param {Tile} tile - the topo tile
- * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data
- * @returns {Uint8Array} one byte per pixel, 1 on data
- */
-const pixelData = ({ z, x, y }, heightAt) => {
-  const data = new Uint8Array(TILE_PX * TILE_PX);
+export const tileHeights = ({ z, x, y }, heightAt) => {
+  const heights = new Float64Array(TILE_SAMPLES);
   for (let row = 0; row < TILE_PX; row += 1) {
     const lat = tileLat(y + (row + PIXEL_CENTRE) / TILE_PX, z);
     for (let column = 0; column < TILE_PX; column += 1) {
-      data[row * TILE_PX + column] = Number(
-        !Number.isNaN(heightAt(tileLon(x + (column + PIXEL_CENTRE) / TILE_PX, z), lat)),
-      );
+      heights[row * TILE_PX + column] = heightAt(tileLon(x + (column + PIXEL_CENTRE) / TILE_PX, z), lat);
     }
   }
-  return data;
+  return heights;
 };
 
 /**
- * The drape of a topo tile on the mesh of the loaded terrain: it shows where the tile lies on data, and is cleared over the wall the mesh draws down to 0 m at every DEM zoom the tile may lie on where the terrain around the tile is wide at that zoom; where it covers only a few texels of a coarse zoom it shows as draped there. Each tile decides from its own terrain, so a small rectangle elsewhere never keeps the walls of a large one. Whole where every pixel shows, none where no pixel does, otherwise the pixels to keep.
+ * The squared distance in pixels between two samples of a tile.
+ * @param {number} a - one sample's index
+ * @param {number} b - the other's
+ */
+const squaredDistance = (a, b) =>
+  (Math.floor(a / TILE_PX) - Math.floor(b / TILE_PX)) ** 2 + ((a % TILE_PX) - (b % TILE_PX)) ** 2;
+
+/**
+ * Take over a neighbour's nearest data sample where it lies nearer than the sample's own.
+ * @param {NearestField} field - the nearest data samples found so far
+ * @param {number} pixel - the sample
+ * @param {number} neighbour - the neighbour's index, inside the tile
+ */
+const takeOver = (field, pixel, neighbour) => {
+  const source = numberAt(field.source, neighbour);
+  const isOffered = source >= 0 && squaredDistance(pixel, source) < numberAt(field.distance, pixel);
+  if (isOffered) {
+    field.source[pixel] = source;
+    field.distance[pixel] = squaredDistance(pixel, source);
+  } else if (!isOffered) {
+    // The sample keeps the nearer data sample it holds.
+  } else {
+    throw new Error("unreachable: a neighbour offers a nearer data sample or not");
+  }
+};
+
+/**
+ * One sweep of the nearest-sample transform over a tile.
+ * @param {NearestField} field - the nearest data samples found so far
+ * @param {Int32Array} order - the samples in sweep order
+ * @param {readonly (readonly number[])[]} neighbours - the row and column steps to the neighbours visited before
+ */
+const sweep = (field, order, neighbours) => {
+  for (const pixel of order) {
+    const row = Math.floor(pixel / TILE_PX);
+    const column = pixel % TILE_PX;
+    for (const [rowStep, columnStep] of neighbours) {
+      const at = { row: row + Number(rowStep), column: column + Number(columnStep) };
+      const isInside = at.row >= 0 && at.row < TILE_PX && at.column >= 0 && at.column < TILE_PX;
+      if (isInside) {
+        takeOver(field, pixel, at.row * TILE_PX + at.column);
+      } else if (!isInside) {
+        // Beyond the tile's edge no sample offers anything.
+      } else {
+        throw new Error("unreachable: a neighbour lies inside the tile or not");
+      }
+    }
+  }
+};
+
+/**
+ * The height MapLibre lays each sample of a DEM tile at: its elevation, and without data the elevation of the nearest sample of the tile with data, so the mesh runs on level beyond the loaded terrain; MapLibre's own 0 m in a tile without data, as beyond its DEM tiles.
+ * @param {Float64Array} heights - one elevation per pixel, NaN without data
+ * @returns {Float64Array} one finite height per pixel
+ */
+export const meshHeights = (heights) => {
+  const field = { source: new Int32Array(TILE_SAMPLES).fill(-1), distance: new Float64Array(TILE_SAMPLES) };
+  field.distance.fill(Infinity);
+  for (const [pixel, height] of heights.entries()) {
+    const hasData = !Number.isNaN(height);
+    if (hasData) {
+      field.source[pixel] = pixel;
+      field.distance[pixel] = 0;
+    } else if (!hasData) {
+      // The sweeps find the nearest data sample.
+    } else {
+      throw new Error("unreachable: a sample has data or not");
+    }
+  }
+  sweep(field, FORWARD_ORDER, FORWARD);
+  sweep(field, BACKWARD_ORDER, BACKWARD);
+  return Float64Array.from(field.source, (source) => {
+    const isFound = source >= 0;
+    const isNone = !isFound;
+    if (isFound) {
+      return numberAt(heights, source);
+    } else if (isNone) {
+      return MESH_FLOOR_M;
+    } else {
+      throw new Error("unreachable: a tile holds a data sample or not");
+    }
+  });
+};
+
+/**
+ * The drape of a topo tile on the mesh of the loaded terrain: it shows exactly where the tile lies on data, whole where every pixel does, none where no pixel does, otherwise the pixels to keep. The mesh under it holds no wall, so a small terrain seen from far out shows as it is.
  * @param {Tile} tile - the topo tile
  * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data (everywhere while there is no window)
  * @returns {Drape} the drape
  */
 export const drapeOf = (tile, heightAt) => {
-  const zooms = new Set(Array.from({ length: 2 * LOD_SLACK + 1 }, (_, k) => demZoomOf(tile.z - LOD_SLACK + k)));
-  const keep = pixelData(tile, heightAt);
-  for (const demZoom of zooms) {
-    const atZoom = pixelKeep(tile, demZoom, heightAt);
-    for (const [pixel, flag] of atZoom.entries()) {
-      keep[pixel] = Math.min(numberAt(keep, pixel), flag);
-    }
-  }
+  const keep = Uint8Array.from(tileHeights(tile, heightAt), (height) => Number(!Number.isNaN(height)));
   if (keep.every((flag) => flag === 1)) {
     return { kind: "whole" };
   } else if (keep.every((flag) => flag === 0)) {

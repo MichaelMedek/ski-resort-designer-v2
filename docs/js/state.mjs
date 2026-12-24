@@ -3,7 +3,6 @@ Pure view-model helpers: everything the UI derives from the worker's state for d
 No DOM access, so node --test covers them directly.
 */
 import {
-  CLASS_COLOUR,
   COLOUR_EMOJI,
   COLOUR_HEX,
   LIFT_EMOJI,
@@ -14,6 +13,7 @@ import {
   ROUTE_PREVIEW,
   ROUTE_ALPHA,
   ROUTE_HEX,
+  isColour,
   lookup,
 } from "./planner.mjs";
 import { itemAt, unreachable } from "./strict.mjs";
@@ -102,11 +102,19 @@ const DEGREES_PER_HALF_TURN = 180;
 const ROW_NAME = 1;
 
 /**
- * The difficulty colour of a run class.
+ * The difficulty colour of a run class the worker named: the class itself, as the run classes are the colours.
  * @param {string} runClass - the run class
  * @returns {Colour} its colour
  */
-export const colourOf = (runClass) => lookup(CLASS_COLOUR, runClass, "run class");
+export const colourOf = (runClass) => {
+  if (isColour(runClass)) {
+    return runClass;
+  } else if (!isColour(runClass)) {
+    throw new Error(`unknown run class ${runClass}`);
+  } else {
+    throw new Error("unreachable: a run class is a colour or not");
+  }
+};
 
 /**
  * The display name of a lift type.

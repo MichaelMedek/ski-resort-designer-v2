@@ -11,6 +11,8 @@ export default defineConfig({
   testMatch: /\.spec\.mjs/u,
   timeout: TEST_TIMEOUT_MS,
   expect: { timeout: EXPECT_TIMEOUT_MS },
+  // Every test opens its own page against a stateless static server, so the shards split per test, not per file.
+  fullyParallel: true,
   workers: 1,
   reporter: "list",
   use: {
