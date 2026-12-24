@@ -223,6 +223,26 @@ const header = (title, badge, app) =>
   );
 
 /**
+ * The head of a tool's card: its title and the Close that leaves the tool.
+ * @param {string} title - the title
+ * @param {App} app - the app
+ * @returns {HTMLDivElement} the head
+ */
+const modeHeader = (title, app) =>
+  h(
+    "div",
+    { class: "panel-head" },
+    h("h2", {}, title),
+    button(
+      "✖️ Close",
+      () => {
+        app.actions.leaveMode();
+      },
+      false,
+    ),
+  );
+
+/**
  * The object's name.
  * @param {Slope | Lift} obj - the object
  * @returns {HTMLParagraphElement} the name line
@@ -656,8 +676,10 @@ const nodesView = (app, busy) => {
    * @type {Element[]}
    */
   const out = [
-    h("div", { class: "panel-head" }, h("h2", {}, "🔗 Node editor")),
-    hint("Drag a node to move it. Click nodes to select them. Click a slope to add a node on it."),
+    modeHeader("🔗 Node editor", app),
+    hint(
+      "Click or tap nodes to select them. Drag a node, or with one node selected click or tap where it should go, to move it. With no node selected, click a slope to add a node on it.",
+    ),
     h("p", {}, nodeCount(count)),
     h(
       "div",
@@ -819,7 +841,7 @@ const routeView = (app, busy) => {
   /**
    * @type {Element[]}
    */
-  const out = [h("div", { class: "panel-head" }, h("h2", {}, "🧭 Route planner"))];
+  const out = [modeHeader("🧭 Route planner", app)];
   if (app.routes === null) {
     out.push(hint(routePrompt(app)));
     return out;
@@ -956,7 +978,7 @@ const lassoContent = (app, [title, prompt], proposals, busy) => {
   /**
    * @type {Element[]}
    */
-  const out = [h("div", { class: "panel-head" }, h("h2", {}, title))];
+  const out = [modeHeader(title, app)];
   if (proposals.length === 0) {
     if (!busy) {
       out.push(hint(prompt));

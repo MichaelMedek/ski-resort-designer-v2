@@ -17,7 +17,7 @@ import {
   waitNamed,
   summaryText,
 } from "./helpers.mjs";
-import { itemAt } from "../../../docs/js/strict.mjs";
+import { itemAt, present } from "../../../docs/js/strict.mjs";
 import { expect, test } from "@playwright/test";
 import { CLASS_CHOICES, LIFT_NAME, ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
@@ -1559,4 +1559,68 @@ test("a click on each edge of the loaded terrain loads the next range beyond it 
     expect(after.lifts.map((lift) => lift.id)).toEqual(before.lifts.map((lift) => lift.id));
   }
   await expectHealthy(page, errors);
+});
+
+/**
+ * Select the first junction with one input, then move it with a second input beside it, and check the move.
+ * @param {Page} page - the app page
+ * @param {(point: ScreenPoint) => Promise<void>} input - one click or tap at a screen point
+ */
+const selectThenMove = async (page, input) => {
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🔗 Node editor");
+  const state = await appState(page);
+  const junction = firstJunction(state);
+  const point = await project(page, junction.lon, junction.lat);
+  await act(page, async () => input(point));
+  expect((await stableSnapshot(page)).selectedNodes).toEqual([junction.id]);
+  await act(page, async () => input({ x: point.x + 40, y: point.y + 20 }));
+  const moved = await appState(page);
+  expect(moved.version).toBeGreaterThan(state.version);
+  const after = nodeById(new Map(moved.nodes.map((node) => [node.id, node])), junction.id);
+  expect([after.lon, after.lat]).not.toEqual([junction.lon, junction.lat]);
+};
+
+test("node editor without dragging: a click selects a node and a click beside it moves it there; Close leaves the tool; the menu folds", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await selectThenMove(page, async (point) => clickAt(page, point));
+  await act(page, async () => page.locator("#panel-body").getByRole("button", { name: "✖️ Close" }).click());
+  expect((await stableSnapshot(page)).mode).toBeNull();
+  await page.locator("#fold").click();
+  await expect(page.locator("#search")).toBeHidden();
+  await page.locator("#fold").click();
+  await expect(page.locator("#search")).toBeVisible();
+  await expectHealthy(page, errors);
+});
+
+test.describe("on a touch screen", () => {
+  test.use({ hasTouch: true });
+
+  test("a tap selects a node and a tap beside it moves it there", async ({ page }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await selectThenMove(page, async (point) => page.touchscreen.tap(point.x, point.y));
+    await expectHealthy(page, errors);
+  });
+});
+
+test.describe("on a phone", () => {
+  test.use({ hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  test("the tool card sits below the menu, and the folded menu leaves the map free", async ({ page }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await searchAndLoad(page, GRUENTEN);
+    await enterMode(page, "🔗 Node editor");
+    const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
+    const card = present(await page.locator("#panel").boundingBox(), "the tool card");
+    // The card lies wholly below the menu, so neither covers the other.
+    expect(card.y).toBeGreaterThanOrEqual(menu.y + menu.height);
+    await page.screenshot({ path: "test-results/phone-node-editor.png" });
+    await page.locator("#fold").tap();
+    const folded = present(await page.locator("#sidebar").boundingBox(), "the folded menu");
+    expect(folded.height).toBeLessThan(80);
+    await page.screenshot({ path: "test-results/phone-folded.png" });
+    await expectHealthy(page, errors);
+  });
 });

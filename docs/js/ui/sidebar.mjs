@@ -165,6 +165,22 @@ const wireButtons = (app, root) => {
   requireElement(root, "#undo", HTMLButtonElement).addEventListener("click", () => {
     app.actions.undo();
   });
+  const fold = requireElement(root, "#fold", HTMLButtonElement);
+  fold.addEventListener("click", () => {
+    // Folding only hides the menu so the map is free on a small screen; it changes no state of the design.
+    const isFolded = root.classList.toggle("folded");
+    if (isFolded) {
+      fold.textContent = "▾";
+      fold.title = "Show the menu";
+    } else if (!isFolded) {
+      fold.textContent = "▴";
+      fold.title = "Hide the menu";
+    } else {
+      throw new Error("unreachable: the menu is folded or not");
+    }
+    fold.setAttribute("aria-expanded", String(!isFolded));
+    fold.setAttribute("aria-label", fold.title);
+  });
   requireElement(root, "#save", HTMLButtonElement).addEventListener("click", () => {
     app.actions.save();
   });

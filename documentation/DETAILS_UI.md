@@ -34,7 +34,7 @@ The loading card shows each step with a progress bar driven by real progress: ru
 
 | Area | Purpose |
 |---|---|
-| **Sidebar (left)** | Search, build-mode buttons, Undo, resort data, resort summary |
+| **Sidebar (left)** | Search, build-mode buttons, Undo, resort data, resort summary; ▴ beside the title hides everything but the title, so the map is free on a small screen, and ▾ shows it again; on a phone the right panel sits at the bottom of the screen |
 | **Map (centre)** | 3D terrain with slopes, lifts, nodes and proposals |
 | **Panel (right)** | The selected object's statistics, profile, warnings and actions |
 
@@ -366,11 +366,11 @@ Proposals stay until you accept or discard them or draw a new lasso, and through
 
 *The node editor over the Gampen chairlift and its slope: every node shows, white for junctions and purple for lift stations, and the chairlift's top station is selected.*
 
-Click **🔗 Node editor** to show every node.
+Click **🔗 Node editor** to show every node. Click or tap a node to select it, and click or tap it again to deselect it; a selected node is drawn larger and filled in the accent colour. The tool's panel card names what each input does, and **✖️ Close** in the card, the tool's button again or another tool's button leaves it.
 
-### Drag a node
+### Move a node
 
-Drag any station or junction with the left mouse button (the right button still rotates the map); a drag released outside the map, or interrupted when the window loses focus, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a short walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one. It is re-routed as its own difficulty, and as a harder one only where no slope of its difficulty reaches the new position, so a small drag keeps its colour unless the terrain along the new line demands another.
+Drag any station or junction with the left mouse button (the right button still rotates the map), or on a touch screen drag a selected node with one finger, while a finger on any other node pans the map, so panning never moves a node by accident. Without dragging, select exactly one node and click or tap where it should go. A drag released outside the map, or interrupted when the window loses focus, a second finger touches or the system cancels the touch, ends without moving anything. **Every lift ending there is rebuilt, and every slope ending there or linked to it by a short walk connection is re-routed** using its previous line as the sketch, so a moved slope is as realistic as a freshly drawn one. It is re-routed as its own difficulty, and as a harder one only where no slope of its difficulty reaches the new position, so a small drag keeps its colour unless the terrain along the new line demands another.
 A lift whose station is merely linked by a walk connection stays where it is, and so does a slope linked only by a longer walk.
 A slope that can no longer run downhill to the new position stays exactly as it was and detaches from the node, so you can reconnect it, for example with a lift. Dragging never crashes the app.
 Drop a node near another node, such as a slope end or a lift station, or near another slope's line, and it snaps there by the snap rule of building slopes, so what you dragged connects there. Such a drop is a connection, so where no slope at the dragged node can follow it there and nothing would connect, the panel refuses the whole drag and nothing changes.
@@ -392,6 +392,10 @@ Select nodes and click **🗑️ Delete node(s)**.
 ### Cut a connection
 
 Select **two neighbouring nodes** and click **✂️ Cut**. The segment between them is removed: inside a slope it splits the slope into two, at an end it trims that end, and a slope of that one segment is deleted.
+
+### Add a node
+
+With no node selected, click or tap a slope to add a node on it there; with one node selected, the same click or tap moves that node instead, and with several selected it does nothing.
 
 ### Add a node on a slope
 
@@ -435,7 +439,7 @@ When no difficulty has a route, the panel says why: the two nodes lie in network
 |---|---|
 | ⛷️ **Slope** | Sketch a new slope |
 | 🎿 💺 🚡 🚠 🚞 | Place a lift of that type, or change the selected lift's type |
-| 🔗 **Node editor** | Drag, merge, delete, cut and insert nodes |
+| 🔗 **Node editor** | Move, merge, delete, cut and insert nodes |
 | 🧭 **Route planner** | Find routes between two nodes |
 | 🤝 **Connect** | Draw a lasso over resorts and get the lifts and slopes that join them |
 | 🪄 **Extend** | Draw a lasso and get proposals |
@@ -485,7 +489,10 @@ Your last saved file is untouched. Because the planner runs in the background, t
 | Place a lift | Two clicks in a lift mode |
 | Draw a lasso | Clicks in 🤝 or 🪄 mode, double-click closes |
 | Select an object | Click it |
-| Move a node | Drag it in 🔗 mode |
+| Move a node | Drag it in 🔗 mode, a selected one with a finger; or select one node and click or tap where it goes |
+| Select a node | Click or tap it in 🔗 mode |
+| Leave a tool | ✖️ Close in its card, its button again, or another tool's button |
+| Hide the menu | ▴ beside the title, ▾ shows it again |
 | Load more terrain | Click an edge of the loaded terrain, in any mode |
 | Undo | ↩️ button |
 

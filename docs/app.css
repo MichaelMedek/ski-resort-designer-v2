@@ -61,7 +61,27 @@ body {
 
 h1 {
   font-size: 18px;
-  margin: 0 0 12px;
+  margin: 0;
+}
+
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+#sidebar.folded {
+  width: auto;
+}
+
+#sidebar.folded .sidebar-head {
+  margin-bottom: 0;
+}
+
+#sidebar.folded > :not(.sidebar-head) {
+  display: none;
 }
 
 h2 {
@@ -457,4 +477,21 @@ ul.warnings li {
   padding-left: 22px;
   max-height: 180px;
   overflow-y: auto;
+}
+
+/* A phone: the menu fits the width and the tool card sits at the bottom, so neither covers the other. */
+@media (max-width: 760px) {
+  #sidebar {
+    width: calc(100% - 24px);
+    max-height: 45%;
+  }
+
+  #panel {
+    top: auto;
+    bottom: 36px;
+    left: 12px;
+    right: 12px;
+    width: auto;
+    max-height: 40%;
+  }
 }

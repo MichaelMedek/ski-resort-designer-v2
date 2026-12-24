@@ -43,11 +43,27 @@ const OTHER_PROPOSAL_OPACITY = 0.45;
 const PROPOSAL_DASH = 1.5;
 const SKETCH_GAP = 1.5;
 const NODE_RADIUS_PX = 5.5;
-const SELECTED_NODE_RADIUS_PX = 8;
+const SELECTED_NODE_RADIUS_PX = 11;
 const NODE_STROKE_PX = 1.5;
 const SELECTED_NODE_STROKE_PX = 3;
-// Half the side of the square a click hits features in.
-const HIT_RADIUS_PX = 6;
+const SKETCH_POINT_RADIUS_PX = 9;
+// Half the side of the square a click hits features in: a mouse is precise, a finger needs a target of about 44 px (WCAG 2.5.8).
+const MOUSE_HIT_RADIUS_PX = 6;
+const FINGER_HIT_RADIUS_PX = 22;
+/**
+ * The hit radius of this device's main pointer.
+ * @returns {number} half the side of the hit square in CSS px
+ */
+const hitRadius = () => {
+  const isCoarse = matchMedia("(pointer: coarse)").matches;
+  if (isCoarse) {
+    return FINGER_HIT_RADIUS_PX;
+  } else if (!isCoarse) {
+    return MOUSE_HIT_RADIUS_PX;
+  } else {
+    throw new Error("unreachable: the pointer is coarse or not");
+  }
+};
 /** @type {import("./state.mjs").Collection<never>} */
 const EMPTY = { type: "FeatureCollection", features: [] };
 
@@ -139,26 +155,26 @@ const LAYERS = [
     paint: { "line-color": INK, "line-width": 2.5, "line-dasharray": [2, SKETCH_GAP] },
   },
   {
-    id: "sketch-points",
-    type: "circle",
-    source: "sketch-points",
-    paint: {
-      "circle-radius": NODE_RADIUS_PX,
-      "circle-color": ACCENT,
-      "circle-stroke-color": "#ffffff",
-      "circle-stroke-width": 2,
-    },
-  },
-  {
     id: "nodes",
     type: "circle",
     source: "nodes",
     filter: STATIONS_AND_SELECTED,
     paint: {
       "circle-radius": ["case", ["get", "selected"], SELECTED_NODE_RADIUS_PX, NODE_RADIUS_PX],
-      "circle-color": ["case", ["get", "station"], LIFT_COLOUR, "#ffffff"],
-      "circle-stroke-color": ["case", ["get", "selected"], ACCENT, INK],
+      "circle-color": ["case", ["get", "selected"], ACCENT, ["get", "station"], LIFT_COLOUR, "#ffffff"],
+      "circle-stroke-color": ["case", ["get", "selected"], "#ffffff", INK],
       "circle-stroke-width": ["case", ["get", "selected"], SELECTED_NODE_STROKE_PX, NODE_STROKE_PX],
+    },
+  },
+  {
+    id: "sketch-points",
+    type: "circle",
+    source: "sketch-points",
+    paint: {
+      "circle-radius": SKETCH_POINT_RADIUS_PX,
+      "circle-color": ACCENT,
+      "circle-stroke-color": "#ffffff",
+      "circle-stroke-width": SELECTED_NODE_STROKE_PX,
     },
   },
 ];
@@ -531,8 +547,8 @@ export const createMap = async ({ container, terrainTile, drape }) => {
   const hit = (point, layers) =>
     map.queryRenderedFeatures(
       [
-        [point.x - HIT_RADIUS_PX, point.y - HIT_RADIUS_PX],
-        [point.x + HIT_RADIUS_PX, point.y + HIT_RADIUS_PX],
+        [point.x - hitRadius(), point.y - hitRadius()],
+        [point.x + hitRadius(), point.y + hitRadius()],
       ],
       { layers },
     );

@@ -5,6 +5,7 @@ import { present } from "../strict.mjs";
  * @typedef {import("../main.mjs").App} App
  * @typedef {import("../protocol.mjs").LonLat} LonLat
  * @typedef {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} MapMouseEvent
+ * @typedef {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapTouchEvent} MapTouchEvent
  */
 
 // The clicks of a double-click land on one point; a sketch keeps it once.
@@ -18,8 +19,8 @@ const SAME_POINT_PX = 4;
 export const viewOf = (app) => present(app.view, "the map");
 
 /**
- * The geographic position of a mouse event.
- * @param {MapMouseEvent} event - the mouse event
+ * The geographic position of a mouse or touch event.
+ * @param {MapMouseEvent | MapTouchEvent} event - the event
  * @returns {LonLat} [lon, lat]
  */
 export const lngLatOf = (event) => [event.lngLat.lng, event.lngLat.lat];
@@ -61,14 +62,37 @@ export const sketchClick = (app, event) => {
 };
 
 /**
- * The id of the topmost feature of a layer under the mouse, or null.
+ * The hit features with the points nearest the pointer first: a finger's hit box holds several close nodes, and the one under the finger is meant. Lines keep the map's order after the points.
  * @param {App} app - the app
- * @param {MapMouseEvent} event - the mouse event
+ * @param {{x: number, y: number}} at - the pointer
+ * @param {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapGeoJSONFeature[]} hits - the hit features
+ * @returns {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapGeoJSONFeature[]} the same features, nearest point first
+ */
+const nearestFirst = (app, at, hits) => {
+  const distance = (/** @type {import("../../vendor/maplibre-gl/maplibre-gl.mjs").MapGeoJSONFeature} */ feature) => {
+    const { geometry } = feature;
+    const isPoint = geometry.type === "Point";
+    if (isPoint) {
+      const screen = viewOf(app).map.project(/** @type {[number, number]} */ (geometry.coordinates));
+      return Math.hypot(screen.x - at.x, screen.y - at.y);
+    } else if (!isPoint) {
+      return Infinity;
+    } else {
+      throw new Error("unreachable: a feature is a point or not");
+    }
+  };
+  return hits.toSorted((first, second) => distance(first) - distance(second));
+};
+
+/**
+ * The id of the topmost feature of a layer under the mouse or the finger, or null.
+ * @param {App} app - the app
+ * @param {MapMouseEvent | MapTouchEvent} event - the event
  * @param {string} layer - the layer
  * @returns {string | null} the feature id
  */
 const featureAt = (app, event, layer) => {
-  const [hit] = viewOf(app).hit(event.point, [layer]);
+  const [hit] = nearestFirst(app, event.point, viewOf(app).hit(event.point, [layer]));
   if (hit === undefined) {
     return null;
   } else if (hit !== undefined) {
@@ -86,9 +110,9 @@ const featureAt = (app, event, layer) => {
 };
 
 /**
- * The node under the mouse, or null.
+ * The node under the mouse or the finger, or null.
  * @param {App} app - the app
- * @param {MapMouseEvent} event - the mouse event
+ * @param {MapMouseEvent | MapTouchEvent} event - the event
  * @returns {string | null} the node id
  */
 export const nodeAt = (app, event) => featureAt(app, event, "nodes");

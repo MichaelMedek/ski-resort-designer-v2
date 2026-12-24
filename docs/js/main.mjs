@@ -41,6 +41,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @typedef {import("./map.mjs").MapView} MapView
  * @typedef {import("./layers.mjs").Overlay} Overlay
  * @typedef {import("../vendor/maplibre-gl/maplibre-gl.mjs").MapMouseEvent} MapMouseEvent
+ * @typedef {import("../vendor/maplibre-gl/maplibre-gl.mjs").MapTouchEvent} MapTouchEvent
  * @typedef {import("../vendor/maplibre-gl/maplibre-gl.mjs").Map} MaplibreMap
  */
 /**
@@ -78,6 +79,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {() => void} undo - undo the last change
  * @property {() => void} save - download the design file
  * @property {() => void} close - close the object panel
+ * @property {() => void} leaveMode - leave the active tool
  * @property {() => void} startEdit - open the edit of the selected object
  * @property {(args: EditArgs) => void} edit - apply an edit
  * @property {(id: string) => void} deleteObject - delete a slope or lift
@@ -99,6 +101,9 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(app: App, event: MapMouseEvent) => void} [mousedown] - a press
  * @property {(app: App, event: MapMouseEvent) => void} [mousemove] - a move
  * @property {(app: App, event: MapMouseEvent) => void} [mouseup] - a release
+ * @property {(app: App, event: MapTouchEvent) => void} [touchstart] - a finger down
+ * @property {(app: App, event: MapTouchEvent) => void} [touchmove] - a finger move
+ * @property {(app: App, event: MapTouchEvent) => void} [touchend] - a finger up
  */
 /**
  * The app: what the boot loaded, the last planner state, the interaction state and the actions.
@@ -147,10 +152,11 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the terrain, as the planner does for a design without terrain
  */
 
-const MAP_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);
+const MOUSE_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);
+const TOUCH_EVENTS = /** @type {const} */ (["touchstart", "touchmove", "touchend"]);
 /**
  * One map input of a mode.
- * @typedef {{type: (typeof MAP_EVENTS)[number], event: MapMouseEvent}} MapInput
+ * @typedef {{pointer: "mouse", type: (typeof MOUSE_EVENTS)[number], event: MapMouseEvent} | {pointer: "touch", type: (typeof TOUCH_EVENTS)[number], event: MapTouchEvent}} MapInput
  */
 /**
  * The map input that arrived while the map drew the last action's result, in arrival order.
@@ -1168,6 +1174,11 @@ function createActions() {
         app.draft = null;
       });
     },
+    leaveMode: () => {
+      run(() => {
+        enterMode(null);
+      });
+    },
     startEdit: () => {
       run(() => {
         const id = present(app.selectedId, "the selected object");
@@ -1286,25 +1297,57 @@ const activeHandlers = () => {
 };
 
 /**
+ * Take one map input: ignored while a request is in flight, held while the map draws, else handed to the active mode.
+ * @param {MapInput} input - the input
+ */
+function receive(input) {
+  if (app.busy || isCrashed()) {
+    // Input while a request is in flight is ignored.
+  } else if (app.drawing) {
+    heldInput.push(input);
+  } else if (!app.drawing) {
+    dispatchInput(input);
+  } else {
+    throw new Error("unreachable: the map draws or not");
+  }
+}
+
+/**
  * Hand one map input to the active mode; in every mode a click on an edge of the loaded terrain loads the next range beyond it instead, and a double-click there reaches no mode either.
  * @param {MapInput} input - the input
  */
-function dispatchInput({ type, event }) {
-  const isClick = type === "click" || type === "dblclick";
-  const edge = isClick && present(app.view, "the map").edgeAt(event.point);
-  if (edge !== false && edge !== null) {
-    atEdge(type, edge);
-  } else if (edge === false || edge === null) {
-    const handler = activeHandlers()[type];
-    if (handler !== undefined) {
-      handler(app, event);
-    } else if (handler === undefined) {
-      // The active mode takes no input of this type.
+function dispatchInput(input) {
+  if (input.pointer === "mouse") {
+    const { type, event } = input;
+    const isClick = type === "click" || type === "dblclick";
+    const edge = isClick && present(app.view, "the map").edgeAt(event.point);
+    if (edge !== false && edge !== null) {
+      atEdge(type, edge);
+    } else if (edge === false || edge === null) {
+      handOver(activeHandlers()[type], event);
     } else {
-      throw new Error("unreachable: the mode handles the input or not");
+      throw unreachable(edge);
     }
+  } else if (input.pointer === "touch") {
+    handOver(activeHandlers()[input.type], input.event);
   } else {
-    throw unreachable(edge);
+    throw unreachable(input);
+  }
+}
+
+/**
+ * Hand an input to the active mode's handler of its type, if the mode takes that input.
+ * @template E
+ * @param {((app: App, event: E) => void) | undefined} handler - the handler
+ * @param {E} event - the input
+ */
+function handOver(handler, event) {
+  if (handler !== undefined) {
+    handler(app, event);
+  } else if (handler === undefined) {
+    // The active mode takes no input of this type.
+  } else {
+    throw new Error("unreachable: the mode handles the input or not");
   }
 }
 
@@ -1339,17 +1382,14 @@ const routeMapEvents = (map) => {
       throw new Error("unreachable: map input is fenced or open");
     }
   });
-  for (const type of MAP_EVENTS) {
+  for (const type of MOUSE_EVENTS) {
     map.on(type, (event) => {
-      if (app.busy || isCrashed()) {
-        // Input while a request is in flight is ignored.
-      } else if (app.drawing) {
-        heldInput.push({ type, event });
-      } else if (!app.drawing) {
-        dispatchInput({ type, event });
-      } else {
-        throw new Error("unreachable: the map draws or not");
-      }
+      receive({ pointer: "mouse", type, event });
+    });
+  }
+  for (const type of TOUCH_EVENTS) {
+    map.on(type, (event) => {
+      receive({ pointer: "touch", type, event });
     });
   }
 };
