@@ -8,9 +8,8 @@ from typing import TYPE_CHECKING, Protocol, assert_never
 import numpy as np
 from numpy.typing import NDArray
 
-from skicore.classify import classify
 from skicore.constants import DEM_CELL_ARCSEC, STEEP_SHORT_M
-from skicore.derive import DeriveCache, measure_slope
+from skicore.derive import DeriveCache, measure_slope, slope_class
 from skicore.geo import F64, Arr, LocalFrame, frame_for
 from skicore.model import Model
 from skicore.polyline import cumulative_length, points_at, points_to_polyline
@@ -148,7 +147,7 @@ def design_belts(
     out: list[tuple[F64, F64]] = []
     for sl in model.slopes.values():
         m = measure_slope(slope=sl, window=window, rules=rules, cache=cache)
-        run_class = sl.run_class(terrain=classify(steep300=m.steep300, rules=rules))
+        run_class = slope_class(slope=sl, m=m, rules=rules)
         half = belt_half(cross_slope=m.cross, run_class=run_class, runs=rules.runs)
         out.append((frame.xy_of(lonlat=frame_for(lonlat=sl.coords[:, :2]).lonlat_of(xy=m.xy)), half))
     return out

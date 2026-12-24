@@ -33,7 +33,7 @@ from skicore.kinds import BIDIRECTIONAL, Reach
 from skicore.model import Model
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
-from skicore.walks import Pairs, WalkKind, chain_bound, walk_directions
+from skicore.walks import Pairs, WalkKind, Walks, chain_bound, walk_directions
 
 Ints = NDArray[np.intp]
 I64 = NDArray[np.int64]
@@ -319,8 +319,32 @@ def walks_from(*, station: F64, nodes: F64, transfer: Arr, window: DemWindow, ru
         window: The loaded DEM window, the ground of every walk.
         rules: The link and walk distances, the height noise and the class grades.
     """
+    near, _, walks = star_walks(
+        station=station, nodes=nodes, transfer=transfer, radius=rules.hubs.walk_m, on=(window, rules)
+    )
+    out = np.zeros(len(nodes), dtype=np.bool_)
+    out[near] = walks.ij
+    return out
+
+
+def star_walks(
+    *, station: F64, nodes: F64, transfer: Arr, radius: float, on: tuple[DemWindow, Rules]
+) -> tuple[NDArray[np.intp], F64, Walks]:
+    """The walks between a station, pair end i, and each node within a radius of it, pair end j.
+
+    Args:
+        station: The station's lon, lat and height.
+        nodes: (n, 3) the nodes' lon, lat and height.
+        transfer: Per node whether it is a station of another lift, a transfer within the link distance.
+        radius: The distance the nodes lie within, m.
+        on: The loaded DEM window, the ground of every walk, and the walk rules.
+
+    Returns:
+        The nodes within the radius, their distances, m, and their walks.
+    """
+    window, rules = on
     d = pair_distance(a=np.broadcast_to(station[:2], nodes[:, :2].shape), b=nodes[:, :2])
-    near = np.flatnonzero(d <= rules.hubs.walk_m)
+    near = np.flatnonzero(d <= radius)
     pairs = Pairs(
         i=np.zeros(near.size, dtype=np.intp),
         j=np.arange(1, near.size + 1, dtype=np.intp),
@@ -328,10 +352,7 @@ def walks_from(*, station: F64, nodes: F64, transfer: Arr, window: DemWindow, ru
         transfer=transfer[near] & (d[near] <= rules.hubs.link_m),
     )
     at = np.vstack((station[None, :], nodes[near]))
-    walks = walk_directions(pairs=pairs, lonlat=at[:, :2], z=at[:, 2], window=window, rules=rules)
-    out = np.zeros(d.size, dtype=np.bool_)
-    out[near] = walks.ij
-    return out
+    return near, pairs.d, walk_directions(pairs=pairs, lonlat=at[:, :2], z=at[:, 2], window=window, rules=rules)
 
 
 def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:

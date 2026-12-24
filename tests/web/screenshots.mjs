@@ -1006,7 +1006,8 @@ const SHOWCASE = [
     tool: "🤝 Connect",
     resorts: ["Gletscher-Skigebiet Zugspitze, Ski resort Zugspitze", "Skigebiet Ehrwalder Wettersteinbahnen"],
     lasso: fixedLasso(ZUGSPITZE_EHRWALD),
-    bearing: 20,
+    // Looking west from above the Zugspitzplatt: its top in front, the line down the rock face and Ehrwald behind.
+    bearing: -90,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,

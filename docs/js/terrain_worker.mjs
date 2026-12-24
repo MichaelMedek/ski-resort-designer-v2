@@ -259,7 +259,7 @@ const boxMosaic = (boxes, keep) => {
 };
 
 /**
- * Write one terrarium pixel. MapLibre knows no elevation without data: it decodes every pixel's RGB to a height, so the tile encodes the mesh heights of drape.mjs, every sample without data at the height of its nearest sample with data, and the mesh never drops into a wall beyond the loaded terrain.
+ * Write one terrarium pixel. MapLibre knows no elevation without data: it decodes every pixel's RGB to a height, so the tile encodes the mesh heights, every sample without data at the height of its nearest sample with data, and the mesh never drops into a wall beyond the loaded terrain.
  * @param {Uint8ClampedArray} rgba - the tile pixels
  * @param {number} pixel - the pixel's byte offset
  * @param {number} height - the mesh height, finite

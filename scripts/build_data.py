@@ -47,6 +47,7 @@ from skicore.constants import (
     BUILD_FRAGMENTED_MAX,
     BUILD_LIFT_LENGTH_MIN,
     COORD_DECIMALS,
+    DEM_DOWNLOAD_TIMEOUT_S,
     HF_AREAS_REPO,
     RETRIES,
     RETRY_BACKOFF_S,
@@ -69,6 +70,8 @@ OSM_DIR = SRC / "osm"  # the Geofabrik extracts and their polygons, downloaded b
 AF = "https://explorer.alpinfans.com/"
 AF_HEADERS = {"Origin": "https://explorer.alpinfans.com"}  # alpinfans answers CORS reads for its own origin
 ZOOM = 14
+REQUEST_TIMEOUT_S: Final = 60.0  # CHOICE architecture: one alpinfans or HF read, or a HEAD before a download
+CHUNK_BYTES: Final = 1 << 20  # CHOICE architecture: the chunk a streamed download writes at once
 LINE_MIN_POINTS: Final = 2  # a line needs two distinct positions
 Box = tuple[float, float, float, float]  # w, s, e, n
 Point = tuple[float, float]
@@ -149,7 +152,7 @@ def dem_box() -> Box:
 
 
 def _get_json_once(*, url: str) -> Json:
-    r = requests.get(url, headers=AF_HEADERS, timeout=60)
+    r = requests.get(url, headers=AF_HEADERS, timeout=REQUEST_TIMEOUT_S)
     r.raise_for_status()
     # The response body is a JSON document, and the parser only ever builds values of the Json shape.
     return cast("Json", r.json())
@@ -182,7 +185,7 @@ def download(*, url: str, path: Path) -> None:
         SystemExit: The local size differs from the server's.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    head = requests.head(url, headers=AF_HEADERS, timeout=60)
+    head = requests.head(url, headers=AF_HEADERS, timeout=REQUEST_TIMEOUT_S)
     head.raise_for_status()
     total = int(head.headers["Content-Length"])
     if path.exists():
@@ -193,10 +196,12 @@ def download(*, url: str, path: Path) -> None:
         msg = "unreachable: a partial file exists or not"
         raise ValueError(msg)
     if have < total:
-        with requests.get(url, headers={**AF_HEADERS, "Range": f"bytes={have}-"}, stream=True, timeout=180) as r:
+        with requests.get(
+            url, headers={**AF_HEADERS, "Range": f"bytes={have}-"}, stream=True, timeout=DEM_DOWNLOAD_TIMEOUT_S
+        ) as r:
             r.raise_for_status()
             with path.open("ab") as f:
-                for chunk in r.iter_content(chunk_size=1 << 20):
+                for chunk in r.iter_content(chunk_size=CHUNK_BYTES):
                     f.write(chunk)
     elif not (have < total):
         pass  # the other case leaves everything as it is
@@ -1078,7 +1083,9 @@ def published_version() -> str | None:
     Returns:
         The version, None before its first publication.
     """
-    r = requests.get(f"https://huggingface.co/datasets/{HF_AREAS_REPO}/resolve/main/version.json", timeout=60)
+    r = requests.get(
+        f"https://huggingface.co/datasets/{HF_AREAS_REPO}/resolve/main/version.json", timeout=REQUEST_TIMEOUT_S
+    )
     if r.status_code in {401, 404}:
         return None
     elif r.status_code not in {401, 404}:

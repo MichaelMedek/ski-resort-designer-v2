@@ -23,6 +23,7 @@ import requests
 from build import ProjectBuilder
 from sets import report
 
+from skicore.constants import DEM_DOWNLOAD_TIMEOUT_S
 from skicore.jsonvalue import Json, json_arr, json_obj, json_str, load_json
 
 PYODIDE_VERSION = "314.0.8"  # the release whose lock file pins numpy 2.4.6 and scipy 1.18.0 on CPython 3.14
@@ -38,7 +39,6 @@ NPM = "https://registry.npmjs.org"
 PYODIDE_CDN = f"https://cdn.jsdelivr.net/pyodide/v{PYODIDE_VERSION}/full/"
 PYODIDE_CORE = ("pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip")
 MAX_FILE_BYTES = 100 * 1024 * 1024  # GitHub's hard per-file limit
-TIMEOUT_S = 180.0
 WHEEL_EPOCH = "315532800"  # 1980-01-01, the earliest zip timestamp, so the wheel bytes depend on content only
 
 
@@ -48,7 +48,7 @@ def get(*, url: str) -> bytes:
     Args:
         url: What to download.
     """
-    r = requests.get(url, timeout=TIMEOUT_S)
+    r = requests.get(url, timeout=DEM_DOWNLOAD_TIMEOUT_S)
     r.raise_for_status()
     return bytes(r.content)
 

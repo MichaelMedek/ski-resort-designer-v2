@@ -56,14 +56,14 @@ const BACKWARD_ORDER = FORWARD_ORDER.toReversed();
  * @param {number} x - fractional tile column
  * @param {number} z - zoom
  */
-export const tileLon = (x, z) => (x / TILE_SPLIT ** z) * FULL_ROUND - HALF_ROUND;
+const tileLon = (x, z) => (x / TILE_SPLIT ** z) * FULL_ROUND - HALF_ROUND;
 
 /**
  * The latitude of a tile row edge.
  * @param {number} y - fractional tile row
  * @param {number} z - zoom
  */
-export const tileLat = (y, z) =>
+const tileLat = (y, z) =>
   (Math.atan(Math.sinh(Math.PI * (1 - (TILE_SPLIT * y) / TILE_SPLIT ** z))) * HALF_ROUND) / Math.PI;
 
 /**

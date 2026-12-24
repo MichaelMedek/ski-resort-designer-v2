@@ -566,11 +566,9 @@ def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules:
 def _landed(*, model: Model, nid: str, window: DemWindow, rules: Rules) -> Model:
     """One end put on every slope line within the merge distance of it, nearest first.
 
-    An end lands on each such line, not only the nearest, so landing the design once more changes nothing and a saved
-    design loads as it was saved. A line it landed on holds a node it lands with, so it is never landed on twice. An
-    end that cannot move onto the line has the line led through it instead, and where neither glides the line keeps
-    no split node: the end beside it stays a stop of that run, which a node at its foot would take away, as no walk
-    joins two nodes neither of which is a station.
+    Landing on each such line, never twice on one, makes landing again change nothing, so a saved design loads as saved.
+    An end that cannot move onto a line has the line led through it; where neither glides, the end stays a stop of
+    that run, as no walk joins two nodes neither of which is a station.
     """
     out, at, held = model, nid, frozenset({nid})
     apart: frozenset[str] = frozenset()

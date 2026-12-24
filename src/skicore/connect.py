@@ -41,7 +41,16 @@ from skicore.geo import (
     segment_inside_polygon,
 )
 from skicore.glide import AT_REST, can_glide, push_head
-from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, scc_labels, skiable_labels, skiable_within
+from skicore.graph import (
+    EdgeKind,
+    SkiGraph,
+    adjacency,
+    build_graph,
+    scc_labels,
+    skiable_labels,
+    skiable_within,
+    star_walks,
+)
 from skicore.kinds import (
     BIDIRECTIONAL,
     COMPASS_ORDER,
@@ -122,7 +131,6 @@ from skicore.router import RoutedRun
 from skicore.rules import Rules
 from skicore.sites import site_feasible, site_log_commonness, site_measures
 from skicore.terrain import elevation
-from skicore.walks import Pairs, walk_directions
 from skicore.width import belt_half
 
 _NONE = dict.fromkeys(GENERATABLE, 0)  # no lifts pending in the current step
@@ -473,18 +481,6 @@ def _drifting(*, ctx: Ctx, measured: list[MeasuredPairs]) -> list[MeasuredPairs]
         drift = ~can_glide(drop=lines.rise, horizontal=lines.length, rules=ctx.rules)
         out.append((lo[drift], hi[drift], _subset(lines=lines, mask=drift)))
     return out
-
-
-def all_system_edges(*, ctx: Ctx, st: "Stations", r: float, gliding: bool) -> SystemEdges:
-    """The candidate systems of every chunk of station pairs within `r`, in one set.
-
-    Args:
-        ctx: The extension context.
-        st: The stations.
-        r: The longest line a lift may serve.
-        gliding: Whether the systems are those whose run could glide, or the lines only a two-way lift may serve.
-    """
-    return systems_of(ctx=ctx, st=st, measured=measured_pairs(ctx=ctx, st=st, r=r), gliding=gliding)
 
 
 def systems_of(*, ctx: Ctx, st: "Stations", measured: list[MeasuredPairs], gliding: bool) -> SystemEdges:
@@ -1021,28 +1017,6 @@ class ChainSearch:
     liftless: frozenset[int]  # the lifts out of the search the bounds hold for
     views: dict[bytes, NDArray[np.intp]]  # memo: the view ranks of the latest masks of systems out of the search
     masks: tuple[NDArray[np.bool_], NDArray[np.bool_]]  # `banned` and `liftless` as masks
-
-    @classmethod
-    def of(
-        cls,
-        *,
-        edges: SystemEdges,
-        xy: F64,
-        z: F64,
-        between: tuple[NDArray[np.intp], NDArray[np.intp]],
-    ) -> "ChainSearch":
-        """A search over every join of a start station and an end station.
-
-        Args:
-            edges: The systems.
-            xy: Station plane positions.
-            z: Station elevations.
-            between: The start and the end stations.
-
-        Returns:
-            The search, nothing forbidden yet.
-        """
-        return cls.ordered(edges=edges, order=SystemOrder.of(edges=edges, xy=xy, z=z), between=between)
 
     @classmethod
     def ordered(
@@ -2076,24 +2050,15 @@ def _transfer_to(
         That station, or None when no station of other lifts lies within the link distance on a transfer.
     """
     cands = [o for o, lifts in others if o.id != node.id and not lifts & served]
-    ll = np.asarray([o.lonlat for o in cands], dtype=np.float64).reshape(-1, 2)
-    d = pair_distance(a=ll, b=np.broadcast_to(node.lonlat, ll.shape))
-    near = np.flatnonzero(d <= ctx.rules.hubs.link_m)
-    pairs = Pairs(
-        i=np.zeros(near.size, dtype=np.intp),
-        j=np.arange(1, near.size + 1, dtype=np.intp),
-        d=d[near],
-        transfer=np.ones(near.size, dtype=np.bool_),
-    )
-    walks = walk_directions(
-        pairs=pairs,
-        lonlat=np.vstack((node.lonlat[None, :], ll[near])),
-        z=np.concatenate(([node.z], np.asarray([cands[k].z for k in near.tolist()], dtype=np.float64))),
-        window=ctx.window,
-        rules=ctx.rules,
+    near, d, walks = star_walks(
+        station=np.asarray([node.lon, node.lat, node.z], dtype=np.float64),
+        nodes=np.asarray([(o.lon, o.lat, o.z) for o in cands], dtype=np.float64).reshape(-1, 3),
+        transfer=np.ones(len(cands), dtype=np.bool_),
+        radius=ctx.rules.hubs.link_m,
+        on=(ctx.window, ctx.rules),
     )
     both = np.flatnonzero(walks.ij & walks.ji)
-    best = [near.item(k) for k in both[np.argsort(pairs.d[both], kind="stable")].tolist()]
+    best = [near.item(k) for k in both[np.argsort(d[both], kind="stable")].tolist()]
     found = bool(best)
     if found:
         return cands[best[0]]

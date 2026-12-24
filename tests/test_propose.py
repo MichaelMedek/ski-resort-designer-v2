@@ -1352,6 +1352,7 @@ JITTER_SEED = 15
 STABLE_BAND = 0.2  # every jittered lift count within this share of the mean count, the owner's stability bar
 
 
+@pytest.mark.timeout(1800)  # its JITTERS + 1 Hochzeiger Extends, each minutes on a 4-core test runner
 def test_lassos_that_differ_by_a_planning_cell_give_extensions_of_about_as_many_lifts(rules_text: str) -> None:
     """Regression: a share switch and a per-system stop made a sub-pixel lasso change give 4 to 32 lifts.
 
@@ -1445,13 +1446,18 @@ def test_a_system_the_gate_refuses_only_for_a_further_run_keeps_its_own_runs_and
     assert [(r.start, r.end) for r in ctx.proposals[0].runs] == [(r.start, r.end) for r in own.runs]
 
 
-def accepted(*, rules_text: str, lasso: list[list[float]]) -> tuple[Session, Model]:
-    """The hochzeiger design with every proposal of the lasso's extension accepted, and the design before."""
+@pytest.fixture(scope="module")
+def accepted(rules_text: str) -> tuple[Session, Model, list[list[float]]]:
+    """The hochzeiger design with every proposal of its extension accepted, the design before and the lasso.
+
+    One Extend serves every test that only reads the accepted design, as each Hochzeiger Extend takes minutes.
+    """
+    lasso = lasso_of(name="hochzeiger", shrink=0.10)
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
     before = s.model
     out = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
-    return s, before
+    return s, before, lasso
 
 
 def stations_beside_runs(*, ctx: Ctx, s: Session) -> list[Node]:
@@ -1603,15 +1609,14 @@ def test_two_new_stations_on_one_stretch_of_a_run_reach_each_other_downhill_only
 
 
 def test_every_generated_bottom_is_reached_from_the_runs_beside_it(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
+    accepted: tuple[Session, Model, list[list[float]]],
 ) -> None:
     """Regression (the owner's Höllkar 11 and 13): no new bottom stands beside a run its skiers cannot board it from.
 
     No walk joins a station to a run passing by, so every run within the link distance of a new bottom is one it stands
     on or one a connecting slope joins to it, never one left beside it.
     """
-    _, _, lasso, _ = extended
-    s, before = accepted(rules_text=rules_text, lasso=lasso)
+    s, before, lasso = accepted
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = design_network(ctx=ctx)
     for lid, x in s.model.lifts.items():
@@ -1625,15 +1630,14 @@ def test_every_generated_bottom_is_reached_from_the_runs_beside_it(
 
 
 def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_runs_below(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
+    accepted: tuple[Session, Model, list[list[float]]],
 ) -> None:
     """Owner rule (the Bidnerspitze case): no dead end stays beside a new station.
 
     A run within the longest walk that a skier skis down from to a new station, or down to from it, is joined to it on
     skis, by a walk or a connecting slope.
     """
-    _, _, lasso, _ = extended
-    s, before = accepted(rules_text=rules_text, lasso=lasso)
+    s, before, lasso = accepted
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     adj = edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=False)
@@ -1666,15 +1670,14 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
 
 
 def test_accepting_an_extension_shares_one_node_at_every_crossing_and_no_vertex_holds_two(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
+    accepted: tuple[Session, Model, list[list[float]]],
 ) -> None:
     """Regression: accept crashed with a slope whose breaks (0, 1, 1, ...) repeated a vertex.
 
     A crossing on a vertex that already holds a chain node is that node; accepted runs that cross the design's runs
     share one node with them, and every slope still has one chain node per vertex at most.
     """
-    _, _, lasso, _ = extended
-    s, _ = accepted(rules_text=rules_text, lasso=lasso)
+    s, _, _ = accepted
     assert all(list(x.breaks) == sorted(set(x.breaks)) for x in s.model.slopes.values())
     ids = sorted(s.model.nodes)
     runs = runs_of(model=s.model, index={n: k for k, n in enumerate(ids)})
@@ -1685,11 +1688,10 @@ def test_accepting_an_extension_shares_one_node_at_every_crossing_and_no_vertex_
 
 
 def test_no_generated_lift_top_is_reached_only_over_black_runs(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
+    accepted: tuple[Session, Model, list[list[float]]],
 ) -> None:
     """Owner rule (never black-only connections): every proposed lift's top is reached without skiing a black run."""
-    _, _, lasso, _ = extended
-    s, before = accepted(rules_text=rules_text, lasso=lasso)
+    s, before, _ = accepted
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     black = design_black(model=s.model, window=s.win(), rules=s.rules, cache=s.cache)
     adj = edge_adjacency(graph=graph, edges=non_black_edges(graph=graph, black=black), reverse=False)

@@ -34,13 +34,15 @@ from skicore.api import Session
 from skicore.connect import (
     ChainSearch,
     SystemEdges,
-    all_system_edges,
+    SystemOrder,
     components,
+    measured_pairs,
     stations,
+    systems_of,
 )
 from skicore.constants import CONNECT_ROUNDS_MAX, STEEP_SHORT_M, VALID_CONNECT_SEEDS
 from skicore.fields import PLAN_VALUES, STEPS, lasso_fits
-from skicore.geo import frame_for
+from skicore.geo import F64, frame_for
 from skicore.glide import can_glide
 from skicore.graph import build_graph, skiable_labels
 from skicore.jsonvalue import json_arr, json_num, json_obj, json_str
@@ -164,6 +166,13 @@ def test_the_arlberg_kappl_join_has_one_run_per_line_and_every_lift_its_own_way_
                 assert route is None or not rejoined_slopes(graph=d.graph, edges=route.edges), lift.name
 
 
+def _chain_search(
+    *, edges: SystemEdges, xy: F64, z: F64, between: tuple[NDArray[np.intp], NDArray[np.intp]]
+) -> ChainSearch:
+    """A search over every join of a start station and an end station, on its own order of the systems."""
+    return ChainSearch.ordered(edges=edges, order=SystemOrder.of(edges=edges, xy=xy, z=z), between=between)
+
+
 def _search(
     *, systems: list[tuple[int, int]], xy: list[tuple[float, float]], z: list[float], tram_only: frozenset[int]
 ) -> ChainSearch:
@@ -172,7 +181,7 @@ def _search(
     high = np.asarray([hi for _, hi in systems], dtype=np.intp)
     zz = np.asarray(z, dtype=np.float64)
     end = int(np.argmax(zz))
-    return ChainSearch.of(
+    return _chain_search(
         edges=SystemEdges(
             low=low,
             high=high,
@@ -243,7 +252,8 @@ def test_a_pair_no_lift_may_serve_still_offers_its_run_down(rules_text: str) -> 
     s = pair_session(rules_text=rules_text)
     ctx = hand_ctx(s=s, lasso=lasso_of(name="pair", shrink=0.15), n_generated=dict.fromkeys(GENERATABLE, 0))
     st = stations(ctx=ctx, model=s.model, nets=components(ctx=ctx, model=s.model))
-    edges = all_system_edges(ctx=ctx, st=st, r=horizon(rules=ctx.rules), gliding=True)
+    measured = measured_pairs(ctx=ctx, st=st, r=horizon(rules=ctx.rules))
+    edges = systems_of(ctx=ctx, st=st, measured=measured, gliding=True)
     tree = cKDTree(st.xy)
     pairs = tree.query_pairs(r=horizon(rules=ctx.rules), output_type="ndarray")
     dz = np.abs(st.z[pairs[:, 0]] - st.z[pairs[:, 1]])
@@ -268,8 +278,9 @@ def test_the_lines_whose_run_cannot_glide_serve_only_the_two_way_lifts_and_are_m
     ctx = hand_ctx(s=s, lasso=lasso_of(name="pair", shrink=0.15), n_generated=dict.fromkeys(GENERATABLE, 0))
     st = stations(ctx=ctx, model=s.model, nets=components(ctx=ctx, model=s.model))
     r = horizon(rules=ctx.rules)
-    systems = all_system_edges(ctx=ctx, st=st, r=r, gliding=True)
-    drifts = all_system_edges(ctx=ctx, st=st, r=r, gliding=False)
+    measured = measured_pairs(ctx=ctx, st=st, r=r)
+    systems = systems_of(ctx=ctx, st=st, measured=measured, gliding=True)
+    drifts = systems_of(ctx=ctx, st=st, measured=measured, gliding=False)
     tree = cKDTree(st.xy)
     pairs = tree.query_pairs(r=r, output_type="ndarray")
     descending = int(np.count_nonzero(st.z[pairs[:, 0]] != st.z[pairs[:, 1]]))
@@ -289,7 +300,7 @@ def test_the_run_of_a_pair_no_lift_may_serve_joins_only_where_lifts_leave_no_joi
     xy = np.asarray([(0.0, 0.0), (0.0, 1000.0), (0.0, 2000.0), (0.0, 3000.0)], dtype=np.float64)
 
     def search(*, liftable: list[bool]) -> ChainSearch:
-        return ChainSearch.of(
+        return _chain_search(
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
@@ -472,7 +483,7 @@ def test_a_run_skied_alone_joins_where_no_lift_with_its_own_run_could() -> None:
     """
     systems = [(0, 1), (2, 1), (2, 0)]
     z = np.asarray([500.0, 1000.0, 0.0])
-    search = ChainSearch.of(
+    search = _chain_search(
         edges=SystemEdges(
             low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
             high=np.asarray([hi for _, hi in systems], dtype=np.intp),
@@ -496,7 +507,7 @@ def test_a_more_common_lift_decides_between_joins_of_equally_many_lifts() -> Non
     z = np.asarray([0.0, 500.0, 450.0, 1000.0])
     xy = np.asarray([(0.0, 0.0), (0.0, 1500.0), (1500.0, 0.0), (1000.0, 2500.0)], dtype=np.float64)
     for rarity, want in (([5.0, 1.0, 5.0, 1.0], [1, 3]), ([1.0, 5.0, 1.0, 5.0], [0, 2])):
-        search = ChainSearch.of(
+        search = _chain_search(
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
@@ -524,7 +535,7 @@ def test_a_join_crossed_on_blue_and_red_wins_over_one_that_needs_black_and_a_lif
     xy = np.asarray([(0.0, 0.0), (0.0, 1500.0), (1500.0, 0.0), (1500.0, 1500.0), (750.0, 750.0)], dtype=np.float64)
 
     def first(*, hard: list[float], banned: set[int]) -> tuple[list[int], list[int]]:
-        search = ChainSearch.of(
+        search = _chain_search(
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
@@ -1032,13 +1043,13 @@ def test_a_new_top_of_a_join_opens_further_blue_and_red_runs_each_a_piste_of_its
 
     Regression: every slopeline from one top came from one least-cost search and so left the top along its run, and a
     slopeline to a node far below followed the design's pistes down, so every further run braided or lay beside one.
-    Now on the seed-1 Arlberg and Kappl lasso, whose new top has two lifts with a run each, that top opens a third,
-    no run of it is black, and no run of the join lies beside another or a piste of the design.
+    Now on the Arlberg and Kappl lasso, whose new top at the saddle has two lifts with a run each, that top opens a
+    third, no run of it is black, and no run of the join lies beside another or a piste of the design.
     """
     case = CONNECT_CASES[1]
     s = connect_session(rules_text=rules_text, case=case)
     _, base = tops_and_lasso(s=s, case=case)
-    lasso = [[float(lon), float(lat)] for lon, lat in jittered_lasso(lasso=base, pad=case.pad_deg, seed=1)]
+    lasso = [[float(lon), float(lat)] for lon, lat in base]
     call(s=s, method="connect", args={"lasso": lasso}, buf=None)
     tops = {x.top for p in s.proposals for x in p.lifts if x.top in p.nodes}
     runs = [r for p in s.proposals for r in p.runs]

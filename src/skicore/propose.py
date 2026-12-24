@@ -119,7 +119,7 @@ from skicore.rules import Rules, generated_share
 from skicore.sites import Sites, site_feasible, site_log_commonness, site_measures
 from skicore.terrain import DemWindow, elevation
 from skicore.walks import Pairs, Walks, walk_directions
-from skicore.width import belt_half, run_widths
+from skicore.width import run_widths
 
 T = TypeVar("T")
 
@@ -2768,7 +2768,7 @@ def shares_a_piste(*, ctx: Ctx, run: GenRun, others: list[tuple[F64, F64]]) -> b
         run: The run.
         others: The other pistes, each its line in the frame and its built half-width per vertex.
     """
-    half = belt_half(cross_slope=run.run.m.cross, run_class=run.run.label, runs=ctx.rules.runs)
+    half = run_half(run=run, rules=ctx.rules)
     return _beside(line=run.run.xy, half=half, belts=others, gauge=piste_gauge(ctx=ctx)) is not None
 
 
@@ -3245,7 +3245,7 @@ def _braid_of(*, ctx: Ctx, state: Merging, run: GenRun, joins: tuple[F64, ...]) 
 
     A piece of a braiding run ends on a node of the piste it braided with: that junction is no braid of its own.
     """
-    half = belt_half(cross_slope=run.run.m.cross, run_class=run.run.label, runs=ctx.rules.runs)
+    half = run_half(run=run, rules=ctx.rules)
     belts = [b for b in state.belts if not any(b[0] is j for j in joins)]
     crossed = _braid(line=run.run.xy, others=belts, merge=ctx.rules.hubs.merge_m)
     if crossed is None:
@@ -3636,7 +3636,7 @@ def _holds(*, ctx: Ctx, piece: GenRun | None, meet: bool, kept: tuple[Braid, Pis
     if piece is None:
         return False
     elif isinstance(piece, GenRun):
-        belt = (piece.run.xy, belt_half(cross_slope=piece.run.m.cross, run_class=piece.run.label, runs=ctx.rules.runs))
+        belt = (piece.run.xy, run_half(run=piece, rules=ctx.rules))
         others = [(braid.other, braid.other_half), *partners]
         apart = all(shared_with(run=belt, other=o, gauge=gauge) is None for o in others)
         return apart and _long_enough(piece=piece, meet=meet)

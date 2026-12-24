@@ -1,5 +1,5 @@
 // The terrain mesh MapLibre draws and the drape of the topo tiles on it: the mesh runs on level beyond the loaded terrain and around its holes, and the drape shows exactly over data, after the real validity of every DEM cell, holes inside the window included.
-import { TILE_PX, drapeOf, meshHeights, tileHeights, tileLat, tileLon } from "../../../docs/js/drape.mjs";
+import { TILE_PX, drapeOf, meshHeights, tileHeights } from "../../../docs/js/drape.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -76,10 +76,17 @@ const shows = (lon, lat) => {
   }
 };
 
-await test("tile geometry: edges of tile 0", () => {
-  assert.equal(tileLon(0, 0), -180);
-  assert.equal(tileLon(1, 0), 180);
-  assert.ok(Math.abs(tileLat(0.5, 0)) < 1e-12);
+await test("tile geometry: tile 0 samples pixel centres from -180° to 180° and symmetric about the equator", () => {
+  const world = { z: 0, x: 0, y: 0 };
+  const lons = [...tileHeights(world, (lon) => lon).subarray(0, TILE_PX)];
+  const halfPixel = 180 / TILE_PX;
+  assert.ok(Math.abs(Number(lons.at(0)) - (halfPixel - 180)) < 1e-9);
+  assert.ok(Math.abs(Number(lons.at(-1)) - (180 - halfPixel)) < 1e-9);
+  const middle = TILE_PX / 2;
+  const lats = tileHeights(world, (_lon, lat) => lat);
+  const [north, south] = [Number(lats.at((middle - 1) * TILE_PX)), Number(lats.at(middle * TILE_PX))];
+  assert.ok(Math.abs(north + south) < 1e-9);
+  assert.ok(north > 0);
 });
 
 await test("a tile wholly over data shows whole, and outside the loaded terrain nothing shows", () => {

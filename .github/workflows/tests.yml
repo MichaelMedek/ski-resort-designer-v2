@@ -69,7 +69,7 @@ jobs:
       - if: steps.cache.outputs.cache-hit != 'true'
         # The DEM through the planner's own download routine, into $SKIRESORT_DATA_ROOT where the tests read it.
         run: |
-          uv run python -c 'from skicore.terrain_file import ensure_cached; ensure_cached()'
+          uv run --extra dev python -c 'from skicore.terrain_file import ensure_cached; ensure_cached()'
           uvx --from huggingface_hub==2.8.0 hf download MichaelMedek/alpinfans_ski_areas --repo-type dataset --local-dir data/hf
 
   unit-js:

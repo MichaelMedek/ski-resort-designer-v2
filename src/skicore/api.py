@@ -112,10 +112,9 @@ class Session:
     def _crossed(self, *, model: Model) -> Model:
         """The design with every station and slope end beside a slope line on it, and a shared node at every crossing.
 
-        Owner rules: a station near a slope stands on it, slopes join only by a shared node, and crossing slopes share a
-        node, whoever drew, imported or proposed them; all are nodes of the slopes' chains, so every slope stays one
-        slope with its name. Only what lies within the merge distance of a line lands on it; farther apart, two slopes
-        stay apart, as no walk joins two nodes neither of which is a station.
+        Owner rules: slopes join only by a shared node, whoever drew, imported or proposed them, so what lies within the
+        merge distance of a slope line lands on it as a chain node and every slope stays one slope with its name;
+        farther apart, two slopes stay apart, as no walk joins two nodes neither of which is a station.
         """
         stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
         ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
