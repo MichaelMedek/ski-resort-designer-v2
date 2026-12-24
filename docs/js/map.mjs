@@ -421,6 +421,10 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     } else if (before === undefined || before.key !== key) {
       if (before !== undefined) {
         remove.push(...before.fids);
+      } else if (before === undefined) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       const { features } = slopeSegments([slope], {});
       add.push(...features);
@@ -496,6 +500,10 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     } else if (key !== drawn.hoveredEdge) {
       if (drawn.hoveredEdge !== null) {
         map.setFeatureState({ source: "terrain-edges", id: drawn.hoveredEdge }, { hover: false });
+      } else if (drawn.hoveredEdge === null) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       drawn.hoveredEdge = key;
       if (key === null) {
@@ -555,6 +563,10 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     if (map.getSource("dem") !== undefined) {
       map.setTerrain(null);
       map.removeSource("dem");
+    } else if (map.getSource("dem") === undefined) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     topoSource(map).setTiles([`topo://v${String(drawn.terrainVersion)}${TILE_XYZ}`]);
     if (box === null) {
@@ -643,22 +655,46 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     render(state, { selectedId, selectedNodes, currentProposal }) {
       const isNewState = state !== drawn.state;
       const isNewNodeSelection = [...selectedNodes].join("\n") !== [...drawn.selectedNodes].join("\n");
-      if (isNewState) {
-        updateSlopes(state.slopes);
-        update("hub-links", hubLinkFeatures(state));
-      }
-      if (isNewState || isNewNodeSelection || drawn.isPreviewed) {
-        drawNodes(state, selectedNodes);
-      }
-      if (isNewState || selectedId !== drawn.selectedId) {
-        const selected = state.slopes.filter((slope) => slope.id === selectedId);
-        update("selection", slopeSegments(selected, {}));
-      }
-      if (isNewState || currentProposal !== drawn.currentProposal) {
-        const proposalSlopes = state.proposals.flatMap(
-          (proposal, index) => slopeSegments(proposal.slopes, { current: index === currentProposal }).features,
-        );
-        update("proposal-slopes", { type: "FeatureCollection", features: proposalSlopes });
+      // Each source with whether its inputs changed and how it is drawn; only the changed ones are drawn again.
+      const sources = [
+        {
+          isStale: isNewState,
+          draw: () => {
+            updateSlopes(state.slopes);
+            update("hub-links", hubLinkFeatures(state));
+          },
+        },
+        {
+          isStale: isNewState || isNewNodeSelection || drawn.isPreviewed,
+          draw: () => {
+            drawNodes(state, selectedNodes);
+          },
+        },
+        {
+          isStale: isNewState || selectedId !== drawn.selectedId,
+          draw: () => {
+            update(
+              "selection",
+              slopeSegments(
+                state.slopes.filter((slope) => slope.id === selectedId),
+                {},
+              ),
+            );
+          },
+        },
+        {
+          isStale: isNewState || currentProposal !== drawn.currentProposal,
+          draw: () => {
+            const proposalSlopes = state.proposals.flatMap(
+              (proposal, index) => slopeSegments(proposal.slopes, { current: index === currentProposal }).features,
+            );
+            update("proposal-slopes", { type: "FeatureCollection", features: proposalSlopes });
+          },
+        },
+      ];
+      const stale = sources.filter((source) => source.isStale);
+      for (const source of stale) {
+        source.draw();
       }
       drawn.state = state;
       drawn.selectedId = selectedId;

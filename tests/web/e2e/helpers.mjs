@@ -4,6 +4,7 @@ Shared harness of the end-to-end specs: routed network, collected console errors
 import { LOCAL_HF, installRoutes } from "./routes.mjs";
 import { cellRange, grownMosaic, rectOfRange, sameRect, terrainEdges } from "../../../docs/js/eurodem.mjs";
 import { expect } from "@playwright/test";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import path from "node:path";
 import { readFileSync } from "node:fs";
 
@@ -58,6 +59,10 @@ function instrument() {
     } else if (bar !== null) {
       if (seq.length === 0 || seq.at(-1) !== bar.value) {
         seq.push(bar.value);
+      } else if (seq.length > 0 && seq.at(-1) === bar.value) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     } else {
       throw new Error("unreachable: the panel holds a progress bar or not");
@@ -81,6 +86,10 @@ function instrument() {
     } else if (isHiddenPanel) {
       if (seq.length > 0 && seq.at(-1) !== "end") {
         seq.push("end");
+      } else if (seq.length === 0 || seq.at(-1) === "end") {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     } else {
       throw new Error("unreachable: a parsed panel is shown or hidden");
@@ -161,6 +170,10 @@ export async function openApp(page, { overrides, hfRoot }) {
   page.on("console", (message) => {
     if (message.type() === "error") {
       errors.push(message.text());
+    } else if (message.type() !== "error") {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   });
   page.on("pageerror", (error) => errors.push(error.message));
@@ -181,6 +194,10 @@ export async function openApp(page, { overrides, hfRoot }) {
     worker.on("console", (message) => {
       if (message.type() === "error") {
         errors.push(`worker: ${message.text()}`);
+      } else if (message.type() !== "error") {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     }),
   );
@@ -415,25 +432,6 @@ export async function loadRow(page, row) {
   const match = page.locator("#matches").getByText(line, { exact: true });
   await act(page, async () => match.click());
   await waitCameraRest(page);
-}
-
-/**
- * One element of a list, which must exist.
- * @template T
- * @param {readonly T[]} items - the list
- * @param {number} index - the element's index, negative from the end
- * @returns {T} the element
- * @throws {Error} when the index lies outside the list
- */
-export function itemAt(items, index) {
-  const item = items.at(index);
-  if (item === undefined) {
-    throw new Error(`no item ${String(index)} in a list of ${String(items.length)}`);
-  } else if (item !== undefined) {
-    return item;
-  } else {
-    throw new Error("unreachable: the list holds the item or not");
-  }
 }
 
 /**

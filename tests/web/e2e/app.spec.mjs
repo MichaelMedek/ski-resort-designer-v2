@@ -9,7 +9,6 @@ import {
   clickAt,
   enterMode,
   expectHealthy,
-  itemAt,
   lassoBox,
   openApp,
   project,
@@ -18,6 +17,7 @@ import {
   waitNamed,
   summaryText,
 } from "./helpers.mjs";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import { expect, test } from "@playwright/test";
 import { CLASS_CHOICES, LIFT_NAME, ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
@@ -362,6 +362,10 @@ async function browseRoutes(page) {
 async function acceptAllIfAny(page, state) {
   if (state.proposals.length > 0) {
     await act(page, async () => page.getByRole("button", { name: "✅ Accept all" }).click());
+  } else if (state.proposals.length === 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
 }
 
@@ -1387,6 +1391,14 @@ async function watchCompletions(page, target) {
     map.on("render", () => {
       if (!harness.harnessApp.busy && !harness.harnessApp.drawing && geometry.some((id) => !map.isSourceLoaded(id))) {
         harness.fenceBreaks += 1;
+      } else if (!(
+        !harness.harnessApp.busy &&
+        !harness.harnessApp.drawing &&
+        geometry.some((id) => !map.isSourceLoaded(id))
+      )) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     });
     new MutationObserver(() => {

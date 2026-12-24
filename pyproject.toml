@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "wheel"]
+requires = ["setuptools==84.2.1", "wheel==0.48.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -14,21 +14,22 @@ dependencies = ["numpy==2.4.6", "scipy==1.18.0"]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8",
-    "pytest-timeout>=2.3",
+    "pytest==9.2.0",
+    "pytest-timeout==2.4.0",
     "pytest-cov==7.1.0",
-    "hypothesis>=6.100",
+    "hypothesis==6.177.1",
     "ruff==0.17.8",
     "mypy==2.5.0",
     "scipy-stubs==1.18.1.1",
-    "pre-commit>=4",
-    "tifffile>=2025.1",
-    "imagecodecs>=2025.3",
-    "platformdirs>=4",
-    "requests>=2.32",
-    "build>=1.2",
+    "pre-commit==4.7.0",
+    "tifffile==2026.12.12",
+    "imagecodecs==2026.11.11",
+    "platformdirs==4.16.0",
+    "requests==2.34.2",
+    "build==1.6.1",
 ]
-data = ["pmtiles>=3.4", "mapbox-vector-tile>=2.1", "huggingface_hub>=0.30", "requests>=2.32", "osmium==4.3.1"]
+# CLAUDE.md: every tool version is pinned, so a learning run or a data build is reproducible.
+data = ["pmtiles==3.8.2", "mapbox-vector-tile==2.3.0", "huggingface_hub==2.8.0", "requests==2.34.2", "osmium==4.3.1"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

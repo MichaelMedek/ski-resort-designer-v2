@@ -31,7 +31,6 @@ import { slopeMode } from "./modes/slope.mjs";
  * @typedef {import("./planner.mjs").LiftType} LiftType
  * @typedef {import("./state.mjs").IndexRow} IndexRow
  * @typedef {import("./state.mjs").Area} Area
- * @typedef {Pick<Area, "id" | "bbox">} LoadedArea
  * @typedef {import("./rpc.mjs").Arguments} Arguments
  * @typedef {import("./rpc.mjs").PlannerWindow} PlannerWindow
  * @typedef {import("./hf.mjs").DataVersion} DataVersion
@@ -56,7 +55,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * The arguments of the one edit of an object's properties; null leaves a property as it is.
  * @typedef {object} EditArgs
  * @property {string} object_id - the slope or lift
- * @property {string} name - its new name
+ * @property {string | null} name - its new name, null when the user left the name field untouched
  * @property {string | null} difficulty - a slope's new difficulty
  * @property {number | null} capacity - a lift's new capacity
  */
@@ -67,6 +66,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string} name - the typed name
  * @property {string} value - the chosen difficulty or the typed capacity
  * @property {boolean} isValueEdited - whether the user changed the difficulty or the capacity, which then sets it even to the derived value shown
+ * @property {boolean} isNameEdited - whether the user typed in the name field, which then sets the name; an untouched one is never sent, so the name the background naming gives meanwhile stays
  */
 /**
  * Every user action of the sidebar and the panel.
@@ -218,10 +218,10 @@ const app = {
   nameOf,
 };
 /**
- * The loaded areas, derived from the planner's area_ids in setState, each by its id and box alone, the only fields read here, so the page never keeps the features the planner holds; the rectangles of the planner's terrain mosaic, none while it holds no terrain; the session's pinned dataset revisions; the URL of the last download.
- * @type {{areas: LoadedArea[], ids: Set<string>, rects: WindowMeta[], pinned: Pinned | null, lastDownload: string | null}}
+ * The ids of the loaded areas, derived from the planner's area_ids in setState, so the page never keeps the features the planner holds; the rectangles of the planner's terrain mosaic, none while it holds no terrain; the session's pinned dataset revisions; the URL of the last download.
+ * @type {{ids: Set<string>, rects: WindowMeta[], pinned: Pinned | null, lastDownload: string | null}}
  */
-const loaded = { areas: [], ids: new Set(), rects: [], pinned: null, lastDownload: null };
+const loaded = { ids: new Set(), rects: [], pinned: null, lastDownload: null };
 
 /**
  * Stop the app with the crash screen for a failed action.
@@ -249,6 +249,10 @@ const crashFor = (error) => {
 const onProgress = (stage, pct) => {
   if (progress.active !== null) {
     progress.active.update(stage, pct);
+  } else if (progress.active === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
 };
 
@@ -258,6 +262,10 @@ const onProgress = (stage, pct) => {
 const onSlow = () => {
   if (progress.active !== null) {
     progress.active.slow();
+  } else if (progress.active === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
 };
 
@@ -305,6 +313,10 @@ const terrain = createTerrainClient();
 const plannerTerrain = (mosaic) => {
   if (JSON.stringify(mosaic.rects) !== JSON.stringify(loaded.rects)) {
     present(app.view, "the map").setTerrain(mosaic.bounds, mosaic.rects);
+  } else if (JSON.stringify(mosaic.rects) === JSON.stringify(loaded.rects)) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   loaded.rects = mosaic.rects;
   return {
@@ -325,31 +337,59 @@ const rpc = createRpc({
 // --- state and rendering ----------------------------------------------------------------------------------------
 
 /**
- * Take a new planner state and drop every selection it no longer holds.
+ * Drop every selection a new state no longer holds: the selected object, selected nodes and a proposal past the end.
  * @param {State} state - the new state
  */
-const setState = (state) => {
-  if (app.state !== null && state.version !== app.state.version) {
-    app.routes = null;
-    app.routeEnds = [];
-  }
-  app.state = state;
-  if (app.selectedId !== null && findObject(state, app.selectedId) === null) {
+const dropGone = (state) => {
+  const isSelectionGone = app.selectedId !== null && findObject(state, app.selectedId) === null;
+  if (isSelectionGone) {
     app.selectedId = null;
     app.draft = null;
+  } else if (!isSelectionGone) {
+    // The selected object, or none, is still there.
+  } else {
+    throw new Error("unreachable: the selection is gone or not");
   }
   const ids = new Set(state.nodes.map((node) => node.id));
   for (const id of app.selectedNodes) {
-    if (!ids.has(id)) {
+    const isGone = !ids.has(id);
+    if (isGone) {
       app.selectedNodes.delete(id);
+    } else if (!isGone) {
+      // The selected node is still there.
+    } else {
+      throw new Error("unreachable: a selected node is gone or not");
     }
   }
-  if (app.proposal >= state.proposals.length) {
+  const isPastEnd = app.proposal >= state.proposals.length;
+  if (isPastEnd) {
     app.proposal = 0;
+  } else if (!isPastEnd) {
+    // The shown proposal is still offered.
+  } else {
+    throw new Error("unreachable: the shown proposal is past the end or not");
   }
+};
+
+/**
+ * Take a new planner state and drop every selection it no longer holds; a new design version drops the planned routes, which a state that only renames objects keeps, as a route holds ids and no names.
+ * @param {State} state - the new state
+ * @param {boolean} isRenameOnly - whether the state differs from the shown one only in names
+ */
+const setState = (state, isRenameOnly) => {
+  const isNewDesign = !isRenameOnly && app.state !== null && state.version !== app.state.version;
+  if (isNewDesign) {
+    app.routes = null;
+    app.routeEnds = [];
+  } else if (!isNewDesign) {
+    // The same design, or only its names changed: the planned routes stay valid.
+  } else {
+    throw new Error("unreachable: the state is a new design or not");
+  }
+  app.state = state;
+  dropGone(state);
   // The planner's loaded areas are the only record of what is loaded: an undone load forgets its areas, so loading them again fetches and imports them.
   const areaIds = new Set(state.area_ids);
-  loaded.areas = loaded.areas.filter((area) => areaIds.has(area.id));
   loaded.ids = areaIds;
 };
 
@@ -375,11 +415,51 @@ const ui = { sidebar: null, overlay: null };
 /**
  * Draw the sidebar, the panel, the map and the overlay from the app state.
  */
+/**
+ * Give the keyboard back to the panel field of the same class as the one that held it, caret included, so a render while the user types (the background naming's) never takes the focus away.
+ * @param {HTMLElement} panel - the panel
+ * @param {HTMLInputElement} held - the field that held the keyboard before the render
+ */
+const refocus = (panel, held) => {
+  const field = panel.querySelector(`input.${held.className}`);
+  const caret = held.selectionStart;
+  if (caret !== null && field instanceof HTMLInputElement) {
+    field.focus();
+    field.setSelectionRange(caret, held.selectionEnd);
+  } else if (caret === null && field instanceof HTMLInputElement) {
+    field.focus(); // a number field has no caret to restore
+  } else if (field === null) {
+    // The render closed the field, so nothing takes the keyboard back.
+  } else {
+    throw new Error("unreachable: a panel input selector finds an input or nothing");
+  }
+};
+
+/**
+ * Replace a panel's content and give the keyboard back to the field of the same class that held it.
+ * @param {HTMLElement} panel - the panel
+ * @param {() => void} replace - the replacement of its content
+ */
+const keepingFocus = (panel, replace) => {
+  const held = document.activeElement;
+  const isField = held instanceof HTMLInputElement && panel.contains(held) && held.className !== "";
+  replace();
+  if (isField) {
+    refocus(panel, held);
+  } else if (!isField) {
+    // No panel field held the keyboard, so the render leaves the focus where it is.
+  } else {
+    throw new Error("unreachable: a panel field held the keyboard or none did");
+  }
+};
+
 const render = () => {
   present(ui.sidebar, "the sidebar").render(app.busy);
   const panel = requireElement(document, "#panel-body", HTMLElement);
   const content = panelContent(app, app.busy);
-  panel.replaceChildren(...content);
+  keepingFocus(panel, () => {
+    panel.replaceChildren(...content);
+  });
   requireElement(document, "#panel", HTMLElement).hidden =
     content.length === 0 && requireElement(document, "#work", HTMLElement).hidden;
   const view = { selectedId: app.selectedId, selectedNodes: app.selectedNodes, currentProposal: app.proposal };
@@ -548,7 +628,7 @@ function settledReply(method, result) {
     throw new Error(`${method} asked for a confirmation twice`);
   } else if (isRefused(result) && hasState(result)) {
     // An edit applied in part: its name is set, its capacity refused.
-    setState(result.state);
+    setState(result.state, false);
     app.message = refusalSentence(result.refused);
     return null;
   } else if (isRefused(result)) {
@@ -559,7 +639,7 @@ function settledReply(method, result) {
   } else if (!hasState(result)) {
     throw new Error(`${method} answered without a state`);
   } else if (hasState(result)) {
-    setState(result.state);
+    setState(result.state, false);
     return /** @type {Replies[M]} */ (result);
   } else {
     throw new Error("unreachable: a reply asks, is refused, read-only, without a state or with one");
@@ -603,6 +683,10 @@ async function lassoTool(method, lasso) {
     const reply = await onCard(workCard, LASSO_STAGES[method], async () => request(method, { lasso }, null));
     if (reply !== null) {
       app.proposalTool = method;
+    } else if (reply === null) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     return reply;
   } else {
@@ -634,7 +718,7 @@ const applyNamed = (reply) => {
   if (!hasState(reply)) {
     throw new Error("name_objects answered without a state");
   } else if (hasState(reply)) {
-    setState(reply.state);
+    setState(reply.state, true);
     render();
     countNamed();
   } else {
@@ -713,6 +797,10 @@ const fetchAll = async (urls) => {
 const download = (text) => {
   if (loaded.lastDownload !== null) {
     URL.revokeObjectURL(loaded.lastDownload);
+  } else if (loaded.lastDownload === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   loaded.lastDownload = URL.createObjectURL(new Blob([text], { type: "application/json" }));
   const link = document.createElement("a");
@@ -750,13 +838,6 @@ const deleteNodesQuestion = (count) => {
 };
 
 /**
- * What the page keeps of a loaded area: its id and box; its features live in the planner alone.
- * @param {Area} area - the area
- * @returns {LoadedArea} its id and box
- */
-const loadedArea = (area) => ({ id: area.id, bbox: area.bbox });
-
-/**
  * The ids of the search index, the only resorts the app downloads.
  * @returns {Set<string>} the ids
  */
@@ -773,7 +854,7 @@ const importAreas = async (fresh) => {
   if (result === null) {
     throw new Error("load_areas was refused");
   } else if (result !== null) {
-    loaded.areas.push(...fresh.map((area) => loadedArea(area)));
+    // The state the reply carries holds the planner's area ids, which are the record of what is loaded.
   } else {
     throw new Error("unreachable: a load is refused or applied");
   }
@@ -861,7 +942,6 @@ const loadDesign = async (text) => {
     if (result === null) {
       throw new Error("load_project was refused");
     } else if (result !== null) {
-      loaded.areas = areas.map((area) => loadedArea(area));
       enterMode(null);
       present(ui.sidebar, "the sidebar").forgetCore();
       // A design saved before its names arrived holds placeholders, which are named again now.
@@ -869,6 +949,10 @@ const loadDesign = async (text) => {
       const boxes = [...areas.map((area) => bboxOf(area.bbox)), ...lineBoxes(summary.lines)];
       if (boxes.length > 0) {
         present(app.view, "the map").flyTo(union(boxes));
+      } else if (boxes.length === 0) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     } else {
       throw new Error("unreachable: a design load is refused or applied");
@@ -911,6 +995,10 @@ const nodesRequest = (method) => {
   run(async () => {
     if ((await app.request(method, { node_ids: [...app.selectedNodes] }, null)) !== null) {
       app.selectedNodes.clear();
+    } else if ((await app.request(method, { node_ids: [...app.selectedNodes] }, null)) === null) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   });
 };
@@ -1106,6 +1194,10 @@ function createActions() {
           const [first, second] = app.selectedNodes;
           if ((await app.request("cut_connection", { a: first, b: second }, null)) !== null) {
             app.selectedNodes.clear();
+          } else if ((await app.request("cut_connection", { a: first, b: second }, null)) === null) {
+            // The other case leaves everything as it is.
+          } else {
+            throw new Error("unreachable: the condition holds or not");
           }
         });
       });
@@ -1131,6 +1223,10 @@ function createActions() {
         const reply = await app.request("accept", { proposal_ids: ids }, null);
         if (reply !== null) {
           void nameInBackground();
+        } else if (reply === null) {
+          // The other case leaves everything as it is.
+        } else {
+          throw new Error("unreachable: the condition holds or not");
         }
       });
     },
@@ -1196,16 +1292,33 @@ function dispatchInput({ type, event }) {
   const isClick = type === "click" || type === "dblclick";
   const edge = isClick && present(app.view, "the map").edgeAt(event.point);
   if (edge !== false && edge !== null) {
-    if (type === "click") {
-      run(async () => growAt(edge));
-    }
+    atEdge(type, edge);
   } else if (edge === false || edge === null) {
     const handler = activeHandlers()[type];
     if (handler !== undefined) {
       handler(app, event);
+    } else if (handler === undefined) {
+      // The active mode takes no input of this type.
+    } else {
+      throw new Error("unreachable: the mode handles the input or not");
     }
   } else {
     throw unreachable(edge);
+  }
+}
+
+/**
+ * A click or double-click on an edge of the loaded terrain: a click loads the next range beyond it, a double-click nothing.
+ * @param {MapInput["type"]} type - the input type
+ * @param {TerrainEdge} edge - the edge
+ */
+function atEdge(type, edge) {
+  if (type === "click") {
+    run(async () => growAt(edge));
+  } else if (type === "dblclick") {
+    // A double-click on an edge reaches no mode either.
+  } else {
+    throw new Error("unreachable: the input is a click or not");
   }
 }
 
@@ -1304,7 +1417,7 @@ const boot = async () => {
   if (!hasState(first)) {
     throw new Error("boot answered without a state");
   } else if (hasState(first)) {
-    setState(first.state);
+    setState(first.state, false);
     ui.sidebar = createSidebar(app);
     loadCard.finish();
     progress.active = null;

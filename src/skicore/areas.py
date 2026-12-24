@@ -29,6 +29,7 @@ from skicore.jsonvalue import (
     json_nums,
     json_obj,
     json_opt_num,
+    json_opt_str,
     json_str,
     json_with_keys,
 )
@@ -45,6 +46,12 @@ LIFT_PUBLISHED = ("capacity", "duration", "occupancy", "length")
 assert set(LIFT_PUBLISHED) <= set(LIFT_NUMBERS)
 LIFT_NULLABLE = tuple(k for k in LIFT_NUMBERS if k not in LIFT_PUBLISHED)
 RUN_TEXTS = ("id", "name", "ref", "diff", "use", "groom", "status", "conv", "area")
+# The texts every feature holds: its identity, and a lift's type, which places it in the lift-type table. Every other
+# text is null where the source omits it, never an invented empty text, as the build writes it.
+LIFT_REQUIRED = ("id", "type")
+RUN_REQUIRED = ("id",)
+assert set(LIFT_REQUIRED) <= set(LIFT_TEXTS)
+assert set(RUN_REQUIRED) <= set(RUN_TEXTS)
 RUN_NUMBERS = ("lit", "oneway")
 LIFT_FIELDS = LIFT_TEXTS + LIFT_NUMBERS
 RUN_FIELDS = RUN_TEXTS + RUN_NUMBERS
@@ -63,10 +70,10 @@ class RealLift:
     """One alpinfans lift inside the lift-type table, with its mapped parts."""
 
     source_id: str
-    name: str
+    name: str | None  # None: the source omits it
     af_type: str
     lift_type: LiftType
-    status: str
+    status: str | None  # None: the source omits it
     capacity: float  # 0 means unpublished
     duration: float  # s, 0 means unpublished
     occupancy: float
@@ -79,11 +86,11 @@ class RealRun:
     """One alpinfans run line."""
 
     source_id: str
-    name: str
-    diff: str
-    use: str
-    groom: str
-    status: str
+    name: str | None  # each text None where the source omits it
+    diff: str | None
+    use: str | None
+    groom: str | None
+    status: str | None
     lonlat: F64  # (n, 2)
 
 
@@ -124,6 +131,18 @@ def base_id(*, source_id: str) -> str:
 
 def _str(*, obj: dict[str, Json], key: str, where: str) -> str:
     return json_str(value=obj[key], where=f"{where}.{key}")
+
+
+def _opt_str(*, obj: dict[str, Json], key: str, where: str) -> str | None:
+    return json_opt_str(value=obj[key], where=f"{where}.{key}")
+
+
+def _texts(*, obj: dict[str, Json], texts: tuple[str, ...], required: tuple[str, ...], where: str) -> None:
+    """Check a feature's texts: each a string, or null where the source omits one the feature need not hold."""
+    for key in required:
+        _str(obj=obj, key=key, where=where)
+    for key in (k for k in texts if k not in required):
+        _opt_str(obj=obj, key=key, where=where)
 
 
 def _num(*, obj: dict[str, Json], key: str, where: str) -> float:
@@ -176,8 +195,7 @@ def _lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: _Colle
 
 def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: _Collect) -> str:
     """Collect a lift with valid published values by its alpinfans type: excluded, in the lift-type table or neither."""
-    for key in LIFT_TEXTS:
-        _str(obj=p, key=key, where=where)
+    _texts(obj=p, texts=LIFT_TEXTS, required=LIFT_REQUIRED, where=where)
     sid = _str(obj=p, key="id", where=where)
     af_type = _str(obj=p, key="type", where=where)
     if af_type in ALPINFANS_EXCLUDED_LIFT_TYPES:
@@ -186,10 +204,10 @@ def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: 
         out.lifts.append(
             RealLift(
                 source_id=sid,
-                name=_str(obj=p, key="name", where=where),
+                name=_opt_str(obj=p, key="name", where=where),
                 af_type=af_type,
                 lift_type=ALPINFANS_LIFT_TYPE[af_type],
-                status=_str(obj=p, key="status", where=where),
+                status=_opt_str(obj=p, key="status", where=where),
                 capacity=_num(obj=p, key="capacity", where=where),
                 duration=_num(obj=p, key="duration", where=where),
                 occupancy=_num(obj=p, key="occupancy", where=where),
@@ -209,15 +227,14 @@ def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: 
 def _run(*, p: dict[str, Json], line: F64, where: str) -> RealRun:
     for key in RUN_NUMBERS:
         json_opt_num(value=p[key], where=f"{where}.{key}")
-    for key in RUN_TEXTS:
-        _str(obj=p, key=key, where=where)
+    _texts(obj=p, texts=RUN_TEXTS, required=RUN_REQUIRED, where=where)
     return RealRun(
         source_id=_str(obj=p, key="id", where=where),
-        name=_str(obj=p, key="name", where=where),
-        diff=_str(obj=p, key="diff", where=where),
-        use=_str(obj=p, key="use", where=where),
-        groom=_str(obj=p, key="groom", where=where),
-        status=_str(obj=p, key="status", where=where),
+        name=_opt_str(obj=p, key="name", where=where),
+        diff=_opt_str(obj=p, key="diff", where=where),
+        use=_opt_str(obj=p, key="use", where=where),
+        groom=_opt_str(obj=p, key="groom", where=where),
+        status=_opt_str(obj=p, key="status", where=where),
         lonlat=line,
     )
 
@@ -339,6 +356,21 @@ def _place(*, value: Json, where: str) -> RealPlace:
     else:
         msg = f"unreachable: place kind {kind!r} is known or not"
         raise ValueError(msg)
+
+
+def run_grade(*, run: RealRun) -> str:
+    """The alpinfans grade of a run that has one: every imported or classified run; reading none is a broken invariant.
+
+    Args:
+        run: A run whose grade the caller already knows the source publishes.
+    """
+    if run.diff is None:
+        msg = f"run {run.source_id}: its grade is read, but the source omits it"
+        raise ContractError(msg)
+    elif isinstance(run.diff, str):
+        return run.diff
+    else:
+        assert_never(run.diff)
 
 
 def importable(*, area: AreaData) -> AreaData:

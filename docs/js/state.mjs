@@ -170,6 +170,8 @@ const NODE_NOT_DELETABLE = Object.freeze({
 const NO_ROUTE = Object.freeze({
   separate: "No route connects these two nodes: they lie in networks no slope, lift or walk joins.",
   direction: "No route leads there: the end is reached only the other way, for example uphill where no lift goes.",
+  neither:
+    "No route leads between these two nodes either way: they share a network, but nothing in it leads from one to the other.",
 });
 
 /**
@@ -381,9 +383,17 @@ const stretchWarnings = (stretch) => {
   const out = [];
   if (stretch.push !== null) {
     out.push(`Needs pushing: ${fmtM(stretch.push)}`);
+  } else if (stretch.push === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   if (stretch.earthwork !== null) {
     out.push(fmtCut(stretch.earthwork));
+  } else if (stretch.earthwork === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return out;
 };

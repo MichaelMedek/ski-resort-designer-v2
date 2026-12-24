@@ -378,6 +378,11 @@ def _build_on(*, line: LiftLine, ends: F64, window: DemWindow, rules: Rules) -> 
     za, zb = ends.item(0), ends.item(1)
     if not lower_first(z=ends):
         a, b, za, zb = b, a, zb, za
+    elif lower_first(z=ends):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     prof = _profile(window=window, a=a, b=b, rules=rules)
     refusal = _refusal(prof=prof, lift_type=lift_type, origin=origin, rules=rules)
     if isinstance(refusal, Refusal):
@@ -670,4 +675,8 @@ def range_notes(*, geo: LiftGeometry, rules: Rules) -> tuple[list[dict[str, str]
             raise ValueError(msg)
     if geo.solution is None:
         warnings.append({"field": "pylons", "band": "none"})
+    elif isinstance(geo.solution, PylonSolution):
+        pass  # a lift with its layout carries no warning for it
+    else:
+        assert_never(geo.solution)
     return notes, warnings

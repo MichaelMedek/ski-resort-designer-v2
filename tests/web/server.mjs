@@ -54,6 +54,10 @@ const sendFile = (response, file) => {
   let type = TYPES.get(path.extname(file));
   if (type === undefined) {
     type = FALLBACK_TYPE;
+  } else if (type !== undefined) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   response.writeHead(HTTP_OK, {
     "content-type": type,

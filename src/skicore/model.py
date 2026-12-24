@@ -48,12 +48,23 @@ class Source:
     line: F64  # (n, 2) lon, lat: a run's imported line, a lift's two stations bottom first
 
 
+def source_id_of(*, source: Source | None) -> str | None:
+    """The alpinfans id of a real object's source; None for an object that has none."""
+    if source is None:
+        return None
+    elif isinstance(source, Source):
+        return source.id
+    else:
+        assert_never(source)
+
+
 @dataclass(frozen=True, eq=False)
 class Slope:
     """A chain of segments between consecutive chain nodes; breaks[i] is the coords index at nodes[i]."""
 
     id: str
     name: str | None  # None: the generated name applies
+    placeholder: bool  # whether the name is a placeholder that waits for the place rule; a set name never is one
     source: Source | None  # None: drawn or proposed, not real
     nodes: tuple[str, ...]
     breaks: tuple[int, ...]
@@ -90,32 +101,31 @@ class Slope:
     @property
     def source_id(self) -> str | None:
         """The alpinfans id of a real slope; None for a drawn or proposed one."""
-        if self.source is None:
-            return None
-        elif isinstance(self.source, Source):
-            return self.source.id
-        else:
-            assert_never(self.source)
+        return source_id_of(source=self.source)
 
-    def on_mapped_line(self, *, tol: float) -> bool:
+    def on_mapped_line(self, *, tol: float, end_tol: float) -> bool:
         """Whether the slope is real and runs along the mapped line it was imported with, in order.
 
-        Every vertex between its two ends lies within the same-object tolerance of the mapped line, in order along it:
-        the import resamples the line by up to half a routing step and clusters its ends onto shared nodes, so the ends
-        may lie farther off. Only such a slope is skied and built as mapped; an edit that re-routes a real slope's line
-        keeps its source but not this.
+        Every vertex between its two ends lies within the same-object tolerance of the mapped line, in order along it,
+        and each end within the end tolerance: the import resamples the line by up to half a routing step and clusters
+        its ends onto shared nodes, so the ends may lie farther off, never farther than that. The whole line is judged,
+        so a slope without a vertex between its ends is mapped only while its ends are. Only such a slope is skied and
+        built as mapped; an edit that re-routes a real slope's line keeps its source but not this.
 
         Args:
             tol: The same-object tolerance, m.
+            end_tol: The tolerance of an end, m: the merge distance it is clustered within plus the same-object one.
         """
         if self.source is None:
             return False
         elif isinstance(self.source, Source):
             frame = frame_for(lonlat=self.source.line)
             gap, arc = points_to_polyline(
-                points_xy=frame.xy_of(lonlat=self.coords[1:-1, :2]), line_xy=frame.xy_of(lonlat=self.source.line)
+                points_xy=frame.xy_of(lonlat=self.coords[:, :2]), line_xy=frame.xy_of(lonlat=self.source.line)
             )
-            return bool(np.all(gap <= tol) and np.all(np.diff(arc) >= 0))
+            bound = np.full(gap.size, tol)
+            bound[[0, -1]] = end_tol
+            return bool(np.all(gap <= bound) and np.all(np.diff(arc[1:-1]) >= 0))
         else:
             assert_never(self.source)
 
@@ -144,7 +154,8 @@ class Lift:
     """
 
     id: str
-    name: str | None
+    name: str | None  # None: the generated name applies
+    placeholder: bool  # whether the name is a placeholder that waits for the place rule; a set name never is one
     source: Source | None  # None: placed or proposed, not real
     lift_type: LiftType
     bottom: str
@@ -165,12 +176,7 @@ class Lift:
     @property
     def source_id(self) -> str | None:
         """The alpinfans id of a real lift; None for a placed or proposed one."""
-        if self.source is None:
-            return None
-        elif isinstance(self.source, Source):
-            return self.source.id
-        else:
-            assert_never(self.source)
+        return source_id_of(source=self.source)
 
 
 @dataclass(frozen=True, eq=False)
@@ -302,12 +308,20 @@ class Builder:
         s = self.slopes.pop(slope_id)
         if s.source is not None:
             self.deleted.append(Deleted(kind=Kind.SLOPE, source=s.source))
+        elif s.source is None:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(s.source)
 
     def remove_lift(self, *, lift_id: str) -> None:
         """Remove a lift; a real one is remembered as deleted, so it stays deleted after a reload."""
         lift = self.lifts.pop(lift_id)
         if lift.source is not None:
             self.deleted.append(Deleted(kind=Kind.LIFT, source=lift.source))
+        elif lift.source is None:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(lift.source)
 
     def done(self) -> Model:
         """Freeze the copy into a model without unreferenced nodes; an unknown node reference is a broken contract."""

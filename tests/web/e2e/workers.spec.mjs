@@ -1,6 +1,6 @@
 // A route worker answers every route job exactly as the planner answers it in-process, on the same terrain window: the jobs of Connect and Extend give the same result however they are spread over the workers.
 import { DEM_FILE, FIXTURE_HF, HAS_DEM } from "./routes.mjs";
-import { itemAt } from "./helpers.mjs";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import {
   cellRange,
   decodeWindow,
@@ -128,6 +128,10 @@ function installClients() {
     const worker = new Worker(url, { type: "module" });
     if (runtime !== null) {
       worker.postMessage({ runtime });
+    } else if (runtime === null) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     const rpc = createRpc({
       worker,

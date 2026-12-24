@@ -7,7 +7,6 @@ import {
   act,
   appState,
   expectHealthy,
-  itemAt,
   lassoBox,
   loadRow,
   localArea,
@@ -15,6 +14,7 @@ import {
   openApp,
   routesBothWays,
 } from "./helpers.mjs";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import { expect, test } from "@playwright/test";
 import connectCases from "../../../scripts/connect_cases.json" with { type: "json" };
 

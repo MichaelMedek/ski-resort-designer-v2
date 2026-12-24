@@ -172,6 +172,10 @@ const simulatedLane = ({ loop, random, runs, readyAt, withdrawals }) => {
       deliver("inbound", () => {
         if (queue.slice(state.head).every((waiting) => waiting.id !== requestId)) {
           withdrawals.late += 1;
+        } else if (queue.slice(state.head).some((waiting) => waiting.id === requestId)) {
+          // The other case leaves everything as it is.
+        } else {
+          throw new Error("unreachable: the condition holds or not");
         }
         gate.withdraw(requestId);
       });

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 from typing import assert_never
 
+import numpy as np
 import pytest
 
 import skicore
@@ -26,13 +27,13 @@ CPYTHON_ONLY = {"terrain_file.py": {"platformdirs"}}
 
 def _imports(*, path: Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"))
-    out = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            out |= {a.name.split(".")[0] for a in node.names}
-        if isinstance(node, ast.ImportFrom) and node.module is not None and node.level == 0:
-            out.add(node.module.split(".")[0])
-    return out
+    plain = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    froms = {
+        n.module.split(".")[0]
+        for n in ast.walk(tree)
+        if isinstance(n, ast.ImportFrom) and n.module is not None and n.level == 0
+    }
+    return plain | froms
 
 
 @pytest.mark.parametrize("path", sorted(SRC.glob("*.py")), ids=lambda p: p.name)
@@ -149,24 +150,40 @@ def _branch_violations(*, source: str, where: str) -> list[str]:
         for n in ast.walk(tree)
         if isinstance(n, ast.If) and len(n.orelse) == 1 and isinstance(n.orelse[0], ast.If)
     }
-    out: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.IfExp):
-            out.append(f"{where}:{node.lineno}: conditional expression")
-        if isinstance(node, ast.For | ast.AsyncFor | ast.While | ast.Try | ast.TryStar) and node.orelse:
-            out.append(f"{where}:{node.lineno}: {type(node).__name__.lower()} ... else")
-        if isinstance(node, ast.If) and id(node) not in elifs:
-            body = _final_else(node=node)
-            chained = bool(node.orelse) and id(node.orelse[0]) in elifs
-            if body and not _is_unreachable_else(body=body):
-                out.append(f"{where}:{body[0].lineno}: else that is not the unreachable error")
-            if not body and chained:
-                out.append(f"{where}:{node.lineno}: if/elif chain without the unreachable else")
+    nodes = list(ast.walk(tree))
+    loops = (ast.For, ast.AsyncFor, ast.While, ast.Try, ast.TryStar)
+    out = [f"{where}:{n.lineno}: conditional expression" for n in nodes if isinstance(n, ast.IfExp)]
+    out += [
+        f"{where}:{n.lineno}: {type(n).__name__.lower()} ... else" for n in nodes if isinstance(n, loops) and n.orelse
+    ]
+    heads = [n for n in nodes if isinstance(n, ast.If) and id(n) not in elifs]
+    out += [line for n in heads for line in _chain_violations(node=n, elifs=elifs, where=where)]
     return sorted(out, key=lambda line: int(line.split(":")[1]))
+
+
+def _chain_violations(*, node: ast.If, elifs: set[int], where: str) -> list[str]:
+    """The findings of one if/elif chain: an else that does work, or a chain that ends without its else."""
+    body = _final_else(node=node)
+    chained = bool(node.orelse) and id(node.orelse[0]) in elifs
+    working = [f"{where}:{b[0].lineno}: else that is not the unreachable error" for b in [body] if b]
+    working *= bool(body) and not _is_unreachable_else(body=body)
+    open_chain = [f"{where}:{node.lineno}: if/elif chain without the unreachable else"] * (not body and chained)
+    return working + open_chain
 
 
 # The statements a guard `if` ends in: each leaves its block early.
 EXITS = (ast.Return, ast.Raise, ast.Continue, ast.Break)
+
+
+def _one_sided_violations(*, source: str, where: str) -> list[str]:
+    """Every lone `if` that does work: it names one case of a closed set without the other.
+
+    A lone `if` may only guard, which the guard rule judges; one that does work spells out both cases instead and ends
+    in the unreachable else.
+    """
+    tree = ast.parse(source, filename=where)
+    lines = sorted(n.lineno for n in ast.walk(tree) if isinstance(n, ast.If) and not n.orelse and not _is_guard(stmt=n))
+    return [f"{where}:{line}: if that does work without its complementary case" for line in lines]
 
 
 def _is_guard(*, stmt: ast.stmt) -> bool:
@@ -236,13 +253,34 @@ def test_every_else_is_the_unreachable_error_and_no_conditional_expression_exist
 
 
 def test_a_chain_without_its_final_else_and_embedded_python_are_judged() -> None:
-    """Regression: an if/elif chain without an else passed, and Python embedded in a JS module was never read."""
+    """Regression: an if/elif chain without an else passed, and Python embedded in a JS module was never read.
+
+    Regression: a lone `if` that does work passed as if it were a guard, so a one-sided branch followed by ordinary work
+    (`if uphill: xy = xy[::-1]`) slipped through the closed-sets rule.
+    """
     missing = "if a:\n    x = 1\nelif b:\n    x = 2\n"
-    guard = "if a:\n    x = 1\n"
+    one_sided = "if a:\n    x = 1\ng(x)\n"
+    guard = "def f(a):\n    if a:\n        return 1\n    assert_never(a)\n"
+    both = "if a:\n    x = 1\nelif not a:\n    x = 2\nelse:\n    assert_never(a)\n"
     assert _branch_violations(source=missing, where="m") == ["m:1: if/elif chain without the unreachable else"]
-    assert _branch_violations(source=guard, where="m") == []
+    assert _one_sided_violations(source=one_sided, where="m") == [
+        "m:1: if that does work without its complementary case"
+    ]
+    assert _one_sided_violations(source=guard, where="m") == []
+    assert _one_sided_violations(source=both, where="m") == []
     worker = (ROOT / "docs" / "js" / "worker.mjs").read_text(encoding="utf-8")
     assert [m.group(1) for m in EMBEDDED_PYTHON.finditer(worker)]
+
+
+def test_every_if_names_both_cases_or_guards() -> None:
+    """CLAUDE.md core principle 6 for a lone `if` over every project Python source but the hooks."""
+    found = [
+        line
+        for source, where in _python_sources()
+        if not where.startswith(".claude")
+        for line in _one_sided_violations(source=source, where=where)
+    ]
+    assert not found, "\n".join(found)
 
 
 def test_every_guard_is_closed_by_the_unreachable_error() -> None:
@@ -377,15 +415,18 @@ def _bindings(
     *, tree: ast.Module, trees: dict[str, tuple[Path, ast.Module]], top: dict[str, set[str]]
 ) -> tuple[set[str], dict[str, str]]:
     """The names a module binds to project functions, and the names it binds to project modules."""
+    froms = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level == 0]
     own = {d.name for d in _defs(tree=tree)}
-    modules: dict[str, str] = {}
-    for n in ast.walk(tree):
-        if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module in trees:
-            own |= {a.asname or a.name for a in n.names if a.name in top[n.module]}
-        if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module == "skicore":
-            modules |= {a.asname or a.name: f"skicore.{a.name}" for a in n.names if f"skicore.{a.name}" in trees}
-        if isinstance(n, ast.Import):
-            modules |= {a.asname or a.name: a.name for a in n.names if a.name in trees}
+    own |= {a.asname or a.name for n in froms if n.module in trees for a in n.names if a.name in top[n.module]}
+    modules = {
+        a.asname or a.name: f"skicore.{a.name}"
+        for n in froms
+        if n.module == "skicore"
+        for a in n.names
+        if f"skicore.{a.name}" in trees
+    }
+    plain = [n for n in ast.walk(tree) if isinstance(n, ast.Import)]
+    modules |= {a.asname or a.name: a.name for n in plain for a in n.names if a.name in trees}
     return own - set(dir(builtins)), modules
 
 
@@ -403,14 +444,22 @@ def _call_violations() -> list[str]:
     for path, tree in trees.values():
         own, modules = _bindings(tree=tree, trees=trees, top=top)
         where = path.relative_to(ROOT)
-        handed: set[str] = set()
-        for n in (c for c in ast.walk(tree) if isinstance(c, ast.Call)):
-            callee = _callee(func=n.func, own=own, modules=modules, top=top)
-            values = [*n.args, *(k.value for k in n.keywords)]
-            if callee is None:
-                handed |= {v.id for v in values if isinstance(v, ast.Name)}
-            if callee is not None and n.args:
-                out.append(f"{where}:{n.lineno}: positional call of {callee}")
+        calls = [
+            (n, _callee(func=n.func, own=own, modules=modules, top=top))
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+        ]
+        # A name handed to a call of no project function is a callback of that library, whose defaults it sets.
+        handed = {
+            v.id
+            for n, callee in calls
+            if callee is None
+            for v in [*n.args, *(k.value for k in n.keywords)]
+            if isinstance(v, ast.Name)
+        }
+        out += [
+            f"{where}:{n.lineno}: positional call of {callee}" for n, callee in calls if callee is not None and n.args
+        ]
         defaulted = [d for d in _defs(tree=tree) if d.args.defaults or any(x is not None for x in d.args.kw_defaults)]
         out.extend(f"{where}:{d.lineno}: default parameter of {d.name}" for d in defaulted if d.name not in handed)
     return sorted(out)
@@ -419,6 +468,60 @@ def _call_violations() -> list[str]:
 def test_every_project_function_is_called_with_keywords_and_has_no_hidden_default() -> None:
     """CLAUDE.md style: every project-owned function is called with complete, explicit keyword arguments."""
     found = _call_violations()
+    assert not found, "\n".join(found)
+
+
+# The methods of the builtin containers and of numpy arrays: a call of one of them is no call of a project method.
+LIBRARY_METHODS = frozenset(
+    name for kind in (list, tuple, dict, set, str, bytes, np.ndarray) for name in dir(kind) if not name.startswith("_")
+)
+
+
+def _library_names(*, tree: ast.Module, trees: dict[str, tuple[Path, ast.Module]]) -> set[str]:
+    """The names a module binds by importing from outside the project: their attributes are no project methods."""
+    plain = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    froms = [n for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.level == 0 and n.module not in trees]
+    outside = {a.asname or a.name for n in froms if n.module != "skicore" for a in n.names}
+    return (plain | outside) - set(trees)
+
+
+def _method_call_violations() -> list[str]:
+    """Every positional call of a project method, on any receiver but a library module.
+
+    A method shares its name with a builtin container's or a numpy array's only where the project defines no such
+    method under that name for its own objects, so those names are left to the library.
+    """
+    trees = _project_trees()
+    methods = {
+        f.name
+        for _, tree in trees.values()
+        for c in ast.walk(tree)
+        if isinstance(c, ast.ClassDef)
+        for f in c.body
+        if isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef) and not f.name.startswith("__")
+    } - LIBRARY_METHODS
+    out: list[str] = []
+    for path, tree in trees.values():
+        library = _library_names(tree=tree, trees=trees)
+        calls = [
+            n
+            for n in ast.walk(tree)
+            if isinstance(n, ast.Call)
+            and n.args
+            and isinstance(n.func, ast.Attribute)
+            and n.func.attr in methods
+            and not (isinstance(n.func.value, ast.Name) and n.func.value.id in library)
+        ]
+        out += [f"{path.relative_to(ROOT)}:{n.lineno}: positional call of {ast.unparse(n.func)}" for n in calls]
+    return sorted(out)
+
+
+def test_every_project_method_is_called_with_keywords() -> None:
+    """Regression: the keyword rule judged module functions only, so a method took positional arguments unseen.
+
+    The session's protocol table called every session method through `Args.call(s.edit, ...)`, positionally.
+    """
+    found = _method_call_violations()
     assert not found, "\n".join(found)
 
 

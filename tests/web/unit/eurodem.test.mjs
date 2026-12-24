@@ -190,6 +190,10 @@ await test("a header with another grid is a broken contract", async () => {
   for (let entry = 0; entry < entries; entry += 1) {
     if (view.getUint16(10 + 12 * entry, true) === 256) {
       view.setUint16(18 + 12 * entry, DEM.width - 1, true);
+    } else if (view.getUint16(10 + 12 * entry, true) !== 256) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   }
   await assert.rejects(

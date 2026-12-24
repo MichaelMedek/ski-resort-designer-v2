@@ -15,7 +15,7 @@ from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from skicore.areas import AreaData, importable
-from skicore.geo import F64, project_onto_segments
+from skicore.geo import F64, ball_pairs, line_segments, project_onto_segments, segments_cross
 from skicore.graph import Core, SkiGraph
 from skicore.kinds import Kind
 from skicore.loading import Identity, lift_identity, match_sources, source_lines, unique_features
@@ -71,27 +71,17 @@ def _objects(*, model: Model, graph: SkiGraph, core: Core) -> _Objects:
     )
 
 
-def _segments(*, lines: list[F64]) -> tuple[F64, F64, NDArray[np.intp]]:
-    """The segments of plan lines, (x, y) each: their starts, their ends and the line each belongs to."""
-    a = np.vstack([np.zeros((0, 2)), *(x[:-1] for x in lines)])
-    b = np.vstack([np.zeros((0, 2)), *(x[1:] for x in lines)])
-    owner = np.repeat(np.arange(len(lines), dtype=np.intp), [len(x) - 1 for x in lines])
-    return a, b, owner
-
-
 def _projected(*, points: F64, a: F64, b: F64, reach: F64, by_point: bool) -> tuple[NDArray[np.intp], F64]:
     """The distance of every point to every segment whose middle lies within reach, and each pair's query index.
 
     by_point queries around each point (reach per point), otherwise around each segment's middle (reach per segment).
     """
     if by_point:
-        near = cKDTree((a + b) / 2).query_ball_point(points, r=reach)
+        rows, found = ball_pairs(tree=cKDTree((a + b) / 2), points=points, r=reach)
     elif not by_point:
-        near = cKDTree(points).query_ball_point((a + b) / 2, r=reach)
+        rows, found = ball_pairs(tree=cKDTree(points), points=(a + b) / 2, r=reach)
     else:
         assert_never(by_point)
-    rows = np.repeat(np.arange(len(near), dtype=np.intp), [len(x) for x in near])
-    found = np.asarray([k for x in near for k in x], dtype=np.intp)
     if by_point:
         d = project_onto_segments(points_xy=points[rows], a=a[found], b=b[found])[0]
     elif not by_point:
@@ -101,15 +91,16 @@ def _projected(*, points: F64, a: F64, b: F64, reach: F64, by_point: bool) -> tu
     return rows, np.asarray(d, dtype=np.float64)
 
 
-def _line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
-    """Each loose line's least distance to the core's lines: from a vertex of either to a segment of the other.
+def line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
+    """Each loose line's least distance to the core's lines: 0 where they cross, else from a vertex to a segment.
 
     A segment nearer a point than a known bound has its middle within the bound plus half its length, so only those
     segments are projected: the nearest core vertex bounds each loose vertex's search, and the gap found that way
-    bounds the search from the core's vertices back to the loose segments.
+    bounds the search from the core's vertices back to the loose segments. Two lines can cross between their vertices,
+    so segments whose middles lie within their two half lengths are tested for a crossing too.
     """
-    la, lb, lowner = _segments(lines=loose)
-    ca, cb, _ = _segments(lines=own)
+    la, lb, lowner = line_segments(lines=loose)
+    ca, cb, _ = line_segments(lines=own)
     points, vertices = np.vstack(loose), np.vstack(own)
     powner = np.repeat(np.arange(len(loose), dtype=np.intp), [len(x) for x in loose])
     bound, _ = cKDTree(vertices).query(points, k=1)
@@ -120,7 +111,17 @@ def _line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
     back = gap[lowner] + np.hypot(*(lb - la).T) / 2
     rows, d = _projected(points=vertices, a=la, b=lb, reach=back, by_point=False)
     np.minimum.at(gap, lowner[rows], d)
+    np.minimum.at(gap, lowner[_crossing(loose=(la, lb), own=(ca, cb))], 0.0)
     return gap
+
+
+def _crossing(*, loose: tuple[F64, F64], own: tuple[F64, F64]) -> NDArray[np.intp]:
+    """The loose segments that cross a segment of the core's lines, each pair's middles within their half lengths."""
+    la, lb = loose
+    ca, cb = own
+    half = np.hypot(*(lb - la).T) / 2 + float(np.max(np.hypot(*(cb - ca).T))) / 2
+    rows, found = ball_pairs(tree=cKDTree((ca + cb) / 2), points=(la + lb) / 2, r=half)
+    return rows[segments_cross(a0=la[rows], a1=lb[rows], b0=ca[found], b1=cb[found])]
 
 
 def _nearest_core(*, objs: _Objects, graph: SkiGraph, order: list[int]) -> NDArray[np.intp]:
@@ -133,7 +134,7 @@ def _nearest_core(*, objs: _Objects, graph: SkiGraph, order: list[int]) -> NDArr
     gap = np.empty((len(loose), len(order)))
     for rank, label in enumerate(order):
         own = [graph.frame.xy_of(lonlat=objs.lines[k]) for k in np.flatnonzero(objs.label == label).tolist()]
-        gap[:, rank] = _line_gaps(loose=loose, own=own)
+        gap[:, rank] = line_gaps(loose=loose, own=own)
     return np.asarray(np.argmin(gap, axis=1), dtype=np.intp)
 
 
@@ -176,6 +177,10 @@ def _groups(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[s
     loose = np.flatnonzero(objs.label == LOOSE)
     if loose.size:
         owner[loose] = np.asarray(order, dtype=np.int64)[_nearest_core(objs=objs, graph=graph, order=order)]
+    elif not loose.size:
+        pass  # the other case leaves everything as it is
+    else:
+        assert_never(loose.size)
     groups = []
     for label in order:
         own = np.flatnonzero(objs.label == label).tolist()
@@ -226,6 +231,11 @@ def _home_resorts(*, group: CoreGroup, model: Model, homes: Mapping[str, frozens
     for lid in group.lifts:
         if lid in homes:
             votes.update(homes[lid])
+        elif lid not in homes:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return sorted((rid for rid in model.resort_ids if votes[rid] > 0), key=lambda rid: -votes[rid])
 
 
@@ -255,6 +265,10 @@ class _Namer:
             self.places = Tiers(
                 points=place_index(places=layer_places(areas=i.areas)), farther=place_index(places=i.index.places)
             )
+        elif isinstance(self.places, Tiers):
+            pass  # the places are read once
+        else:
+            assert_never(self.places)
         top = max((model.nodes[model.lifts[lid].top] for lid in group.lifts), key=lambda n: n.z)
         # A core is named like a place, never like a facility: the bare place.
         at = top.lonlat.reshape(1, 2)

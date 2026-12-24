@@ -15,7 +15,7 @@ import osmium
 
 from skicore.areas import PLACE_ROW
 from skicore.constants import COORD_DECIMALS, PLACE_TAGS, WINDOW_MARGIN_DEG
-from skicore.geo import F64
+from skicore.geo import F64, points_in_polygon
 from skicore.jsonvalue import Json
 from skicore.kinds import PlaceKind
 from skicore.terrain import Bounds, elevation
@@ -112,6 +112,11 @@ def _place_ways(*, path: Path) -> list[_Way]:
         kind, name = place_kind(tags=w.tags), _named(tags=w.tags)
         if kind is not None and name is not None and len(w.nodes) > 0:
             out.append(_Way(name=name, kind=kind, refs=tuple(r.ref for r in w.nodes)))
+        elif not (kind is not None and name is not None and len(w.nodes) > 0):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return out
 
 
@@ -123,6 +128,11 @@ def _named_nodes(*, path: Path) -> list[OsmPlace]:
         kind, name = place_kind(tags=n.tags), _named(tags=n.tags)
         if kind is not None and name is not None and n.location.valid():
             out.append(OsmPlace(name=name, kind=kind, lon=n.location.lon, lat=n.location.lat))
+        elif not (kind is not None and name is not None and n.location.valid()):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return out
 
 
@@ -147,6 +157,11 @@ def extract_places(*, path: Path) -> Iterator[OsmPlace]:
         if all(r in where for r in w.refs):
             lon, lat = way_point(lonlat=np.asarray([where[r] for r in w.refs], dtype=np.float64))
             yield OsmPlace(name=w.name, kind=w.kind, lon=float(lon), lat=float(lat))
+        elif not (all(r in where for r in w.refs)):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def osm_places(*, paths: list[Path]) -> list[OsmPlace]:
@@ -187,16 +202,11 @@ def read_poly(*, path: Path) -> list[F64]:
 
 def inside_rings(*, lon: F64, lat: F64, rings: list[F64]) -> F64:
     """Whether each point lies inside any of the rings (even-odd rule), as 1.0 or 0.0."""
-    out = np.zeros(lon.shape, dtype=np.float64)
+    points = np.column_stack((lon, lat))
+    inside = np.zeros(lon.shape, dtype=np.bool_)
     for r in rings:
-        x0, y0 = r[:, 0], r[:, 1]
-        x1, y1 = np.roll(x0, -1), np.roll(y0, -1)
-        crosses = (y0[None, :] > lat[:, None]) != (y1[None, :] > lat[:, None])
-        with np.errstate(divide="ignore", invalid="ignore"):
-            at = x0[None, :] + (lat[:, None] - y0[None, :]) * (x1 - x0)[None, :] / (y1 - y0)[None, :]
-        odd = np.sum(crosses & (lon[:, None] < at), axis=1) % 2 == 1
-        out = np.maximum(out, odd.astype(np.float64))
-    return out
+        inside |= points_in_polygon(points_xy=points, polygon_xy=r)
+    return inside.astype(np.float64)
 
 
 def covered(*, box: Box, rings: list[F64]) -> bool:

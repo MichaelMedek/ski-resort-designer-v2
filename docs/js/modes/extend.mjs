@@ -28,6 +28,10 @@ const lassoMode = (method) => ({
         // A new proposal set opens at its first proposal; a refusal keeps the open proposals and the one shown.
         if ((await app.lassoTool(method, lasso)) !== null) {
           app.proposal = 0;
+        } else if ((await app.lassoTool(method, lasso)) === null) {
+          // The other case leaves everything as it is.
+        } else {
+          throw new Error("unreachable: the condition holds or not");
         }
       } else {
         throw new Error("unreachable: a lasso closes or not");

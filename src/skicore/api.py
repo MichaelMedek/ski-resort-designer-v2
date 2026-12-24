@@ -9,7 +9,8 @@ import itertools
 import json
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, replace
-from typing import ParamSpec, TypeVar, assert_never, cast
+from functools import partial
+from typing import TypeVar, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -17,7 +18,7 @@ from numpy.typing import NDArray
 from skicore import edits, extension, landing, project
 from skicore.areas import AreaData, validate
 from skicore.cores import NameInputs, core_names
-from skicore.derive import DeriveCache, Derived, derive, new_cache, renamed, with_names
+from skicore.derive import DeriveCache, Derived, derive, new_cache, own_name, renamed, with_names
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind
@@ -28,6 +29,7 @@ from skicore.jsonvalue import (
     json_nums,
     json_obj,
     json_opt_run_class,
+    json_opt_str,
     json_rows,
     json_str,
     json_strs,
@@ -36,14 +38,15 @@ from skicore.jsonvalue import (
 from skicore.junctions import slope_arc
 from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
 from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
-from skicore.model import Model, empty_model, frozen_map
-from skicore.placeholders import is_placeholder, placeholders
+from skicore.model import Lift, Model, Slope, empty_model, frozen_map
+from skicore.placeholders import placeholders
 from skicore.places import (
     IndexPlaces,
     ObjectNames,
     index_places,
     object_names,
 )
+from skicore.polyline import points_at
 from skicore.progress import CallbackProgress, Progress
 from skicore.propose import Proposal, RouteBatch, accept, proposal_json
 from skicore.route_plan import Criterion, Route, plan, walk_leg
@@ -53,7 +56,6 @@ from skicore.state import StateMeta, ll, state_json
 from skicore.terrain import DemWindow, window_from_meta
 
 Response = dict[str, object]
-P = ParamSpec("P")
 R = TypeVar("R")
 
 
@@ -195,6 +197,10 @@ class Session:
             self.undo_stack.append(
                 UndoStep(model=self.model, areas=dict(self.areas), proposals=self.proposals, accepted=self.accepted)
             )
+        elif not undoable:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(undoable)
         self.model, self.derived = model, derived
         self._open(proposals=proposals, accepted=self.accepted)
         self.pending = None
@@ -232,14 +238,18 @@ class Session:
                     derived=self.derived, areas=areas, names=core_names(groups=self.derived.cores, inputs=inputs)
                 )
                 self.core_memo = memo
+            elif isinstance(memo, CoreMemo):
+                pass  # the memo holds the names of this derivation and these areas
+            else:
+                assert_never(memo)
             return memo.names
         else:
             assert_never(self.derived)
 
     def _placeholder_ids(self) -> list[str]:
         """The objects that hold a placeholder: accepted ones the place rule has not named yet."""
-        slopes = [k for k, s in self.model.slopes.items() if s.name is not None and is_placeholder(name=s.name)]
-        return slopes + [k for k, x in self.model.lifts.items() if x.name is not None and is_placeholder(name=x.name)]
+        slopes = [k for k, s in self.model.slopes.items() if s.placeholder]
+        return slopes + [k for k, x in self.model.lifts.items() if x.placeholder]
 
     def _rename(self) -> None:
         """Give every object that holds a placeholder its place name; the derivation keeps all but the names."""
@@ -247,15 +257,13 @@ class Session:
         if pending:
             slopes, lifts = dict(self.model.slopes), dict(self.model.lifts)
             for k in (k for k in pending if k in slopes):
-                slopes[k] = replace(slopes[k], name=None)
+                slopes[k] = replace(slopes[k], name=None, placeholder=False)
             for k in (k for k in pending if k in lifts):
-                lifts[k] = replace(lifts[k], name=None)
+                lifts[k] = replace(lifts[k], name=None, placeholder=False)
             unnamed = replace(self.model, slopes=frozen_map(d=slopes), lifts=frozen_map(d=lifts))
             names = object_names(model=unnamed, areas=list(self.areas.values()))
             given = {**names.slopes, **names.lifts}
-            derived = self.der()
-            for k in pending:
-                derived = renamed(derived=derived, object_id=k, name=given[k])
+            derived = renamed(derived=self.der(), names={k: given[k] for k in pending})
             self.model, self.derived = with_names(model=unnamed, names=names), derived
             self.version += 1
         elif not pending:
@@ -417,35 +425,34 @@ class Session:
         )
         return self._commit_model(res=res)
 
-    def edit(self, *, object_id: str, name: str, difficulty: RunClass | None, capacity: float | None) -> Response:
-        """Set an object's name, and a slope's difficulty or a lift's capacity."""
-        if not name.strip():
-            msg = "an empty name never reaches the planner"
-            raise ContractError(msg)
-        elif name.strip():
-            res = edits.edit(
-                model=self.model,
-                object_id=object_id,
-                name=name.strip(),
-                difficulty=difficulty,
-                capacity=capacity,
-            )
-            if res.kind == Outcome.REFUSED:
-                return self._renamed_despite(refused=res, object_id=object_id, name=name.strip())
-            elif res.kind == Outcome.DONE:
-                return self._commit_named(res=res, object_id=object_id, name=name.strip())
-            else:
-                assert_never(res)
+    def edit(
+        self, *, object_id: str, name: str | None, difficulty: RunClass | None, capacity: float | None
+    ) -> Response:
+        """Set an object's name, and a slope's difficulty or a lift's capacity; None keeps the current one.
+
+        A name comes only once typed, so a stale one never replaces the background naming's; a rename always succeeds,
+        also beside a refused capacity.
+        """
+        typed = _typed_name(name=name)
+        res = edits.edit(model=self.model, object_id=object_id, name=typed, difficulty=difficulty, capacity=capacity)
+        if res.kind == Outcome.REFUSED:
+            return self._renamed_despite(refused=res, object_id=object_id, name=typed)
+        elif res.kind == Outcome.DONE:
+            return self._commit_named(res=res, object_id=object_id)
         else:
-            msg = f"unreachable: name {name!r} is blank or not"
-            raise ValueError(msg)
+            assert_never(res)
 
-    def _renamed_despite(self, *, refused: Refusal, object_id: str, name: str) -> Response:
-        """An invalid capacity is refused with its reason, while the typed name is set on its own all the same."""
-        named = edits.edit(model=self.model, object_id=object_id, name=name, difficulty=None, capacity=None)
-        return {**self._commit_named(res=named, object_id=object_id, name=name), **self._refused(r=refused)}
+    def _renamed_despite(self, *, refused: Refusal, object_id: str, name: str | None) -> Response:
+        """An invalid capacity is refused with its reason, while a typed name is set on its own all the same."""
+        if name is None:
+            return self._refused(r=refused)
+        elif isinstance(name, str):
+            named = edits.edit(model=self.model, object_id=object_id, name=name, difficulty=None, capacity=None)
+            return {**self._commit_named(res=named, object_id=object_id), **self._refused(r=refused)}
+        else:
+            assert_never(name)
 
-    def _commit_named(self, *, res: Done[Model] | Refusal, object_id: str, name: str) -> Response:
+    def _commit_named(self, *, res: Done[Model] | Refusal, object_id: str) -> Response:
         """Commit an edit of an object's properties, keeping the derivation where only its name changed."""
         if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
@@ -453,7 +460,8 @@ class Session:
             name_only = self._name_only(edited=res.value, object_id=object_id)
             if name_only:
                 # A name feeds no other derived quantity, so the derivation is kept and only the name changes.
-                derived = renamed(derived=self.der(), object_id=object_id, name=name)
+                name = own_name(name=_object(model=res.value, object_id=object_id).name, object_id=object_id)
+                derived = renamed(derived=self.der(), names={object_id: name})
                 self._keep(model=res.value, derived=derived, undoable=True, proposals=self.proposals)
                 return self._ok()
             elif not name_only:
@@ -511,12 +519,10 @@ class Session:
             assert_never(res)
 
     def _merge_drop(self, *, model: Model, node_id: str, near: str | None) -> Done[Model] | Refusal:
-        """The moved design with the dragged node merged into the node it was dropped on.
+        """The moved design with the dragged node merged into the node it was dropped on: a drop is a connection.
 
-        A drop onto a node or a slope's line is a connection. Where every slope at the dragged node detached, nothing
-        is left to connect there, so the whole drag is refused rather than applied without the connection; where the
-        slope ending at the node dropped on followed the dragged node as a walk partner, that node is gone and the two
-        are already joined.
+        A drag whose every slope detached has nothing left to connect and is refused; a node dropped on that followed
+        the drag as a walk partner is gone, the two already joined.
         """
         if near is None:
             return Done(value=model)
@@ -532,9 +538,8 @@ class Session:
     def _landing(self, *, model: Model, at: F64, besides: frozenset[str]) -> tuple[Model, str | None, F64]:
         """Where a dragged node or a placed station lands, and the design it lands in.
 
-        On the nearest node within the merge distance, else on the nearest slope's line within it, split there by a
-        new node or, within the merge distance along the line of one of its chain nodes, on that node; else where it
-        was dropped or clicked.
+        On the nearest node within the merge distance, else on the nearest slope's line within it (split there, or on
+        its chain node within the merge distance along it), else where it was dropped or clicked.
 
         Args:
             model: The design.
@@ -844,6 +849,7 @@ class Session:
         self.window = None
         self._set_window(dem_meta=dem_meta, buf=buf)
         project.check_heights(model=stored, window=self.win())
+        project.check_ends(model=stored, rules=self.rules)
         model = project.rematch(
             stored=stored,
             areas=data,
@@ -903,7 +909,7 @@ def _route_json(*, model: Model, derived: Derived, route: Route, criteria: list[
             s0, s1 = g.edge_s0.item(e), g.edge_s1.item(e)
             # This sub-edge's stretch from its exact ends: an attachment point lies between vertices.
             at = np.concatenate(([s0], cum[(cum > s0) & (cum < s1)], [s1]))
-            coords += ll(a=np.column_stack(tuple(np.interp(at, cum, s.coords[:, k]) for k in range(3))))
+            coords += ll(a=points_at(xy=s.coords, arc=cum, at=at))
             steps.append({"kind": "slope", "id": s.id})
         elif kind in {EdgeKind.LIFT, EdgeKind.LIFT_DOWN}:
             geo = derived.lifts[g.edge_entity[e]].geo
@@ -959,6 +965,10 @@ class Args:
     def text(self, *, key: str) -> str:
         """A text argument."""
         return json_str(value=self._get(key=key), where=self._where(key=key))
+
+    def opt_text(self, *, key: str) -> str | None:
+        """A text argument or null."""
+        return json_opt_str(value=self._get(key=key), where=self._where(key=key))
 
     def opt_run_class(self, *, key: str) -> RunClass | None:
         """A run class name or null."""
@@ -1018,67 +1028,78 @@ class Args:
         """The terrain buffer, where a request needs it only with terrain metadata."""
         return self.buf
 
-    def call(self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs) -> R:
-        """Call the method once every argument is read: any argument it did not read is a broken message."""
+    def call(self, *, fn: Callable[[], R]) -> R:
+        """Call the method, bound to its keyword arguments, once every argument is read: an unread one is broken.
+
+        The arguments are read before this call, where the method is bound to them, so every one is checked here.
+        """
         if self.read != set(self.raw):
             msg = f"{self.method}: arguments {sorted(self.raw)} do not match {sorted(self.read)}"
             raise ContractError(msg)
         elif self.read == set(self.raw):
-            return fn(*args, **kwargs)
+            return fn()
         else:
             msg = f"unreachable: {self.method} read its arguments or not"
             raise ValueError(msg)
 
 
 METHODS: dict[str, Callable[[Session, Args], Response]] = {
-    "boot": lambda s, q: q.call(s.boot, index=q.objects(key="index")),
+    "boot": lambda s, q: q.call(fn=partial(s.boot, index=q.objects(key="index"))),
     "load_areas": lambda s, q: q.call(
-        s.load_areas, areas=q.objects(key="areas"), dem_meta=q.obj(key="dem_meta"), buf=q.buffer()
+        fn=partial(s.load_areas, areas=q.objects(key="areas"), dem_meta=q.obj(key="dem_meta"), buf=q.buffer())
     ),
-    "set_dem": lambda s, q: q.call(s.set_dem, dem_meta=q.obj(key="dem_meta"), buf=q.buffer()),
-    "route_slope": lambda s, q: q.call(s.route_slope, sketch=q.points(key="sketch")),
+    "set_dem": lambda s, q: q.call(fn=partial(s.set_dem, dem_meta=q.obj(key="dem_meta"), buf=q.buffer())),
+    "route_slope": lambda s, q: q.call(fn=partial(s.route_slope, sketch=q.points(key="sketch"))),
     "place_lift": lambda s, q: q.call(
-        s.place_lift, a=q.point(key="a"), b=q.point(key="b"), lift_type=q.text(key="type")
+        fn=partial(s.place_lift, a=q.point(key="a"), b=q.point(key="b"), lift_type=q.text(key="type"))
     ),
     "change_lift_type": lambda s, q: q.call(
-        s.change_lift_type, lift_id=q.text(key="lift_id"), lift_type=q.text(key="type")
+        fn=partial(s.change_lift_type, lift_id=q.text(key="lift_id"), lift_type=q.text(key="type"))
     ),
     "edit": lambda s, q: q.call(
-        s.edit,
-        object_id=q.text(key="object_id"),
-        name=q.text(key="name"),
-        difficulty=q.opt_run_class(key="difficulty"),
-        capacity=q.opt_number(key="capacity"),
+        fn=partial(
+            s.edit,
+            object_id=q.text(key="object_id"),
+            name=q.opt_text(key="name"),
+            difficulty=q.opt_run_class(key="difficulty"),
+            capacity=q.opt_number(key="capacity"),
+        )
     ),
-    "delete_object": lambda s, q: q.call(s.delete_object, object_id=q.text(key="object_id")),
-    "move_node": lambda s, q: q.call(s.move_node, node_id=q.text(key="node_id"), to=q.point(key="to")),
-    "merge_nodes": lambda s, q: q.call(s.merge_nodes, node_ids=q.texts(key="node_ids")),
-    "delete_nodes": lambda s, q: q.call(s.delete_nodes, node_ids=q.texts(key="node_ids")),
-    "cut_connection": lambda s, q: q.call(s.cut_connection, a=q.text(key="a"), b=q.text(key="b")),
-    "insert_node": lambda s, q: q.call(s.insert_node, object_id=q.text(key="object_id"), at=q.point(key="at")),
+    "delete_object": lambda s, q: q.call(fn=partial(s.delete_object, object_id=q.text(key="object_id"))),
+    "move_node": lambda s, q: q.call(fn=partial(s.move_node, node_id=q.text(key="node_id"), to=q.point(key="to"))),
+    "merge_nodes": lambda s, q: q.call(fn=partial(s.merge_nodes, node_ids=q.texts(key="node_ids"))),
+    "delete_nodes": lambda s, q: q.call(fn=partial(s.delete_nodes, node_ids=q.texts(key="node_ids"))),
+    "cut_connection": lambda s, q: q.call(fn=partial(s.cut_connection, a=q.text(key="a"), b=q.text(key="b"))),
+    "insert_node": lambda s, q: q.call(
+        fn=partial(s.insert_node, object_id=q.text(key="object_id"), at=q.point(key="at"))
+    ),
     "route_path": lambda s, q: q.call(
-        s.route_path, frame=q.point(key="frame"), sketch=q.points(key="sketch"), run_class=q.text(key="run_class")
+        fn=partial(
+            s.route_path, frame=q.point(key="frame"), sketch=q.points(key="sketch"), run_class=q.text(key="run_class")
+        )
     ),
-    "accept": lambda s, q: q.call(s.accept, proposal_ids=q.texts(key="proposal_ids")),
-    "name_objects": lambda s, q: q.call(s.name_objects),
-    "discard_proposals": lambda s, q: q.call(s.discard_proposals, proposal_ids=q.texts(key="proposal_ids")),
-    "route_plan": lambda s, q: q.call(s.route_plan, start=q.text(key="start"), end=q.text(key="end")),
-    "confirm_edit": lambda s, q: q.call(s.confirm_edit),
-    "undo": lambda s, q: q.call(s.undo),
-    "save": lambda s, q: q.call(s.save),
-    "design_summary": lambda s, q: q.call(s.design_summary, project_json=q.text(key="project_json")),
+    "accept": lambda s, q: q.call(fn=partial(s.accept, proposal_ids=q.texts(key="proposal_ids"))),
+    "name_objects": lambda s, q: q.call(fn=s.name_objects),
+    "discard_proposals": lambda s, q: q.call(fn=partial(s.discard_proposals, proposal_ids=q.texts(key="proposal_ids"))),
+    "route_plan": lambda s, q: q.call(fn=partial(s.route_plan, start=q.text(key="start"), end=q.text(key="end"))),
+    "confirm_edit": lambda s, q: q.call(fn=s.confirm_edit),
+    "undo": lambda s, q: q.call(fn=s.undo),
+    "save": lambda s, q: q.call(fn=s.save),
+    "design_summary": lambda s, q: q.call(fn=partial(s.design_summary, project_json=q.text(key="project_json"))),
     "load_project": lambda s, q: q.call(
-        s.load_project,
-        project_json=q.text(key="project_json"),
-        areas=q.objects(key="areas"),
-        dem_meta=q.opt_obj(key="dem_meta"),
-        buf=q.opt_buffer(),
+        fn=partial(
+            s.load_project,
+            project_json=q.text(key="project_json"),
+            areas=q.objects(key="areas"),
+            dem_meta=q.opt_obj(key="dem_meta"),
+            buf=q.opt_buffer(),
+        )
     ),
 }
 # Requests that hand out route batches while they run.
 STEPPED: dict[str, Callable[[Session, Args], Generator[RouteBatch, list[F64 | None], Response]]] = {
-    "extend": lambda s, q: q.call(s.extend, lasso=q.points(key="lasso")),
-    "connect": lambda s, q: q.call(s.connect, lasso=q.points(key="lasso")),
+    "extend": lambda s, q: q.call(fn=partial(s.extend, lasso=q.points(key="lasso"))),
+    "connect": lambda s, q: q.call(fn=partial(s.connect, lasso=q.points(key="lasso"))),
 }
 assert not set(STEPPED) & set(METHODS)
 
@@ -1104,6 +1125,34 @@ def new_session(*, rules_json: str, progress: Callable[[str, float], None]) -> S
     )
 
 
+def _typed_name(*, name: str | None) -> str | None:
+    """The name the user typed, trimmed; None when the edit leaves the name alone. A blank one never arrives."""
+    if name is None:
+        return None
+    elif not name.strip():
+        msg = "an empty name never reaches the planner"
+        raise ContractError(msg)
+    elif name.strip():
+        return name.strip()
+    else:
+        msg = f"unreachable: name {name!r} is blank or not"
+        raise ValueError(msg)
+
+
+def _object(*, model: Model, object_id: str) -> Slope | Lift:
+    """The slope or lift of an id; any other id is a broken contract."""
+    if object_id in model.slopes:
+        return model.slopes[object_id]
+    elif object_id in model.lifts:
+        return model.lifts[object_id]
+    elif object_id not in model.lifts:
+        msg = f"unknown object {object_id}"
+        raise ContractError(msg)
+    else:
+        msg = f"unreachable: {object_id} is a lift or not"
+        raise ValueError(msg)
+
+
 def _placeholder_names(*, model: Model) -> ObjectNames:
     """A placeholder for every unnamed object of an accepted model, unique among the names the model holds."""
     kinds = {k: Kind.SLOPE.value for k, s in model.slopes.items() if s.name is None}
@@ -1114,6 +1163,7 @@ def _placeholder_names(*, model: Model) -> ObjectNames:
     return ObjectNames(
         slopes={k: n for k, n in given.items() if k in model.slopes},
         lifts={k: n for k, n in given.items() if k in model.lifts},
+        placeholders=frozenset(given),
     )
 
 

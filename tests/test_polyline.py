@@ -3,7 +3,7 @@
 
 import tracemalloc
 from itertools import starmap
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, assert_never, cast
 
 import numpy as np
 import pytest
@@ -23,6 +23,10 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
     from skicore.geo import F64
+elif not TYPE_CHECKING:
+    pass  # the other case leaves everything as it is
+else:
+    assert_never(TYPE_CHECKING)
 
 
 def test_the_steepest_window_ending_at_a_vertex_is_found() -> None:

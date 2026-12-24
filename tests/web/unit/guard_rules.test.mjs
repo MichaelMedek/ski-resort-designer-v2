@@ -29,7 +29,13 @@ const CASES = [
   ["function f(a) {\nconst x = g();\nif (a) { return x; }\nif (!a) { return 2; }\nthrow unreachable(a);\n}", []],
   ["function f(a) {\nif (a) { return 1; }\nthrow new Error(`unreachable: a`);\n}", []],
   ["function f(a) {\nif (a) { return 1; } else if (!a) { return 2; } else { throw new Error('unreachable'); }\n}", []],
-  ["function f(a) {\nlet x = 0;\nif (a) { x = 1; }\nreturn x;\n}", []],
+  // Regression: a lone if that does work passed as if it were a guard, a one-sided branch outside the closed-sets rule.
+  ["function f(a) {\nlet x = 0;\nif (a) { x = 1; }\nreturn x;\n}", [3]],
+  ["function f(a) {\nif (a) { g(); } else if (b) { h(); }\n}", [2]],
+  [
+    "function f(a) {\nlet x = 0;\nif (a) { x = 1; } else if (!a) { x = 2; } else { throw unreachable(a); }\nreturn x;\n}",
+    [],
+  ],
   ["for (const x of xs) {\nif (x) { continue; } else if (!x) { g(x); } else { throw unreachable(x); }\n}", []],
 ];
 

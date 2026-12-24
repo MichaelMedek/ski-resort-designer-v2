@@ -17,8 +17,6 @@ from sets import area, area_frame, area_window, report
 
 from skicore.classify import classify
 from skicore.constants import (
-    DEM_CELL_ARCSEC,
-    METRES_PER_DEG,
     PROTOCOL_SEED,
     RESAMPLE_SKETCH_POINTS,
     ROUTER_SEARCH_RUNS,
@@ -33,10 +31,14 @@ from skicore.kinds import RUN_CLASS_ORDER, RunClass
 from skicore.polyline import LineMeasure, mean_deviation, resample_n
 from skicore.router import Corridor, RoutedRun, build_corridor, finish_line, route_class
 from skicore.rules import Rules, load_rules
-from skicore.terrain import ARCSEC_PER_DEG, DemWindow, coverage
+from skicore.terrain import CELL_NS_M, DemWindow, coverage
 
 if TYPE_CHECKING:
     from learn import LearnRun
+elif not TYPE_CHECKING:
+    pass  # the names serve only as annotations, so nothing is imported at run time
+else:
+    assert_never(TYPE_CHECKING)
 
 SEARCHED = (
     "router_w_cross",
@@ -53,9 +55,8 @@ SEARCHED = (
 )
 # CHOICE protocol, terrain resolution: the routing step lies between half the finer DEM post spacing (the east-west
 # one, at the coverage's northern edge) and half the coarser (north-south) spacing, two samples per post spacing.
-_POST_SPACING_M = DEM_CELL_ARCSEC / ARCSEC_PER_DEG * METRES_PER_DEG
-STEP_FLOOR_M = _POST_SPACING_M * math.cos(math.radians(coverage().north)) / 2.0
-STEP_CEILING_M = _POST_SPACING_M / 2.0
+STEP_FLOOR_M = CELL_NS_M * math.cos(math.radians(coverage().north)) / 2.0
+STEP_CEILING_M = CELL_NS_M / 2.0
 GRID_RUNS = 40
 WORKERS = 8
 SEARCH_PASSES = 2
@@ -364,6 +365,11 @@ def coordinate_search(*, fit: Fit, cal: Calibration, sample: list[Sample]) -> tu
                         line=f"  router search: {k} -> {trial[k]:.4g}, median {s.median:.1f} m, "
                         f"cross gap {s.cross:.2f} %, earth gap {s.earth:.1f} m, routed {s.routed}"
                     )
+                elif not (s.routed >= best.routed and _relative(s=s, start=start) < _relative(s=best, start=start)):
+                    pass  # the other case leaves everything as it is
+                else:
+                    msg = "unreachable: the condition holds or not"
+                    raise ValueError(msg)
     objective = (
         "coordinate search: median distance, mean cross-slope gap and mean earthwork gap of re-routed to real "
         "learning runs, each relative to its start, routed count kept"

@@ -36,6 +36,10 @@ from skicore.terrain import Bounds, DemRect, DemWindow, cell_range
 
 if TYPE_CHECKING:
     import http.client
+elif not TYPE_CHECKING:
+    pass  # the names serve only as annotations, so nothing is imported at run time
+else:
+    assert_never(TYPE_CHECKING)
 
 APP_DIR = "AlpinArchitect"
 HTTPS: Final = "https://"
@@ -385,6 +389,10 @@ def lzw_decode(*, data: bytes, size: int) -> bytes:
                 entry = table[code]
                 if prev:
                     table.append(prev + entry[:1])
+                elif not prev:
+                    pass  # the other case leaves everything as it is
+                else:
+                    assert_never(prev)
             elif code == len(table) and prev:
                 entry = prev + prev[:1]
                 table.append(entry)

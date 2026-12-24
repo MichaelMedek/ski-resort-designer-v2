@@ -19,7 +19,7 @@ from skicore.geo import F64, frame_for, pair_distance, project_onto_segments
 from skicore.glide import AT_REST, push_head
 from skicore.junctions import crossings, runs_of, search_of
 from skicore.model import Builder, Model, Node, Slope
-from skicore.polyline import cumulative_length, measure, points_to_polyline, resample
+from skicore.polyline import cumulative_length, measure, points_at, points_to_polyline, resample
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation
 from skicore.walks import Pairs, walk_directions
@@ -73,7 +73,7 @@ def _landing(*, slope: Slope, at: F64) -> tuple[F64, float]:
     p = frame.xy_of(lonlat=at[None, :])
     _, s_proj = points_to_polyline(points_xy=p, line_xy=line)
     cum = cumulative_length(xy=line)
-    foot = np.column_stack([np.interp(s_proj, cum, line[:, 0]), np.interp(s_proj, cum, line[:, 1])])
+    foot = points_at(xy=line, arc=cum, at=s_proj)
     return frame.lonlat_of(xy=foot)[0], float(s_proj[0])
 
 
@@ -404,6 +404,16 @@ def shared_crossings(*, model: Model, window: DemWindow, spacing: float) -> Mode
     Returns:
         The design with a shared node at each crossing.
     """
+    # A node at one crossing sets the other slope's vertex on it, a hair off its line, which can make a new touch next
+    # to it: the crossings are joined again until none is left, so joining a design once more changes nothing.
+    out, joined = _crossings_joined(model=model, window=window, spacing=spacing)
+    while joined:
+        out, joined = _crossings_joined(model=out, window=window, spacing=spacing)
+    return out
+
+
+def _crossings_joined(*, model: Model, window: DemWindow, spacing: float) -> tuple[Model, bool]:
+    """The design with a shared node at every crossing found in it, and whether it had any."""
     ids = sorted(model.nodes)
     runs = runs_of(model=model, index={n: k for k, n in enumerate(ids)})
     cross = crossings(search=search_of(runs=runs, nodes=model.lonlats(ids=ids)), spacing=spacing)
@@ -411,7 +421,7 @@ def shared_crossings(*, model: Model, window: DemWindow, spacing: float) -> Mode
     for k in range(cross.on_a.run.size):
         pair = (runs.ids[cross.on_a.run.item(k)], runs.ids[cross.on_b.run.item(k)])
         out = _crossed(model=out, slopes=pair, at=cross.on_a.lonlat[k, :], window=window)
-    return out
+    return out, bool(cross.on_a.run.size)
 
 
 def _crossed(*, model: Model, slopes: tuple[str, str], at: F64, window: DemWindow) -> Model:
@@ -470,6 +480,7 @@ def _split_by(*, b: Builder, slope: tuple[Slope, int], nid: str) -> EditResult:
         b.slopes[s.id] = Slope(
             id=s.id,
             name=s.name,
+            placeholder=s.placeholder,
             source=s.source,
             nodes=(*s.nodes[:j], nid, *s.nodes[j:]),
             breaks=tuple(sorted([*s.breaks, k])),

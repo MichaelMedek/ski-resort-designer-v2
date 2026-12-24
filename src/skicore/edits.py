@@ -6,7 +6,7 @@ Each returns a new model (or EditResult) as Done, or a Refusal that leaves the s
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Final, assert_never
+from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
@@ -43,6 +43,7 @@ from skicore.terrain import DemWindow, elevation, gradient_at
 
 SKETCH_MIN_POINTS: Final = 2  # a sketch needs two distinct points
 SOLE_SEGMENT_NODES: Final = 2  # a slope of one segment has its two end nodes only
+Named = TypeVar("Named", Slope, Lift)  # an object that carries a name
 
 
 @dataclass(frozen=True, eq=False)
@@ -225,14 +226,15 @@ def assemble(*, b: Builder, base: Slope, chain: tuple[list[str], list[F64]], kee
     coords = np.vstack([segs[0]] + [s[1:] for s in segs[1:]])
     breaks = np.concatenate([[0], np.cumsum([len(s) - 1 for s in segs])]).astype(int)
     if keep_id:
-        sid, name, source = base.id, base.name, base.source
+        sid, name, placeholder, source = base.id, base.name, base.placeholder, base.source
     elif not keep_id:
-        sid, name, source = b.new_slope_id(), None, None
+        sid, name, placeholder, source = b.new_slope_id(), None, False, None
     else:
         assert_never(keep_id)
     b.slopes[sid] = Slope(
         id=sid,
         name=name,
+        placeholder=placeholder,
         source=source,
         nodes=tuple(nodes),
         breaks=tuple(int(x) for x in breaks),
@@ -382,6 +384,10 @@ def _snap_sketch(*, model: Model, frame: LocalFrame, xy: F64, ends: list[str | N
     for i, n in ((0, ends[0]), (-1, ends[1])):
         if n is not None:
             xy[i] = frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0]
+        elif n is None:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(n)
 
 
 def _snap_line(*, model: Model, ll: F64, ends: list[str | None]) -> None:
@@ -389,6 +395,10 @@ def _snap_line(*, model: Model, ll: F64, ends: list[str | None]) -> None:
     for n, k in ((ends[0], 0), (ends[1], -1)):
         if n is not None:
             ll[k] = model.nodes[n].lonlat
+        elif n is None:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(n)
 
 
 def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sketch: F64) -> Done[EditResult]:
@@ -399,6 +409,7 @@ def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sk
     b.slopes[sid] = Slope(
         id=sid,
         name=None,
+        placeholder=False,
         source=None,
         nodes=(chain[0], chain[1]),
         breaks=(0, len(ll) - 1),
@@ -531,6 +542,7 @@ def _new_lift(
     bld.lifts[lid] = Lift(
         id=lid,
         name=None,
+        placeholder=False,
         source=None,
         lift_type=lift_type,
         bottom=bottom,
@@ -654,10 +666,20 @@ def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: Ed
         assert_never(refused)
 
 
+def _with_name(*, obj: Named, name: str | None) -> Named:
+    """The object with the name the user set, which is never a placeholder; None keeps its name as it is."""
+    if name is None:
+        return obj
+    elif isinstance(name, str):
+        return replace(obj, name=name, placeholder=False)
+    else:
+        assert_never(name)
+
+
 def edit(
-    *, model: Model, object_id: str, name: str, difficulty: RunClass | None, capacity: float | None
+    *, model: Model, object_id: str, name: str | None, difficulty: RunClass | None, capacity: float | None
 ) -> Done[Model] | Refusal:
-    """Set an object's name, and a slope's difficulty or a lift's capacity when given (None keeps the current value).
+    """Set an object's name, and a slope's difficulty or a lift's capacity, when given (None keeps the current value).
 
     A set value holds until an edit changes the geometry. A capacity is a whole positive number of persons per hour;
     any other is refused, and that refusal is the only one.
@@ -665,23 +687,25 @@ def edit(
     b = Builder.of(model=model)
     _known_object(model=model, object_id=object_id)
     if object_id in b.slopes:
+        slope = _with_name(obj=b.slopes[object_id], name=name)
         if capacity is not None:
             msg = "a slope has no capacity to set"
             raise ContractError(msg)
         elif difficulty is None:
-            b.slopes[object_id] = replace(b.slopes[object_id], name=name)
+            b.slopes[object_id] = slope
         elif isinstance(difficulty, RunClass):
-            b.slopes[object_id] = replace(b.slopes[object_id], name=name, difficulty=difficulty)
+            b.slopes[object_id] = replace(slope, difficulty=difficulty)
         else:
             assert_never(difficulty)
     elif object_id in b.lifts:
+        lift = _with_name(obj=b.lifts[object_id], name=name)
         if difficulty is not None:
             msg = "a lift has no difficulty to set"
             raise ContractError(msg)
         elif capacity is None:
-            b.lifts[object_id] = replace(b.lifts[object_id], name=name)
+            b.lifts[object_id] = lift
         elif published_valid(value=capacity) and float(capacity).is_integer():
-            b.lifts[object_id] = replace(b.lifts[object_id], name=name, capacity=capacity)
+            b.lifts[object_id] = replace(lift, capacity=capacity)
         elif not (published_valid(value=capacity) and float(capacity).is_integer()):
             return Refusal(reason=RefusalReason.INVALID_CAPACITY, detail={"capacity": capacity})
         else:
@@ -750,12 +774,11 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, ctx: EditContext) ->
             detached = True
             a2 = _left_end(b=b, node=a, moved=moved, at=seg[0])
             z2 = _left_end(b=b, node=z, moved=moved, at=seg[-1])
-            if a2 != a:
-                pieces.append(([a2], []))
+            # A left end that is a new node starts a piece of its own, before and after the kept segment.
+            pieces.extend([([a2], [])] * (a2 != a))
             pieces[-1][0].append(z2)
             pieces[-1][1].append(seg)
-            if z2 != z:
-                pieces.append(([z], []))
+            pieces.extend([([z], [])] * (z2 != z))
         else:
             assert_never(new)
     del b.slopes[slope.id]
@@ -982,6 +1005,11 @@ def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], ctx: EditContext
         new: F64 | None = seg
         if not (np.array_equal(seg[0, :2], start) and np.array_equal(seg[-1, :2], end)):
             new = route_segment(seg=seg, start=start, end=end, run_class=run_class, ctx=ctx)
+        elif np.array_equal(seg[0, :2], start) and np.array_equal(seg[-1, :2], end):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
         if new is None:
             return Refusal(reason=RefusalReason.MERGE_NO_DESCENT, detail={})
         elif isinstance(new, np.ndarray):
@@ -1089,6 +1117,11 @@ def _merge_at(*, model: Model, node_ids: list[str], med: F64, z: float, ctx: Edi
         for n in node_ids:
             if n != target:
                 del b.nodes[n]
+            elif n == target:
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
         return _merge_lifts(b=b, before=model.nodes, group=group, had=had, ctx=ctx)
     else:
         assert_never(refused)

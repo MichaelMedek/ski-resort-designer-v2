@@ -3,12 +3,14 @@
 
 import math
 
+import pytest
 from build_data import Build, GeoFeature, attach_unassigned, searchable
 from conftest import load_area
 from sets import HF_DIR, index_json
 
 from skicore.areas import validate
 from skicore.constants import METRES_PER_DEG
+from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, json_str, load_json
 
 MERGE_M = 44.0
@@ -78,3 +80,18 @@ def test_the_built_index_lists_exactly_the_written_areas_a_search_offers() -> No
     assert listed <= set(written)
     offered = {aid for aid, p in written.items() if searchable(area=validate(geojson=load_json(text=p.read_text())))}
     assert offered == listed
+
+
+def test_a_text_the_source_omits_is_null_and_loads_while_an_identity_never_is() -> None:
+    # Regression: the build writes null for a contract text the tiles omit, while the import and the browser took
+    # every text for a string and crashed on such a file; only a feature's identity and a lift's type are required.
+    area = load_area(name="hochzeiger")
+    feats = [json_obj(value=f, where="f") for f in json_arr(value=area["features"], where="features")]
+    run = next(f for f in feats if json_obj(value=f["properties"], where="p")["kind"] == "run")
+    props = json_obj(value=run["properties"], where="p")
+    unnamed = {**run, "properties": {**props, "name": None, "ref": None, "groom": None}}
+    loaded = validate(geojson={**area, "features": [unnamed]})
+    assert [r.name for r in loaded.runs] == [None]
+    anonymous = {**run, "properties": {**props, "id": None}}
+    with pytest.raises(ContractError):
+        validate(geojson={**area, "features": [anonymous]})

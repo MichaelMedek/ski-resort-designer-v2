@@ -12,12 +12,21 @@ from typing import Final, assert_never, cast
 import numpy as np
 from numpy.typing import NDArray
 
-from skicore.constants import DEM_CELL_ARCSEC, DEM_HEIGHT, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, DEM_WIDTH, PERCENT
+from skicore.constants import (
+    DEM_CELL_ARCSEC,
+    DEM_HEIGHT,
+    DEM_TIE_X_ARCSEC,
+    DEM_TIE_Y_ARCSEC,
+    DEM_WIDTH,
+    METRES_PER_DEG,
+    PERCENT,
+)
 from skicore.errors import ContractError
-from skicore.geo import F64, LocalFrame
+from skicore.geo import F64, LocalFrame, bearing_of
 from skicore.jsonvalue import Json, json_arr, json_int, json_obj
 
 ARCSEC_PER_DEG: Final = 3600.0
+CELL_NS_M: Final = METRES_PER_DEG * DEM_CELL_ARCSEC / ARCSEC_PER_DEG  # a DEM cell's north-south side at any latitude, m
 GRID_NDIM: Final = 2  # a DEM window and a terrain grid are 2-D
 
 
@@ -343,7 +352,7 @@ class TerrainGrid:
 
 def fall_bearing(*, gx: F64, gy: F64) -> F64:
     """The fall-line bearing of terrain gradients, degrees clockwise from north."""
-    return np.asarray(np.mod(np.degrees(np.arctan2(-gx, -gy)), 360.0))
+    return bearing_of(dx=-gx, dy=-gy)
 
 
 def along_cross(*, gx: F64, gy: F64, ux: F64, uy: F64) -> tuple[F64, F64]:

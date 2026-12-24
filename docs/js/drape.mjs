@@ -115,11 +115,11 @@ const boxSum = (table, width, row, column, span) =>
 
 /**
  * Whether the mesh under each texel of the tile rests on data alone, so the drape may show there.
- * @param {{valid: Uint8Array, side: number, texels: number}} grid - the validity grid of the tile's texels and their support
+ * @param {{side: number, texels: number}} grid - the validity grid's side and the tile's texels
+ * @param {Int32Array} table - the grid's summed-area table
  * @returns {Uint8Array} one byte per texel of the tile, 1 where the drape shows
  */
-const texelKeep = ({ valid, side, texels }) => {
-  const table = summedArea(valid, side);
+const texelKeep = ({ side, texels }, table) => {
   const width = side + 1;
   const span = 2 * MESH_SUPPORT_TEXELS + 1;
   const full = span * span;
@@ -143,11 +143,11 @@ const texelKeep = ({ valid, side, texels }) => {
 
 /**
  * Whether the terrain around a tile is wide at a DEM zoom: the validity grid holds a square of WALL_TEXELS texels a side with data, so a wall the mesh draws there is a narrow strip at its edge.
- * @param {{valid: Uint8Array, side: number}} grid - the validity grid of the tile's texels and the terrain around them
+ * @param {{side: number}} grid - the validity grid's side
+ * @param {Int32Array} table - the grid's summed-area table
  * @returns {boolean} true where the tile clears the wall at this zoom
  */
-const isWide = ({ valid, side }) => {
-  const table = summedArea(valid, side);
+const isWide = ({ side }, table) => {
   const full = WALL_TEXELS * WALL_TEXELS;
   // Every corner a square of WALL_TEXELS texels fits from, searched row by row as the square scans.
   const corners = Array.from({ length: Math.max(0, side - WALL_TEXELS + 1) }, (_, k) => k);
@@ -164,11 +164,13 @@ const isWide = ({ valid, side }) => {
 const pixelKeep = (tile, demZoom, heightAt) => {
   const grid = texelValidity(tile, demZoom, heightAt);
   const keep = new Uint8Array(TILE_PX * TILE_PX).fill(1);
-  const wide = isWide(grid);
+  // One summed-area table of the grid serves both questions asked of it.
+  const table = summedArea(grid.valid, grid.side);
+  const wide = isWide(grid, table);
   if (!wide) {
     return keep;
   } else if (wide) {
-    const keepTexel = texelKeep(grid);
+    const keepTexel = texelKeep(grid, table);
     for (let row = 0; row < TILE_PX; row += 1) {
       const texelRow = Math.floor(row / grid.ratio) * grid.texels;
       for (let column = 0; column < TILE_PX; column += 1) {

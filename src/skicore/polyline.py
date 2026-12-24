@@ -15,6 +15,18 @@ from skicore.terrain import DemWindow, along_cross, elevation, fall_bearing, gra
 PROJECTION_ARRAYS: Final = 8  # point-by-segment float64 values one projected point holds: offsets, projections, results
 
 
+def segment_lengths(*, xy: F64) -> F64:
+    """The length of each segment of a polyline.
+
+    Args:
+        xy: Polyline vertices as (x, y) rows.
+
+    Returns:
+        The (n - 1,) segment lengths, m.
+    """
+    return np.asarray(np.hypot(*np.diff(xy, axis=0).T))
+
+
 def cumulative_length(*, xy: F64) -> F64:
     """Arc length at each vertex, starting at 0.
 
@@ -24,7 +36,7 @@ def cumulative_length(*, xy: F64) -> F64:
     Returns:
         The cumulative length per vertex, m.
     """
-    return np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    return np.concatenate([[0.0], np.cumsum(segment_lengths(xy=xy))])
 
 
 def distinct_points(*, lonlat: F64) -> F64:
@@ -34,6 +46,20 @@ def distinct_points(*, lonlat: F64) -> F64:
     return out
 
 
+def points_at(*, xy: F64, arc: F64, at: F64) -> F64:
+    """The points of a line at arc lengths along it, every coordinate column interpolated, (k, columns).
+
+    Args:
+        xy: The line's vertices, (n, columns).
+        arc: Their arc lengths, increasing.
+        at: The arc lengths of the points.
+
+    Returns:
+        The points.
+    """
+    return np.column_stack([np.interp(at, arc, xy[:, k]) for k in range(xy.shape[1])])
+
+
 def resample(*, xy: F64, step: float) -> F64:
     """Points every `step` along the line, keeping both endpoints."""
     s = cumulative_length(xy=xy)
@@ -41,8 +67,7 @@ def resample(*, xy: F64, step: float) -> F64:
         return xy[[0, -1]].copy()
     elif not s[-1] <= 0:
         n = max(int(np.ceil(s[-1] / step)), 1)
-        t = np.linspace(0.0, s[-1], n + 1)
-        return np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
+        return points_at(xy=xy, arc=s, at=np.linspace(0.0, s[-1], n + 1))
     else:
         msg = "unreachable: a line has length or not"
         raise ValueError(msg)
@@ -51,8 +76,7 @@ def resample(*, xy: F64, step: float) -> F64:
 def resample_n(*, xy: F64, n: int) -> F64:
     """Exactly n points evenly spaced along the line."""
     s = cumulative_length(xy=xy)
-    t = np.linspace(0.0, s[-1], n)
-    return np.column_stack([np.interp(t, s, xy[:, 0]), np.interp(t, s, xy[:, 1])])
+    return points_at(xy=xy, arc=s, at=np.linspace(0.0, s[-1], n))
 
 
 def drape(*, frame: LocalFrame, window: DemWindow, xy: F64) -> F64:

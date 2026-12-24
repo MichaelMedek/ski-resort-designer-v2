@@ -163,9 +163,7 @@ def test_a_sketch_across_a_sidehill_is_built_with_its_earthwork_and_an_ordinary_
     assert needs_unrealistic(m=info.m, run_class=info.run_class, rules=s.rules)
     cut = side_cut(m=info.m, run_class=info.run_class, rules=s.rules)
     assert sl["earthwork"].value == {"height": round(cut.height, 1), "length": round(cut.length)}
-    for real in out["state"]["slopes"]:
-        if not real["source_id"].is_null:
-            assert real["earthwork"].is_null
+    assert all(x["earthwork"].is_null for x in out["state"]["slopes"] if not x["source_id"].is_null)
     ordinary = call_api(session=s, method="route_slope", args={"sketch": _ORDINARY_SKETCH}, buf=None)
     assert "state" in ordinary, ordinary.value
     oid = ordinary["slope_id"].text

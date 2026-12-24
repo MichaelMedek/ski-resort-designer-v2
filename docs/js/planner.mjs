@@ -5,10 +5,11 @@ The main thread only reads these; every value in them is computed by the planner
 
 export const COLOUR_HEX = Object.freeze({ blue: "#1f6feb", red: "#d1242f", black: "#111111" });
 export const COLOUR_EMOJI = Object.freeze({ blue: "🔵", red: "🔴", black: "⚫" });
+// The owner's three classes are named by their colour wherever the user reads them.
 export const COLOUR_NAME = Object.freeze({
-  blue: "Easy",
-  red: "Intermediate",
-  black: "Advanced",
+  blue: "Blue",
+  red: "Red",
+  black: "Black",
 });
 
 /**
@@ -34,14 +35,14 @@ export const CLASS_COLOUR = Object.freeze({
  */
 
 /**
- * The difficulties an edit can set, in order, with their label.
+ * The difficulties an edit can set, in order, each labelled by its colour.
  * @type {readonly (readonly [RunClass, string])[]}
  */
-export const CLASS_CHOICES = Object.freeze([
-  ["easy", "🔵 Easy"],
-  ["intermediate", "🔴 Intermediate"],
-  ["advanced", "⚫ Advanced"],
-]);
+export const CLASS_CHOICES = Object.freeze(
+  /** @type {[RunClass, Colour][]} */ (Object.entries(CLASS_COLOUR)).map(
+    ([runClass, colour]) => /** @type {const} */ ([runClass, `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]}`]),
+  ),
+);
 
 export const LIFT_EMOJI = Object.freeze({
   surface_lift: "🎿",

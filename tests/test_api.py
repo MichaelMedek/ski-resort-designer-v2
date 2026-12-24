@@ -33,9 +33,9 @@ from numpy.typing import NDArray
 from sets import area_json
 from test_graph import FLAT, FRAME, net, terrain
 
-from skicore import edits, landing
+from skicore import edits, landing, router
 from skicore.api import METHODS, STEPPED, Session, new_session, steps
-from skicore.areas import validate
+from skicore.areas import run_grade, validate
 from skicore.capacity import lift_capacity
 from skicore.classify import classify
 from skicore.constants import (
@@ -46,12 +46,13 @@ from skicore.constants import (
     STEEP_LONG_M,
     WIDTH_BAND,
 )
+from skicore.derive import skied_as_mapped
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
-from skicore.kinds import CapacityBasis, LiftType, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, CapacityBasis, LiftType, RunClass
 from skicore.lifts import measure_lines
-from skicore.loading import landed_on_lines, same_object_tol
+from skicore.loading import landed_on_lines
 from skicore.model import Slope, Source
 from skicore.polyline import cumulative_length, points_to_polyline, resample_n
 from skicore.progress import Recorder
@@ -65,6 +66,10 @@ from skicore.width import terrain_width
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+elif not TYPE_CHECKING:
+    pass  # the names serve only as annotations, so nothing is imported at run time
+else:
+    assert_never(TYPE_CHECKING)
 
 LIFT_TYPES = ["surface_lift", "chairlift", "gondola", "aerial_tram", "funicular"]
 
@@ -273,6 +278,11 @@ def test_a_lift_of_each_type_and_a_type_change_keeps_the_name(hochzeiger: Sessio
         assert lift["pylons"].value == []
         assert np.allclose(c[:, :2], line[:, :2], atol=1e-5)
         assert np.allclose(c[:, 2], line[:, 2], atol=0.2)  # heights are sent to a decimetre
+    elif lift_type != "funicular":
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     # The planner sends the ground under every cable vertex, so the profile never samples terrain itself.
     assert all(g.num <= c[2].num for g, c in zip(lift["ground"], lift["cable"], strict=True))
     assert lift["along"][0].num == 0
@@ -322,6 +332,30 @@ def test_a_slope_with_two_four_and_eight_points_routes_with_one_class(hochzeiger
     assert sl["class"].text == info.run_class.value
     assert info.run_class == classify(steep300=info.m.steep300, rules=hochzeiger.rules)
     assert info.m.steep300 <= hochzeiger.rules.runs[RunClass.ADVANCED].cap300
+
+
+def test_the_route_job_finds_the_same_path_as_a_search_without_the_potential(
+    hochzeiger: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The route search is A* with a potential of the least cost per metre times the distance to the end; a consistent
+    # potential changes which states are searched, never the cheapest path, so every class's path along every real
+    # run is the one the search without it finds, point for point.
+    lines = sorted((x.source.line for x in hochzeiger.model.slopes.values() if x.source is not None), key=len)[-4:]
+
+    def paths() -> list[J]:
+        out: list[J] = []
+        for line in lines:
+            frame = frame_for(lonlat=line)
+            sketch = frame.xy_of(lonlat=line).tolist()
+            for cls in RUN_CLASS_ORDER:
+                args = {"frame": [frame.lon0, frame.lat0], "sketch": sketch, "run_class": cls.value}
+                out.append(call(session=hochzeiger, method="route_path", args=args, buf=None)["path"])
+        return out
+
+    with_potential = paths()
+    monkeypatch.setattr(router, "potential_rate", lambda **_: 0.0)
+    assert [p.value for p in paths()] == [p.value for p in with_potential]
+    assert any(p.value is not None for p in with_potential)
 
 
 def test_undo_restores_the_previous_state_exactly(hochzeiger: Session) -> None:
@@ -383,6 +417,11 @@ def test_fuzzed_valid_drags_never_crash(fresh: "Callable[[], Session]", dx: floa
             frame = LocalFrame(lon0=to[0], lat0=to[1])
             off = frame.xy_of(lonlat=s.model.nodes[node_id].lonlat[None, :])[0]
             assert float(np.hypot(off[0], off[1])) <= 2 * s.rules.hubs.merge_m + 1e-6
+        elif node_id not in s.model.nodes:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     elif "refused" in out:
         assert state(s=s).value == before.value
     else:
@@ -572,9 +611,17 @@ def test_a_route_reads_as_its_lift_rides_and_the_slopes_between_two_rides(hochze
 def test_merging_two_nodes_of_one_path_is_refused_and_leaves_the_state_unchanged(hochzeiger: Session) -> None:
     """Two nodes of one path within the walk distance would close it into a loop; farther apart they span too far."""
     slope = max(hochzeiger.model.slopes.values(), key=lambda x: len(x.coords))
-    k = len(slope.coords) // 2
+    # Three places two merge distances apart in the middle of the slope's longest stretch between its chain nodes, so
+    # each insert makes its own node and the first and third lie within the walk distance.
+    cum = cumulative_length(xy=frame_for(lonlat=slope.coords[:, :2]).xy_of(lonlat=slope.coords[:, :2]))
+    at_node = cum[list(slope.breaks)]
+    g = int(np.argmax(np.diff(at_node)))
+    step = 2.0 * hochzeiger.rules.hubs.merge_m
+    assert at_node[g + 1] - at_node[g] > 4.0 * step
+    middle = 0.5 * (at_node[g] + at_node[g + 1])
     inserted = []
-    for at in (slope.coords[k], slope.coords[k + 2], slope.coords[k + 4]):
+    for arc in (middle - step, middle, middle + step):
+        at = slope.coords[int(np.argmin(np.abs(cum - arc)))]
         out = call(
             session=hochzeiger, method="insert_node", args={"object_id": slope.id, "at": at[:2].tolist()}, buf=None
         )
@@ -748,7 +795,7 @@ def test_two_loaded_resorts_each_keep_their_own_core_area(rules_text: str) -> No
 def test_real_objects_keep_their_published_difficulty_and_capacity(hochzeiger: Session) -> None:
     """Real slopes show their mapped difficulty and real lifts their published capacity, not re-derived values."""
     area = validate(geojson=load_area(name="hochzeiger"))
-    mapped = {x.source_id: ALPINFANS_DIFFICULTY[x.diff] for x in area.runs if x.diff in ALPINFANS_DIFFICULTY}
+    mapped = {x.source_id: ALPINFANS_DIFFICULTY[run_grade(run=x)] for x in area.runs if x.diff in ALPINFANS_DIFFICULTY}
     published = {x.source_id: x.capacity for x in area.lifts if x.capacity > 0}
     st = state(s=hochzeiger)
     slopes = [x for x in st["slopes"] if x["source_id"].value in mapped]
@@ -1053,6 +1100,11 @@ def test_a_rename_keeps_the_derivation_and_changes_only_the_name(hochzeiger: Ses
         for other in ("slopes", "lifts", "nodes", "hub_links", "summary"):
             if other != kind:
                 assert after[other].value == before[other].value
+            elif other == kind:
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
         assert [x.value for x in after[kind] if x["id"].text != oid] == [
             x.value for x in before[kind] if x["id"].text != oid
         ]
@@ -1473,6 +1525,7 @@ def _with_lift_beside(*, s: Session, doc: dict[str, Json], mid: NDArray[np.float
     top_id = next(k for k, n in s.model.nodes.items() if n is top)
     lifts[lift_id] = {
         "name": None,
+        "placeholder": False,
         "source": None,
         "type": "chairlift",
         "bottom": node_id,
@@ -1754,6 +1807,36 @@ def test_a_project_whose_heights_are_not_the_eurodems_is_a_contract_error(hochze
         )
 
 
+def test_a_project_whose_slope_ends_or_lift_stations_disagree_with_its_nodes_is_a_contract_error(
+    hochzeiger: Session, rules_text: str
+) -> None:
+    """Regression: a slope's end vertices were never checked against its end nodes, nor a lift's two stations apart."""
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    win = load_window(name="hochzeiger")
+    swapped = json_obj(value=load_json(text=text), where="project")
+    slopes = json_obj(value=swapped["slopes"], where="project.slopes")
+    sid = min(k for k, v in slopes.items() if len(json_arr(value=json_obj(value=v, where=k)["nodes"], where=k)) == 2)
+    slope = json_obj(value=slopes[sid], where=sid)
+    slope["nodes"] = json_arr(value=slope["nodes"], where=sid)[::-1]
+    looped = json_obj(value=load_json(text=text), where="project")
+    lifts = json_obj(value=looped["lifts"], where="project.lifts")
+    lift = json_obj(value=lifts[min(lifts)], where="lift")
+    lift["top"] = lift["bottom"]
+    for doc, match in ((swapped, "from its node"), (looped, "bad type or station")):
+        fresh = booted_session(rules_text=rules_text)
+        with pytest.raises(ContractError, match=match):
+            call(
+                session=fresh,
+                method="load_project",
+                args={
+                    "project_json": json.dumps(doc),
+                    "areas": [load_area(name="hochzeiger")],
+                    "dem_meta": meta_of(win=win),
+                },
+                buf=win.buffer(),
+            )
+
+
 def test_a_saved_design_rebuilds_on_an_empty_map_with_its_names_and_counters_and_no_history(
     hochzeiger: Session, rules_text: str
 ) -> None:
@@ -1835,7 +1918,7 @@ def test_an_imported_run_keeps_its_mapped_vertices_as_its_source_line(hochzeiger
     real = [x for x in hochzeiger.model.slopes.values() if x.source is not None]
     assert real
     assert all(np.ascontiguousarray(x.source.line).tobytes() in mapped for x in real if x.source is not None)
-    assert all(x.on_mapped_line(tol=same_object_tol(rules=hochzeiger.rules)) for x in real)
+    assert all(skied_as_mapped(slope=x, rules=hochzeiger.rules) for x in real)
 
 
 def test_a_slopes_segments_between_its_chain_nodes_add_up_to_the_slope(fresh: "Callable[[], Session]") -> None:

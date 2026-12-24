@@ -56,6 +56,10 @@ const pythonEnum = (name) => {
     let members = body;
     if (end !== -1) {
       members = body.slice(0, end);
+    } else if (end === -1) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     /** @type {string[]} */
     const values = [];
@@ -63,6 +67,10 @@ const pythonEnum = (name) => {
       const match = ENUM_MEMBER.exec(line);
       if (match !== null && match.groups !== undefined) {
         values.push(String(match.groups["value"]));
+      } else if (match === null || match.groups === undefined) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     }
     return values;

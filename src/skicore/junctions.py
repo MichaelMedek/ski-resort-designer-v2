@@ -16,7 +16,7 @@ from scipy.spatial import cKDTree
 
 from skicore.constants import COORD_STEP_M
 from skicore.errors import ContractError
-from skicore.geo import F64, Arr, LocalFrame, frame_for, lon_scale, orient, project_onto_segments
+from skicore.geo import F64, Arr, LocalFrame, frame_for, line_shares, lon_scale, orient, project_onto_segments
 from skicore.model import Model, Slope
 from skicore.polyline import cumulative_length
 from skicore.terrain import DemWindow, elevation
@@ -55,11 +55,16 @@ def slope_arc(*, slope: Slope) -> F64:
     Returns:
         The arc length per vertex, m, read-only.
     """
-    if slope not in _ARCS:
+    known = slope in _ARCS
+    if not known:
         ll = slope.coords[:, :2]
         arc = cumulative_length(xy=frame_for(lonlat=ll).xy_of(lonlat=ll))
         arc.flags.writeable = False
         _ARCS[slope] = arc
+    elif known:
+        pass  # measured once per slope
+    else:
+        assert_never(known)
     return _ARCS[slope]
 
 
@@ -275,8 +280,26 @@ class Near:
         Returns:
             Those pairs, in order.
         """
-        ok = self.d <= radius
-        return Near(p=self.p[ok], g=self.g[ok], d=self.d[ok], t=self.t[ok])
+        return self._kept(keep=self.d <= radius)
+
+    def of(self, *, points: Arr) -> "Near":
+        """The pairs of the given points only.
+
+        Args:
+            points: Per point whether its pairs count.
+
+        Returns:
+            Those pairs, in order.
+        """
+        return self._kept(keep=points[self.p])
+
+    def _kept(self, *, keep: Arr) -> "Near":
+        """The pairs where keep holds, in order.
+
+        Args:
+            keep: Per pair whether it stays.
+        """
+        return Near(p=self.p[keep], g=self.g[keep], d=self.d[keep], t=self.t[keep])
 
 
 def near_segments(*, search: Search, points: F64, radius: float) -> Near:
@@ -359,14 +382,6 @@ def _segment_pairs(*, search: Search, spacing: float) -> tuple[Ints, Ints]:
     return pair[:, 0].astype(np.intp), pair[:, 1].astype(np.intp)
 
 
-def _line_shares(*, p: F64, r: F64, q: F64, w: F64) -> tuple[F64, F64]:
-    """Where the lines p + t r and q + u w meet, as t and u; not finite where they are parallel."""
-    den = r[:, 0] * w[:, 1] - r[:, 1] * w[:, 0]
-    d = q - p
-    with np.errstate(divide="ignore", invalid="ignore"):  # parallel lines have no share
-        return (d[:, 0] * w[:, 1] - d[:, 1] * w[:, 0]) / den, (d[:, 0] * r[:, 1] - d[:, 1] * r[:, 0]) / den
-
-
 def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64]:
     """The segment pairs that cross or touch, with the share along each where they meet.
 
@@ -379,7 +394,7 @@ def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64
     d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
     d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
     meet = (d1 * d2 <= 0) & (d3 * d4 <= 0) & ~((d1 == 0) & (d2 == 0))
-    t, u = _line_shares(p=a0, r=a1 - a0, q=b0, w=b1 - b0)
+    t, u = line_shares(p=a0, r=a1 - a0, q=b0, w=b1 - b0)
     t = np.where(d1 == 0, 0.0, np.where(d2 == 0, 1.0, t))
     u = np.where(d3 == 0, 0.0, np.where(d4 == 0, 1.0, u))
     return g[meet], h[meet], np.clip(t[meet], 0.0, 1.0), np.clip(u[meet], 0.0, 1.0)

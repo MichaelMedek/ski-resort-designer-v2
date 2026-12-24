@@ -18,6 +18,10 @@ const counts = buildPrograms().map(({ name, program }) => {
   if (diagnostics.length > 0) {
     process.stderr.write(`${name}: ${diagnostics.length} errors\n`);
     process.stderr.write(ts.formatDiagnosticsWithColorAndContext(diagnostics, FORMAT_HOST));
+  } else if (diagnostics.length === 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return diagnostics.length;
 });

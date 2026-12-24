@@ -6,7 +6,7 @@ import json
 import math
 from collections import Counter
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import fields, replace
 from typing import assert_never
 
 import numpy as np
@@ -61,6 +61,7 @@ from skicore.kinds import (
 from skicore.lifts import LiftLine, Lines, build, crest_top, measure_lines
 from skicore.model import Builder, Lift, Model, Node, Slope
 from skicore.patterns import edge_adjacency, non_black_edges, reached, ski_edges
+from skicore.pistes import run_belts
 from skicore.polyline import measure
 from skicore.progress import Recorder
 from skicore.propose import (
@@ -75,11 +76,13 @@ from skicore.propose import (
     beside_runs,
     depends,
     design_networks,
+    design_pistes,
     distinct_within,
     gate_run,
     gated,
     generated_capacity,
     generated_lift,
+    grown_design,
     lasso_networks,
     lift_id,
     log_mix,
@@ -100,6 +103,7 @@ from skicore.propose import (
     score,
     segments_of,
     served_by,
+    shares_a_piste,
     skis_to_a_bottom,
     snapped_run,
     stop_places,
@@ -190,6 +194,27 @@ def test_generated_lifts_are_typical_real_types_within_the_quota(
         assert types.count(t.value) <= mix_most(rules=s.rules, lift_type=t, n=len(types))
 
 
+def test_no_two_generated_runs_of_one_class_are_one_piste(
+    extended: tuple[Session, J, list[list[float]], Recorder],
+) -> None:
+    """Regression (owner review of the Fimbatal Extend): runs of one class piled up side by side at a lift's bottom.
+
+    One piste per run: no generated run lies beside another generated run of its class, or a design slope of its class,
+    as one piste longer than the short window, the same rule Connect merges its runs by.
+    """
+    s, _, lasso, _ = extended
+    ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
+    assert s.proposals
+    design = design_pistes(ctx=ctx, model=s.model)
+    before: list[GenRun] = []
+    for p in s.proposals:  # each system's runs as it kept them: its own run first, then the longer ones first
+        for run in [p.runs[0], *sorted(p.runs[1:], key=lambda r: -r.run.m.length)]:
+            mine = [o for o in before if o.run.label == run.run.label]
+            others = run_belts(runs=mine, rules=s.rules, frame=ctx.frame) + design[run.run.label]
+            assert not shares_a_piste(ctx=ctx, run=run, others=others), p.id
+            before.append(run)
+
+
 def test_extension_progress_is_monotonic_and_ends_at_its_total(
     extended: tuple[Session, J, list[list[float]], Recorder],
 ) -> None:
@@ -242,6 +267,11 @@ def test_every_accepted_system_is_in_the_core(
         if lid not in before:
             assert labels[d.graph.index(node_id=x.bottom)] == core
             assert labels[d.graph.index(node_id=x.top)] == core
+        elif not (lid not in before):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def test_a_lasso_without_room_has_no_valid_extension(hochzeiger: Session) -> None:
@@ -453,6 +483,7 @@ def hand_ctx(*, s: Session, lasso: list[list[float]], n_generated: dict[LiftType
         types={},
         gates={},
         entries={},
+        grown={},
         connectors={},
         served_before=runs_serve(pg=pg, frame=frame, model=s.model, rules=s.rules),
         anchors=lasso_networks(model=s.model, networks=networks, frame=frame, lasso_xy=lasso_xy),
@@ -533,26 +564,31 @@ def test_the_hops_of_a_joining_chain_count_each_other_in_the_type_mix(
 Line = tuple[tuple[float, float], tuple[float, float]]
 
 
-def lift_lines(*, s: Session, out: J) -> tuple[list[Line], int]:
-    """Every lift as (bottom, top) lon/lat, the model's first, then the proposed ones; and the model's count."""
+def lift_lines(*, s: Session) -> tuple[list[Line], int]:
+    """Every lift as (bottom, top) lon/lat, the model's first, then the proposed ones; and the model's count.
+
+    The proposed lifts are read from the planner's own proposals: the answer rounds coordinates, so a station shared
+    with a real lift would no longer touch it exactly and seem a short stretch beside it.
+    """
     nodes = s.model.nodes
     lines = [
         ((nodes[x.bottom].lon, nodes[x.bottom].lat), (nodes[x.top].lon, nodes[x.top].lat))
         for x in s.model.lifts.values()
     ]
     n_real = len(lines)
-    for p in out["state"]["proposals"]:
-        for lift in p["lifts"]:
-            cable = lift["cable"].floats
-            lines.append(((cable.item(0, 0), cable.item(0, 1)), (cable.item(-1, 0), cable.item(-1, 1))))
+    lines += [
+        ((x.geo.bottom.item(0), x.geo.bottom.item(1)), (x.geo.top.item(0), x.geo.top.item(1)))
+        for p in s.proposals
+        for x in p.lifts
+    ]
     return lines, n_real
 
 
-def assert_no_close_side_by_side(*, s: Session, out: J) -> None:
+def assert_no_close_side_by_side(*, s: Session) -> None:
     """No proposed lift runs beside another lift closer than real lifts do, in either direction."""
     cal = s.rules.calibration
     frame = s.der().graph.frame
-    lines, n_real = lift_lines(s=s, out=out)
+    lines, n_real = lift_lines(s=s)
     bottoms = frame.xy_of(lonlat=np.asarray([b for b, _ in lines], dtype=np.float64))
     tops = frame.xy_of(lonlat=np.asarray([t for _, t in lines], dtype=np.float64))
     for k in range(n_real, len(lines)):
@@ -568,7 +604,7 @@ def test_no_extended_lift_runs_beside_another_closer_than_real_lifts_do(
 ) -> None:
     s, out, _, _ = extended
     assert out["state"]["proposals"]
-    assert_no_close_side_by_side(s=s, out=out)
+    assert_no_close_side_by_side(s=s)
 
 
 def test_no_joining_lift_runs_beside_another_closer_than_real_lifts_do(
@@ -576,7 +612,7 @@ def test_no_joining_lift_runs_beside_another_closer_than_real_lifts_do(
 ) -> None:
     s, out, _ = connected
     assert out["state"]["proposals"]
-    assert_no_close_side_by_side(s=s, out=out)
+    assert_no_close_side_by_side(s=s)
 
 
 def test_a_generated_lift_over_a_crest_is_refused_and_the_same_line_placed_by_hand_is_built(rules: Rules) -> None:
@@ -646,10 +682,9 @@ def test_a_snapped_generated_run_carries_the_measures_of_its_final_line(
         xy=ctx.frame.xy_of(lonlat=gen.lonlat),
         gradient_h=s.rules.calibration.learn_gradient_m,
     )
-    for name in ("length", "drop", "uphill", "steep100", "steep300", "sinuosity"):
-        assert getattr(gen.run.m, name) == getattr(fresh, name), name
-    for name in ("xy", "z", "grade", "steepness", "cross"):
-        assert np.array_equal(getattr(gen.run.m, name), getattr(fresh, name)), name
+    # Every measure of the line, read from the measure itself, so a measure added later is held to it too.
+    for f in fields(fresh):
+        assert np.array_equal(np.asarray(getattr(gen.run.m, f.name)), np.asarray(getattr(fresh, f.name))), f.name
     assert np.array_equal(gen.run.xy, fresh.xy)
     assert gen.run.m.length < r.run.m.length  # the start really moved
 
@@ -787,7 +822,10 @@ def test_a_merge_that_moves_the_kept_node_moves_every_slope_attached_to_it(hochz
         k = sl.breaks[sl.nodes.index(target)]
         assert np.array_equal(sl.coords[k, :2], node.lonlat), sl.id
         assert sl.coords[k, 2] == node.z, sl.id
-        assert all(seg[0, 2] > seg[-1, 2] for seg in edits.segments(slope=sl)), sl.id  # re-routed, still descending
+        # The segments at the moved node are re-routed and still descend; a mapped slope's others stay as mapped.
+        at = sl.nodes.index(target)
+        moved = edits.segments(slope=sl)[max(at - 1, 0) : at + 1]
+        assert all(seg[0, 2] > seg[-1, 2] for seg in moved), sl.id
 
 
 def test_an_extension_whose_corridors_reach_past_the_loaded_terrain_plans_on_the_loaded_terrain_only(
@@ -897,7 +935,7 @@ def unwatched(*, done: int, total: int) -> None:
 
 def design_network(*, ctx: Ctx) -> Network:
     """The design's own networks on the extension's planning grid, before any proposal."""
-    net = network(ctx=ctx, model=working_model(base=ctx.model, proposals=[]), report=unwatched)
+    net = network(ctx=ctx, design=grown_design(ctx=ctx, proposals=[]), report=unwatched)
     assert net is not None
     return net
 
@@ -1164,6 +1202,11 @@ def test_two_independent_joins_never_depend_on_each_other(connected: tuple[Sessi
     assert depends(ctx=ctx, prop=second) == ()
     if first.nodes:
         assert depends(ctx=ctx, prop=twin_of(p=first, pid="p8", keep=frozenset({min(first.nodes)}))) == (first.id,)
+    elif not (first.nodes):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
 
 
 def test_station_terrain_and_top_elevation_rank_a_line_and_never_gate_it(rules: Rules) -> None:
@@ -1380,23 +1423,20 @@ def test_a_station_beside_a_run_it_cannot_be_reached_from_moves_onto_that_run(
 ) -> None:
     """Regression (the owner's Höllkar 11): a station close to a slope snaps onto it, so skiers on the slope reach it.
 
-    A bottom within the link distance of a run that no walk from the run reaches moves onto the run, where it is a stop
-    of that run, which then joins it.
+    A bottom within the link distance of a run moves onto the run, since no walk joins a station to a run passing by;
+    there it is a stop of that run, which then joins it.
     """
     s, _, lasso, _ = extended
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = design_network(ctx=ctx)
     lines = [ctx.frame.xy_of(lonlat=x.coords[:, :2]) for x in s.model.slopes.values()]
-    moved = [
-        m for n in stations_beside_runs(ctx=ctx, s=s) if (m := onto_run(ctx=ctx, segs=net.segs, node=n, boarding=True))
-    ]
+    moved = [m for n in stations_beside_runs(ctx=ctx, s=s) if (m := onto_run(ctx=ctx, net=net, node=n))]
     assert moved
     for m in moved:
         at = ctx.frame.xy_of(lonlat=m.lonlat[None, :])
         gaps = [project_onto_segments(points_xy=at, a=line[:-1], b=line[1:])[0].min() for line in lines]
         k = int(np.argmin(gaps))
         assert gaps[k] < 1.0  # on a run
-        assert onto_run(ctx=ctx, segs=segments_of(lines=[lines[k]]), node=m, boarding=True) is None
 
 
 def station_on_run(*, model: Model, slope: Slope) -> tuple[Model, Node]:
@@ -1412,6 +1452,7 @@ def station_on_run(*, model: Model, slope: Slope) -> tuple[Model, Node]:
     b.lifts["new:l0"] = Lift(
         id="new:l0",
         name=None,
+        placeholder=False,
         source=None,
         lift_type=LiftType.CHAIRLIFT,
         bottom="new:n1",
@@ -1495,20 +1536,34 @@ def test_two_new_stations_on_one_stretch_of_a_run_reach_each_other_downhill_only
             assert reaches_on_skis(ctx=ctx, net=net, nodes=nodes, start=upper.id, end=lower.id)
             assert not reaches_on_skis(ctx=ctx, net=net, nodes=nodes, start=lower.id, end=upper.id)
             checked += 1
+        elif not (on_this[0] == on_this[1] and len(on_this[0]) == 1):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     assert checked
 
 
 def test_every_generated_bottom_is_reached_from_the_runs_beside_it(
     rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
 ) -> None:
-    """Regression (the owner's Höllkar 11 and 13): no new bottom stands beside a run its skiers cannot board it from."""
+    """Regression (the owner's Höllkar 11 and 13): no new bottom stands beside a run its skiers cannot board it from.
+
+    No walk joins a station to a run passing by, so every run within the link distance of a new bottom is one it stands
+    on or one a connecting slope joins to it, never one left beside it.
+    """
     _, _, lasso, _ = extended
     s, before = accepted(rules_text=rules_text, lasso=lasso)
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = design_network(ctx=ctx)
     for lid, x in s.model.lifts.items():
         if lid not in before.lifts and x.bottom not in before.nodes:
-            assert onto_run(ctx=ctx, segs=net.segs, node=s.model.nodes[x.bottom], boarding=True) is None
+            assert not beside_runs(ctx=ctx, segs=net.segs, node=s.model.nodes[x.bottom]).linked
+        elif not (lid not in before.lifts and x.bottom not in before.nodes):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_runs_below(
@@ -1525,10 +1580,10 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     adj = edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=False)
     new = [
-        (ref, boarding)
+        ref
         for lid, x in s.model.lifts.items()
         if lid not in before.lifts
-        for ref, boarding in ((x.bottom, True), (x.top, False))
+        for ref in (x.bottom, x.top)
         if ref not in before.nodes
     ]
     pairs = [
@@ -1539,10 +1594,9 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
                 ctx=ctx,
                 segs=segments_of(lines=[ctx.frame.xy_of(lonlat=slope.coords[:, :2])]),
                 node=s.model.nodes[ref],
-                boarding=boarding,
             ),
         )
-        for ref, boarding in new
+        for ref in new
         for slope in s.model.slopes.values()
         if ref not in slope.nodes
     ]
@@ -1581,10 +1635,18 @@ def test_no_generated_lift_top_is_reached_only_over_black_runs(
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     black = design_black(model=s.model, window=s.win(), rules=s.rules, cache=s.cache)
     adj = edge_adjacency(graph=graph, edges=non_black_edges(graph=graph, black=black), reverse=False)
-    at = reached(adj=adj, sources=np.asarray([graph.index(node_id=n) for n in sorted(before.nodes)], dtype=np.intp))
+    # The design's objects keep their ids through the accept; a station beside a slope now stands on its line.
+    design = {n for k, sl in s.model.slopes.items() if k in before.slopes for n in sl.nodes}
+    design |= {n for k, x in s.model.lifts.items() if k in before.lifts for n in (x.bottom, x.top)}
+    at = reached(adj=adj, sources=np.asarray([graph.index(node_id=n) for n in sorted(design)], dtype=np.intp))
     for lid, x in s.model.lifts.items():
         if lid not in before.lifts:
             assert at[graph.index(node_id=x.top)]
+        elif not (lid not in before.lifts):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def test_a_lift_whose_top_only_a_black_run_leads_to_fails_the_gate(

@@ -12,21 +12,17 @@ import numpy as np
 from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAIL_PCT, JOINT_MEASURES
 from skicore.geo import F64, row_blocks
 from skicore.kinds import RANGE_MEASURES, LiftMeasure, LiftType
-from skicore.rules import LineSample, Quantiles, Rules, generated_share
+from skicore.rules import LineSample, Quantiles, Rules, generated_share, joint_points
 
 _TOP = COMMON_PERCENTILES - 1  # the p100 entry of a table
 _LOG_DECAY = math.log((_TOP - COMMON_TAIL_PCT) / (_TOP - COMMON_EXTREME_PCT))  # the tail mass ratio tail / extreme
 _LOW, _LOW_TAIL = _TOP - COMMON_EXTREME_PCT, _TOP - COMMON_TAIL_PCT  # the lower extreme and tail percentiles
 _LN2 = math.log(2.0)
-_SCOTT = -2.0 / (JOINT_MEASURES + 4)  # the exponent of n in Scott's kernel covariance
 
 
 def _interior_cdf(*, x: F64, q: Quantiles) -> F64:
     """The distribution function between the percentiles: linear, a run of equal percentiles at its middle share."""
-    v = np.asarray(q.values, dtype=np.float64)
-    support, inverse = np.unique(v, return_inverse=True)
-    share = np.arange(v.size, dtype=np.float64) / _TOP
-    mid = np.bincount(inverse, weights=share) / np.bincount(inverse)
+    support, mid = q.cdf_knots
     return np.asarray(np.interp(x, support, mid), dtype=np.float64)
 
 
@@ -88,11 +84,6 @@ def line_log_commonness(*, lift_type: LiftType, measures: dict[LiftMeasure, F64]
     return np.asarray(ranges + np.sum(rest, axis=0), dtype=np.float64)
 
 
-def _joint_points(*, length: F64, vertical: F64) -> F64:
-    """Lines as points of the joint density, (m, 2): the log length, as lengths spread by ratio, and the vertical."""
-    return np.column_stack((np.log(length), vertical))
-
-
 def log_joint_density(*, sample: LineSample, length: F64, vertical: F64) -> F64:
     """Ln of the joint density of the log length and the vertical among a type's real lifts, at each line.
 
@@ -107,11 +98,9 @@ def log_joint_density(*, sample: LineSample, length: F64, vertical: F64) -> F64:
     Returns:
         ln f per line.
     """
-    pts = _joint_points(length=np.asarray(sample.length, dtype=np.float64), vertical=np.asarray(sample.vertical))
-    n = len(pts)
-    chol = np.linalg.cholesky(np.cov(pts, rowvar=False) * n**_SCOTT)
-    white = np.linalg.solve(chol, pts.T).T
-    query = np.linalg.solve(chol, _joint_points(length=length, vertical=vertical).T).T
+    chol, white = sample.chol, sample.white
+    n = len(white)
+    query = np.linalg.solve(chol, joint_points(length=length, vertical=vertical).T).T
     log_norm = -math.log(n) - JOINT_MEASURES / 2 * math.log(2 * math.pi) - float(np.sum(np.log(np.diag(chol))))
     out = np.empty(len(query), dtype=np.float64)
     for block in row_blocks(rows=len(query), values_per_row=JOINT_MEASURES * n):

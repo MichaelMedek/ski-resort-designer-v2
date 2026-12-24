@@ -13,6 +13,10 @@ test("the pinned revisions, an area file and a DEM range load through the deploy
   page.on("console", (message) => {
     if (message.type() === "error") {
       violations.push(message.text());
+    } else if (message.type() !== "error") {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   });
   await page.goto("./");

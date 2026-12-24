@@ -45,6 +45,10 @@ const listenOutside = (view) => {
     (event) => {
       if (!(event.target instanceof Node && container.contains(event.target))) {
         abandon();
+      } else if (event.target instanceof Node && container.contains(event.target)) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     },
     { signal: listeners.signal },
@@ -158,9 +162,17 @@ export const nodesMode = {
     } else if (typeof drag === "object") {
       if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX) {
         drag.moved = true;
+      } else if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) < DRAG_PX) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       if (drag.moved) {
         viewOf(app).previewNode(drag.node, lngLatOf(event));
+      } else if (!drag.moved) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     } else {
       throw unreachable(drag);

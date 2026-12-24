@@ -119,6 +119,10 @@ export const createOverlay = (map, getCursor) => {
       drawn.state = state;
       drawn.pylons = state.lifts.flatMap((l) => l.pylons);
       drawn.proposalLifts = state.proposals.flatMap((p, k) => p.lifts.map((l) => ({ l, k })));
+    } else if (!isNewState) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     if (route !== drawn.route) {
       drawn.route = route;
@@ -129,6 +133,10 @@ export const createOverlay = (map, getCursor) => {
       } else {
         throw new Error("unreachable: a route is shown or not");
       }
+    } else if (route === drawn.route) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     drawn.selectedId = selectedId;
     drawn.currentProposal = currentProposal;

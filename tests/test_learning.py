@@ -4,7 +4,7 @@
 import importlib.util
 import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, assert_never, cast
 
 import calibrate
 import numpy as np
@@ -33,6 +33,10 @@ from skicore.terrain import elevation
 
 if TYPE_CHECKING:
     from concurrent.futures import ProcessPoolExecutor
+elif not TYPE_CHECKING:
+    pass  # the other case leaves everything as it is
+else:
+    assert_never(TYPE_CHECKING)
 
 
 def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, rules: Rules) -> None:
@@ -45,6 +49,11 @@ def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, ru
         z = elevation(window=win, lon=run.lonlat[[0, -1], 0], lat=run.lonlat[[0, -1], 1])
         if 0.0 < z.item(1) - z.item(0) <= eps:
             level.append(run)
+        elif not (0.0 < z.item(1) - z.item(0) <= eps):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     assert level  # the fixture holds runs whose mapped end lies within the noise above their start
     smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=eps)
     start = {e.key[0]: e.xy for e in smp.endpoints if e.key[1] == 0}

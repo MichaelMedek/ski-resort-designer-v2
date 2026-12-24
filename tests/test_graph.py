@@ -2,8 +2,9 @@
 """The network on small synthetic designs and on real resorts: junctions, walks, components and routes."""
 
 import itertools
+import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, assert_never, cast
 
 import numpy as np
 import pytest
@@ -13,7 +14,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
-from sets import area_json
+from sets import area_json, index
 
 from skicore.api import Session
 from skicore.areas import AreaData, RealRun
@@ -26,12 +27,13 @@ from skicore.constants import (
     WIDTH_BAND,
     WINDOW_MARGIN_DEG,
 )
-from skicore.cores import core_groups
+from skicore.cores import core_groups, line_gaps
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind, SkiGraph, build_graph, core, scc_labels, skiable_labels
 from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_rows
 from skicore.kinds import LiftType, Outcome, RefusalReason, RunClass, Stage
-from skicore.loading import AreaLoad, end_clusters, import_areas
+from skicore.landing import insert_node
+from skicore.loading import AreaLoad, end_clusters, import_areas, landed_on_lines
 from skicore.model import Builder, Lift, Model, Slope, empty_model
 from skicore.route_plan import Criterion, NoRoute, plan
 from skicore.rules import Rules, load_rules
@@ -45,6 +47,10 @@ if TYPE_CHECKING:
 
     from hypothesis.strategies import SearchStrategy
     from numpy.typing import NDArray
+elif not TYPE_CHECKING:
+    pass  # the other case leaves everything as it is
+else:
+    assert_never(TYPE_CHECKING)
 
 FRAME = LocalFrame(lon0=10.8, lat0=47.1)
 # Half the side of a synthetic DEM window around the frame, in degrees: it holds every synthetic network.
@@ -132,6 +138,7 @@ def net(
         b.slopes[sid] = Slope(
             id=sid,
             name=None,
+            placeholder=False,
             source=None,
             nodes=(ids[a], ids[c]),
             breaks=(0, 10),
@@ -144,6 +151,7 @@ def net(
         b.lifts[lid] = Lift(
             id=lid,
             name=None,
+            placeholder=False,
             source=None,
             lift_type=kind,
             bottom=ids[a],
@@ -274,6 +282,80 @@ def test_a_walk_onto_a_run_interior_skis_on_only_downhill(rules: Rules) -> None:
     assert not seen[g.index(node_id=ids["a"])]
 
 
+def test_a_lift_station_beside_a_run_passing_by_gets_no_walk(rules: Rules) -> None:
+    """Regression (the Fuorcla da Val Gronda bottom): a run passing a new lift's bottom was linked to it by a walk.
+
+    Owner rule: only a run ending there walks to a station; a run passing by lands on it within the merge distance or
+    stays apart.
+    """
+    beside = 0.5 * (rules.hubs.merge_m + rules.hubs.link_m)
+    m, ids = net(
+        nodes={
+            "a": (0.0, 1000.0, 1000.0),
+            "b": (0.0, 0.0, 1000.0),
+            "c": (-beside, 500.0, 1000.0),
+            "d": (-beside - 900.0, 500.0, 1300.0),
+        },
+        slopes=[("a", "b")],
+        lifts=[("c", "d", LiftType.CHAIRLIFT)],
+    )
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    assert g.n_nodes == g.n_model  # no place on the run's interior
+    assert not any(ids["c"] in w for w in walks(g=g))
+
+
+def test_a_long_walk_joins_a_station_to_a_run_end_never_to_a_node_of_a_run_passing_by(rules: Rules) -> None:
+    """Regression (the Fuorcla da Val Gronda bottom): a node in the middle of a passing run walked 175 m to a station.
+
+    Owner rule: beyond the link distance a walk joins stations and the ends and starts of runs only.
+    """
+    far = 0.5 * (rules.hubs.link_m + rules.hubs.walk_m)
+    m, ids = net(
+        nodes={
+            "c": (0.0, 0.0, 1000.0),
+            "d": (900.0, 0.0, 1300.0),
+            "a": (0.0, 1000.0, 1000.0),
+            "e": (0.0, far, 1000.0),
+            "p": (-far, 1000.0, 1000.0),
+            "q": (-far, -1000.0, 1000.0),
+        },
+        slopes=[("a", "e"), ("p", "q")],
+        lifts=[("c", "d", LiftType.CHAIRLIFT)],
+    )
+    passing = next(k for k, x in m.slopes.items() if x.nodes[0] == ids["p"])
+    split = insert_node(model=m, slope_id=passing, at=m.nodes[ids["c"]].lonlat, merge_m=rules.hubs.merge_m, window=FLAT)
+    got = walks(g=build_graph(model=split.model, window=FLAT, rules=rules))
+    assert (ids["e"], ids["c"]) in got
+    assert not any(split.new_id in w for w in got)
+
+
+def test_a_station_beside_two_runs_lands_on_both_so_landing_again_changes_nothing(rules: Rules) -> None:
+    """Regression: a station within the merge distance of two runs landed on the nearer only, the other on reload.
+
+    A saved design then loaded with one more node than it was saved with.
+    """
+    gap = 0.4 * rules.hubs.merge_m
+    m, ids = net(
+        nodes={
+            "a": (-gap, 1000.0, 1000.0),
+            "b": (-gap, 0.0, 1000.0),
+            "e": (gap, 1000.0, 1000.0),
+            "f": (gap, 0.0, 1000.0),
+            "c": (0.0, 500.0, 1000.0),
+            "d": (900.0, 500.0, 1300.0),
+        },
+        slopes=[("a", "b"), ("e", "f")],
+        lifts=[("c", "d", LiftType.CHAIRLIFT)],
+    )
+    once = landed_on_lines(model=m, nodes=[ids["c"]], window=FLAT, rules=rules)
+    assert all(len(x.nodes) == 3 for x in once.slopes.values())  # each run holds a node beside the station
+    again = landed_on_lines(
+        model=once, nodes=sorted({n for x in once.lifts.values() for n in (x.bottom, x.top)}), window=FLAT, rules=rules
+    )
+    assert set(again.nodes) == set(once.nodes)
+    assert all(again.slopes[k].nodes == x.nodes for k, x in once.slopes.items())
+
+
 def test_two_slopes_that_cross_share_one_node_at_the_terrain_height_and_join_both_ways(rules: Rules) -> None:
     """Regression: slope b's own heights pass the crossing 75 m above slope a's; the terrain decides the one height."""
     m, ids = net(
@@ -326,6 +408,7 @@ def test_two_runs_sharing_a_node_join_again_where_they_cross_elsewhere(rules: Ru
     b.slopes["s1"] = Slope(
         id=x.id,
         name=x.name,
+        placeholder=False,
         source=x.source,
         nodes=x.nodes,
         breaks=x.breaks,
@@ -356,6 +439,7 @@ def test_a_long_segment_hides_no_crossing_and_no_junction(rules: Rules) -> None:
     b.slopes["s1"] = Slope(
         id=x.id,
         name=x.name,
+        placeholder=False,
         source=x.source,
         nodes=x.nodes,
         breaks=(0, 1),
@@ -559,12 +643,11 @@ def test_no_walk_ever_leads_uphill_beyond_its_rule_and_no_steep_chain_climbs_mor
     m, _ = ends(places=places, ground=flat_at)
     g = build_graph(model=m, window=FLAT, rules=rules)
     kind = _walk_kinds(g=g)
-    for e, k in enumerate(g.edge_kind):
-        if k == EdgeKind.WALK:
-            u, v = int(g.edge_u[e]), int(g.edge_v[e])
-            assert kind[u, v] != WalkKind.TRANSFER  # no station here
-            assert g.z[v] <= g.z[u] + rules.hubs.level_eps_m
-            assert g.edge_length[e] <= rules.hubs.walk_m
+    for e in (e for e, k in enumerate(g.edge_kind) if k == EdgeKind.WALK):
+        u, v = int(g.edge_u[e]), int(g.edge_v[e])
+        assert kind[u, v] != WalkKind.TRANSFER  # no station here
+        assert g.z[v] <= g.z[u] + rules.hubs.level_eps_m
+        assert g.edge_length[e] <= rules.hubs.walk_m
     assert chain_climb(g=g, rules=rules) <= rules.hubs.level_eps_m
 
 
@@ -722,6 +805,7 @@ def bent(*, model: Model, paths: dict[str, list[tuple[float, float]]]) -> Model:
         b.slopes[sid] = Slope(
             id=x.id,
             name=x.name,
+            placeholder=False,
             source=x.source,
             nodes=x.nodes,
             breaks=(0, at.size - 1),
@@ -779,6 +863,22 @@ def test_no_route_names_its_cause_from_the_components(rules: Rules) -> None:
     assert apart.detail == {"why": NoRoute.SEPARATE.value}
 
 
+def test_no_route_claims_the_way_back_only_where_one_exists(rules: Rules) -> None:
+    """Regression: two nodes of one network without a route were said to be reached the other way, never checked.
+
+    Two runs end at one valley node, so their tops share a network that leads from neither top to the other.
+    """
+    m, ids = net(
+        nodes={"a": (0.0, 1500.0, 1500.0), "b": (1000.0, 1500.0, 1500.0), "v": (500.0, 0.0, 1000.0)},
+        slopes=[("a", "v"), ("b", "v")],
+        lifts=[],
+    )
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.EASY), start=ids["a"], end=ids["b"])
+    assert res.kind == Outcome.REFUSED
+    assert res.detail == {"why": NoRoute.NEITHER.value}
+
+
 def test_an_empty_design_on_a_terrain_window_builds_an_empty_network(rules_text: str) -> None:
     """Regression: a route worker set its window before any resort was loaded and crashed on the empty network."""
     s = booted_session(rules_text=rules_text)
@@ -793,7 +893,10 @@ def test_an_empty_design_on_a_terrain_window_builds_an_empty_network(rules_text:
 def test_a_walk_only_route_shows_its_walk(hochzeiger: Session) -> None:
     """Regression: a walk is a visible leg of a route, with both its ends on the route line, never dropped."""
     g = hochzeiger.der().graph
-    a, b = next((a, b) for a, b, _ in g.hub_links if a < g.n_model and b < g.n_model)
+    skied = {
+        (u, v) for u, v, k in zip(g.edge_u.tolist(), g.edge_v.tolist(), g.edge_kind, strict=True) if k != EdgeKind.WALK
+    }
+    a, b = next((a, b) for a, b, _ in g.hub_links if a < g.n_model and b < g.n_model and (a, b) not in skied)
     out = call(session=hochzeiger, method="route_plan", args={"start": g.node_ids[a], "end": g.node_ids[b]}, buf=None)
     route = out["routes"]["easy"]["shortest_slope"]
     assert [x["kind"].text for x in route["steps"]] == ["walk"]
@@ -949,12 +1052,48 @@ def test_no_planned_route_leaves_a_slope_to_rejoin_it_farther_down(rules_text: s
                     if route is not None:
                         routes += 1
                         assert not rejoined_slopes(graph=d.graph, edges=route.edges), (a.name, b.name)
+                    elif route is None:
+                        pass  # the other case leaves everything as it is
+                    else:
+                        assert_never(route)
         elif a.top == b.bottom or res.kind == Outcome.REFUSED:
             continue
         else:
             msg = "unreachable: a pair is the same station, refused or planned"
             raise ValueError(msg)
     assert routes > 1000
+
+
+# Ski Arlberg queries whose search for a route that stays on its slopes took routes in cost order for over 11 minutes:
+# a dense web of walks gave thousands of near-least routes with one detour, from one lift's top to another's bottom.
+ARLBERG_SLOW_ROUTES = (("Zugerbergbahn", "Madlochbahn"), ("Nassereinbahn", "Galzigbahn"), ("Galzigbahn", "Rendlbahn"))
+# The CPU time a route query may take, s: well under the time a user waits for an answer.
+ROUTE_QUERY_MAX_S = 1.0
+
+
+def test_a_route_through_a_web_of_walks_answers_at_once_and_stays_on_its_slopes(rules_text: str) -> None:
+    """Regression: the route planner never answered on Ski Arlberg from the Zugerbergbahn top to the Madlochbahn bottom.
+
+    Every least route rejoined a slope it had left, and the routes were taken in cost order until one did not; the
+    search now remembers each edge a least route left a slope by, so a few searches find the least route that stays.
+    """
+    arlberg = max((r for r in index() if r.name == "Ski Arlberg"), key=lambda r: r.km)
+    s = _resort(area_id=arlberg.id, rules_text=rules_text)
+    d = s.der()
+    classes = {sid: info.run_class for sid, info in d.slopes.items()}
+    for top, bottom in ARLBERG_SLOW_ROUTES:
+        t = time.process_time()
+        res = plan(
+            graph=d.graph,
+            classes=classes,
+            start=_station(s=s, lift=top, end="top"),
+            end=_station(s=s, lift=bottom, end="bottom"),
+        )
+        assert time.process_time() - t < ROUTE_QUERY_MAX_S, (top, bottom)
+        assert res.kind == Outcome.DONE, (top, bottom)
+        routes = [r for by in res.value.values() for r in by.values() if r is not None]
+        assert routes, (top, bottom)
+        assert not any(rejoined_slopes(graph=d.graph, edges=r.edges) for r in routes), (top, bottom)
 
 
 @pytest.mark.slow
@@ -1000,3 +1139,13 @@ def test_the_soelden_glacier_stations_transfer_both_ways(rules_text: str) -> Non
     b = g.index(node_id=_station(s=s, lift="Schwarze Schneid I", end="bottom"))
     assert labels[a] == labels[b]
     assert sum(1 for info in s.der().slopes.values() if info.in_core is False) <= 1
+
+
+def test_a_loose_line_crossing_a_core_line_between_their_vertices_lies_at_no_distance_from_it() -> None:
+    # Regression: the gap was measured from vertices to segments only, so two lines that cross between their vertices
+    # stood as far apart as their nearest vertex, and a crossing loose run could count to a farther core.
+    loose = [np.asarray([[-1000.0, 0.0], [1000.0, 0.0]])]
+    own = [np.asarray([[0.0, -1000.0], [0.0, 1000.0]]), np.asarray([[5000.0, 0.0], [5000.0, 10.0]])]
+    assert line_gaps(loose=loose, own=own).tolist() == [0.0]
+    apart = [np.asarray([[-1000.0, 2000.0], [1000.0, 2000.0]])]
+    assert line_gaps(loose=apart, own=own).tolist() == [1000.0]

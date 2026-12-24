@@ -13,25 +13,29 @@ from sets import area_json, area_window, index
 
 from skicore.api import Session
 from skicore.constants import GLIDE_FRICTION, GRAVITY_M_S2, KMH_PER_M_S, METRES_PER_DEG
-from skicore.derive import derive, measure_slope, new_cache
+from skicore.derive import derive, measure_slope, new_cache, skied_as_mapped
 from skicore.geo import F64, LocalFrame
 from skicore.glide import (
     AT_REST,
     CRUISE_HEAD_M,
     DRAG_PER_M,
+    NO_JOINS,
+    Joins,
     entry_heads,
     glide,
+    joins_of,
     new_glide_memo,
     node_head,
     profile_key,
     push_head,
+    slope_passes,
 )
 from skicore.graph import EdgeKind, SkiGraph, build_graph, skiable_labels
 from skicore.jsonvalue import json_arr, json_obj, json_str
 from skicore.junctions import slope_arc
 from skicore.kinds import LiftType
 from skicore.loading import same_object_tol
-from skicore.model import Builder, Lift, Model, Node, Slope, frozen_map
+from skicore.model import Builder, Lift, Model, Node, Slope, Source, frozen_map
 from skicore.polyline import LineMeasure
 
 TINY = 1e-12
@@ -70,6 +74,11 @@ def _integrated_push(*, s: F64, z: F64, dl: float) -> float:
             if h < 0.0:
                 push += -h
                 h = 0.0
+            elif not (h < 0.0):
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
             h = min(h, CRUISE_HEAD_M)
     return push
 
@@ -116,6 +125,7 @@ def _slope(*, sid: str, nodes: tuple[str, str], n: int) -> Slope:
     return Slope(
         id=sid,
         name=None,
+        placeholder=False,
         source=None,
         nodes=nodes,
         breaks=(0, n - 1),
@@ -185,6 +195,7 @@ def _valley() -> tuple[Model, dict[str, LineMeasure]]:
             "l1": Lift(
                 id="l1",
                 name=None,
+                placeholder=False,
                 source=None,
                 lift_type=LiftType.CHAIRLIFT,
                 bottom="C",
@@ -209,7 +220,7 @@ def test_a_run_starting_where_another_arrives_carries_its_speed_and_a_lift_top_s
     assert push_head(m=flat, entry_head=AT_REST) == pytest.approx(GLIDE_FRICTION * 60.0)
     assert push_head(m=flat, entry_head=node_head(heads=heads, node="B")) < TINY
     # Along the chain the flat beyond carries what reaches the end of the first flat, less than the cruising head.
-    carried = glide(m=flat, entry_head=CRUISE_HEAD_M).heads.item(-1)
+    carried = glide(m=flat, entry_head=CRUISE_HEAD_M, joins=NO_JOINS).heads.item(-1)
     assert 0.0 < carried < CRUISE_HEAD_M
     assert node_head(heads=heads, node="C") == pytest.approx(carried)
 
@@ -227,6 +238,7 @@ def _steep_with_stop() -> tuple[Model, dict[str, LineMeasure]]:
     steep = Slope(
         id="s1",
         name=None,
+        placeholder=False,
         source=None,
         nodes=("A", "C"),
         breaks=(0, 20),
@@ -275,7 +287,7 @@ def test_a_run_starting_at_a_stop_of_a_steep_run_is_entered_with_that_runs_speed
         edge_drop=np.zeros(chain.edge_drop.size + 1),
     )
     heads = entry_heads(model=model, graph=graph, measures=measures, memo=new_glide_memo())
-    arriving = glide(m=measures["s1"], entry_head=AT_REST).heads.item(10)
+    arriving = glide(m=measures["s1"], entry_head=AT_REST, joins=NO_JOINS).heads.item(10)
     assert node_head(heads=heads, node="N") == pytest.approx(arriving)
     assert arriving > 0.0
     flat = measures["s2"]
@@ -308,7 +320,7 @@ def test_a_cycle_of_runs_that_gains_head_on_every_lap_is_walked_once_per_run_and
     ).done()
     heads = entry_heads(model=model, graph=chain_graph(model=model), measures=measures, memo=new_glide_memo())
     # The head at P holds at least the lap from rest at Q, and no head reaches the cruising head.
-    from_rest = glide(m=measures["c2"], entry_head=AT_REST).heads.item(-1)
+    from_rest = glide(m=measures["c2"], entry_head=AT_REST, joins=NO_JOINS).heads.item(-1)
     assert 0.0 < from_rest <= node_head(heads=heads, node="P") < CRUISE_HEAD_M
     assert node_head(heads=heads, node="Q") < CRUISE_HEAD_M
 
@@ -377,9 +389,7 @@ def test_a_sketch_a_skier_must_push_down_is_built_with_how_far_it_needs_pushing(
     assert push > s.rules.hubs.level_eps_m
     assert sl["push"].value == round(push)
     # Real slopes are skied as mapped and never carry it, however flat they are.
-    for real in out["state"]["slopes"]:
-        if not real["source_id"].is_null:
-            assert real["push"].is_null
+    assert all(x["push"].is_null for x in out["state"]["slopes"] if not x["source_id"].is_null)
 
 
 def _joined_arlberg_kappl(*, rules_text: str) -> tuple[Session, bool]:
@@ -441,18 +451,27 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
 ) -> None:
     """Regression: every derive re-walked the scalar glide of every slope up to once per slope.
 
-    The memo keys each glide by the exact profile and entry head, so after a drag only the slopes whose line or entry
-    head changed are walked again, and every push equals the one a derivation from an empty cache gives.
+    The memo keys each glide by the exact profile, joining heads and entry head, so after a drag only the slopes whose
+    line, joins or entry head changed are walked again, and every push equals the one an empty cache's derive gives.
     """
     s = hochzeiger
 
-    def lines_and_entries() -> tuple[dict[str, bytes], dict[str, float]]:
+    def glide_keys() -> dict[str, tuple[bytes, bytes, float]]:
+        """Per slope what its glide is computed from: its profile, the heads joining it and its entry head."""
         ms = {k: s.der().slopes[k].m for k in s.model.slopes}
         heads = entry_heads(model=s.model, graph=s.der().graph, measures=ms, memo=new_glide_memo())
-        lines = {k: profile_key(m=m) for k, m in ms.items()}
-        return lines, {k: node_head(heads=heads, node=x.nodes[0]) for k, x in s.model.slopes.items()}
+        passes = slope_passes(graph=s.der().graph, slopes=list(s.model.slopes.values()), measures=ms)
+        joins = {k: joins_of(passes=passes[k], heads=heads) for k in ms}
+        return {
+            k: (
+                profile_key(m=m),
+                np.stack((joins[k].at, joins[k].heads)).tobytes(),
+                node_head(heads=heads, node=s.model.slopes[k].nodes[0]),
+            )
+            for k, m in ms.items()
+        }
 
-    lines0, entries0 = lines_and_entries()
+    keys0 = glide_keys()
     known = set(s.cache.glides.table)
     ends = [x.nodes[-1] for x in sorted(s.model.slopes.values(), key=lambda x: x.id)]
     # Ends land on the slope lines beside them, so most end nodes join several slopes: those joining fewest first.
@@ -469,12 +488,13 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
         for node in single
     )
     assert moved
-    lines1, entries1 = lines_and_entries()
-    walked = {line for line, _ in set(s.cache.glides.table) - known}
-    changed = {k for k in lines1 if k not in lines0 or lines0[k] != lines1[k] or entries0[k] != entries1[k]}
+    keys1 = glide_keys()
+    walked = {line for line, _, _ in set(s.cache.glides.table) - known}
+    # A slope is walked again where its profile, the heads joining it along the way or its entry head changed.
+    changed = {k for k in keys1 if k not in keys0 or keys0[k] != keys1[k]}
     assert walked
-    assert {k for k, line in lines1.items() if line in walked} <= changed
-    assert len(walked) < len(lines1)
+    assert {k for k, key in keys1.items() if key[0] in walked} <= changed
+    assert len(walked) < len(keys1)
     fresh = derive(model=s.model, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
     assert {k: v.push for k, v in s.der().slopes.items()} == {k: v.push for k, v in fresh.slopes.items()}
 
@@ -490,15 +510,21 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
     s = hochzeiger
     ms = {k: v.m for k, v in s.der().slopes.items()}
     heads = entry_heads(model=s.model, graph=s.der().graph, measures=ms, memo=new_glide_memo())
+    passes = slope_passes(graph=s.der().graph, slopes=list(s.model.slopes.values()), measures=ms)
+    # The push a skier needs on each slope, momentum joining at the nodes it passes counted, as the derivation does.
     pushes = {
-        k: push_head(m=v.m, entry_head=node_head(heads=heads, node=s.model.slopes[k].nodes[0]))
+        k: glide(
+            m=v.m,
+            entry_head=node_head(heads=heads, node=s.model.slopes[k].nodes[0]),
+            joins=joins_of(passes=passes[k], heads=heads),
+        ).push
         for k, v in s.der().slopes.items()
     }
     sid = max(pushes, key=lambda k: pushes[k])
     assert pushes[sid] > s.rules.hubs.level_eps_m
     x = s.model.slopes[sid]
     tol = same_object_tol(rules=s.rules)
-    assert x.on_mapped_line(tol=tol)
+    assert skied_as_mapped(slope=x, rules=s.rules)
     assert s.der().slopes[sid].push is None
     # Twice the same-object tolerance north of the middle of its first segment.
     mid = (x.coords[0] + x.coords[1]) / 2 + np.asarray([0.0, 2.0 * tol / METRES_PER_DEG, 0.0])
@@ -506,6 +532,7 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
     b.slopes[sid] = Slope(
         id=x.id,
         name=x.name,
+        placeholder=False,
         source=x.source,
         nodes=x.nodes,
         breaks=(0, *(k + 1 for k in x.breaks[1:])),
@@ -514,8 +541,89 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
         difficulty=x.difficulty,
     )
     edited = b.done()
-    assert not edited.slopes[sid].on_mapped_line(tol=tol)
+    assert not skied_as_mapped(slope=edited.slopes[sid], rules=s.rules)
     d = derive(model=edited, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
     push = d.slopes[sid].push
     assert push is not None
     assert push > s.rules.hubs.level_eps_m
+
+
+def test_momentum_arriving_in_a_runs_middle_carries_on_down_it() -> None:
+    """Regression: momentum arriving in a run's middle was lost there.
+
+    Every run was walked whole from its first node's head, so the head a steep run brought to a node in another run's
+    middle was lost, and the flat beyond pushed as if the skier had come from a standstill. A flat run A-C passes N,
+    60 m above its end, where a steep run from E arrives.
+    """
+    flat_s = np.linspace(0.0, 600.0, 21)
+    steep_s = np.linspace(0.0, 300.0, 11)
+    measures = {
+        "s1": _line(s=flat_s, z=np.full_like(flat_s, 2310.0)),
+        "s2": _line(s=steep_s, z=2400.0 - 0.3 * steep_s),
+    }
+    model = Builder(
+        alpinfans_version="test",
+        resort_ids=[],
+        nodes={
+            "A": _node(nid="A", x=0.0, z=2310.0),
+            "C": _node(nid="C", x=600.0, z=2310.0),
+            "E": _node(nid="E", x=240.0, z=2400.0),
+            "N": _node(nid="N", x=540.0, z=2310.0),
+        },
+        slopes={"s1": _slope(sid="s1", nodes=("A", "C"), n=21), "s2": _slope(sid="s2", nodes=("E", "N"), n=11)},
+        lifts={},
+        deleted=[],
+        counters=dict(frozen_map(d={"node": 4, "slope": 2, "lift": 0})),
+    ).done()
+    chain = chain_graph(model=model)
+    arc = slope_arc(slope=model.slopes["s1"])
+    k = chain.edge_entity.index("s1")
+    at = {n: i for i, n in enumerate(chain.node_ids)}
+    graph = replace(  # the graph splits the flat run at N, where the steep run ends
+        chain,
+        edge_u=np.concatenate((chain.edge_u, [at["N"]])),
+        edge_v=np.concatenate((np.where(np.arange(chain.edge_v.size) == k, at["N"], chain.edge_v), [at["C"]])),
+        edge_kind=(*chain.edge_kind, EdgeKind.SLOPE),
+        edge_entity=(*chain.edge_entity, "s1"),
+        edge_s0=np.concatenate((chain.edge_s0, [arc[18]])),
+        edge_s1=np.concatenate((np.where(np.arange(chain.edge_s1.size) == k, arc[18], chain.edge_s1), [arc[20]])),
+        edge_length=np.concatenate((chain.edge_length, [arc[20] - arc[18]])),
+        edge_drop=np.zeros(chain.edge_drop.size + 1),
+    )
+    heads = entry_heads(model=model, graph=graph, measures=measures, memo=new_glide_memo())
+    arriving = node_head(heads=heads, node="N")
+    assert arriving == pytest.approx(glide(m=measures["s2"], entry_head=AT_REST, joins=NO_JOINS).heads.item(-1))
+    beyond = _line(s=flat_s[18:] - flat_s[18], z=measures["s1"].z[18:])
+    carried = glide(m=beyond, entry_head=arriving, joins=NO_JOINS).heads.item(-1)
+    assert node_head(heads=heads, node="C") == pytest.approx(carried)
+    assert carried > 0.0
+    # The flat run itself pushes less: past N the skier carries the steep run's head.
+    joined = glide(m=measures["s1"], entry_head=AT_REST, joins=Joins(at=flat_s[18:19], heads=np.asarray([arriving])))
+    alone = glide(m=measures["s1"], entry_head=AT_REST, joins=NO_JOINS)
+    assert joined.push < alone.push
+    assert joined.heads.item(-1) == pytest.approx(carried)
+
+
+def test_a_real_slope_without_a_vertex_between_its_ends_is_mapped_only_while_its_ends_are() -> None:
+    """Regression: a real slope of two vertices always counted as mapped, wherever an edit had put its ends.
+
+    Only the vertices between a slope's ends were judged; the whole line is judged now, each end within its own
+    tolerance.
+    """
+    mapped = np.asarray([[10.0, 47.0], [10.0005, 47.0]])
+    tol, end_tol = 18.0, 60.0
+    base = Slope(
+        id="s1",
+        name="Real",
+        placeholder=False,
+        source=Source(id="r1", line=mapped),
+        nodes=("A", "B"),
+        breaks=(0, 1),
+        coords=np.column_stack((mapped, np.zeros(2))),
+        sketch=mapped,
+        difficulty=None,
+    )
+    assert base.on_mapped_line(tol=tol, end_tol=end_tol)
+    far = mapped + np.asarray([[0.0, 0.0], [0.0, 2.0 * end_tol / METRES_PER_DEG]])
+    moved = replace(base, coords=np.column_stack((far, np.zeros(2))))
+    assert not moved.on_mapped_line(tol=tol, end_tol=end_tol)

@@ -18,6 +18,10 @@ from skicore.terrain_file import cache_path, read_header, read_window
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+elif not TYPE_CHECKING:
+    pass  # the names serve only as annotations, so nothing is imported at run time
+else:
+    assert_never(TYPE_CHECKING)
 
 FIX = ROOT / "tests" / "fixtures"
 # Two neighbouring resorts with a valley between them, and one resort on its own (alpinfans ids, data version below).
@@ -134,3 +138,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+elif __name__ != "__main__":
+    pass  # the other case leaves everything as it is
+else:
+    msg = "unreachable: the condition holds or not"
+    raise ValueError(msg)

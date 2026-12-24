@@ -628,6 +628,10 @@ const decodeCode = (lzw, code) => {
     lzw.entryStart[lzw.next] = lzw.previousStart;
     lzw.entryLength[lzw.next] = lzw.previousLength + 1;
     lzw.next += 1;
+  } else if (lzw.previousStart < 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   lzw.previousStart = lzw.written;
   lzw.previousLength = stringLength;

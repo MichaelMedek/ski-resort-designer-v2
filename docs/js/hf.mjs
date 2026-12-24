@@ -369,6 +369,10 @@ const download = async ({ url, range, onBytes }, watchdog) => {
   checkStatus(response, range, url);
   if (range !== null) {
     checkContentRange(response, range, url);
+  } else if (range === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   const { total, isChecked } = expectedLength(response, range);
   if (response.body === null) {
@@ -429,6 +433,10 @@ const attempt = async (request) => {
 const attemptFrom = async (request, retry) => {
   if (retry > 0) {
     await sleep(BACKOFF_S * retry);
+  } else if (retry <= 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   try {
     return await attempt(request);
@@ -641,12 +649,14 @@ const GEOMETRY_KEYS = ["type", "coordinates"];
 export const FEATURE_SCHEMA = Object.freeze({
   lift: {
     texts: ["id", "name", "ref", "type", "status", "area"],
+    required: ["id", "type"],
     numbers: ["capacity", "duration", "occupancy", "bubble", "heating", "sections", "length", "ele_min", "ele_max"],
     published: ["capacity", "duration", "occupancy", "length"],
     isMulti: true,
   },
   run: {
     texts: ["id", "name", "ref", "diff", "use", "groom", "status", "conv", "area"],
+    required: ["id"],
     numbers: ["lit", "oneway"],
     published: [],
     isMulti: false,
@@ -765,6 +775,21 @@ const checkString = (value, where) => {
 };
 
 /**
+ * A text attribute a feature need not hold: a string, or null where the source omits it.
+ * @param {unknown} value - the parsed value
+ * @param {string} where - the location named in the error
+ */
+const checkOptionalText = (value, where) => {
+  if (value === null) {
+    // The source omits it.
+  } else if (value !== null) {
+    checkString(value, where);
+  } else {
+    throw new Error("unreachable: a text is null or not");
+  }
+};
+
+/**
  * An array of the given number of finite numbers.
  * @param {unknown} value - the parsed value
  * @param {number} size - its length
@@ -856,8 +881,15 @@ const checkProperties = (properties, kind, where) => {
   /** @type {readonly string[]} */
   const published = schema.published;
   requireKeys(properties, ["kind", ...schema.texts, ...schema.numbers], `${where}.properties`);
-  for (const key of schema.texts) {
+  /** @type {readonly string[]} */
+  const required = schema.required;
+  // The identity and a lift's type are always text; every other text is null where the source omits it.
+  for (const key of required) {
     checkString(properties[key], `${where}.properties.${key}`);
+  }
+  const optional = schema.texts.filter((text) => !required.includes(text));
+  for (const key of optional) {
+    checkOptionalText(properties[key], `${where}.properties.${key}`);
   }
   const notNumber = schema.numbers.find((key) => !isAllowedNumber(properties[key], published.includes(key)));
   if (notNumber !== undefined) {

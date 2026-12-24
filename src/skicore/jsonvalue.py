@@ -168,6 +168,22 @@ def json_str(*, value: Json, where: str) -> str:
         assert_never(value)
 
 
+def json_bool(*, value: Json, where: str) -> bool:
+    """Narrow to a boolean.
+
+    Args:
+        value: The parsed value.
+        where: The location named in the error.
+    """
+    if not isinstance(value, bool):
+        msg = f"{where}: expected a boolean"
+        raise ContractError(msg)
+    elif isinstance(value, bool):
+        return value
+    else:
+        assert_never(value)
+
+
 def json_opt_str(*, value: Json, where: str) -> str | None:
     """Narrow to a string or null.
 

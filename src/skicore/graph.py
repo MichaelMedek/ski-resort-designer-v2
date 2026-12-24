@@ -2,7 +2,7 @@
 """The directed resort graph of runs, lifts and walks, its strong components and the core areas.
 
 Runs split at every junction and walks never let a skier climb. The nodes are the model's nodes, then one node per
-run crossing, then one per walk onto a run's interior; all of it follows from the geometry and the terrain alone.
+run crossing, then one per slope end's walk onto a run passing by; all of it follows from the geometry and the terrain.
 """
 
 from collections.abc import Mapping
@@ -178,12 +178,44 @@ def _lift_edges(*, model: Model, index: Mapping[str, int], lonlat: F64, z: F64) 
     )
 
 
-def _transfers(*, model: Model, index: Mapping[str, int], i: Ints, j: Ints) -> Arr:
+@dataclass(frozen=True, eq=False)
+class _Roles:
+    """What each model node is to a walk: a lift station, a slope's first or last node, a slope end no station holds."""
+
+    station: Arr
+    terminal: Arr  # a station, or a slope's first or last node: what a long walk joins
+    walker: Arr  # a slope's last node that no station holds: what alone walks onto a run passing by
+
+
+def walks_onto_runs(*, station: Arr, last: Arr) -> Arr:
+    """Which nodes walk onto a run passing by: a slope's last node that no lift station holds (owner rule).
+
+    A run passing a lift station joins it only where it lands on it within the merge distance.
+
+    Args:
+        station: Per node whether it is a lift station.
+        last: Per node whether it is a slope's last node.
+    """
+    return np.asarray(last & ~station)
+
+
+def _roles(*, model: Model, index: Mapping[str, int]) -> _Roles:
+    """Every model node's walk role, from the lifts and slopes that hold it."""
+    n = len(index)
+    station = np.zeros(n, dtype=np.bool_)
+    station[[index[k] for x in model.lifts.values() for k in (x.bottom, x.top)]] = True
+    first = np.zeros(n, dtype=np.bool_)
+    first[[index[x.nodes[0]] for x in model.slopes.values()]] = True
+    last = np.zeros(n, dtype=np.bool_)
+    last[[index[x.nodes[-1]] for x in model.slopes.values()]] = True
+    walker = walks_onto_runs(station=station, last=last)
+    return _Roles(station=station, terminal=station | first | last, walker=walker)
+
+
+def _transfers(*, model: Model, index: Mapping[str, int], station: Arr, i: Ints, j: Ints) -> Arr:
     """Whether each model node pair is two lift stations that no single lift joins."""
     n = len(index)
     ends = np.asarray([(index[x.bottom], index[x.top]) for x in model.lifts.values()], dtype=np.int64).reshape(-1, 2)
-    station = np.zeros(n, dtype=np.bool_)
-    station[ends.ravel()] = True
     joined = np.minimum(ends[:, 0], ends[:, 1]) * n + np.maximum(ends[:, 0], ends[:, 1])
     key = np.minimum(i, j).astype(np.int64) * n + np.maximum(i, j)
     return np.asarray(station[i] & station[j] & ~np.isin(key, joined))
@@ -217,16 +249,25 @@ def _links(
     return links, tuple(kind[k] for k in linked.tolist())
 
 
-def _walk_edges(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rules: Rules) -> _Walked:
+def _walk_edges(*, pairs: Pairs, onto: Arr, lonlat: F64, z: F64, on: tuple[DemWindow, Rules]) -> _Walked:
     """The kept walks: each pair's walkable directions, and no chain over steeper ground that climbs.
 
-    A transfer walks through a station and a gentle walk climbs like a village street: neither is a step of a climbing
-    chain over steeper ground, so the chain bound decides the other walks only.
+    A walk onto a run passing by goes onto it only, never off it to the slope end. A transfer walks through a station
+    and a gentle walk climbs like a village street: neither is a step of a climbing chain over steeper ground, so the
+    chain bound decides the other walks only.
+
+    Args:
+        pairs: The candidate pairs.
+        onto: Per pair whether it is a slope end and its place on a run passing by.
+        lonlat: Every graph node's lon/lat.
+        z: Every graph node's height.
+        on: The loaded DEM window, and the network scales and the height noise.
     """
+    window, rules = on
     w = walk_directions(pairs=pairs, lonlat=lonlat, z=z, window=window, rules=rules)
     u = np.concatenate((pairs.i, pairs.j))
     v = np.concatenate((pairs.j, pairs.i))
-    keep = np.concatenate((w.ij, w.ji))
+    keep = np.concatenate((w.ij, w.ji & ~onto))
     walkable = np.flatnonzero(keep)
     free = np.tile(pairs.transfer | w.gentle, 2)[walkable]
     keep[walkable] = chain_bound(u=u[walkable], v=v[walkable], z=z, free=free, eps=rules.hubs.level_eps_m)
@@ -247,7 +288,7 @@ def _walk_edges(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rules: 
 
 @dataclass(frozen=True, eq=False)
 class _Junctions:
-    """Where the model's nodes and runs meet: nodes on run interiors, crossings, and places within walking reach."""
+    """Where the model's nodes and runs meet: nodes on run interiors, crossings, and slope ends' places on runs."""
 
     stop_node: Ints
     stop_on: Places
@@ -255,16 +296,27 @@ class _Junctions:
     walk_node: Ints
     walk_on: Places
     walk_d: F64
+    roles: _Roles  # what each model node is to a walk
 
 
-def _junctions(*, search: Search, nodes: F64, rules: Rules) -> _Junctions:
-    """The three meeting mechanisms of nodes and runs, decided on the lines alone."""
+def _junctions(*, search: Search, nodes: F64, roles: _Roles, rules: Rules) -> _Junctions:
+    """The three meeting mechanisms of nodes and runs, decided on the lines alone.
+
+    Owner rule: a run passing by joins a station or another run's start by no walk; it lands on the node within the
+    merge distance or stays apart. Only a slope's end that no station holds walks onto a run passing by.
+
+    Args:
+        search: The runs, their frame and its search-radius factor.
+        nodes: (n, 2) the model nodes' lon/lat.
+        roles: Every model node's walk role.
+        rules: The merge and walk distances and the routing step.
+    """
     runs = search.runs
     chain = runs.brk_node.astype(np.int64) * len(runs.ids) + runs.brk_run
     near = near_segments(search=search, points=nodes, radius=rules.hubs.walk_m)  # the merge distance is shorter
     stop_node, stop_on, _ = nearest_places(search=search, near=near.within(radius=rules.hubs.merge_m), stops=chain)
     stops = np.concatenate((chain, stop_node.astype(np.int64) * len(runs.ids) + stop_on.run))
-    walk_node, walk_on, walk_d = nearest_places(search=search, near=near, stops=stops)
+    walk_node, walk_on, walk_d = nearest_places(search=search, near=near.of(points=roles.walker), stops=stops)
     return _Junctions(
         stop_node=stop_node,
         stop_on=stop_on,
@@ -272,6 +324,7 @@ def _junctions(*, search: Search, nodes: F64, rules: Rules) -> _Junctions:
         walk_node=walk_node,
         walk_on=walk_on,
         walk_d=walk_d,
+        roles=roles,
     )
 
 
@@ -290,12 +343,25 @@ def _run_stops(*, runs: Runs, junctions: _Junctions, n_model: int) -> list[_Stop
 
 
 def _pairs(*, model: Model, index: Mapping[str, int], search: Search, junctions: _Junctions, rules: Rules) -> Pairs:
-    """Every candidate walk: model node pairs within the longest walk, and each node to its places on runs."""
+    """Every candidate walk: model node pairs within the longest walk, and each slope end to its places on runs.
+
+    Owner rule: beyond the link distance a walk joins stations and slope ends and starts only, never a run passing by.
+
+    Args:
+        model: The design model.
+        index: The graph index of every model node.
+        search: The runs, their frame and its search-radius factor.
+        junctions: The slope ends' places on runs and every model node's walk role.
+        rules: The link and walk distances.
+    """
+    hubs, roles = rules.hubs, junctions.roles
     nodes = model.lonlats(ids=index)
-    i, j, d = _node_pairs(lonlat=nodes, frame=search.frame, pad=search.pad, radius=rules.hubs.walk_m)
+    i, j, d = _node_pairs(lonlat=nodes, frame=search.frame, pad=search.pad, radius=hubs.walk_m)
+    hub = np.flatnonzero((d <= hubs.link_m) | (roles.terminal[i] & roles.terminal[j]))
+    i, j, d = i[hub], j[hub], d[hub]
     n_w = junctions.walk_node.size
     w_idx = np.arange(n_w, dtype=np.intp) + len(index) + junctions.cross.on_a.run.size
-    station = _transfers(model=model, index=index, i=i, j=j) & (d <= rules.hubs.link_m)
+    station = _transfers(model=model, index=index, station=roles.station, i=i, j=j) & (d <= hubs.link_m)
     return Pairs(
         i=np.concatenate((i, junctions.walk_node)),
         j=np.concatenate((j, w_idx)),
@@ -317,7 +383,7 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
     nodes = model.lonlats(ids=ids)
     runs = runs_of(model=model, index=index)
     search = search_of(runs=runs, nodes=nodes)
-    junctions = _junctions(search=search, nodes=nodes, rules=rules)
+    junctions = _junctions(search=search, nodes=nodes, roles=_roles(model=model, index=index), rules=rules)
     cross, walk_on = junctions.cross, junctions.walk_on
     lonlat = np.vstack((nodes, cross.on_a.lonlat, walk_on.lonlat))
     z = np.concatenate(
@@ -333,7 +399,8 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
         *(f"v{k}:{runs.ids[r]}" for k, r in enumerate(walk_on.run.tolist())),
     )
     pairs = _pairs(model=model, index=index, search=search, junctions=junctions, rules=rules)
-    walked = _walk_edges(pairs=pairs, lonlat=lonlat, z=z, window=window, rules=rules)
+    # The places on runs follow the model nodes and the crossings.
+    walked = _walk_edges(pairs=pairs, onto=pairs.j >= len(ids), lonlat=lonlat, z=z, on=(window, rules))
     edges = _concat(
         parts=[
             _slope_edges(runs=runs, stops=_run_stops(runs=runs, junctions=junctions, n_model=len(ids))),
@@ -412,8 +479,21 @@ def skiable_labels(*, graph: SkiGraph) -> NDArray[np.int32]:
     Returns:
         The component label of each graph node.
     """
+    return skiable_within(graph=graph, usable=np.ones(graph.edge_u.size, dtype=np.bool_))
+
+
+def skiable_within(*, graph: SkiGraph, usable: Arr) -> NDArray[np.int32]:
+    """Strong components without riding a lift down, over the usable edges only.
+
+    Args:
+        graph: The resort graph.
+        usable: Per edge whether a skier may use it.
+
+    Returns:
+        The component label of each graph node.
+    """
     return strong_labels(
-        graph=graph, keep=np.asarray([k != EdgeKind.LIFT_DOWN for k in graph.edge_kind], dtype=np.bool_)
+        graph=graph, keep=usable & np.asarray([k != EdgeKind.LIFT_DOWN for k in graph.edge_kind], dtype=np.bool_)
     )
 
 

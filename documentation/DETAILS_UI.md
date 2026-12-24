@@ -45,7 +45,7 @@ The loading card shows each step with a progress bar driven by real progress: ru
 | **Slopes** | Coloured ribbons: 🔵 blue, 🔴 red, ⚫ black | Ribbon width is the slope's real computed width |
 | **Lifts** | Purple 3D cable with pylons and station markers | The cable hangs in a true catenary between pylons |
 | **Nodes** | White circles; purple for lift stations | Junctions where slopes and lifts meet |
-| **Walk connections** | Thin lines: dark green where walkable both ways, blue where downhill only | Walking or skating links between stations and slopes: short ones over level ground, longer ones only where the ground is as gentle as the easiest slopes, like a village street, and between two stations of one station complex like its stairs; never across a ridge or a hollow, however narrow, never steeply uphill, and walking on from one link to the next never climbs a slope either |
+| **Walk connections** | Thin lines: dark green where walkable both ways, blue where downhill only | Walking or skating links between stations and slopes: short ones over level ground, longer ones only between stations and the ends and starts of slopes where the ground is as gentle as the easiest slopes, like a village street, and between two stations of one station complex like its stairs; a slope that only passes by a station or another slope's start gets no link (close by, the two are joined at one shared point instead), and only the end of a slope links onto a slope passing by, onto it and never back; a station 🪄 Extend builds beside a slope stands on it, or is joined to it by a short connecting slope; never across a ridge or a hollow, however narrow, never steeply uphill, and walking on from one link to the next never climbs a slope either |
 | **Proposals** | Dashed lines | Auto-extension suggestions you can accept |
 | **Selected object** | Highlighted outline | The object shown in the right panel |
 
@@ -111,7 +111,7 @@ The sketch is a **guide, not a rail**. The planner routes a realistic descending
 
 ![Finished slope](images/slope-finished.jpg)
 
-*The finished slope, selected: the planner made it red (intermediate) from the terrain and named it Gampen - Höllspitz after the places nearest it; it is not yet joined to a lift, so it carries the two connectivity warnings, and its sidehill stretch the heavy-earthwork warning with the vertical side cut it needs.*
+*The finished slope, selected: the planner made it red from the terrain and named it Gampen - Höllspitz after the places nearest it; it is not yet joined to a lift, so it carries the two connectivity warnings, and its sidehill stretch the heavy-earthwork warning with the vertical side cut it needs.*
 
 You do not pick a colour while drawing. The planner tries every difficulty and keeps the **one whose run follows your sketch most closely**; on a tie, the easier one wins. The colour you see is then measured from the terrain the run actually crosses. You can set a different difficulty afterwards with ✏️ Edit.
 
@@ -120,11 +120,11 @@ A sketch too long to route in the browser is refused, and the panel asks for a s
 No slope is ever built steeper over 300 m than the black limit, because there is no difficulty above black and such a slope is no piste: a sketch that only such a line can follow creates no slope and the right panel names the least steep 300 m section found and the cap, and an edit that would make a slope steeper than the black limit and steeper than it was is refused, and the right panel names its steepness and the limit.
 A mapped run keeps its mapped line and difficulty however steep it is, and a drag that leaves a mapped run beyond the black limit no steeper than it was is applied, so real runs stay as they are.
 
-| Colour | Meaning |
+| Class | Meaning |
 |---|---|
-| 🔵 Blue | Easy |
-| 🔴 Red | Intermediate |
-| ⚫ Black | Advanced |
+| 🔵 Blue | the gentlest slopes |
+| 🔴 Red | steeper slopes |
+| ⚫ Black | the steepest slopes |
 
 The class boundaries are learned from the runs of the real Alpine learning resorts and are consistent with the Austrian, German and Swiss piste norms (see [ALGORITHM.md](ALGORITHM.md)).
 
@@ -145,7 +145,7 @@ Wherever an end snaps, the slope on its final ends is checked again exactly like
 
 ![Slope details panel](images/slope-details.jpg)
 
-*The real Ischgl slope 14a seen closer, its panel open: mapped black (advanced), with its elevations, length, drop, gradients, cross-slope, width and profile.*
+*The real Ischgl slope 14a seen closer, its panel open: mapped black, with its elevations, length, drop, gradients, cross-slope, width and profile.*
 
 Click any slope to open the right panel:
 
@@ -192,7 +192,7 @@ Every slope and lift you draw or accept, and every real one the map leaves unnam
 The places are only the named peaks, saddles, cols, ridges, valleys, huts, lakes and localities of OpenStreetMap around the loaded resorts, which the dataset holds next to the alpinfans slopes and lifts; the names of real slopes and lifts and the resorts' names never name a slope or lift.
 The noun is Lift for every lift, so a type change keeps the name, and Run for every slope, so the name never states a difficulty; a name you give an object with ✏️ Edit stays its own and never names a place for anything else.
 No two generated names share a place: a new name never repeats the place of another generated or renamed object, not even inside a longer word (**Plötza Lift** never stands beside **Plötzaboden Run**), and never equals a real name in its place (no **Plötza Lift** beside a real lift named Plötza or Plötza Lift); the noun may repeat, and a generated name never carries a number.
-Proposals carry no names: the right panel describes them by kind and size. On ✅ Accept or ✅ Accept all each new slope and lift is created at once with a friendly placeholder, such as **New funny bear Lift** or **New quiet otter Run**, a combination no other object holds, and a moment later the planner renames it after its place, while you go on working; a name you set with ✏️ Edit before that stays yours. A design saved before the names arrived keeps its placeholders, and they are named when the design is loaded again.
+Proposals carry no names: the right panel describes them by kind and size. On ✅ Accept or ✅ Accept all each new slope and lift is created at once with a friendly placeholder, such as **New funny bear Lift** or **New quiet otter Run**, a combination no other object holds, with a second adjective once a design holds every short one, so no design runs out of them; a moment later the planner renames it after its place, while you go on working, and keeps a route you planned and the field you are typing in; a name you set with ✏️ Edit before that stays yours, also one written like a placeholder, and changing only a difficulty or capacity never brings an old placeholder back. A design saved before the names arrived keeps its placeholders, and they are named when the design is loaded again.
 Where every place is already taken, which only a design of very many objects on very few places meets, a new object keeps its placeholder, and the next naming after an accept or a load gives it a place that has become free.
 An object keeps the name it got when it was created, through drags, type changes, saving and loading, and you can change it with ✏️ Edit at any time.
 
@@ -272,10 +272,12 @@ Actions are the same as for slopes: ✏️ Edit, 🗑️ Delete, ✖️ Close.
 Each pair of resorts joined is one proposal, so a lasso over three resorts gives two; they are browsed, accepted and discarded exactly like extensions below, each on its own. The connection is guaranteed to:
 
 - **join the resorts by slopes a skier glides down:** every new lift comes with its own slope from its top back down to its bottom, which merges into another slope where the two would otherwise run down one line crossing each other again and again, and further slopes carry you one way where a lift is not needed, so you ski down and ride lifts up between the resorts both ways without ever riding a lift down, across as many valleys and ridges as lie between them; no proposed slope ever needs pushing, and no proposed slope crosses a sidehill that needs unrealistic earthwork for more than a short stretch;
-- use **few lifts:** of the joins the planner finds inside the lasso it builds the one with the fewest lifts, and of those the one whose lifts look most like real lifts of their type and whose slopes need the least pushing and the least earthwork;
+- use **few lifts:** of the joins the planner finds inside the lasso it builds the one with the fewest lifts; of those it prefers the one a skier crosses both ways on the easiest slopes, so a join that needs black to cross ranks below every join crossable on red or blue, then the one with the least lift and slope length to build, since a longer join that connects the same resorts brings nothing, and the one whose lifts look most like real lifts of their type and whose slopes need the least pushing and the least earthwork;
 - use **real ropeway types only**: a chairlift or a gondola wherever one of them can serve the line within the range of real lifts of its type, whichever real lifts of that length and rise together more often are, and an aerial tram only where neither can, each with the capacity of a typical lift of its type; funiculars and surface lifts come only from the map data or your own drawing, and children's lifts (rope tows and moving carpets), material ropeways and railways never appear;
 - **stay strictly inside your lasso:** every station, slope and lift line, never on or touching the lasso line itself;
+- **top out where the slopes part:** a new lift's top sits where the join's slopes from it split towards different destinations, and a new bottom where its arriving slopes meet, so no lift climbs above the point the connection needs, such as a saddle the slopes cross, and no slope runs down together from a higher peak first;
 - **share stations:** a new lift station within a few steps of another lift's station, new or real, and at about its height becomes that station, so lifts ending close together share one station.
+- **open varied slopes:** from every new lift top, besides the slopes of its lifts, a blue or red slope down every other side of the top where the terrain allows one, each a piste of its own that leaves the top in its own direction, around another corner or onto another face, and ends where it first meets the resort; no lift is added for them.
 
 Only the resorts with a station or slope end inside the lasso are joined; a part of a resort beyond the lasso is left as it is. A lasso that holds a station or slope end of two or more resorts always joins them. Only where no chain of lifts with their own slopes fits inside it does the planner join the resorts by the fewest gondolas or aerial trams that skiers ride down as well as up, with no slope of their own; such a proposal carries a ⚠️ warning in the right panel saying so, and the three must-join pairs below never need it. If the lasso holds stations or slope ends of fewer than two resorts, the panel says so; if not even such a lift fits inside it, the panel asks you to draw it wider.
 In 🤝 Connect and 🪄 Extend alike, a lasso too large to plan in the browser is refused at once, and the panel asks for a smaller one; a lasso with a point where the terrain data holds no height is refused too, and the panel says so.
@@ -332,7 +334,8 @@ Every proposal keeps the guarantees of a connection under 🤝 Connecting resort
 - **be buildable:** slopes avoid steep sidehills that need heavy earthwork wherever they can, and a slope that still needs heavy earthwork shows the warning **Heavy earthwork**;
 - **lead somewhere:** every lift's top offers a second way on besides its own slope, another slope, another lift or the resort itself, so no lift ends on an open slope that leads nowhere;
 - **be reached without black:** every new lift's top can be reached from the resort by lifts and blue and red slopes, so no connection between lifts is black only; a lift starts or ends only where blue and red skiers already are, a station whose slopes are all black gets a blue or red slope as well wherever one can be built, and a black hill whose lift brings skiers back up to where they came from stays;
-- **stand on the slopes beside it:** a new station close to a slope that skiers could not walk to or from is moved onto that slope, so skiers on it can board the lift or ski off onto it; where a slope passes a new station farther away, above or below it, the proposal brings a short connecting slope from that slope down to the station or from the station down to the slope, so no slope ever bends past a station without reaching it and no dead end stays beside a new station;
+- **stand on the slopes beside it:** a new station close to a slope that skiers could not walk to or from is moved onto that slope, so skiers on it can board the lift or ski off onto it; where a slope passes a new station farther away, above or below it, the proposal brings a short connecting slope from that slope down to the station or from the station down to the slope, so no slope ever bends past a station without reaching it and no dead end stays beside a new station; slopes that meet at one point join a station by one connecting slope, never by one copy each;
+- **keep one piste per slope:** no proposed slope runs beside another slope of its difficulty as one piste, a short slope lying inside a longer one included, so slopes never pile up side by side at a station; a slope that would is left out, and a lift whose own slope would only double a slope already there is not proposed;
 - **stand where real stations stand:** a new station never sits on ground steeper, rising higher above it or rockier than at any real station of its kind (top or bottom) in the resorts the planner learned from, and of the places that pass, those most like real station sites, a col or a shoulder before a rock summit, come first; a station you place yourself is never refused for its ground;
 - **keep the resort connected:** you can reach everything by lift up and ski down, and come back; the extension grows every resort the lasso touches, not only the biggest, never cuts a connection inside a resort, and never joins two resorts, neither by a shared station, nor by crossing slopes, nor by a walk between them, which is left to 🤝 Connect;
 - **follow the mix of real lifts:** an aerial tram appears only where the area offers no chairlift or gondola system, and where a line admits both a chairlift and a gondola, the further a type lies above its share among real lifts, the lower it ranks for the next lift;

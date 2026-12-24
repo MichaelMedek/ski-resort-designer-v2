@@ -95,10 +95,13 @@ class Corridor:
     g: F64  # along-grade per move (positive downhill)
     c: F64  # cross-slope per move
     base: F64  # per edge, the class-independent cost: length, sketch distance, backtracking and turn
+    move_base: F64  # per move, its class-independent cost without a turn, the least of its edges'
     n_states: int
     start: int
     end_states: Ints
     floor: float  # a lower bound on every path's cost: an edge costs at least its move's length, a path moves once
+    straight: float  # the straight distance from the start cell to the end cell
+    toward: F64  # per move, how much nearer to the end cell it leads
 
 
 @dataclass(frozen=True, eq=False)
@@ -397,6 +400,9 @@ def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calib
         n = cells.cy.size
         count, e_move, turn_cost = _edges(moves=moves, n=n, c_start=c_start, cal=cal)
         n_states = n * N_HEAD + 1
+        to_end: F64 = np.hypot(
+            cells.cell_xy[:, 0] - cells.cell_xy[c_end, 0], cells.cell_xy[:, 1] - cells.cell_xy[c_end, 1]
+        )
         return Corridor(
             frame=frame,
             sketch_xy=sketch_xy,
@@ -408,10 +414,13 @@ def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calib
             g=moves.g,
             c=c,
             base=move_base[e_move] + turn_cost,
+            move_base=move_base,
             n_states=n_states,
             start=n_states - 1,
             end_states=c_end * N_HEAD + np.arange(N_HEAD),
-            floor=max(float(np.hypot(*(cells.cell_xy[c_end] - cells.cell_xy[c_start]))), cal.grid_route_m),
+            floor=max(to_end.item(c_start), cal.grid_route_m),
+            straight=to_end.item(c_start),
+            toward=to_end[moves.src] - to_end[moves.dst],
         )
     else:
         msg = "unreachable: the sketch ends have corridor cells or not"
@@ -442,12 +451,14 @@ def _settled(*, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], limi
 
 
 def _search(
-    *, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], bound: float, factor: float
+    *, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], bound: float, rate: float, factor: float
 ) -> tuple[F64, Ints] | None:
     """The bounded search that reaches an end state, or None when no end state is reachable.
 
-    With no known path the bound grows from the cost floor by `factor` until an end settles, settling only states below
-    about `factor` times the cheapest; past the sum of all edge costs it is unbounded: an unsettled end is unreachable.
+    The costs are reduced by the potential `rate` times the straight distance to the end, so a cost bound counts from
+    the start's potential. With no known path the bound grows from the cost floor by `factor` until an end settles,
+    settling only states below about `factor` times the cheapest; past the sum of all edge costs it is unbounded: an
+    unsettled end is unreachable.
 
     Raises:
         ValueError: The known path is not within the bound it was costed at.
@@ -464,35 +475,56 @@ def _search(
         else:
             assert_never(within)
     elif not known:
-        total = float(np.sum(mat.data))
-        limit = cor.floor
-        while True:
-            dist, pred = _settled(cor=cor, mat=mat, limit=limit)
-            if np.isfinite(dist[cor.end_states]).any():
-                return dist, pred
-            elif math.isinf(limit):
-                return None
-            elif not math.isinf(limit):
-                limit *= factor
-                if limit >= total:
-                    limit = math.inf
-            else:
-                msg = "unreachable: the search bound is infinite or not"
-                raise ValueError(msg)
+        return _widening(cor=cor, mat=mat, start=rate * cor.straight, factor=factor)
     else:
         assert_never(known)
 
 
-def _solve(*, cor: Corridor, weights: F64, bound: float, factor: float) -> _Solved | None:
+def _widening(
+    *, cor: Corridor, mat: csr_array[np.float64, tuple[int, int]], start: float, factor: float
+) -> tuple[F64, Ints] | None:
+    """The search with no known path: its bound grows from the cost floor by `factor` until an end settles.
+
+    The bound counts from the start's potential `start`; past the sum of all reduced edge costs it is unbounded.
+    """
+    total = float(np.sum(mat.data))
+    limit = cor.floor
+    while True:
+        dist, pred = _settled(cor=cor, mat=mat, limit=limit - start)
+        if np.isfinite(dist[cor.end_states]).any():
+            return dist, pred
+        elif math.isinf(limit):
+            return None
+        elif not math.isinf(limit):
+            limit = _grown_limit(limit=limit * factor, past=limit * factor - start >= total)
+        else:
+            msg = "unreachable: the search bound is infinite or not"
+            raise ValueError(msg)
+
+
+def _grown_limit(*, limit: float, past: bool) -> float:
+    """The grown search bound, unbounded once it is past every edge cost."""
+    if past:
+        return math.inf
+    elif not past:
+        return limit
+    else:
+        assert_never(past)
+
+
+def _solve(*, cor: Corridor, weights: F64, known: Ints | None, rate: float, factor: float) -> _Solved | None:
     """The cheapest path for one grade weight, its cost per edge the class's fixed part plus the weighted grade part.
 
-    States settle in cost order, so a search bounded by at least the cheapest cost settles every state of the cheapest
-    path at its exact cost and predecessor, and leaves the rest of the corridor unsearched.
+    The search is A*: the costs are reduced by a consistent potential, `rate` times the straight distance to the end,
+    which keeps every cheapest path while the search settles only states whose cost plus potential stays within the
+    bound. States settle in cost order, so a search bounded by at least the cheapest cost settles every state of the
+    cheapest path at its exact cost and predecessor.
 
     Args:
         cor: The corridor.
-        weights: The cost per edge at the grade weight.
-        bound: The cost of a known path from the start to the end, infinite when none is known.
+        weights: The reduced cost per edge at the grade weight.
+        known: The edges of a known path from the start to the end, None when none is known.
+        rate: The least cost per metre of any edge, the potential's slope.
         factor: The growth of the search bound while no path is known.
 
     Returns:
@@ -501,7 +533,13 @@ def _solve(*, cor: Corridor, weights: F64, bound: float, factor: float) -> _Solv
     mat: csr_array[np.float64, tuple[int, int]] = csr_array(
         (weights, cor.dst, cor.indptr), shape=(cor.n_states, cor.n_states)
     )
-    found = _search(cor=cor, mat=mat, bound=bound, factor=factor)
+    if known is None:
+        bound = math.inf
+    elif isinstance(known, np.ndarray):
+        bound = _cost(weights=weights, edges=known)
+    else:
+        assert_never(known)
+    found = _search(cor=cor, mat=mat, bound=bound, rate=rate, factor=factor)
     if found is None:
         return None
     elif isinstance(found, tuple):
@@ -642,6 +680,20 @@ def _admits(*, m: LineMeasure, run_class: RunClass, rules: Rules, glide: bool) -
         assert_never(glide)
 
 
+def potential_rate(*, cor: Corridor, terms: F64) -> float:
+    """The A* potential's cost per metre of straight distance to the end: the least cost per metre of any move.
+
+    An edge costs its move's base and class terms plus a turn and a grade part, neither ever negative, so no edge of
+    any escalation costs less per metre than its move's base and terms; a move gets at most its length nearer the end,
+    so the potential this rate gives is consistent: no reduced cost is negative and every cheapest path stays cheapest.
+
+    Args:
+        cor: The corridor.
+        terms: The class's cross-slope and earthwork cost per move.
+    """
+    return float(np.min((cor.move_base + terms) / cor.ds))
+
+
 def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules: Rules, glide: bool) -> ClassRoute:
     """Route one class on a corridor, doubling the grade weight while its line is not admitted.
 
@@ -664,12 +716,16 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
     earth = cal.router_w_earth * class_excess(
         cross_slope=cor.c, bend=np.zeros_like(cor.c), run_class=run_class, rules=rules
     )
-    fixed = cor.base + (cor.ds * (cal.router_w_cross * cross_penalty(c=cor.c, run=rr) + earth))[cor.move]
+    terms = cor.ds * (cal.router_w_cross * cross_penalty(c=cor.c, run=rr) + earth)
     graded = (cor.ds * grade_penalty(g=cor.g, run=rr, rules=rules))[cor.move]
-    bound = math.inf  # the escalation's previous path, costed at the new weight, bounds the next search
+    rate = potential_rate(cor=cor, terms=terms)
+    # The potential reduces each move once; rounding may leave an edge straight towards the end a hair below zero,
+    # where its exact reduced cost is zero.
+    fixed = np.maximum(cor.base + (terms - rate * cor.toward)[cor.move], 0.0)
+    known: Ints | None = None  # the escalation's previous path, costed at the new weight, bounds the next search
     weights = fixed + w_g * graded
     for _ in range(count(value=cal.escalation_count) + 1):
-        solved = _solve(cor=cor, weights=weights, bound=bound, factor=cal.escalation_factor)
+        solved = _solve(cor=cor, weights=weights, known=known, rate=rate, factor=cal.escalation_factor)
         if solved is None or (m := finish_line(window=window, frame=cor.frame, path_xy=solved.xy, rules=rules)) is None:
             return ClassRoute(run=None, path=None, best_steep300=best)
         elif admitted := _admits(m=m, run_class=run_class, rules=rules, glide=glide):
@@ -679,7 +735,7 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
             best = _closest(m=m, cap300=rr.cap300, best=best)
             w_g *= cal.escalation_factor
             weights = fixed + w_g * graded
-            bound = _cost(weights=weights, edges=solved.edges)
+            known = solved.edges
         else:
             assert_never(admitted)
     return ClassRoute(run=None, path=None, best_steep300=best)
@@ -798,6 +854,11 @@ def _route_classes(
                     "cap": round(rules.runs[cls].cap300, 1),
                     "class": cls.value,
                 }
+            elif not (res.best_steep300 is not None and (best_cert is None or res.best_steep300 < best_cert)):
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
         else:
             assert_never(res.run)
     if not feasible:

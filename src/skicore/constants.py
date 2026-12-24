@@ -216,8 +216,8 @@ SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
-PROJECT_VERSION: Final = 4  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
-# 4: real lifts keep their published occupancy
+PROJECT_VERSION: Final = 5  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
+# 4: real lifts keep their published occupancy; 5: every object stores whether its name is a placeholder
 
 # --- glide: a skier on a run never comes to a stop --------------------------------------------------------------
 GRAVITY_M_S2: Final = 9.81  # ENG standard gravity

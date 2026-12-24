@@ -13,11 +13,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from skicore.commonness import log_two_sided, log_upper
-from skicore.constants import DEM_CELL_ARCSEC, METRES_PER_DEG, PERCENT
+from skicore.constants import DEM_CELL_ARCSEC, PERCENT
 from skicore.geo import F64, lon_scale
 from skicore.kinds import SITE_RANKED, SITE_TWO_SIDED, SiteMeasure, StationRole
 from skicore.rules import Rules
-from skicore.terrain import ARCSEC_PER_DEG, DemWindow, to_cell
+from skicore.terrain import ARCSEC_PER_DEG, CELL_NS_M, DemWindow, to_cell
 
 Ints = NDArray[np.intp]
 
@@ -41,7 +41,7 @@ def cell_sides(*, lat: float) -> tuple[float, float]:
     """A DEM cell's east-west and north-south side at a latitude, m."""
     return (
         lon_scale(lat=np.asarray([lat])).item(0) * DEM_CELL_ARCSEC / ARCSEC_PER_DEG,
-        METRES_PER_DEG * DEM_CELL_ARCSEC / ARCSEC_PER_DEG,
+        CELL_NS_M,
     )
 
 
@@ -51,21 +51,21 @@ def _span(*, at: float, half: float) -> Ints:
     return np.arange(lo, hi + 1, dtype=np.intp)
 
 
-def cell_grades(*, window: DemWindow, i: Ints, j: Ints, lat: float) -> F64:
+def cell_grades(*, window: DemWindow, i: Ints, j: Ints, lat: F64 | float) -> F64:
     """The terrain grade of DEM cells by central differences on the DEM grid, %.
 
     Args:
         window: The loaded DEM window.
         i: The cells' rows.
         j: Their columns.
-        lat: The latitude whose cell sides apply, deg.
+        lat: The latitude whose cell sides apply, deg, broadcast against the cells.
 
     Returns:
         The grade per cell; NaN where a neighbouring cell has no terrain.
     """
-    sx, sy = cell_sides(lat=lat)
+    sx = lon_scale(lat=np.asarray(lat, dtype=np.float64)) * DEM_CELL_ARCSEC / ARCSEC_PER_DEG
     gx = (window.cells(i=i, j=j + 1) - window.cells(i=i, j=j - 1)) / (2.0 * sx)
-    gy = (window.cells(i=i - 1, j=j) - window.cells(i=i + 1, j=j)) / (2.0 * sy)
+    gy = (window.cells(i=i - 1, j=j) - window.cells(i=i + 1, j=j)) / (2.0 * CELL_NS_M)
     return np.asarray(PERCENT * np.hypot(gx, gy), dtype=np.float64)
 
 
@@ -92,8 +92,9 @@ class Sites:
 def site_measures(*, window: DemWindow, lonlat: F64, z: F64, radius: float, rock_grade: float) -> Sites:
     """The site of each station: its steepest ground, the ground rising above it and its share of rock.
 
-    A site is every DEM cell whose centre lies within the radius of the centre of the cell the station stands in, so
-    all sites share one stencil and are read at once.
+    A site is every DEM cell whose centre lies within the radius of the centre of the cell the station stands in, at
+    the station's own latitude, so a station's site never depends on the other stations measured with it; the sites
+    are read at once over the one stencil that holds the widest of them.
 
     Args:
         window: The loaded DEM window.
@@ -103,21 +104,22 @@ def site_measures(*, window: DemWindow, lonlat: F64, z: F64, radius: float, rock
         rock_grade: The steepest grade a real run crosses, %.
     """
     col, row = to_cell(lon=lonlat[:, 0], lat=lonlat[:, 1])
-    lat = float(np.sum(lonlat[:, 1])) / max(len(z), 1)  # one stencil serves every site; no site needs none
-    sx, sy = cell_sides(lat=lat)
-    hx, hy = int(np.ceil(radius / sx)), int(np.ceil(radius / sy))
-    di, dj = np.meshgrid(np.arange(-hy, hy + 1), np.arange(-hx, hx + 1), indexing="ij")
-    disc = np.hypot(dj * sx, di * sy) <= radius
-    i = np.floor(row).astype(np.intp)[:, None] + di[disc][None, :]
-    j = np.floor(col).astype(np.intp)[:, None] + dj[disc][None, :]
+    lat = lonlat[:, 1:2]  # (n, 1): each station's own latitude
+    sx = lon_scale(lat=lat) * DEM_CELL_ARCSEC / ARCSEC_PER_DEG
+    hx = int(np.ceil(radius / float(np.min(sx, initial=np.inf))))  # the narrowest cells reach farthest
+    hy = int(np.ceil(radius / CELL_NS_M))
+    di, dj = (a.ravel() for a in np.meshgrid(np.arange(-hy, hy + 1), np.arange(-hx, hx + 1), indexing="ij"))
+    disc = np.hypot(dj[None, :] * sx, di[None, :] * CELL_NS_M) <= radius  # (n, cells): each station's own site
+    i = np.floor(row).astype(np.intp)[:, None] + di[None, :]
+    j = np.floor(col).astype(np.intp)[:, None] + dj[None, :]
     ground = window.cells(i=i, j=j)
     grade = cell_grades(window=window, i=i, j=j, lat=lat)
-    known = np.all(np.isfinite(ground), axis=1) & np.all(np.isfinite(grade), axis=1)
+    known = np.all(np.isfinite(ground) | ~disc, axis=1) & np.all(np.isfinite(grade) | ~disc, axis=1)
     with np.errstate(invalid="ignore"):
         return Sites(
-            steepest=np.where(known, np.max(grade, axis=1), np.nan),
-            relief=np.where(known, np.max(ground, axis=1) - z, np.nan),
-            rock=np.where(known, np.mean(grade > rock_grade, axis=1), np.nan),
+            steepest=np.where(known, np.max(np.where(disc, grade, -np.inf), axis=1), np.nan),
+            relief=np.where(known, np.max(np.where(disc, ground, -np.inf), axis=1) - z, np.nan),
+            rock=np.where(known, np.sum(disc & (grade > rock_grade), axis=1) / np.sum(disc, axis=1), np.nan),
         )
 
 

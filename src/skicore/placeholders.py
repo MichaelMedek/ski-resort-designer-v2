@@ -1,60 +1,72 @@
 # Copyright (c) 2026 Michael Medek
-"""The placeholder names of accepted objects: "New <adjective> <noun> <type>", until the place rule names them.
+"""The placeholder names of accepted objects: "New <adjectives> <noun> <type>", until the place rule names them.
 
 An accept never waits for names: each new object takes a placeholder no object of the design holds, drawn by a
-generator seeded from the design, and the background naming then gives it its place name.
+generator seeded from the design, and the background naming then gives it its place name. Whether a name is a
+placeholder is the object's own stored fact, never read from its text, so a name the user types is never one.
 """
 
-import re
+import itertools
 import zlib
-from collections.abc import Iterable
-from typing import Final
+from collections.abc import Iterable, Iterator
+from typing import assert_never
 
 import numpy as np
 
 from skicore.constants import NAME_TYPE_NOUNS, PLACEHOLDER_ADJECTIVES, PLACEHOLDER_NOUNS, PLACEHOLDER_PREFIX
-from skicore.errors import ContractError
-
-PATTERN: Final = re.compile(
-    rf"{PLACEHOLDER_PREFIX} (?P<adjective>{'|'.join(PLACEHOLDER_ADJECTIVES)}) (?P<noun>{'|'.join(PLACEHOLDER_NOUNS)}) "
-    rf"(?:{'|'.join(re.escape(w) for w in NAME_TYPE_NOUNS.values())})"
-)
 
 
-def is_placeholder(*, name: str) -> bool:
-    """Whether a name is a placeholder: it waits for the place rule, and a name the user sets never is one."""
-    return PATTERN.fullmatch(name) is not None
+def _words(*, count: int) -> Iterator[tuple[str, ...]]:
+    """The adjective sequences of one length: distinct adjectives while the vocabulary holds them, then repeats.
+
+    The lengths grow without bound, so the vocabulary never runs out and never needs a number.
+    """
+    distinct = count <= len(PLACEHOLDER_ADJECTIVES)
+    if distinct:
+        return itertools.combinations(PLACEHOLDER_ADJECTIVES, count)
+    elif not distinct:
+        return itertools.combinations_with_replacement(PLACEHOLDER_ADJECTIVES, count)
+    else:
+        assert_never(distinct)
 
 
-def _held(*, names: Iterable[str]) -> set[tuple[str, str]]:
-    """The adjective and noun of every placeholder the names hold."""
-    return {(m["adjective"], m["noun"]) for n in names if (m := PATTERN.fullmatch(n)) is not None}
+def _stems(*, count: int) -> list[str]:
+    """Every "New <adjectives> <noun>" with that many adjectives."""
+    return [
+        " ".join((PLACEHOLDER_PREFIX, *adjectives, noun))
+        for adjectives in _words(count=count)
+        for noun in PLACEHOLDER_NOUNS
+    ]
+
+
+def _free_stems(*, need: int, held: set[str]) -> list[str]:
+    """The stems no held name carries with any type noun, of the fewest adjectives that offer at least `need`."""
+    nouns = set(NAME_TYPE_NOUNS.values())
+    free: list[str] = []
+    for count in itertools.count(start=1):
+        free += [s for s in _stems(count=count) if not any(f"{s} {n}" in held for n in nouns)]
+        enough = len(free) >= need
+        if enough:
+            return free
+        elif not enough:
+            pass  # every stem of this length is held: the next length offers more
+        else:
+            assert_never(enough)
+    msg = "unreachable: the stem lengths never end"
+    raise ValueError(msg)
 
 
 def placeholders(*, kinds: dict[str, str], held: Iterable[str]) -> dict[str, str]:
     """A placeholder for each new object, unique in the design, drawn from the combinations no object holds.
 
-    The generator is seeded by the new objects' ids, so the same accept on the same design gives the same names.
+    The generator is seeded by the new objects' ids, so the same accept on the same design gives the same names; the
+    vocabulary is unbounded, so any number of objects gets one.
 
     Args:
         kinds: Object id -> its kind word key: a lift type or "slope", in the order the ids are named.
         held: Every name the design holds.
-
-    Raises:
-        ContractError: The vocabulary holds fewer free combinations than new objects.
     """
-    taken = _held(names=held)
-    free = [(a, n) for a in PLACEHOLDER_ADJECTIVES for n in PLACEHOLDER_NOUNS if (a, n) not in taken]
-    if len(free) < len(kinds):
-        msg = f"{len(kinds)} new objects but only {len(free)} free placeholders"
-        raise ContractError(msg)
-    elif len(free) >= len(kinds):
-        rng = np.random.default_rng(zlib.crc32("\n".join(kinds).encode()))
-        picks = rng.choice(len(free), size=len(kinds), replace=False).tolist()
-        return {
-            oid: f"{PLACEHOLDER_PREFIX} {free[j][0]} {free[j][1]} {NAME_TYPE_NOUNS[kind]}"
-            for (oid, kind), j in zip(kinds.items(), picks, strict=True)
-        }
-    else:
-        msg = "unreachable: the vocabulary holds enough placeholders or not"
-        raise ValueError(msg)
+    free = _free_stems(need=len(kinds), held=set(held))
+    rng = np.random.default_rng(zlib.crc32("\n".join(kinds).encode()))
+    picks = rng.choice(len(free), size=len(kinds), replace=False).tolist()
+    return {oid: f"{free[j]} {NAME_TYPE_NOUNS[kind]}" for (oid, kind), j in zip(kinds.items(), picks, strict=True)}

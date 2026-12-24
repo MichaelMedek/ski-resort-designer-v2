@@ -10,7 +10,6 @@ import {
   actWithin,
   appState,
   clickAt,
-  itemAt,
   loadRow,
   loadTerrainOver,
   localRow,
@@ -22,7 +21,8 @@ import { chromium } from "@playwright/test";
 import connectCases from "../../scripts/connect_cases.json" with { type: "json" };
 import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
-import { spawn } from "node:child_process";
+import { itemAt, present } from "../../docs/js/strict.mjs";
+import { withServer } from "./lifecycle.mjs";
 import { terrainEdges } from "../../docs/js/eurodem.mjs";
 
 /**
@@ -140,24 +140,6 @@ const defined = (value, missing) => {
 };
 
 /**
- * A value the app holds, which must not be null.
- * @template T
- * @param {T | null} value - the value
- * @param {string} missing - what is wrong when it is null
- * @returns {T} the value
- * @throws {Error} when the value is null
- */
-const present = (value, missing) => {
-  if (value === null) {
-    throw new Error(missing);
-  } else if (value !== null) {
-    return value;
-  } else {
-    throw new Error("unreachable: a value is null or not");
-  }
-};
-
-/**
  * The point at a fraction of a line's vertices.
  * @param {readonly PlannerCoord[]} line - the line
  * @param {number} fraction - from 0 (first vertex) to 1 (last vertex)
@@ -196,28 +178,6 @@ const groundOf = (coords) => coords.map(([lon, lat]) => [lon, lat]);
  * @returns {Promise<ScreenPoint>} its position on the screen
  */
 const screenOf = async (page, [lon, lat]) => project(page, lon, lat);
-
-/**
- * Whether the server answers its index page.
- * @returns {Promise<boolean>} true once the page loads, false while the connection is refused
- */
-const isServerUp = async () => {
-  try {
-    const response = await fetch(`http://localhost:${PORT}/index.html`);
-    return response.ok;
-  } catch {
-    return false;
-  }
-};
-
-/**
- * Resolve once the server answers, polling at a fixed interval.
- */
-const waitForServer = async () => {
-  while (!(await isServerUp())) {
-    await sleep(POLL_MS);
-  }
-};
 
 /**
  * The crash screen's text, or null while the app runs.
@@ -837,7 +797,7 @@ const pairLasso =
  */
 const edgeStep = async (page) => {
   const { dem_window: terrain } = await appState(page);
-  const { rects } = present(terrain, "no terrain is loaded");
+  const { rects } = present(terrain, "the loaded terrain");
   const edge = defined(
     terrainEdges(rects).find((candidate) => candidate.side === "south"),
     "the loaded terrain has no south edge",
@@ -905,7 +865,7 @@ const routeStep = async (page) => {
       /** @type {typeof globalThis & HarnessGlobals} */
       (globalThis).harnessApp.routes,
   );
-  const found = Object.values(present(routes, "the route planner holds no routes"))
+  const found = Object.values(present(routes, "the route planner's routes"))
     .flatMap((byCriterion) => Object.values(byCriterion))
     .filter((route) => route !== null);
   if (found.length === 0) {
@@ -1057,14 +1017,13 @@ const crashScreen = async (browser) => {
   await page.context().close();
 };
 
-const server = spawn(process.execPath, [new URL("server.mjs", import.meta.url).pathname, PORT], { stdio: "ignore" });
-await waitForServer();
-const browser = await chromium.launch({ channel: "chrome", headless: true });
-await guide(browser);
-for (const showcase of SHOWCASE) {
-  await runShowcase(browser, showcase);
-}
-await crashScreen(browser);
-await browser.close();
-server.kill();
+await withServer(PORT, "ignore", async () => {
+  // The browser closes when the work ends, also when it fails, and the server stops after it.
+  await using browser = await chromium.launch({ channel: "chrome", headless: true });
+  await guide(browser);
+  for (const showcase of SHOWCASE) {
+    await runShowcase(browser, showcase);
+  }
+  await crashScreen(browser);
+});
 process.stdout.write("images written to documentation/images/\n");

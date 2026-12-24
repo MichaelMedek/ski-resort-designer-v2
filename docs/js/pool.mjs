@@ -152,6 +152,10 @@ const finish = (batch, position, text) => {
     batch.tick(batch.done);
     if (batch.done === batch.jobs.length) {
       batch.resolve(batch.answers);
+    } else if (batch.done !== batch.jobs.length) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   } else {
     throw new Error("unreachable: a job is answered already or not");
@@ -290,6 +294,10 @@ const settleReply = (batch, queued, reply) => {
   const { claimant } = queued;
   if (claimant !== null) {
     batch.claimants.delete(claimant);
+  } else if (claimant === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   if (reply.kind === "result") {
     finish(batch, queued.position, JSON.stringify(reply.result));
@@ -416,6 +424,10 @@ export const createJobGate = () => {
     withdraw: (id) => {
       if (waiting.has(id)) {
         withdrawn.add(id);
+      } else if (!waiting.has(id)) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     },
     start: (id) => {

@@ -8,11 +8,21 @@ import itertools
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
+from functools import cached_property
 from types import MappingProxyType
 from typing import Final, assert_never
 
-from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAIL_PCT, TYPICAL_PCT
+import numpy as np
+
+from skicore.constants import (
+    COMMON_EXTREME_PCT,
+    COMMON_PERCENTILES,
+    COMMON_TAIL_PCT,
+    JOINT_MEASURES,
+    TYPICAL_PCT,
+)
 from skicore.errors import ContractError
+from skicore.geo import F64
 from skicore.jsonvalue import Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
 from skicore.kinds import (
     CARRIER,
@@ -125,13 +135,39 @@ class Quantiles:
 
     values: tuple[float, ...]
 
+    @cached_property
+    def cdf_knots(self) -> tuple[F64, F64]:
+        """The distribution function's knots between the percentiles, derived once: each distinct value and its share.
 
-@dataclass(frozen=True)
+        A run of equal percentiles takes its middle share, so the function stays one value per point.
+        """
+        v = np.asarray(self.values, dtype=np.float64)
+        support, inverse = np.unique(v, return_inverse=True)
+        share = np.arange(v.size, dtype=np.float64) / (v.size - 1)
+        mid = np.asarray(np.bincount(inverse, weights=share) / np.bincount(inverse), dtype=np.float64)
+        return np.asarray(support, dtype=np.float64), mid
+
+
+_SCOTT: Final = -2.0 / (JOINT_MEASURES + 4)  # the exponent of n in Scott's kernel covariance
+
+
+def joint_points(*, length: F64, vertical: F64) -> F64:
+    """Lines as points of the joint density, (m, 2): the log length, as lengths spread by ratio, and the vertical."""
+    return np.column_stack((np.log(length), vertical))
+
+
+@dataclass(frozen=True, eq=False)
 class LineSample:
-    """The real lifts of one generatable type, each its horizontal length and vertical: the joint density's points."""
+    """The real lifts of one generatable type, each its horizontal length and vertical: the joint density's points.
+
+    The kernel follows from the sample alone, so it is derived once where the rules are read, and a sample whose
+    points lie on one line, which has no density, is refused there.
+    """
 
     length: tuple[float, ...]  # m, each > 0
     vertical: tuple[float, ...]  # m
+    chol: F64  # (2, 2) the Cholesky factor of the kernel covariance, the sample covariance by Scott's rule
+    white: F64  # (m, 2) the sample's points whitened by it
 
 
 @dataclass(frozen=True)
@@ -539,7 +575,13 @@ def _line_sample(*, v: Json, where: str) -> LineSample:
     _need(ok=len(length) == len(vert), where=where, rule="one vertical per length")
     _need(ok=all(x > 0 for x in length), where=f"{where}.length", rule="> 0 required")
     _need(ok=len(set(length)) > 1 and len(set(vert)) > 1, where=where, rule="both measures need a spread")
-    return LineSample(length=length, vertical=vert)
+    pts = joint_points(length=np.asarray(length, dtype=np.float64), vertical=np.asarray(vert, dtype=np.float64))
+    cov = np.cov(pts, rowvar=False) * len(pts) ** _SCOTT
+    full = int(np.linalg.matrix_rank(cov)) == JOINT_MEASURES and bool(np.all(np.linalg.eigvalsh(cov) > 0))
+    _need(ok=full, where=where, rule="the points must not lie on one line: the joint density needs a full covariance")
+    chol = np.linalg.cholesky(cov)
+    white = np.asarray(np.linalg.solve(chol, pts.T).T, dtype=np.float64)
+    return LineSample(length=length, vertical=vert, chol=chol, white=white)
 
 
 def _commonness(*, v: Json) -> Commonness:

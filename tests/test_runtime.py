@@ -55,6 +55,11 @@ def test_numpy_and_scipy_pins_equal_the_vendored_runtime() -> None:
     versions = ROOT / "docs" / "vendor" / "VERSIONS.json"
     if not versions.exists():
         pytest.fail("docs/vendor/VERSIONS.json is missing: run scripts/vendor_runtime.py")
+    elif versions.exists():
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     vendored = load_json(text=versions.read_text(encoding="utf-8"))
     text = json.dumps(vendored)
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
@@ -62,6 +67,14 @@ def test_numpy_and_scipy_pins_equal_the_vendored_runtime() -> None:
         pin = re.search(rf'"{pkg}==([\d.]+)"', pyproject)
         assert pin is not None, pkg
         assert re.search(rf"{pkg}[^0-9]{{1,40}}{re.escape(pin.group(1))}", text), (pkg, pin.group(1))
+
+
+def test_every_python_tool_version_is_pinned() -> None:
+    """Regression: the dev, data and build requirements took open ranges, so a learning run was not reproducible."""
+    doc = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    extras = doc["project"]["optional-dependencies"]
+    requirements = [*doc["build-system"]["requires"], *doc["project"]["dependencies"], *extras["dev"], *extras["data"]]
+    assert [r for r in requirements if not re.fullmatch(r"[A-Za-z0-9_.-]+==[\d.]+", r)] == []
 
 
 def test_the_app_window_margins_equal_the_constants_module() -> None:

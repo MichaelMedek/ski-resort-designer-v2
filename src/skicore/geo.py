@@ -1,12 +1,14 @@
 # Copyright (c) 2026 Michael Medek
 """Local metric frame, bearings and polygon tests (vectorised)."""
 
+import itertools
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TypeAliasType
+from typing import TypeAliasType, cast
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.spatial import cKDTree
 
 from skicore.constants import METRES_PER_DEG, PLAN_ARRAY_BYTES
 from skicore.kinds import COMPASS_ORDER
@@ -126,6 +128,11 @@ def pair_distance(*, a: F64, b: F64) -> F64:
     return np.asarray(np.hypot((a[:, 0] - b[:, 0]) * kx, (a[:, 1] - b[:, 1]) * METRES_PER_DEG))
 
 
+def _edge_x(*, a: tuple[F64, F64], b: tuple[F64, F64], y: F64) -> F64:
+    """The x at which each polygon edge a -> b, given by its end coordinates (x, y), crosses the height y."""
+    return np.asarray(a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1]))
+
+
 def points_in_polygon(*, points_xy: F64, polygon_xy: F64) -> Arr:
     """Crossing-number test for many points.
 
@@ -141,12 +148,25 @@ def points_in_polygon(*, points_xy: F64, polygon_xy: F64) -> Arr:
     bx, by = np.roll(polygon_xy[:, 0], -1)[None, :], np.roll(polygon_xy[:, 1], -1)[None, :]
     straddle: Arr = (ay > py) != (by > py)
     with np.errstate(divide="ignore", invalid="ignore"):
-        x_cross = ax + (py - ay) * (bx - ax) / (by - ay)
+        x_cross = _edge_x(a=(ax, ay), b=(bx, by), y=py)
     crossings = straddle & (px < x_cross)
     counts: NDArray[np.intp] = np.count_nonzero(crossings, axis=1)
     parity: NDArray[np.intp] = counts % 2
     inside: Arr = parity == 1
     return np.asarray(inside)
+
+
+def cross2(*, u: F64, v: F64) -> F64:
+    """The planar cross product u x v of 2-D vectors, broadcast over the leading axes (np.cross drops 2-D vectors).
+
+    Args:
+        u: First vectors, (..., 2).
+        v: Second vectors, (..., 2).
+
+    Returns:
+        The signed areas of the parallelograms: positive when v turns left of u.
+    """
+    return np.asarray(u[..., 0] * v[..., 1] - u[..., 1] * v[..., 0])
 
 
 def orient(*, p: F64, q: F64, r: F64) -> F64:
@@ -160,9 +180,41 @@ def orient(*, p: F64, q: F64, r: F64) -> F64:
     Returns:
         The doubled signed areas: positive when r lies left of p -> q.
     """
-    return np.asarray(
-        (q[..., 0] - p[..., 0]) * (r[..., 1] - p[..., 1]) - (q[..., 1] - p[..., 1]) * (r[..., 0] - p[..., 0])
-    )
+    return cross2(u=q - p, v=r - p)
+
+
+def line_shares(*, p: F64, r: F64, q: F64, w: F64) -> tuple[F64, F64]:
+    """Where the lines p + t r and q + u w meet, as t and u, broadcast over the leading axes.
+
+    Args:
+        p: Points of the first lines, (..., 2).
+        r: Their directions, (..., 2).
+        q: Points of the second lines, (..., 2).
+        w: Their directions, (..., 2).
+
+    Returns:
+        The shares t along r and u along w; not finite where the lines are parallel.
+    """
+    den, d = cross2(u=r, v=w), q - p
+    with np.errstate(divide="ignore", invalid="ignore"):  # parallel lines have no share
+        return cross2(u=d, v=w) / den, cross2(u=d, v=r) / den
+
+
+def segments_cross(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
+    """Whether segments a and b cross properly, broadcast over the leading axes: the exact orientation test.
+
+    Args:
+        a0: Start points of the segments a, (..., 2).
+        a1: End points of the segments a, (..., 2).
+        b0: Start points of the segments b, (..., 2).
+        b1: End points of the segments b, (..., 2).
+
+    Returns:
+        The crossing booleans.
+    """
+    d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
+    d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
+    return np.asarray((d1 * d2 < 0) & (d3 * d4 < 0))
 
 
 def segments_cross_many(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
@@ -177,11 +229,7 @@ def segments_cross_many(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
     Returns:
         The (m, n) crossing booleans.
     """
-    sa0, sa1 = a0[:, None, :], a1[:, None, :]
-    sb0, sb1 = b0[None, :, :], b1[None, :, :]
-    d1, d2 = orient(p=sb0, q=sb1, r=sa0), orient(p=sb0, q=sb1, r=sa1)
-    d3, d4 = orient(p=sa0, q=sa1, r=sb0), orient(p=sa0, q=sa1, r=sb1)
-    return np.asarray((d1 * d2 < 0) & (d3 * d4 < 0))
+    return segments_cross(a0=a0[:, None, :], a1=a1[:, None, :], b0=b0[None, :, :], b1=b1[None, :, :])
 
 
 def crossing_pairs(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
@@ -301,11 +349,44 @@ def polygon_mask(*, polygon_xy: F64, x: F64, y: F64) -> Arr:
     for r in np.flatnonzero(straddles.any(axis=1)):
         yr = y[r : r + 1]
         straddle: Arr = straddles[r]
-        xc = np.sort(ax[straddle] + (yr - ay[straddle]) * (bx[straddle] - ax[straddle]) / (by[straddle] - ay[straddle]))
+        xc = np.sort(_edge_x(a=(ax[straddle], ay[straddle]), b=(bx[straddle], by[straddle]), y=yr))
         parity: NDArray[np.intp] = np.searchsorted(xc, x, side="right") % 2
         row: Arr = parity == 1
         mask[r, :] = row
     return mask
+
+
+def line_segments(*, lines: list[F64]) -> tuple[F64, F64, NDArray[np.intp]]:
+    """Every segment of many lines at once: their starts, their ends and the line each belongs to.
+
+    Args:
+        lines: Each line's (x, y) vertices, in order.
+
+    Returns:
+        The (S, 2) starts, the (S, 2) ends and the (S,) index of each segment's line.
+    """
+    a = np.vstack([np.zeros((0, 2)), *(x[:-1] for x in lines)])
+    b = np.vstack([np.zeros((0, 2)), *(x[1:] for x in lines)])
+    owner = np.repeat(np.arange(len(lines), dtype=np.intp), [len(x) - 1 for x in lines])
+    return a, b, owner
+
+
+def ball_pairs(*, tree: cKDTree, points: F64, r: float | F64) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """Every pair of a query point and a tree point within its radius, by query point and then by tree point.
+
+    Args:
+        tree: The tree of the points searched.
+        points: The query points, (n, 2).
+        r: The radius, one for all or one per query point.
+
+    Returns:
+        The query point and the tree point of each pair.
+    """
+    near = cast("list[list[int]]", list(tree.query_ball_point(points, r=r, return_sorted=True)))
+    counts = np.asarray([len(x) for x in near], dtype=np.intp)
+    rows = np.repeat(np.arange(len(near), dtype=np.intp), counts)
+    cols = np.fromiter(itertools.chain.from_iterable(near), dtype=np.intp, count=int(np.sum(counts)))
+    return rows, cols
 
 
 def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, F64]:
@@ -358,8 +439,8 @@ def _stretch_on(*, p0: F64, p1: F64, q0: F64, q1: F64) -> tuple[F64, F64]:
     lq2 = np.maximum(np.sum(dq * dq, axis=-1), _TINY)
     lo, hi = _foot_interval(u0=np.sum(off * dq, axis=-1) / lq2, du=np.sum(dp * dq, axis=-1) / lq2)
     lq = np.sqrt(lq2)
-    f0 = (dq[..., 0] * off[..., 1] - dq[..., 1] * off[..., 0]) / lq
-    df = (dq[..., 0] * dp[..., 1] - dq[..., 1] * dp[..., 0]) / lq
+    f0 = cross2(u=dq, v=off) / lq
+    df = cross2(u=dq, v=dp) / lq
     length = (hi - lo) * np.hypot(dp[..., 0], dp[..., 1])
     return length, _mean_abs_linear(f0=f0, df=df, lo=lo, hi=hi) * length
 
@@ -386,6 +467,19 @@ def common_stretch_separation(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[F6
     sep = np.where(both, (int_a + int_b) / np.maximum(len_a + len_b, _TINY), np.inf)
     same: Arr = (b1 - b0) @ (a1 - a0) > 0
     return np.asarray(sep, dtype=np.float64), np.asarray(same)
+
+
+def bearing_of(*, dx: F64, dy: F64) -> F64:
+    """The compass bearing of each direction (dx east, dy north): degrees clockwise from north, in [0, 360).
+
+    Args:
+        dx: East components.
+        dy: North components.
+
+    Returns:
+        The bearings, degrees.
+    """
+    return np.asarray(np.mod(np.degrees(np.arctan2(dx, dy)), 360.0))
 
 
 def compass_sector(*, bearing: F64) -> NDArray[np.intp]:

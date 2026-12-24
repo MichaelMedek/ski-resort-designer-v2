@@ -505,6 +505,7 @@ await test("the area schema the browser checks is the planner's, key for key", (
   ])) {
     assert.deepEqual(hf.FEATURE_SCHEMA[kind].texts, names(`${prefix}_TEXTS`));
     assert.deepEqual(hf.FEATURE_SCHEMA[kind].numbers, names(`${prefix}_NUMBERS`));
+    assert.deepEqual(hf.FEATURE_SCHEMA[kind].required, names(`${prefix}_REQUIRED`));
   }
   assert.deepEqual(hf.FEATURE_SCHEMA.lift.published, names("LIFT_PUBLISHED"));
 });
@@ -549,6 +550,14 @@ await test("a feature carries every attribute the source publishes, and null whe
   );
 });
 
+await test("a text the source omits is null and parses, while a feature's identity and a lift's type never are", () => {
+  // Regression: the build writes null for an omitted contract text, which the browser took for a broken file.
+  const unnamed = { ...run("a"), properties: { ...run("a").properties, name: null, ref: null, groom: null } };
+  assert.equal(hf.parseArea(areaFile([unnamed])).id, "x");
+  const anonymous = { ...run("a"), properties: { ...run("a").properties, id: null } };
+  assert.throws(() => hf.parseArea(areaFile([anonymous])), /id is no string/u);
+});
+
 await test("version.json without its required keys is a broken contract", async () => {
   network.impl = async () => {
     await roundTrip();
@@ -567,6 +576,10 @@ await test("a session pins each dataset to the commit its main branch names once
     let sha = AREAS_SHA;
     if (url.includes("alps_eurodem")) {
       sha = DEM_SHA;
+    } else if (!url.includes("alps_eurodem")) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     return ok(new TextEncoder().encode(JSON.stringify({ id: "x", sha })), 200);
   };
@@ -637,6 +650,10 @@ await test("a body cut short is a dropped connection and is retried, never accep
     let body = [1, 2, 3];
     if (counter.calls === 1) {
       body = [1, 2];
+    } else if (counter.calls !== 1) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     return new Response(new Uint8Array(body), {
       status: 200,

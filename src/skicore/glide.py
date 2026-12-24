@@ -5,8 +5,10 @@ The energy head h = v^2 / 2g follows the run with friction and drag, capped at t
 head carried in from arriving runs (at rest at a lift top), and glides when its pushes where h < 0 stay within noise.
 """
 
+from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -37,13 +39,30 @@ AT_REST = 0.0  # the head at a lift top, or where no run arrives
 
 @dataclass(frozen=True, eq=False)
 class Glide:
-    """A skier's way down one line: the summed push and the head at every vertex."""
+    """A skier's way down one line: the summed push, and per vertex the head and the push so far."""
 
     push: float  # m of head
     heads: F64  # per vertex, m
+    pushed: F64  # per vertex, the push from the line's start to it, m of head
+    joined: F64  # per join, the head the skier carries on past it, m
 
 
-def _segments(*, m: LineMeasure) -> tuple[F64, F64, F64]:
+@dataclass(frozen=True, eq=False)
+class Joins:
+    """Where a line passes nodes other runs reach, and the best head they bring there.
+
+    A skier passing such a node carries on with the larger of its own head and the arriving one, so momentum that
+    reaches a run in its middle is never lost.
+    """
+
+    at: F64  # per join, its distance along the measured line, m, ascending
+    heads: F64  # per join, the head arriving there, m
+
+
+NO_JOINS = Joins(at=np.zeros(0), heads=np.zeros(0))
+
+
+def _segments(*, s: F64, z: F64) -> tuple[F64, F64, F64]:
     """Per segment its exact head update h -> k + (h - k) e, and its slope length.
 
     Along the slope length L the head follows dh/dl = a - beta h with a = (drop - mu ds) / L, so k = a / beta is the
@@ -52,44 +71,64 @@ def _segments(*, m: LineMeasure) -> tuple[F64, F64, F64]:
     Returns:
         k, e and the slope length L per segment.
     """
-    ds = np.diff(m.s)
-    dz = np.diff(m.z)
+    ds = np.diff(s)
+    dz = np.diff(z)
     slope_len = np.hypot(ds, dz)
     a = np.divide(-dz - GLIDE_FRICTION * ds, slope_len, out=np.zeros_like(slope_len), where=slope_len > 0.0)
     return a / DRAG_PER_M, np.exp(-DRAG_PER_M * slope_len), slope_len
 
 
-def glide(*, m: LineMeasure, entry_head: float) -> Glide:
-    """A skier's way down the line, entering it with a head.
+def _walk(*, s: F64, z: F64, entry_head: float, boost: F64) -> tuple[F64, F64]:
+    """The head and the push so far at every vertex of a profile, a vertex's boost raising the head arriving there.
 
     Only the clamps between 0 and the cruising head chain the vectorised segment updates, one scalar step each. A
     head falling below zero reaches it after l0 = ln((k - h) / k) / beta; the skier pushes beta k per metre after.
-
-    Args:
-        m: The measured line.
-        entry_head: The head the skier enters with, m, at most the cruising head.
-
-    Returns:
-        The push and the head at every vertex.
     """
-    k_arr, e_arr, len_arr = _segments(m=m)
+    k_arr, e_arr, len_arr = _segments(s=s, z=z)
     beta = DRAG_PER_M
-    h = min(entry_head, CRUISE_HEAD_M)
-    heads = [h]
+    h = min(max(entry_head, float(boost[0])), CRUISE_HEAD_M)
+    heads, pushed = [h], [0.0]
     push = 0.0
-    for k, e, slope_len in zip(k_arr.tolist(), e_arr.tolist(), len_arr.tolist(), strict=True):
+    for k, e, slope_len, lift in zip(k_arr.tolist(), e_arr.tolist(), len_arr.tolist(), boost[1:].tolist(), strict=True):
         h_end = k + (h - k) * e
         stalls = h_end < 0.0
         if stalls:
             push += -beta * k * (slope_len - float(np.log((k - h) / k)) / beta)
-            h = 0.0
+            h = min(lift, CRUISE_HEAD_M)
         elif not stalls:
-            h = min(h_end, CRUISE_HEAD_M)
+            h = min(max(h_end, lift), CRUISE_HEAD_M)
         else:
             msg = "unreachable: a segment stalls or not"
             raise ValueError(msg)
         heads.append(h)
-    return Glide(push=push, heads=np.asarray(heads, dtype=np.float64))
+        pushed.append(push)
+    return np.asarray(heads, dtype=np.float64), np.asarray(pushed, dtype=np.float64)
+
+
+def glide(*, m: LineMeasure, entry_head: float, joins: Joins) -> Glide:
+    """A skier's way down the line, entering it with a head and carrying on past every join with the better head.
+
+    Each join becomes a vertex of the profile at its distance along the line, its height interpolated between the two
+    vertices around it, so a join on a vertex adds a step of no length and the line's own vertices keep their heads.
+
+    Args:
+        m: The measured line.
+        entry_head: The head the skier enters with, m, at most the cruising head.
+        joins: The nodes the line passes that other runs reach, with their heads.
+
+    Returns:
+        The push, the head and the push so far at every vertex, and the head carried past every join.
+    """
+    n = m.s.size
+    s_all = np.concatenate((m.s, joins.at))
+    z_all = np.concatenate((m.z, np.interp(joins.at, m.s, m.z)))
+    order = np.argsort(s_all, kind="stable")  # a join at a vertex's distance follows it
+    rank = np.empty(order.size, dtype=np.intp)
+    rank[order] = np.arange(order.size)
+    boost = np.zeros(order.size)
+    boost[rank[n:]] = joins.heads
+    heads, pushed = _walk(s=s_all[order], z=z_all[order], entry_head=entry_head, boost=boost)
+    return Glide(push=float(pushed[-1]), heads=heads[rank[:n]], pushed=pushed[rank[:n]], joined=heads[rank[n:]])
 
 
 @dataclass
@@ -100,8 +139,8 @@ class GlideMemo:
     table keeps what the last derivation used, as the next one repeats it wherever the design stayed.
     """
 
-    table: dict[tuple[bytes, float], Glide]
-    used: set[tuple[bytes, float]]
+    table: dict[tuple[bytes, bytes, float], Glide]
+    used: set[tuple[bytes, bytes, float]]
 
 
 def new_glide_memo() -> GlideMemo:
@@ -114,20 +153,26 @@ def profile_key(*, m: LineMeasure) -> bytes:
     return np.ascontiguousarray(np.stack([m.s, m.z])).tobytes()
 
 
-def memo_glide(*, m: LineMeasure, line: bytes, entry_head: float, memo: GlideMemo) -> Glide:
-    """The glide of a measured line entered with a head, computed once per exact profile and head.
+def memo_glide(*, m: LineMeasure, line: bytes, entry_head: float, joins: Joins, memo: GlideMemo) -> Glide:
+    """The glide of a measured line entered with a head, computed once per exact profile, head and joins.
 
     Args:
         m: The measured line.
         line: Its profile key.
         entry_head: The head the skier enters with, m.
+        joins: The nodes the line passes that other runs reach, with their heads.
         memo: The memo it is kept in.
     """
-    key = (line, entry_head)
+    key = (line, np.stack((joins.at, joins.heads)).tobytes(), entry_head)
     memo.used.add(key)
-    if key not in memo.table:
-        memo.table[key] = glide(m=m, entry_head=entry_head)
-    return memo.table[key]
+    known = key in memo.table
+    if known:
+        return memo.table[key]
+    elif not known:
+        memo.table[key] = glide(m=m, entry_head=entry_head, joins=joins)
+        return memo.table[key]
+    else:
+        assert_never(known)
 
 
 def prune_glides(*, memo: GlideMemo) -> None:
@@ -147,7 +192,7 @@ def push_head(*, m: LineMeasure, entry_head: float) -> float:
     Returns:
         The summed push, m of head (0 when the line glides).
     """
-    return glide(m=m, entry_head=entry_head).push
+    return glide(m=m, entry_head=entry_head, joins=NO_JOINS).push
 
 
 def glides(*, m: LineMeasure, entry_head: float, rules: Rules) -> bool:
@@ -181,15 +226,16 @@ def entry_heads(
     """The head a skier carries into each node of the design: the best over the runs that pass or end there.
 
     A run passes every node the resort graph puts on it, its chain nodes and the stops the graph makes of nodes beside
-    it, so a run starting at a stop is entered with the head of the run it lies on. A lift top is left at rest; heads
-    are re-walked until none grows, at most once per run of the runs that share nodes with it: a chain repeating no run
-    is no longer, and a mapped cycle can gain every lap, so the bound is the run's own group, never the whole design.
+    it, so a run starting at a stop is entered with the head of the run it lies on, and a run passing a node another
+    run reaches carries on with the better head. A lift top is left at rest; heads are re-walked until none grows, at
+    most once per run of the runs that share nodes with it: a chain repeating no run is no longer, and a mapped cycle
+    can gain every lap, so the bound is the run's own group, never the whole design.
 
     Args:
         model: The design.
         graph: Its resort graph, whose sub-edges hold every node a run passes.
         measures: Every slope's line measure, by slope id.
-        memo: The glides kept across derivations, so only a line whose profile or entry head changed is re-walked.
+        memo: The glides kept across derivations, so only a line whose profile or heads changed is re-walked.
 
     Returns:
         The entry head per node that some run passes or a lift top holds; every other node is at rest.
@@ -198,60 +244,81 @@ def entry_heads(
     heads: dict[str, float] = dict.fromkeys(tops, AT_REST)
     slopes = sorted(model.slopes.values(), key=lambda s: -model.nodes[s.nodes[0]].z)
     lines = {s.id: profile_key(m=measures[s.id]) for s in slopes}
-    passes = _passes(graph=graph, slopes=slopes)
+    passes = slope_passes(graph=graph, slopes=slopes, measures=measures)
     for chain in _chains(slopes=slopes, passes=passes):
-        grew, rounds = True, 0
-        while grew and rounds < len(chain):
-            grew = False
-            for s in chain:
-                entry = node_head(heads=heads, node=s.nodes[0])
-                along = memo_glide(m=measures[s.id], line=lines[s.id], entry_head=entry, memo=memo).heads
-                for node, h in zip(passes[s.id].nodes, _heads_at(along=along, at=passes[s.id]), strict=True):
-                    if node not in tops and h > node_head(heads=heads, node=node):
-                        heads[node] = h
-                        grew = True
+        readers = _readers(chain=chain, passes=passes)
+        # Heads only grow, so a run none of whose nodes gained since its last walk gains nothing walked again.
+        stale = {s.id for s in chain}
+        rounds = 0
+        while stale and rounds < len(chain):
+            for s in (s for s in chain if s.id in stale):
+                stale.discard(s.id)
+                at = passes[s.id]
+                g = memo_glide(
+                    m=measures[s.id],
+                    line=lines[s.id],
+                    entry_head=node_head(heads=heads, node=s.nodes[0]),
+                    joins=joins_of(passes=at, heads=heads),
+                    memo=memo,
+                )
+                carried = zip(at.nodes, g.joined.tolist(), strict=True)
+                gains = {n: h for n, h in carried if n not in tops and h > node_head(heads=heads, node=n)}
+                heads.update(gains)
+                stale.update(r for n in gains for r in readers[n])
             rounds += 1
     return heads
 
 
+def _readers(*, chain: list[Slope], passes: Mapping[str, "Passes"]) -> defaultdict[str, set[str]]:
+    """Per node, the runs of a group whose walk reads its head: those starting at it and those passing it."""
+    readers: defaultdict[str, set[str]] = defaultdict(set)
+    for s in chain:
+        for n in (s.nodes[0], *passes[s.id].nodes):
+            readers[n].add(s.id)
+    return readers
+
+
 @dataclass(frozen=True, eq=False)
-class _Passes:
-    """The nodes a run passes after its start, in order, each with the vertices of the run's line around it."""
+class Passes:
+    """The nodes a run passes after its start, in order, each with its distance along the run's measured line."""
 
     nodes: tuple[str, ...]
-    below: NDArray[np.intp]  # the last vertex at or before each node
-    exact: NDArray[np.bool_]  # whether the node lies on that vertex
+    at: F64  # m, ascending
 
 
-def _passes(*, graph: SkiGraph, slopes: list[Slope]) -> dict[str, _Passes]:
-    """Per run the graph nodes at the lower ends of its sub-edges, and where along its line each lies."""
+def slope_passes(*, graph: SkiGraph, slopes: list[Slope], measures: Mapping[str, LineMeasure]) -> dict[str, Passes]:
+    """Per run the graph nodes at the lower ends of its sub-edges, and where along its measured line each lies.
+
+    Args:
+        graph: The resort graph.
+        slopes: The runs.
+        measures: Every run's line measure, by slope id.
+    """
     on: dict[str, list[tuple[float, str]]] = {s.id: [] for s in slopes}
-    for kind, entity, s1, v in zip(
-        graph.edge_kind, graph.edge_entity, graph.edge_s1.tolist(), graph.edge_v.tolist(), strict=True
-    ):
-        if kind == EdgeKind.SLOPE:
-            on[entity].append((s1, graph.node_ids[v]))
-    out: dict[str, _Passes] = {}
+    edges = zip(graph.edge_kind, graph.edge_entity, graph.edge_s1.tolist(), graph.edge_v.tolist(), strict=True)
+    for entity, s1, v in ((e, s1, v) for kind, e, s1, v in edges if kind == EdgeKind.SLOPE):
+        on[entity].append((s1, graph.node_ids[v]))
+    out: dict[str, Passes] = {}
     for s in slopes:
-        arc = slope_arc(slope=s)
         at = sorted(on[s.id])
         pos = np.asarray([x for x, _ in at], dtype=np.float64)
-        below = np.clip(np.searchsorted(arc, pos, side="right") - 1, 0, arc.size - 1).astype(np.intp)
-        out[s.id] = _Passes(nodes=tuple(n for _, n in at), below=below, exact=arc[below] == pos)
+        out[s.id] = Passes(nodes=tuple(n for _, n in at), at=np.interp(pos, slope_arc(slope=s), measures[s.id].s))
     return out
 
 
-def _heads_at(*, along: F64, at: _Passes) -> list[float]:
-    """The head a run carries at each node it passes: at a vertex its head there, between two vertices the lower.
+def joins_of(*, passes: Passes, heads: Mapping[str, float]) -> Joins:
+    """The joins of a run: the nodes it passes, each with the head the design brings there so far.
 
-    Along one step the head changes monotonically, so the lower of its two ends is a bound it never falls below.
+    Args:
+        passes: The nodes the run passes.
+        heads: The entry head per node so far.
     """
-    upper = np.minimum(at.below + 1, along.size - 1)
-    out: list[float] = np.where(at.exact, along[at.below], np.minimum(along[at.below], along[upper])).tolist()
-    return out
+    return Joins(
+        at=passes.at, heads=np.asarray([node_head(heads=heads, node=n) for n in passes.nodes], dtype=np.float64)
+    )
 
 
-def _chains(*, slopes: list[Slope], passes: Mapping[str, _Passes]) -> list[list[Slope]]:
+def _chains(*, slopes: list[Slope], passes: Mapping[str, Passes]) -> list[list[Slope]]:
     """The slopes grouped by the nodes they start at or pass, each group in the given order.
 
     A head travels only along slopes that share nodes, so each group is walked on its own, at most once per slope of

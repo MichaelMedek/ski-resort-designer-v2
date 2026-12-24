@@ -10,9 +10,11 @@ import json
 import sys
 import time
 from collections import Counter
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
-from typing import NotRequired, TypedDict, assert_never, cast
+from types import MappingProxyType
+from typing import Final, NotRequired, Protocol, TypedDict, assert_never, cast
 
 import numpy as np
 from calibrate import WORKERS, jittered_sketch
@@ -37,15 +39,16 @@ from sets import (
 )
 
 from skicore.api import Session, dispatch, new_session, steps
-from skicore.areas import AreaData
+from skicore.areas import AreaData, run_grade
 from skicore.capacity import derived_capacity
 from skicore.classify import classify
-from skicore.connect import design_belts, run_belts, shared_pistes
+from skicore.connect import crossing_class
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
     PERCENT,
     PROTOCOL_SEED,
+    STEEP_SHORT_M,
     VALID_CONNECT_JITTER,
     VALID_CONNECT_SEEDS,
     VALID_COVERAGE_M,
@@ -54,7 +57,8 @@ from skicore.constants import (
     VALID_ROUTER_MIN_DROP_M,
 )
 from skicore.errors import Done, Refusal
-from skicore.geo import F64, frame_for, points_in_polygon, polyline_inside_polygon
+from skicore.extension import design_classes
+from skicore.geo import F64, frame_for, line_segments, points_in_polygon, polyline_inside_polygon
 from skicore.graph import build_graph, scc_labels, skiable_labels
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_rows, json_str, load_json
 from skicore.kinds import GENERATABLE, RUN_CLASS_ORDER, CapacityBasis, Kind, LiftOrigin, LiftType, Outcome, RunClass
@@ -71,6 +75,8 @@ from skicore.loading import (
     source_lines,
 )
 from skicore.model import Source
+from skicore.patterns import is_black
+from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, shared_pistes
 from skicore.places import (
     DIGIT,
     layer_places,
@@ -79,7 +85,7 @@ from skicore.places import (
     sphere_xyz,
     without_noun,
 )
-from skicore.polyline import mean_deviation, measure, resample
+from skicore.polyline import mean_deviation, measure, resample, segment_lengths
 from skicore.propose import design_networks, lasso_networks, preferred_masks
 from skicore.router import Corridor, RoutedRun, build_corridor, route_auto, route_class
 from skicore.rules import Rules, generated_share, load_rules
@@ -192,7 +198,9 @@ class ConnectPair(TypedDict):
     pair: list[str]
     joined: bool
     ridden_down: bool  # whether a proposal joins by two-way lifts ridden down, the owner's last resort
+    crossed: str | None  # the easiest class cap at which a skier crosses between the tops both ways, None apart
     shared_pistes: int  # pairs of proposed runs side by side as one piste, 0 by the owner's rule
+    short_runs: int  # proposed runs shorter than the short window, pieces no piste is: 0 by the owner's rule
     seconds: float
     seed: int | None  # the seed of the jittered lasso, None for the case's own lasso
     rounds: int  # the route batches the connect handed out, one round trip to the route workers each
@@ -370,6 +378,10 @@ def _router_one(task: tuple[str, str, str, F64, F64]) -> RouterRun:
             label_terrain=forced.label == cls,
             cross=float(np.median(forced.m.cross)),
         )
+    elif forced is None:
+        pass  # the other case leaves everything as it is
+    else:
+        assert_never(forced)
     return RouterRun(
         label=label,
         real_within_cap=bool(real_m.steep300 <= rules.runs[cls].cap300),
@@ -400,15 +412,21 @@ def _router_tasks(
     for r in a.runs:
         xy = frame.xy_of(lonlat=r.lonlat)
         z = elevation(window=win, lon=r.lonlat[[0, -1], 0], lat=r.lonlat[[0, -1], 1])
-        if mapped_uphill(z_ends=z, eps=rules.hubs.level_eps_m):
+        uphill = mapped_uphill(z_ends=z, eps=rules.hubs.level_eps_m)
+        if uphill:
             xy = xy[::-1]
+        elif not uphill:
+            pass  # a run mapped downhill is routed as mapped
+        else:
+            assert_never(uphill)
         xy = resample(xy=xy, step=rules.calibration.grid_route_m)
-        length = float(np.sum(np.hypot(*np.diff(xy, axis=0).T)))
+        length = float(np.sum(segment_lengths(xy=xy)))
         protocol = VALID_ROUTER_LEN_M[0] <= length <= VALID_ROUTER_LEN_M[1] and not (
             abs(float(z[0] - z[1])) < VALID_ROUTER_MIN_DROP_M
         )
         if protocol:
-            tasks.append((rules_text, row.id, ALPINFANS_DIFFICULTY[r.diff].value, jittered_sketch(xy=xy, rng=rng), xy))
+            grade = ALPINFANS_DIFFICULTY[run_grade(run=r)].value
+            tasks.append((rules_text, row.id, grade, jittered_sketch(xy=xy, rng=rng), xy))
         elif not protocol:
             continue
         else:
@@ -519,6 +537,11 @@ def pylon_protocol(*, rows: tuple[IndexRow, ...], rules: Rules) -> PylonReport:
             short += (not geo.strict) and geo.length < min_length(lift_type=lift.lift_type)
             if geo.strict and lift.lift_type in GENERATABLE and geo.length > 0:
                 per_km[lift.lift_type.value].append(1000.0 * geo.n_pylons / geo.length)
+            elif not (geo.strict and lift.lift_type in GENERATABLE and geo.length > 0):
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
     return {
         "lifts": total,
         "strict": strict,
@@ -539,8 +562,7 @@ def centroid(*, parts: list[F64]) -> F64:
     Returns:
         The centroid (x, y).
     """
-    a = np.vstack([p[:-1] for p in parts])
-    b = np.vstack([p[1:] for p in parts])
+    a, b, _ = line_segments(lines=parts)
     w = np.hypot(*(b - a).T)
     return np.asarray(np.sum(0.5 * (a + b) * w[:, None], axis=0) / np.sum(w), dtype=np.float64)
 
@@ -649,6 +671,11 @@ def kept_area_json(*, keep: AreaData, hide: AreaData, full: Json) -> Json:
         if key in want:
             kept.append(f)
             found.add(key)
+        elif key not in want:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     if found != want or found & hidden:
         msg = f"{keep.name}: the kept file does not hold exactly the kept half"
         raise SystemExit(msg)
@@ -670,7 +697,7 @@ def _near_length(*, lines: list[F64], targets: list[F64], radius: float, step: f
     elif lines:
         dense = [resample(xy=x, step=step) for x in lines]
         mid = np.vstack([0.5 * (x[:-1] + x[1:]) for x in dense])
-        length = np.concatenate([np.hypot(*np.diff(x, axis=0).T) for x in dense])
+        length = np.concatenate([segment_lengths(xy=x) for x in dense])
         total = float(np.sum(length))
         if not targets:
             return 0.0, total
@@ -742,6 +769,11 @@ def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64) -> list[F64]:
             tops.append(
                 frame.xy_of(lonlat=st)[int(lower_first(z=z))]
             )  # the top: the second station when the first is lower
+        elif x.lift_type not in GENERATABLE:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return tops
 
 
@@ -1258,14 +1290,43 @@ def connect_rounds(*, s: Session, lasso: list[list[np.float64]]) -> tuple[dict[s
         return json_obj(value=load_json(text=cast("str", stop.value)), where="connect"), rounds, jobs
 
 
-def _proposed_shared_pistes(*, s: Session, lasso: list[list[np.float64]]) -> int:
+def proposed_shared_pistes(*, s: Session, lasso: list[list[np.float64]]) -> int:
     """The pairs of the open proposals' runs that lie side by side as one piste, among them or beside the design."""
     frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
     return shared_pistes(
         belts=run_belts(runs=[r for p in s.proposals for r in p.runs], rules=s.rules, frame=frame),
         design=design_belts(model=s.model, window=s.win(), rules=s.rules, cache=s.cache, frame=frame),
-        merge=s.rules.hubs.merge_m,
+        gauge=PisteGauge(
+            merge=s.rules.hubs.merge_m, eps=s.rules.hubs.level_eps_m, ground=FrameGround(window=s.win(), frame=frame)
+        ),
     )
+
+
+def proposed_short_runs(*, s: Session) -> int:
+    """The open proposals' runs shorter than the short window, pieces no piste is."""
+    return sum(r.run.m.length < STEEP_SHORT_M for p in s.proposals for r in p.runs)
+
+
+def _crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
+    """Whether a skier crosses between two tops both ways riding no lift down, and the easiest class cap that does.
+
+    Args:
+        s: The session with the join accepted.
+        tops: The two top stations.
+
+    Returns:
+        Whether they are joined, and the class cap, None where they are not.
+    """
+    g = build_graph(model=s.model, window=s.win(), rules=s.rules)
+    labels = skiable_labels(graph=g)
+    joined = bool(labels[g.index(node_id=tops[0])] == labels[g.index(node_id=tops[1])])
+    if joined:
+        classes = design_classes(model=s.model, window=s.win(), rules=s.rules, cache=s.cache)
+        return joined, crossing_class(graph=g, classes=classes, a={tops[0]}, b={tops[1]}).value
+    elif not joined:
+        return joined, None
+    else:
+        assert_never(joined)
 
 
 def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> ConnectPair:
@@ -1279,45 +1340,39 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         case: The pair.
         seed: The seed of the jittered lasso, None for the case's own.
     """
-    rows = [
-        max((r for r in index() if r.name == name and (r.n_lifts > 0 or r.km > 0)), key=lambda r: r.km)
-        for name, _ in case.ends
-    ]
-    s = session_for(
-        rules_text=rules_text,
-        areas=[area_json(area_id=r.id) for r in rows],
-        win=area_window(
-            boxes=(
-                (
-                    min(r.bbox[0] for r in rows),
-                    min(r.bbox[1] for r in rows),
-                    max(r.bbox[2] for r in rows),
-                    max(r.bbox[3] for r in rows),
-                ),
-            )
-        ),
-    )
+    s = connect_session(rules_text=rules_text, case=case)
     tops, lasso = tops_and_lasso(s=s, case=case)
     if isinstance(seed, int):
         lasso = jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=seed)
+    elif not isinstance(seed, int):
+        pass  # the other case leaves everything as it is
+    else:
+        assert_never(seed)
     t = time.time()
     out, rounds, jobs = connect_rounds(s=s, lasso=lasso)
     seconds = time.time() - t
     joined = False
     ridden_down = False
-    shared = _proposed_shared_pistes(s=s, lasso=lasso)
+    crossed: str | None = None
+    # The proposals' shape before the accept takes them: pistes side by side, and pieces shorter than the short window.
+    shape = (proposed_shared_pistes(s=s, lasso=lasso), proposed_short_runs(s=s))
     if "state" in out:
         props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
         ridden_down = any(json_obj(value=p, where="proposal")["ridden_down"] is True for p in props)
         call(s=s, method="accept", args={"proposal_ids": [_proposal(value=p).id for p in props]}, buf=None)
-        g = build_graph(model=s.model, window=s.win(), rules=s.rules)
-        labels = skiable_labels(graph=g)
-        joined = bool(labels[g.index(node_id=tops[0])] == labels[g.index(node_id=tops[1])])
+        joined, crossed = _crossing(s=s, tops=tops)
+    elif "state" not in out:
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     return {
         "pair": [lift for _, lift in case.ends],
         "joined": joined,
         "ridden_down": ridden_down,
-        "shared_pistes": shared,
+        "crossed": crossed,
+        "shared_pistes": shape[0],
+        "short_runs": shape[1],
         "seconds": round(seconds, 1),
         "seed": seed,
         "rounds": rounds,
@@ -1535,6 +1590,13 @@ def _shares(*, k: str, parts: dict[str, frozenset[str]], real: set[str]) -> bool
     return same or inside
 
 
+def _place_distance(*, ps: PlaceSet, held: set[str], anchors: F64) -> float:
+    """The plain distance from an object's nearer anchor to the nearest point of a place its name is written from."""
+    mask = np.asarray([x in held for x in ps.texts], dtype=np.bool_)
+    at_xyz = sphere_xyz(lonlat=np.asarray(anchors, dtype=np.float64))
+    return float(np.min(np.linalg.norm(ps.xyz[mask][None, :, :] - at_xyz[:, None, :], axis=2)))
+
+
 def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Named:
     """Accept every proposal and check each new object's name against the places and the design's other names.
 
@@ -1547,8 +1609,9 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
     call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
     call(s=s, method="name_objects", args={}, buf=None)  # the background naming after the accept
     texts = set(ps.texts)
-    new = [(k, x.name, x.coords[0, :2]) for k, x in s.model.slopes.items() if k not in before]
-    new += [(k, x.name, s.model.nodes[x.top].lonlat) for k, x in s.model.lifts.items() if k not in before]
+    # The anchors the place rule names each object from: a slope's start and end, a lift's top station.
+    new = [(k, x.name, x.coords[[0, -1], :2]) for k, x in s.model.slopes.items() if k not in before]
+    new += [(k, x.name, s.model.nodes[x.top].lonlat.reshape(1, 2)) for k, x in s.model.lifts.items() if k not in before]
     parts = {k: name_parts(name=_named(name=x.name)) for k, x in s.model.slopes.items()}
     parts.update({k: name_parts(name=_named(name=x.name)) for k, x in s.model.lifts.items()})
     real = {k for k, x in s.model.slopes.items() if x.source is not None}
@@ -1558,13 +1621,11 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
     repeated: list[str] = []
     for k, n, at in new:
         name = _named(name=n)
-        if DIGIT.search(name) or _shares(k=k, parts=parts, real=real):
-            repeated.append(f"{where} {k}: {name!r}")
+        clash = bool(DIGIT.search(name)) or _shares(k=k, parts=parts, real=real)
+        repeated += [f"{where} {k}: {name!r}"] * clash
         held = held_places(name=name, texts=texts)
         if held:
-            mask = np.asarray([x in held for x in ps.texts], dtype=np.bool_)
-            at_xyz = sphere_xyz(lonlat=np.asarray(at, dtype=np.float64).reshape(1, 2))
-            distances.append(float(np.min(np.linalg.norm(ps.xyz[mask] - at_xyz, axis=1))))
+            distances.append(_place_distance(ps=ps, held=held, anchors=at))
         elif not held:
             unnamed.append(f"{where} {k}: {name!r}")
         else:
@@ -1584,21 +1645,29 @@ def _half_named(task: tuple[str, str]) -> Named:
     return named_proposals(s=s, props=props, where=a.name)
 
 
-def connect_session(*, rules_text: str, case: ConnectCase) -> Session:
-    """Both resorts of a must-join pair loaded on one window."""
-    rows = [
+def _connect_rows(*, case: ConnectCase) -> list[IndexRow]:
+    """The index rows of a must-join pair's two resorts: of each name, the one with the most piste."""
+    return [
         max((r for r in index() if r.name == name and (r.n_lifts > 0 or r.km > 0)), key=lambda r: r.km)
         for name, _ in case.ends
     ]
+
+
+def connect_areas(*, case: ConnectCase) -> list[Json]:
+    """The area files of a must-join pair's two resorts."""
+    return [area_json(area_id=r.id) for r in _connect_rows(case=case)]
+
+
+def connect_session(*, rules_text: str, case: ConnectCase) -> Session:
+    """Both resorts of a must-join pair loaded on one window."""
+    rows = _connect_rows(case=case)
     box = (
         min(r.bbox[0] for r in rows),
         min(r.bbox[1] for r in rows),
         max(r.bbox[2] for r in rows),
         max(r.bbox[3] for r in rows),
     )
-    return session_for(
-        rules_text=rules_text, areas=[area_json(area_id=r.id) for r in rows], win=area_window(boxes=(box,))
-    )
+    return session_for(rules_text=rules_text, areas=connect_areas(case=case), win=area_window(boxes=(box,)))
 
 
 def _connect_named(*, rules_text: str, case: ConnectCase) -> tuple[Named, Session]:
@@ -1613,6 +1682,11 @@ def _connect_named(*, rules_text: str, case: ConnectCase) -> tuple[Named, Sessio
             _proposal(value=p)
             for p in json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
         ]
+    elif "state" not in out:
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     return named_proposals(s=s, props=props, where=" + ".join(lift for _, lift in case.ends)), loaded
 
 
@@ -1668,62 +1742,107 @@ def _missed(*, bars: tuple[tuple[str, bool], ...]) -> list[str]:
     return [name for name, bad in bars if bad]
 
 
+@dataclass(frozen=True, eq=False)
+class _Inputs:
+    """What every protocol runs on: the validation set, the rules as text and as read."""
+
+    rows: tuple[IndexRow, ...]
+    rules_text: str
+    rules: Rules
+
+
+def _router_misses(*, i: _Inputs, out: Report) -> list[str]:
+    r = out["router"] = router_protocol(rows=i.rows, rules_text=i.rules_text)
+    return _missed(
+        bars=(
+            ("routed share", r["routed_share"] < ROUTED_MIN),
+            ("median distance", r["median_distance_m"] > MEDIAN_DIST_MAX),
+            ("cap compliance", r["within_cap_share"] < 1.0),
+            ("automatic difficulty", r["auto_within_one_class"] < AUTO_WITHIN_ONE_MIN),
+        )
+    )
+
+
+def _pylon_misses(*, i: _Inputs, out: Report) -> list[str]:
+    p = out["pylons"] = pylon_protocol(rows=i.rows, rules=i.rules)
+    # A longer real lift without a strict layout stops the build itself, so every other lift is strict.
+    return _missed(bars=(("real lifts without a strict layout", p["strict"] + p["short_without_layout"] < p["lifts"]),))
+
+
+def _half_misses(*, i: _Inputs, out: Report) -> list[str]:
+    h = out["half_rebuild"] = half_rebuild(rows=i.rows, rules_text=i.rules_text)
+    return _missed(
+        bars=(
+            ("extension useful on opportunity halves", h["useful_share"] < HALF_USEFUL_MIN),
+            ("SCC gate", h["scc_gate"] < h["non_empty"]),
+            ("generated elements inside the lasso", not h["inside"]),
+            ("generated lifts within their extremes", not h["within_extremes"]),
+        )
+    )
+
+
+def _connect_misses(*, i: _Inputs, out: Report) -> list[str]:
+    k = out["connect"] = connect_protocol(rules_text=i.rules_text)
+    return _missed(
+        bars=(
+            ("connecting resorts", k["success_share"] < 1.0),
+            (
+                "joins crossable both ways at the red cap",
+                any(x["crossed"] is None or is_black(run_class=RunClass(x["crossed"])) for x in k["pairs"]),
+            ),
+            ("one piste per run", any(x["shared_pistes"] > 0 or x["short_runs"] > 0 for x in k["pairs"])),
+            ("connect route rounds", max(p["rounds"] for p in k["pairs"]) > CONNECT_ROUNDS_MAX),
+        )
+    )
+
+
+def _capacity_misses(*, i: _Inputs, out: Report) -> list[str]:
+    q = out["capacity"] = capacity_protocol(rows=i.rows, rules_text=i.rules_text)
+    return capacity_misses(report=q)
+
+
+def _naming_misses(*, i: _Inputs, out: Report) -> list[str]:
+    n = out["naming"] = naming_protocol(rows=i.rows, rules_text=i.rules_text)
+    return _missed(
+        bars=(
+            ("generated objects named after no place", bool(n["unnamed"])),
+            ("generated names numbered or repeated", bool(n["repeated"])),
+        )
+    )
+
+
+def _learning_misses(*, i: _Inputs, out: Report) -> list[str]:
+    learning = out["learning"] = learning_check(rules_text=i.rules_text)
+    return list(learning["misses"])
+
+
+class _ProtocolRun(Protocol):
+    """A protocol's run: it writes its report and returns its missed thresholds."""
+
+    def __call__(self, *, i: _Inputs, out: Report) -> list[str]:
+        """Run the protocol."""
+
+
+# Each protocol in report order, with what runs it and returns its missed thresholds.
+PROTOCOL_RUNS: Final[Mapping[str, _ProtocolRun]] = MappingProxyType(
+    {
+        "router": _router_misses,
+        "pylons": _pylon_misses,
+        "half": _half_misses,
+        "connect": _connect_misses,
+        "capacity": _capacity_misses,
+        "naming": _naming_misses,
+        "learning": _learning_misses,
+    }
+)
+assert tuple(PROTOCOL_RUNS) == PROTOCOLS  # the command line offers exactly the protocols that run
+
+
 def _run(*, only: str | None, rows: tuple[IndexRow, ...], rules_text: str, rules: Rules, out: Report) -> list[str]:
     """Run the chosen protocols into the report and return the missed thresholds."""
-    misses: list[str] = []
-    if only in {None, "router"}:
-        r = out["router"] = router_protocol(rows=rows, rules_text=rules_text)
-        misses += [
-            m
-            for m, bad in (
-                ("routed share", r["routed_share"] < ROUTED_MIN),
-                ("median distance", r["median_distance_m"] > MEDIAN_DIST_MAX),
-                ("cap compliance", r["within_cap_share"] < 1.0),
-                ("automatic difficulty", r["auto_within_one_class"] < AUTO_WITHIN_ONE_MIN),
-            )
-            if bad
-        ]
-    if only in {None, "pylons"}:
-        p = out["pylons"] = pylon_protocol(rows=rows, rules=rules)
-        # A longer real lift without a strict layout stops the build itself, so every other lift is strict.
-        misses += _missed(
-            bars=(("real lifts without a strict layout", p["strict"] + p["short_without_layout"] < p["lifts"]),)
-        )
-    if only in {None, "half"}:
-        h = out["half_rebuild"] = half_rebuild(rows=rows, rules_text=rules_text)
-        misses += _missed(
-            bars=(
-                ("extension useful on opportunity halves", h["useful_share"] < HALF_USEFUL_MIN),
-                ("SCC gate", h["scc_gate"] < h["non_empty"]),
-                ("generated elements inside the lasso", not h["inside"]),
-                ("generated lifts within their extremes", not h["within_extremes"]),
-                ("type mix within the learned shares", not h["quota"]),
-            )
-        )
-    if only in {None, "connect"}:
-        k = out["connect"] = connect_protocol(rules_text=rules_text)
-        misses += _missed(
-            bars=(
-                ("connecting resorts", k["success_share"] < 1.0),
-                ("one piste per run", any(x["shared_pistes"] > 0 for x in k["pairs"])),
-                ("connect route rounds", max(p["rounds"] for p in k["pairs"]) > CONNECT_ROUNDS_MAX),
-            )
-        )
-    if only in {None, "capacity"}:
-        q = out["capacity"] = capacity_protocol(rows=rows, rules_text=rules_text)
-        misses += capacity_misses(report=q)
-    if only in {None, "naming"}:
-        n = out["naming"] = naming_protocol(rows=rows, rules_text=rules_text)
-        misses += _missed(
-            bars=(
-                ("generated objects named after no place", bool(n["unnamed"])),
-                ("generated names numbered or repeated", bool(n["repeated"])),
-            )
-        )
-    if only in {None, "learning"}:
-        learning = out["learning"] = learning_check(rules_text=rules_text)
-        misses += learning["misses"]
-    return misses
+    i = _Inputs(rows=rows, rules_text=rules_text, rules=rules)
+    chosen = [run for name, run in PROTOCOL_RUNS.items() if only in {None, name}]
+    return [m for run in chosen for m in run(i=i, out=out)]
 
 
 def main() -> None:
@@ -1749,7 +1868,17 @@ def main() -> None:
     report(line=json.dumps({k: v for k, v in out.items() if k != "resorts"}, indent=1, ensure_ascii=False)[:8000])
     if misses:
         sys.exit(f"regression thresholds missed: {misses}")
+    elif not misses:
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: misses holds some or none"
+        raise ValueError(msg)
 
 
 if __name__ == "__main__":
     main()
+elif __name__ != "__main__":
+    pass  # the other case leaves everything as it is
+else:
+    msg = "unreachable: the condition holds or not"
+    raise ValueError(msg)

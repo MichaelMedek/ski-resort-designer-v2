@@ -239,6 +239,10 @@ const difficultyChoice = (draft) => {
     const option = h("option", { value }, label);
     if (value === draft.value) {
       option.selected = true;
+    } else if (value !== draft.value) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     select.append(option);
   }
@@ -279,6 +283,10 @@ const onEnter = (field, target) => {
   field.addEventListener("keydown", (event) => {
     if (event.key === "Enter") {
       target.click();
+    } else if (event.key !== "Enter") {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   });
 };
@@ -293,6 +301,7 @@ export const newDraft = (found) => ({
   name: found.obj.name,
   value: draftValue(found),
   isValueEdited: false,
+  isNameEdited: false,
 });
 
 /**
@@ -352,6 +361,21 @@ const editedValue = (found, draft) => {
 };
 
 /**
+ * The name an edit sets: the typed one once the user typed in the field, null for an untouched field, so a placeholder shown when the edit opened never replaces the place name the background naming gave meanwhile.
+ * @param {EditDraft} draft - the open edit
+ * @returns {string | null} the name
+ */
+const editedName = (draft) => {
+  if (draft.isNameEdited) {
+    return draft.name.trim();
+  } else if (!draft.isNameEdited) {
+    return null;
+  } else {
+    throw new Error("unreachable: the name was typed in or not");
+  }
+};
+
+/**
  * The one edit of an object's properties: its name, and a slope's difficulty or a lift's capacity. A difficulty or capacity is sent only once the user changed its field, so saving a new name never freezes the terrain's difficulty or the sized capacity, and re-entering the derived value shown sets it.
  * @param {App} app - the app
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
@@ -363,20 +387,25 @@ const editBlock = (app, found, draft, busy) => {
   const name = h("input", { type: "text", class: "edit-name", value: draft.name, "aria-label": "Name" });
   const { extra, label } = editField(found, draft);
   const save = () => {
-    app.actions.edit({ object_id: draft.id, name: draft.name.trim(), ...editedValue(found, draft) });
+    app.actions.edit({ object_id: draft.id, name: editedName(draft), ...editedValue(found, draft) });
   };
   const apply = button("✔️ Apply", save, busy || !isApplicable(draft));
   name.addEventListener("input", () => {
     draft.name = name.value;
+    draft.isNameEdited = true;
     apply.disabled = busy || !isApplicable(draft);
   });
   onEnter(name, apply);
   onEnter(extra, apply);
   // A fresh edit takes the keyboard; a render of a draft already typed in leaves the focus where the user put it.
-  if (draft.name === found.obj.name && !draft.isValueEdited) {
+  if (!draft.isNameEdited && !draft.isValueEdited) {
     queueMicrotask(() => {
       name.focus();
     });
+  } else if (draft.isNameEdited || draft.isValueEdited) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return h("div", { class: "edit" }, h("label", {}, "Name", name), h("label", {}, label, extra), apply);
 };
@@ -663,6 +692,10 @@ const nodesView = (app, busy) => {
         `Detached, since they can no longer run downhill to the new position: ${app.detached.join(", ")}.`,
       ),
     );
+  } else if (app.detached.length === 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return out;
 };
@@ -716,6 +749,10 @@ const capButtons = (app, busy) =>
       );
       if (cap === app.routeCap) {
         capButton.classList.add("active");
+      } else if (cap !== app.routeCap) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       return capButton;
     }),
@@ -922,6 +959,10 @@ const lassoContent = (app, [title, prompt], proposals, busy) => {
   if (proposals.length === 0) {
     if (!busy) {
       out.push(hint(prompt));
+    } else if (busy) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
     return out;
   } else if (proposals.length > 0) {
@@ -989,6 +1030,10 @@ export const panelContent = (app, busy) => {
   const out = [];
   if (app.message !== null) {
     out.push(h("p", { class: "refusal", role: "status" }, app.message));
+  } else if (app.message === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   out.push(...modeContent(app, busy));
   if (app.selectedId !== null) {
@@ -1000,6 +1045,10 @@ export const panelContent = (app, busy) => {
     } else {
       throw new Error("unreachable: an object is a slope or a lift");
     }
+  } else if (app.selectedId === null) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return out;
 };

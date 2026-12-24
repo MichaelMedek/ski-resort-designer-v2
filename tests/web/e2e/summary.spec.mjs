@@ -7,7 +7,6 @@ import {
   ZUGSPITZE,
   act,
   appState,
-  itemAt,
   expectHealthy,
   loadRow,
   localRow,
@@ -15,6 +14,7 @@ import {
   searchAndLoad,
   summaryText,
 } from "./helpers.mjs";
+import { itemAt } from "../../../docs/js/strict.mjs";
 import { coreEntry } from "../../../docs/js/ui/sidebar.mjs";
 import { expect, test } from "@playwright/test";
 

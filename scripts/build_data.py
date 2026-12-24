@@ -40,18 +40,13 @@ from pmtiles.reader import MmapSource, all_tiles
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
-from sets import HF_DIR, ROOT, report
+from sets import HF_DIR, ROOT, inside, report
 
 from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, importable, validate
 from skicore.constants import (
     BUILD_FRAGMENTED_MAX,
     BUILD_LIFT_LENGTH_MIN,
     COORD_DECIMALS,
-    DEM_CELL_ARCSEC,
-    DEM_HEIGHT,
-    DEM_TIE_X_ARCSEC,
-    DEM_TIE_Y_ARCSEC,
-    DEM_WIDTH,
     HF_AREAS_REPO,
     RETRIES,
     RETRY_BACKOFF_S,
@@ -65,6 +60,7 @@ from skicore.loading import lift_stations
 from skicore.places import sphere_xyz
 from skicore.polyline import points_to_polyline
 from skicore.rules import load_rules
+from skicore.terrain import coverage
 
 DATA = ROOT / "data"
 SRC = DATA / "src"
@@ -146,28 +142,10 @@ class Args(argparse.Namespace):
     upload: bool
 
 
-def coverage() -> Box:
-    """The DEM coverage in degrees.
-
-    Returns:
-        The coverage (w, s, e, n).
-    """
-    w = DEM_TIE_X_ARCSEC / 3600.0
-    n = DEM_TIE_Y_ARCSEC / 3600.0
-    return w, n - DEM_HEIGHT * DEM_CELL_ARCSEC / 3600.0, w + DEM_WIDTH * DEM_CELL_ARCSEC / 3600.0, n
-
-
-def inside(*, box: Box, within: Box) -> bool:
-    """Whether a box lies inside another.
-
-    Args:
-        box: The inner box (w, s, e, n).
-        within: The outer box (w, s, e, n).
-
-    Returns:
-        True when box lies inside within, edges included.
-    """
-    return within[0] <= box[0] and within[1] <= box[1] and box[2] <= within[2] and box[3] <= within[3]
+def dem_box() -> Box:
+    """The DEM coverage in degrees as a (w, s, e, n) box."""
+    b = coverage()
+    return b.west, b.south, b.east, b.north
 
 
 def _get_json_once(*, url: str) -> Json:
@@ -220,6 +198,11 @@ def download(*, url: str, path: Path) -> None:
             with path.open("ab") as f:
                 for chunk in r.iter_content(chunk_size=1 << 20):
                     f.write(chunk)
+    elif not (have < total):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     complete = path.stat().st_size == total
     if not complete:
         msg = f"{path.name}: {path.stat().st_size} bytes, expected {total}"
@@ -273,31 +256,41 @@ def _nonempty(*, t0: float, t1: float) -> tuple[float, float] | None:
 
 
 def _clip(*, pts: list[Point], ext: float) -> list[list[Point]]:
-    """Clip a polyline in tile units to the exact tile box [0, ext]^2."""
+    """Clip a polyline in tile units to the exact tile box [0, ext]^2.
+
+    Every piece is closed where the line leaves the box; the pieces too short to be a line are dropped at the end.
+    """
     out: list[list[Point]] = []
     cur: list[Point] = []
     for (x0, y0), (x1, y1) in pairwise(pts):
         span = _segment(x0=x0, y0=y0, x1=x1, y1=y1, ext=ext)
         if span is None:
-            if len(cur) >= LINE_MIN_POINTS:
-                out.append(cur)
+            out.append(cur)
             cur = []
         elif isinstance(span, tuple):
             t0, t1 = span
             a = (x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0))
             b = (x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0))
-            if not cur or cur[-1] != a:
-                if len(cur) >= LINE_MIN_POINTS:
-                    out.append(cur)
+            starts = not cur or cur[-1] != a
+            if starts:
+                out.append(cur)
                 cur = [a]
+            elif not starts:
+                pass  # the segment continues the piece where the last one ended
+            else:
+                assert_never(starts)
             cur.append(b)
-            if t1 < 1.0:
+            leaves = t1 < 1.0
+            if leaves:
                 out.append(cur)
                 cur = []
+            elif not leaves:
+                pass  # the line goes on inside the box
+            else:
+                assert_never(leaves)
         else:
             assert_never(span)
-    if len(cur) >= LINE_MIN_POINTS:
-        out.append(cur)
+    out.append(cur)
     return [c for c in out if len(set(c)) >= LINE_MIN_POINTS]
 
 
@@ -429,6 +422,11 @@ def _tile_features(
                 key = (kind, json_str(value=attrs["id"], where=where), json.dumps(attrs, sort_keys=True))
                 if key not in feats:
                     feats[key] = Feature(kind=kind, props=attrs)
+                elif not (key not in feats):
+                    pass  # the other case leaves everything as it is
+                else:
+                    msg = "unreachable: the condition holds or not"
+                    raise ValueError(msg)
                 feats[key].pieces.extend(
                     _to_lonlat(line=piece, x=x, y=y, ext=ext) for line in lines for piece in _clip(pts=line, ext=ext)
                 )
@@ -538,6 +536,11 @@ def _rounded(*, line: list[Point]) -> list[list[float]]:
         p = [round(lon, COORD_DECIMALS), round(lat, COORD_DECIMALS)]
         if not out or out[-1] != p:
             out.append(p)
+        elif not (not out or out[-1] != p):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return out
 
 
@@ -635,6 +638,11 @@ def area_files(*, version: str, ids: list[str]) -> dict[str, Json]:
         path = folder / f"{aid}.json"
         if not path.exists():
             path.write_text(json.dumps(get_json(url=f"{AF}data/{version}/area/{aid}.json")))
+        elif path.exists():
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
         return aid, load_json(text=path.read_text())
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
@@ -765,6 +773,11 @@ def assign(*, feats: dict[tuple[str, str, str], Feature], meta: dict[str, Json],
             area = json_str(value=f.props["area"], where=f"{f.kind} area")
             if area in meta:
                 mine.add(area)
+            elif area not in meta:
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
             if mine:
                 for aid in sorted(mine):
                     areas[aid].extend(out)
@@ -844,6 +857,10 @@ def _net(*, b: Build) -> _Net:
             net.reach.append(part[1])
             net.is_run.append(part[2])
             net.areas.append(frozenset(owners[key]))
+        elif part is None:
+            pass  # the other case leaves everything as it is
+        else:
+            assert_never(part)
     return net
 
 
@@ -925,18 +942,18 @@ def attach_unassigned(*, b: Build, merge_m: float) -> tuple[Build, dict[str, lis
     graph = csr_array((np.ones(len(inner)), ([i for i, _ in inner], [j for _, j in inner])), shape=(n, n))
     _, label = connected_components(graph, directed=False)
     reached: defaultdict[int, set[str]] = defaultdict(set)
-    for i, j in pairs:
-        if loose[i] and not loose[j]:
-            reached[int(label[i])] |= net.areas[j]
-        if loose[j] and not loose[i]:
-            reached[int(label[j])] |= net.areas[i]
+    # Each join of an unassigned feature to an area's feature, either way round: the chain it starts reaches that area.
+    edges = [(i, j) for i, j in pairs if loose[i] and not loose[j]] + [
+        (j, i) for i, j in pairs if loose[j] and not loose[i]
+    ]
+    for free, member in edges:
+        reached[int(label[free])] |= net.areas[member]
+    joining = [k for k in range(n) if loose[k] and reached[int(label[k])]]
     attached: defaultdict[str, list[GeoFeature]] = defaultdict(list)
-    moved: set[str] = set()
-    for k in range(n):
-        if loose[k] and reached[int(label[k])]:
-            moved.add(_feature_key(feature=net.features[k]))
-            for aid in sorted(reached[int(label[k])]):
-                attached[aid].append(net.features[k])
+    for k in joining:
+        for aid in sorted(reached[int(label[k])]):
+            attached[aid].append(net.features[k])
+    moved = {_feature_key(feature=net.features[k]) for k in joining}
     areas = dict(b.areas)
     for aid, fs in attached.items():
         areas[aid] = [*_members(b=b, aid=aid), *fs]
@@ -1012,6 +1029,11 @@ def quality(*, feats: dict[tuple[str, str, str], Feature]) -> dict[str, float]:
         length = json_num(value=f.props["length"], where="lift length")
         if length > 0:
             ratios.append(sum(_length_m(line=p) for p in stitched) / length)
+        elif not (length > 0):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     r = np.asarray(ratios, dtype=np.float64)
     return {
         "lifts": len(parts),
@@ -1042,6 +1064,11 @@ def overlaps(*, areas: dict[str, list[GeoFeature]], names: dict[str, str]) -> li
             for b in own:
                 if a < b:
                     pairs[a, b] += 1
+                elif not (a < b):
+                    pass  # the other case leaves everything as it is
+                else:
+                    msg = "unreachable: the condition holds or not"
+                    raise ValueError(msg)
     return [(names[a], names[b], k) for (a, b), k in pairs.most_common()]
 
 
@@ -1236,7 +1263,7 @@ def build(*, force: bool) -> None:
 
 def _build_version(*, version: str) -> None:
     """Build data/hf from one alpinfans version and mark it as passed."""
-    cover = coverage()
+    cover = dem_box()
     tiles = SRC / f"skimap-{version}.pmtiles"
     download(url=f"{AF}tiles/skimap-{version}.pmtiles", path=tiles)
     rows = [
@@ -1255,25 +1282,23 @@ def _build_version(*, version: str) -> None:
     layer = _place_layer(cover=cover)
     PASSED.unlink(missing_ok=True)
     b = network_build(feats=feats, meta=meta, cover=cover)
-    for stale in ("areas", "unassigned"):  # this build's own output, rewritten completely
-        if (HF_DIR / stale).exists():
-            shutil.rmtree(HF_DIR / stale)
+    for stale in (d for d in ("areas", "unassigned") if (HF_DIR / d).exists()):
+        shutil.rmtree(HF_DIR / stale)  # this build's own output, rewritten completely
     HF_DIR.mkdir(parents=True, exist_ok=True)
     w = _write_areas(b=b, meta=meta, near=near, cover=cover, layer=layer)
-    index = w.index
     cells = _write_cells(b=b)
     built = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-    (HF_DIR / "index.json").write_text(json.dumps(index, ensure_ascii=False, separators=(",", ":")))
+    (HF_DIR / "index.json").write_text(json.dumps(w.index, ensure_ascii=False, separators=(",", ":")))
     (HF_DIR / "unassigned.json").write_text(json.dumps(cells, separators=(",", ":")))
     (HF_DIR / "version.json").write_text(
-        json.dumps({"alpinfans_version": version, "built_utc": built, "n_areas": len(index)})
+        json.dumps({"alpinfans_version": version, "built_utc": built, "n_areas": len(w.index)})
     )
     (HF_DIR / "README.md").write_text(
         CARD.format(version=version, built=built, extracts=", ".join(r.rsplit("/", 1)[-1] for r in EXTRACTS))
     )
     names = {json_str(value=r[0], where="areas.json id"): json_str(value=r[1], where="areas.json name") for r in near}
     shared = overlaps(areas=w.features, names=names)
-    report(line=f"{len(index)} areas, {len(cells)} unassigned cells; not written: {b.report['not written']}")
+    report(line=f"{len(w.index)} areas, {len(cells)} unassigned cells; not written: {b.report['not written']}")
     report(line=f"{len(shared)} area pairs share base feature ids; the largest: {shared[:10]}")
     named = [x for x in w.unlisted if x.strip()]
     report(line=f"unlisted in the index: {len(w.unlisted) - len(named)} unnamed areas and {len(named)} named areas")
@@ -1321,3 +1346,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+elif __name__ != "__main__":
+    pass  # the other case leaves everything as it is
+else:
+    msg = "unreachable: the condition holds or not"
+    raise ValueError(msg)

@@ -38,12 +38,27 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         missing.append(
             f"the cached EuroDEM file {cache_path()} (MichaelMedek/alps_eurodem, about 300 MB): {DEM_DOWNLOAD}"
         )
+    elif cache_path().is_file():
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     if not (HF_DATA / "index.json").is_file():
         missing.append(f"the alpinfans dataset in {HF_DATA} (MichaelMedek/alpinfans_ski_areas): {HF_DOWNLOAD}")
+    elif (HF_DATA / "index.json").is_file():
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     if missing:
         pytest.exit(
             "Download once from Hugging Face, then rerun:\n" + "\n".join(f"- {m}" for m in missing), returncode=2
         )
+    elif not missing:
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: missing holds some or none"
+        raise ValueError(msg)
 
 
 sys.path.insert(0, str(ROOT / "scripts"))

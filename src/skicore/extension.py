@@ -85,6 +85,11 @@ def admit_lasso(*, model: Model, lasso: F64, rules: Rules, connecting: bool) -> 
     ll = distinct_points(lonlat=lasso)
     if len(ll) >= _MIN_CLOSABLE_VERTICES and np.array_equal(ll[0], ll[-1]):
         ll = ll[:-1]
+    elif not (len(ll) >= _MIN_CLOSABLE_VERTICES and np.array_equal(ll[0], ll[-1])):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     polygon = len(ll) >= _MIN_POLYGON_VERTICES and bool(model.lifts)
     if not polygon:
         return Refusal(reason=empty_reason(connecting=connecting), detail={})
@@ -170,6 +175,7 @@ def _ctx(
             types={},
             gates={},
             entries={},
+            grown={},
             connectors={},
             served_before=runs_serve(pg=pg, frame=frame, model=model, rules=rules),
             anchors=anchors,

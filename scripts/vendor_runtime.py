@@ -172,6 +172,11 @@ def _remove_stale(*, out: Path, wanted: set[str]) -> None:
     for stale in out.iterdir():
         if stale.name not in wanted:
             stale.unlink()
+        elif not (stale.name not in wanted):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def vendor_pyodide() -> dict[str, str]:
@@ -296,6 +301,11 @@ def _build_and_vendor(*, builder: ProjectBuilder, dist: Path) -> str:
     for stale in out.iterdir():
         if stale.name != wheel.name:
             stale.unlink()
+        elif stale.name == wheel.name:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     write(path=out / wheel.name, data=wheel.read_bytes())
     return wheel.name.split("-")[1]
 
@@ -333,3 +343,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+elif __name__ != "__main__":
+    pass  # the other case leaves everything as it is
+else:
+    msg = "unreachable: the condition holds or not"
+    raise ValueError(msg)

@@ -17,11 +17,11 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, cKDTree
 
-from skicore.areas import AreaData, RealLift, RealRun, base_id, importable
+from skicore.areas import AreaData, RealLift, RealRun, base_id, importable, run_grade
 from skicore.capacity import published
 from skicore.constants import ALPINFANS_DIFFICULTY, METRES_PER_DEG, STITCH_TOL_M
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for, pair_distance, row_blocks
+from skicore.geo import F64, ball_pairs, frame_for, pair_distance, row_blocks
 from skicore.junctions import frame_pad, terrain_height
 from skicore.kinds import Kind, LiftType, RunClass, Stage
 from skicore.landing import insert_node, nearest_slope, push_at_rest
@@ -134,9 +134,12 @@ def _loop_stations(*, lift: RealLift) -> F64:
         raise ValueError(msg)
 
 
-def _mapped_name(*, name: str) -> str | None:
-    """A mapped object's name; alpinfans writes an unnamed object's name as the empty string, the model as None."""
-    unnamed = not name
+def _mapped_name(*, name: str | None) -> str | None:
+    """A mapped object's name; alpinfans writes an unnamed object's name as the empty string, the model as None.
+
+    A name the source omits is null and unnamed alike.
+    """
+    unnamed = name is None or not name
     if unnamed:
         return None
     elif not unnamed:
@@ -178,7 +181,7 @@ def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
         lonlat=out,
         mapped=line.copy(),
         lift_type=None,
-        difficulty=ALPINFANS_DIFFICULTY[run.diff],  # every imported run is a confirmed piste with its grade
+        difficulty=ALPINFANS_DIFFICULTY[run_grade(run=run)],  # every imported run is a confirmed piste with its grade
         capacity=None,
         occupancy=None,
     )
@@ -290,6 +293,18 @@ def end_clusters(*, lonlat: F64, owner: NDArray[np.intp], radius: float) -> NDAr
     return root
 
 
+def mapped_end_tol(*, rules: Rules) -> float:
+    """How far a real slope's end can lie from its mapped line: the import clusters ends within the merge distance.
+
+    Args:
+        rules: The merge distance and the routing step.
+
+    Returns:
+        The tolerance, m.
+    """
+    return rules.hubs.merge_m + same_object_tol(rules=rules)
+
+
 def same_object_tol(*, rules: Rules) -> float:
     """How far one object's line can lie from itself across data builds and the import.
 
@@ -331,8 +346,7 @@ def _near_pairs(*, stored: list[F64], fresh: list[F64], tol: float) -> NDArray[n
     # Boxes within pad of each other on both axes have centres closer than their half diagonals and the padded one.
     widest = float(np.amax(np.hypot(half_f[:, 0], half_f[:, 1])))
     reach = np.hypot(half_s[:, 0], half_s[:, 1]) + widest + pad * np.sqrt(2)
-    hits = cKDTree(box_f[:, :2] + half_f).query_ball_point(box_s[:, :2] + half_s, r=reach)
-    pairs = np.asarray([(i, j) for i, js in enumerate(hits) for j in sorted(js)], dtype=np.intp).reshape(-1, 2)
+    pairs = np.column_stack(ball_pairs(tree=cKDTree(box_f[:, :2] + half_f), points=box_s[:, :2] + half_s, r=reach))
     s, f = box_s[pairs[:, 0]], box_f[pairs[:, 1]]
     near = np.all((s[:, :2] - pad <= f[:, 2:]) & (f[:, :2] <= s[:, 2:] + pad), axis=1)
     return pairs[near]
@@ -530,10 +544,10 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
 def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules: Rules) -> Model:
     """Every new end beside a slope line put on that line, as a drag lands: split there by a shared node.
 
-    An end within the merge distance of the interior of another slope's line, farther than the merge distance along it
-    from each of its chain nodes, is that slope's new node at the foot of the point on its nearest segment, so the run
-    reaches the station or the run end and the design shows them joined. Ends near another node are joined by the end
-    clusters alone, which bound a node across, and an end that would make a lift end on itself stays.
+    An end within the merge distance of the interior of other slopes' lines, farther than the merge distance along each
+    from each of its chain nodes, is each such slope's new node at the foot of the point on its nearest segment, so the
+    run reaches the station or the run end and the design shows them joined. Ends near another node are joined by the
+    end clusters alone, which bound a node across, and an end that would make a lift end on itself stays.
 
     Args:
         model: The design with the new pieces.
@@ -546,19 +560,38 @@ def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules:
     """
     out = model
     for nid in nodes:
-        on = nearest_slope(model=out, lonlat=out.nodes[nid].lonlat, within=rules.hubs.merge_m, besides=frozenset({nid}))
-        if isinstance(on, str):
-            split = insert_node(
-                model=out, slope_id=on, at=out.nodes[nid].lonlat, merge_m=rules.hubs.merge_m, window=window
-            )
-            out = _substituted(
-                model=split.model, old=nid, new=split.new_id, fresh=split.new_id not in out.nodes, on=(window, rules)
-            )
-        elif on is None:
-            pass  # no slope line passes within the merge distance
-        else:
-            assert_never(on)
+        out = _landed(model=out, nid=nid, window=window, rules=rules)
     return out
+
+
+def _landed(*, model: Model, nid: str, window: DemWindow, rules: Rules) -> Model:
+    """One end put on every slope line within the merge distance of it, nearest first.
+
+    An end lands on each such line, not only the nearest, so landing the design once more changes nothing and a saved
+    design loads as it was saved. A line it landed on holds a node it lands with, so it is never landed on twice.
+    """
+    out, at, held = model, nid, frozenset({nid})
+    on = nearest_slope(model=out, lonlat=out.nodes[at].lonlat, within=rules.hubs.merge_m, besides=held)
+    while isinstance(on, str):
+        split = insert_node(model=out, slope_id=on, at=out.nodes[at].lonlat, merge_m=rules.hubs.merge_m, window=window)
+        out = _substituted(
+            model=split.model, old=at, new=split.new_id, fresh=split.new_id not in out.nodes, on=(window, rules)
+        )
+        at = _now(model=out, old=at, new=split.new_id)
+        held |= {split.new_id, at}
+        on = nearest_slope(model=out, lonlat=out.nodes[at].lonlat, within=rules.hubs.merge_m, besides=held)
+    return out
+
+
+def _now(*, model: Model, old: str, new: str) -> str:
+    """The landed end's node: the split node where it replaced the end, else the end itself."""
+    replaced = old not in model.nodes
+    if replaced:
+        return new
+    elif not replaced:
+        return old
+    else:
+        assert_never(replaced)
 
 
 def _substituted(*, model: Model, old: str, new: str, fresh: bool, on: tuple[DemWindow, Rules]) -> Model:
@@ -657,6 +690,7 @@ def _add_piece(*, b: Builder, p: Piece, start: str, end: str, window: DemWindow)
         b.slopes[sid] = Slope(
             id=sid,
             name=p.name,
+            placeholder=False,
             source=source,
             nodes=(start, end),
             breaks=(0, len(p.lonlat) - 1),
@@ -681,6 +715,7 @@ def _add_lift(*, b: Builder, p: Piece, source: Source, start: str, end: str) -> 
         b.lifts[lid] = Lift(
             id=lid,
             name=p.name,
+            placeholder=False,
             source=source,
             lift_type=lift_type,
             bottom=start,

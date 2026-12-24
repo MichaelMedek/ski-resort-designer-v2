@@ -15,6 +15,11 @@ export const GUARD_RULES = [
       "A guard followed by work: after a guard only further guards follow, then the unreachable error; otherwise name both cases with if and else-if.",
   },
   {
+    selector: `IfStatement:not([alternate]):not(${GUARD})`,
+    message:
+      "An if that does work without its complementary case: name both cases with if and else-if, then the unreachable error.",
+  },
+  {
     selector: `${GUARD}:last-child`,
     message:
       "A guard that ends its block: the guards are followed by the unreachable error, or both cases are named with if and else-if.",

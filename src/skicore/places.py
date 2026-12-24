@@ -9,7 +9,7 @@ import itertools
 import re
 import unicodedata
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Final, assert_never
 
 import numpy as np
@@ -24,7 +24,7 @@ from skicore.geo import F64
 from skicore.jsonvalue import Json, json_arr, json_num, json_str
 from skicore.kinds import Kind
 from skicore.model import Model
-from skicore.placeholders import is_placeholder, placeholders
+from skicore.placeholders import placeholders
 
 # A spaced hyphen, en or em dash parts station segments; a comma lists places, each its own segment.
 SEGMENT_SPLIT: Final = re.compile(r"\s+[-\u2013\u2014]\s+|\s*,\s*")
@@ -144,6 +144,11 @@ def ordered_places(*, tiers: Tiers, anchors: F64) -> Iterator[str]:
         if text not in seen and not DIGIT.search(text):
             seen.add(text)
             yield text
+        elif not (text not in seen and not DIGIT.search(text)):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
 
 
 def _lazy(*, index: PlaceIndex, anchors: F64) -> Iterator[tuple[float, str]]:
@@ -219,6 +224,7 @@ class ObjectNames:
 
     slopes: dict[str, str]
     lifts: dict[str, str]
+    placeholders: frozenset[str]  # the objects whose name is a placeholder, which a later naming replaces
 
 
 def name_candidates(*, tiers: Tiers, anchors: F64, noun: str) -> Iterator[str]:
@@ -263,9 +269,9 @@ def layer_places(*, areas: Iterable[AreaData]) -> list[Place]:
 
 def held_parts(*, model: Model) -> Taken:
     """The place parts the design's names hold: its real objects', and every other object's but a placeholder's."""
-    named = [(s.name, s.source is not None) for s in model.slopes.values()]
-    named += [(x.name, x.source is not None) for x in model.lifts.values()]
-    held = [(n, is_real) for n, is_real in named if n is not None and not is_placeholder(name=n)]
+    named = [(s.name, s.source is not None) for s in model.slopes.values() if not s.placeholder]
+    named += [(x.name, x.source is not None) for x in model.lifts.values() if not x.placeholder]
+    held = [(n, is_real) for n, is_real in named if n is not None]
     real = {x for n, is_real in held if is_real for x in name_parts(name=n)}
     own = {x for n, is_real in held if not is_real for x in name_parts(name=n)}
     return Taken(real=real, own=own)
@@ -284,6 +290,7 @@ def object_names(*, model: Model, areas: Collection[AreaData]) -> ObjectNames:
     out = ObjectNames(
         slopes={k: s.name for k, s in model.slopes.items() if s.name is not None},
         lifts={k: x.name for k, x in model.lifts.items() if x.name is not None},
+        placeholders=frozenset(),
     )
     slopes = [s for s in model.slopes.values() if s.name is None]
     lifts = [x for x in model.lifts.values() if x.name is None]
@@ -305,7 +312,7 @@ def object_names(*, model: Model, areas: Collection[AreaData]) -> ObjectNames:
         given = {**{k: n for k, n in found.items() if n is not None}, **placeholders(kinds=kinds, held=held)}
         out.lifts.update({x.id: given[x.id] for x in lifts})
         out.slopes.update({s.id: given[s.id] for s in slopes})
-        return out
+        return replace(out, placeholders=frozenset(kinds))
     else:
         msg = "unreachable: the design holds unnamed objects or none"
         raise ValueError(msg)

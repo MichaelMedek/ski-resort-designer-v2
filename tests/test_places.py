@@ -9,10 +9,10 @@ from conftest import booted_session, call, load_area, load_index, load_window, l
 from test_propose import lasso_of
 
 from skicore.api import Session, new_session
-from skicore.constants import NAME_TYPE_NOUNS
+from skicore.constants import NAME_TYPE_NOUNS, PLACEHOLDER_ADJECTIVES, PLACEHOLDER_NOUNS
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, load_json
-from skicore.placeholders import is_placeholder, placeholders
+from skicore.placeholders import placeholders
 from skicore.places import (
     Place,
     Taken,
@@ -34,6 +34,20 @@ def test_a_rules_file_with_learned_name_words_is_a_contract_error(rules_text: st
     doc = json_obj(value=load_json(text=rules_text), where="rules.json")
     with pytest.raises(ContractError):
         load_rules(text=json.dumps({**doc, "names": {}}))
+
+
+def test_a_joint_sample_whose_lines_lie_on_one_line_is_a_contract_error(rules_text: str) -> None:
+    # Regression: a joint sample passed with a spread in each measure alone, so lines whose log length and vertical lie
+    # on one line reached the kernel as a singular covariance and failed only when a type was first ranked.
+    doc = json_obj(value=load_json(text=rules_text), where="rules.json")
+    commonness = json_obj(value=doc["commonness"], where="commonness")
+    joint = json_obj(value=commonness["joint"], where="joint")
+    first = min(joint)
+    length = [100.0, 200.0, 400.0, 800.0]
+    vertical: list[Json] = [10.0 * float(np.log(x)) for x in length]
+    joint[first] = {"length": list[Json](length), "vertical": vertical}
+    with pytest.raises(ContractError, match="one line"):
+        load_rules(text=json.dumps(doc))
 
 
 def test_a_name_is_read_in_canonical_composition_without_invisible_format_characters() -> None:
@@ -263,19 +277,42 @@ def test_a_name_given_once_survives_a_reload_of_the_design(rules_text: str) -> N
     assert {x["id"].text: x["name"].text for x in loaded["state"]["lifts"]} == before
 
 
+def _stem(*, name: str) -> str:
+    """A placeholder without its type noun: the combination it holds."""
+    return name.rsplit(" ", 1)[0]
+
+
 def test_placeholders_are_unique_deterministic_and_never_numbered() -> None:
     kinds = {f"l{k}": "gondola" for k in range(40)} | {f"s{k}": "slope" for k in range(40)}
     held = ["New funny bear Lift"]
     got = placeholders(kinds=kinds, held=held)
     assert got == placeholders(kinds=kinds, held=held)  # seeded by the design, never by the clock
-    combos = [n.split(" ")[1:3] for n in got.values()]
-    assert len({tuple(c) for c in combos}) == len(combos)
-    assert ["funny", "bear"] not in combos  # a combination the design holds is never drawn
-    assert all(is_placeholder(name=n) for n in got.values())
+    stems = [_stem(name=n) for n in got.values()]
+    assert len(set(stems)) == len(stems)
+    assert "New funny bear" not in stems  # a combination the design holds is never drawn
+    assert all(n.startswith("New ") for n in got.values())
     assert got["l0"].endswith(" Lift")
     assert got["s0"].endswith(" Run")
     assert not any(c.isdigit() for n in got.values() for c in n)
-    assert not is_placeholder(name="New funny bear lift")  # a name the user types is no placeholder
+
+
+def test_placeholders_never_run_out_and_never_take_a_number() -> None:
+    # Regression: the vocabulary of one adjective and one animal was an undocumented object limit, a ContractError
+    # once the design held every combination; longer combinations now follow, without any number.
+    held = [f"New {a} {n} Lift" for a in PLACEHOLDER_ADJECTIVES for n in PLACEHOLDER_NOUNS]
+    kinds = {f"s{k}": "slope" for k in range(50)}
+    got = placeholders(kinds=kinds, held=held)
+    stems = {_stem(name=n) for n in got.values()}
+    assert len(stems) == len(kinds)
+    assert not stems & {_stem(name=n) for n in held}
+    assert all(len(s.split(" ")) == len(["New", "a", "b", "c"]) for s in stems)  # two adjectives once one is spent
+    assert not any(c.isdigit() for n in got.values() for c in n)
+
+
+def _placeholder_names(*, s: Session) -> dict[str, str | None]:
+    """The objects whose name is a placeholder, with that name."""
+    slopes = {k: x.name for k, x in s.model.slopes.items() if x.placeholder}
+    return slopes | {k: x.name for k, x in s.model.lifts.items() if x.placeholder}
 
 
 @pytest.fixture(scope="module")
@@ -294,9 +331,11 @@ def accepted(rules_text: str) -> tuple[Session, list[str], dict[str, str]]:
 def test_proposals_carry_no_names_and_an_accept_answers_with_placeholders_at_once(
     accepted: tuple[Session, list[str], dict[str, str]],
 ) -> None:
-    _, new, named = accepted
+    s, new, named = accepted
     assert new
-    assert all(is_placeholder(name=named[k]) for k in new)  # the accept never waits for a place name
+    held = _placeholder_names(s=s)
+    assert all(k in held for k in new)  # the accept never waits for a place name
+    assert all(held[k] == named[k] for k in new)
     assert len({named[k] for k in new}) == len(new)
 
 
@@ -313,7 +352,7 @@ def test_the_background_naming_renames_every_placeholder_and_a_user_rename_wins(
     named = call(session=s, method="name_objects", args={}, buf=None)
     names = {x["id"].text: x["name"].text for x in named["state"]["lifts"]}
     assert names[mine] == "Meine Bahn"  # the user's rename is never overwritten
-    assert not any(is_placeholder(name=names[k]) for k in new)
+    assert not any(s.model.lifts[k].placeholder for k in new)
     assert all(names[k] == s.model.lifts[k].name for k in new)
     saved = call(session=s, method="save", args={}, buf=None)["project_json"].text
     # A design saved before its names arrived holds its placeholders, and the next load names them again.
@@ -328,7 +367,8 @@ def test_the_background_naming_renames_every_placeholder_and_a_user_rename_wins(
         },
         buf=load_window(name="hochzeiger").buffer(),
     )
-    assert any(is_placeholder(name=x["name"].text) for x in loaded["state"]["lifts"] if x["id"].text in new)
+    assert "state" in loaded
+    assert any(again.model.lifts[k].placeholder for k in new)
     renamed = call(session=again, method="name_objects", args={}, buf=None)
     # The same design names the same way, saved before or after its names arrived.
     assert {x["id"].text: x["name"].text for x in renamed["state"]["lifts"]} == names
@@ -356,5 +396,37 @@ def test_an_object_for_which_every_place_is_taken_keeps_its_placeholder(rules_te
     named = call(session=s, method="name_objects", args={}, buf=None)
     new = [x["name"].text for x in (*named["state"]["slopes"], *named["state"]["lifts"]) if x["id"].text not in before]
     assert new
-    assert any(is_placeholder(name=n) for n in new)
+    assert any(k not in before for k in _placeholder_names(s=s))
     assert len(set(new)) == len(new)
+
+
+def test_a_user_name_shaped_like_a_placeholder_is_never_replaced(rules_text: str) -> None:
+    # Regression: placeholder status was read from the text, so a name the user typed in the placeholder's form was
+    # renamed by the next background naming; the status is the object's stored fact, and a set name never has it.
+    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
+    out = call(session=s, method="extend", args={"lasso": lasso_of(name="hochzeiger", shrink=0.10)}, buf=None)
+    before = set(s.model.lifts)
+    call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
+    mine = min(k for k in s.model.lifts if k not in before)
+    shaped = "New funny bear Lift"
+    args: dict[str, Json] = {"object_id": mine, "name": shaped, "difficulty": None, "capacity": None}
+    assert "state" in call(session=s, method="edit", args=args, buf=None)
+    assert not s.model.lifts[mine].placeholder
+    call(session=s, method="name_objects", args={}, buf=None)
+    assert s.model.lifts[mine].name == shaped
+
+
+def test_a_value_edit_without_a_typed_name_keeps_the_name_the_naming_gave_meanwhile(rules_text: str) -> None:
+    # Regression: the panel sent the placeholder it showed with a capacity edit, which restored the obsolete
+    # placeholder over the place name the background naming had given meanwhile; an untouched name is sent as null.
+    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
+    out = call(session=s, method="extend", args={"lasso": lasso_of(name="hochzeiger", shrink=0.10)}, buf=None)
+    before = set(s.model.lifts)
+    call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
+    mine = min(k for k in s.model.lifts if k not in before)
+    call(session=s, method="name_objects", args={}, buf=None)
+    given = s.model.lifts[mine].name
+    args: dict[str, Json] = {"object_id": mine, "name": None, "difficulty": None, "capacity": 1500}
+    assert "state" in call(session=s, method="edit", args=args, buf=None)
+    assert s.model.lifts[mine].name == given
+    assert s.model.lifts[mine].capacity == 1500

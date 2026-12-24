@@ -46,6 +46,7 @@ class NoRoute(StrEnum):
 
     SEPARATE = "separate"  # no chain of edges joins them either way: two networks
     DIRECTION = "direction"  # only the way back exists: the end lies where nothing from the start leads
+    NEITHER = "neither"  # one network, but no chain of edges leads from either node to the other
 
 
 @dataclass(frozen=True, eq=False)
@@ -65,7 +66,6 @@ class _Costs:
     down: NDArray[np.int64]
     travel: NDArray[np.int64]
     drop: NDArray[np.int64]
-    slope: Arr
 
 
 def _costs(*, graph: SkiGraph) -> _Costs:
@@ -100,7 +100,6 @@ def _costs(*, graph: SkiGraph) -> _Costs:
         down=np.asarray(down, dtype=np.int64),
         travel=np.rint(np.where(on_foot_or_skis, graph.edge_length, 0.0) / COORD_STEP_M).astype(np.int64),
         drop=np.rint(np.where(is_slope, np.abs(graph.edge_drop), 0.0) / COORD_STEP_M).astype(np.int64),
-        slope=is_slope,
     )
 
 
@@ -139,8 +138,8 @@ def _matrix(*, graph: SkiGraph, on: Arr, weight: F64) -> tuple[csr_array[np.floa
     return csr_array((weight[first], (graph.edge_u[first], graph.edge_v[first])), shape=(n, n)), stored
 
 
-def _least(*, graph: SkiGraph, on: Arr, c: NDArray[np.int64], node: int, backwards: bool) -> F64:
-    """Per node the least total of one cost along the given edges from a node, or to it searched backwards.
+def _least(*, graph: SkiGraph, on: Arr, c: NDArray[np.int64], node: int) -> F64:
+    """Per node the least total of one cost along the given edges from a node.
 
     The search minimises c * n + 1 per edge: a least path has fewer than n edges, so the whole part of its total over n
     is the least total of c, inf where no path joins them.
@@ -155,22 +154,9 @@ def _least(*, graph: SkiGraph, on: Arr, c: NDArray[np.int64], node: int, backwar
         raise ContractError(msg)
     elif not exceeds:
         mat, _ = _matrix(graph=graph, on=on, weight=c.astype(np.float64) * n + 1.0)
-        searched = _searched(mat=mat, backwards=backwards)
-        return np.floor(np.asarray(dijkstra(searched, directed=True, indices=node)) / n)
+        return np.floor(np.asarray(dijkstra(mat, directed=True, indices=node)) / n)
     else:
         assert_never(exceeds)
-
-
-def _searched(
-    *, mat: csr_array[np.float64, tuple[int, int]], backwards: bool
-) -> csr_array[np.float64, tuple[int, int]]:
-    """The matrix a search walks: as it is, or reversed for a search towards a node."""
-    if backwards:
-        return csr_array(mat.T)
-    elif not backwards:
-        return mat
-    else:
-        assert_never(backwards)
 
 
 def _tight(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], start: int) -> Arr:
@@ -181,30 +167,10 @@ def _tight(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...]
     """
     on = usable.copy()
     for c in order:
-        best = _least(graph=graph, on=on, c=c, node=start, backwards=False)
+        best = _least(graph=graph, on=on, c=c, node=start)
         with np.errstate(invalid="ignore"):  # an edge from an unreached node is never tight
             on &= np.isfinite(best[graph.edge_u]) & (best[graph.edge_u] + c == best[graph.edge_v])
     return on
-
-
-def _to_end(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], end: int) -> F64:
-    """Per node its lexicographically least costs to the end along the usable edges, the fewest edges last.
-
-    The passes of _tight searched backwards from the end; a row is inf where no usable path leads to the end.
-
-    Returns:
-        (nodes, costs + 1) the least totals, most important first, then the fewest edges.
-    """
-    on = usable.copy()
-    cols: list[F64] = []
-    for c in order:
-        best = _least(graph=graph, on=on, c=c, node=end, backwards=True)
-        with np.errstate(invalid="ignore"):  # an edge into a node that leads nowhere is never tight
-            on &= np.isfinite(best[graph.edge_v]) & (best[graph.edge_v] + c == best[graph.edge_u])
-        cols.append(best)
-    mat, _ = _matrix(graph=graph, on=on, weight=np.ones(on.size))
-    cols.append(np.asarray(dijkstra(_searched(mat=mat, backwards=True), directed=True, indices=end)))
-    return np.column_stack(cols)
 
 
 def _best(*, graph: SkiGraph, on: Arr, order: tuple[NDArray[np.int64], ...], start: int, end: int) -> Path | None:
@@ -227,15 +193,14 @@ def _best(*, graph: SkiGraph, on: Arr, order: tuple[NDArray[np.int64], ...], sta
         assert_never(reached)
 
 
-def _route(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], start: int, end: int) -> Route | None:
+def _route(
+    *, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], ends: tuple[int, int], left: set[int]
+) -> Route | None:
     """The least route that never leaves a slope to rejoin it farther down, or None where no route leads there."""
-    first = _best(graph=graph, on=usable, order=order, start=start, end=end)
-    if first is None:
+    edges = _staying(graph=graph, usable=usable, order=order, ends=ends, left=left)
+    if edges is None:
         return None
-    elif isinstance(first, tuple):
-        reach = _to_end(graph=graph, usable=usable, order=order, end=end)
-        search = _Search(graph=graph, usable=usable, order=order, end=end, start=start, reach=reach, taken=[])
-        edges = _deviations(search=search, first=first)
+    elif isinstance(edges, tuple):
         kinds = [graph.edge_kind[k] for k in edges]
         skied = np.asarray([k for k, kind in zip(edges, kinds, strict=True) if kind == EdgeKind.SLOPE], dtype=np.intp)
         return Route(
@@ -244,116 +209,195 @@ def _route(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...]
             slope_length=float(np.sum(graph.edge_length[skied])),
         )
     else:
-        assert_never(first)
+        assert_never(edges)
+
+
+def _staying(
+    *, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], ends: tuple[int, int], left: set[int]
+) -> Path | None:
+    """The least route that stays on its slopes: the least route itself where it does, else the remembering search.
+
+    Each least route that rejoins a slope farther down names the edge it left that slope by, and the search remembers
+    from then on whether a route has left by it, until the least route rejoins none; the edges hold for every cap and
+    order, so `left` gathers them across the searches of one query.
+    """
+    start, end = ends
+    path = _best(graph=graph, on=usable, order=order, start=start, end=end)
+    while isinstance(path, tuple) and (edge := _left_by(graph=graph, edges=path)) is not None:
+        left.add(edge)
+        path = _remembering(walk=_Walk.of(graph=graph, usable=usable, order=order, left=left), ends=ends)
+    return path
+
+
+# Per slope a route has left by a remembered edge, the point along it from which on the route may not ride it again.
+_Limits = tuple[tuple[str, float], ...]
+# No remembered edge just ridden.
+_OFF = -1
 
 
 @dataclass(frozen=True, eq=False)
-class _Search:
-    """The search for the least route that stays on its slopes, and the routes it has taken so far, in order."""
+class _Walk:
+    """The usable edges as the remembering search reads them: per node its edges out, per edge its costs."""
 
-    graph: SkiGraph
-    usable: Arr
-    order: tuple[NDArray[np.int64], ...]
-    end: int
-    start: int
-    reach: F64  # per node its least costs to the end on every usable edge, the fewest edges last
-    taken: list[Path]
+    slope: list[bool]
+    entity: tuple[str, ...]
+    s0: list[float]
+    s1: list[float]
+    to: list[int]
+    out: list[list[int]]
+    cost: list[tuple[int, ...]]  # the criterion's costs, most important first, then one edge
+    left: frozenset[int]  # the remembered edges
+
+    @staticmethod
+    def of(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...], left: set[int]) -> "_Walk":
+        """The usable edges of a graph with a criterion's costs and the remembered edges."""
+        out: list[list[int]] = [[] for _ in range(graph.n_nodes)]
+        for e in np.flatnonzero(usable).tolist():
+            out[graph.edge_u.item(e)].append(e)
+        return _Walk(
+            slope=[k == EdgeKind.SLOPE for k in graph.edge_kind],
+            entity=graph.edge_entity,
+            s0=graph.edge_s0.tolist(),
+            s1=graph.edge_s1.tolist(),
+            to=graph.edge_v.tolist(),
+            out=out,
+            cost=list(zip(*(c.tolist() for c in order), [1] * graph.edge_u.size, strict=True)),
+            left=frozenset(left),
+        )
 
 
-# The queue entry of a whole route, whose cost is exact; any other entry is a deviation at that index, at its bound.
-WHOLE = -1
+@dataclass(frozen=True, eq=False)
+class _Label:
+    """A route the search reached a node by: its costs, the node, what it remembers, and the label and edge before."""
+
+    cost: tuple[int, ...]
+    node: int
+    last: int  # the remembered edge just ridden, or _OFF
+    limits: _Limits
+    back: "_Label | None"
+    edge: int
 
 
-def _deviations(*, search: _Search, first: Path) -> Path:
-    """The least route that stays on its slopes: loopless routes in the criterion's order until the first that does.
+def _remembering(*, walk: _Walk, ends: tuple[int, int]) -> Path | None:
+    """The least route that rejoins no slope farther down than where it left it by a remembered edge, or None.
 
-    Yen's deviations (W Yen 1971) from each route taken in order, each queued at a lower bound of its cost and searched
-    only once it comes first; a route that rejoins a slope deviates only up to the rejoining edge, since every route
-    sharing its edges that far breaks the rule too. A detour can be shorter than the slope's own stretch, so the rule is
-    part of the search and the result is the true optimum of the routes it allows.
-
-    Raises:
-        ContractError: A route leads there but no loopless one stays on its slopes.
+    A label-setting search over the nodes and what a route remembers (W Irnich and Desaulniers 2005): labels leave in
+    the order of their costs, and a label is dropped where one taken before at its node remembers no more, since every
+    way on from it is open to the earlier one too. What a route remembers depends on its way there, which no search over
+    the nodes alone holds, so this search runs only where the least route breaks the rule.
     """
+    start, end = ends
     seq = itertools.count()
-    queue: list[tuple[tuple[int, ...], int, Path, int]] = [
-        (_cost(order=search.order, edges=first), next(seq), first, WHOLE)
-    ]
-    queued = {first}
-    while queue:
-        _, _, path, at = heapq.heappop(queue)
-        if at == WHOLE and _rejoins_at(graph=search.graph, edges=path) == len(path):
-            return path
-        elif at == WHOLE:
-            search.taken.append(path)
-            for i in range(_rejoins_at(graph=search.graph, edges=path) + 1):
-                bound = _bound(search=search, path=path, i=i)
-                if bound is not None:
-                    heapq.heappush(queue, (bound, next(seq), path, i))
-        elif at > WHOLE:
-            tail = _best(
-                graph=search.graph,
-                on=_spur_edges(search=search, path=path, i=at),
-                order=search.order,
-                start=_nodes(search=search, path=path)[at],
-                end=search.end,
-            )
-            if isinstance(tail, tuple) and path[:at] + tail not in queued:
-                queued.add(path[:at] + tail)
-                heapq.heappush(
-                    queue, (_cost(order=search.order, edges=path[:at] + tail), next(seq), path[:at] + tail, WHOLE)
-                )
+    zero = (0,) * len(walk.cost[0])
+    heap = [(zero, next(seq), _Label(cost=zero, node=start, last=_OFF, limits=(), back=None, edge=_OFF))]
+    taken: list[list[_Limits]] = [[] for _ in walk.out]
+    while heap:
+        _, _, label = heapq.heappop(heap)
+        arrived = label.node == end
+        dominated = any(_looser(a=a, b=label.limits) for a in taken[label.node])
+        if arrived:
+            return _edges_of(label=label)
+        elif dominated:
+            pass  # an earlier route at this node remembers no more, so every way on from here is open to it too
+        elif not dominated:
+            taken[label.node].append(_pending(walk=walk, label=label))
+            for step in _moves(walk=walk, label=label):
+                heapq.heappush(heap, (step.cost, next(seq), step))
         else:
-            msg = f"unreachable: queue entry {at} is a whole route or a deviation"
-            raise ValueError(msg)
-    msg = f"no loopless route from node {search.start} to node {search.end} stays on its slopes"
-    raise ContractError(msg)
+            assert_never(dominated)
+    return None
 
 
-def _nodes(*, search: _Search, path: Path) -> tuple[int, ...]:
-    """The nodes a route passes, its start first."""
-    return (search.start, *search.graph.edge_v[list(path)].tolist())
+def _moves(*, walk: _Walk, label: _Label) -> list[_Label]:
+    """The labels one edge on from a label, along every usable edge the route may still ride."""
+    steps = [(e, _limits_after(walk=walk, label=label, edge=e)) for e in walk.out[label.node]]
+    return [
+        _Label(
+            cost=tuple(a + b for a, b in zip(label.cost, walk.cost[e], strict=True)),
+            node=walk.to[e],
+            last=_remembered(walk=walk, edge=e),
+            limits=limits,
+            back=label,
+            edge=e,
+        )
+        for e, limits in steps
+        if not (walk.slope[e] and any(s == walk.entity[e] and walk.s0[e] >= at for s, at in limits))
+    ]
 
 
-def _spur_edges(*, search: _Search, path: Path, i: int) -> Arr:
-    """The edges a deviation of a route at its i-th node may use.
-
-    It leaves that node by no edge a taken route with the same first i edges leaves it by, and it passes none of the
-    route's earlier nodes, so every route is found once and loopless.
-    """
-    on = search.usable.copy()
-    on[[p[i] for p in search.taken if p[:i] == path[:i]]] = False
-    root = np.zeros(search.graph.n_nodes, dtype=np.bool_)
-    root[list(_nodes(search=search, path=path)[:i])] = True
-    on &= ~root[search.graph.edge_u] & ~root[search.graph.edge_v]
-    return on
-
-
-def _bound(*, search: _Search, path: Path, i: int) -> tuple[int, ...] | None:
-    """A lower bound of the cost of a route's deviation at its i-th node, None where no deviation leaves it there.
-
-    Its first i edges, then the cheapest first edge it may take plus the least costs from there to the end on every
-    usable edge, which no edge it may not use can lower.
-    """
-    g = search.graph
-    out = np.flatnonzero(_spur_edges(search=search, path=path, i=i) & (g.edge_u == _nodes(search=search, path=path)[i]))
-    rows = np.column_stack([*(c[out] for c in search.order), np.ones(out.size)]) + search.reach[g.edge_v[out]]
-    rows = rows[np.all(np.isfinite(rows), axis=1)]
-    if not rows.shape[0]:
-        return None
-    elif rows.shape[0]:
-        least = rows[np.lexsort(rows.T[::-1])[0]]
-        root = _cost(order=search.order, edges=path[:i])
-        return tuple(r + int(x) for r, x in zip(root, least.tolist(), strict=True))
+def _limits_after(*, walk: _Walk, label: _Label, edge: int) -> _Limits:
+    """The limits as a route rides an edge: a remembered edge just ridden adds its end where the route leaves it."""
+    leaves = label.last != _OFF and not (walk.slope[edge] and walk.entity[edge] == walk.entity[label.last])
+    if leaves:
+        return _with_limit(limits=label.limits, entity=walk.entity[label.last], at=walk.s1[label.last])
+    elif not leaves:
+        return label.limits
     else:
-        msg = "unreachable: a deviation leaves the node or not"
-        raise ValueError(msg)
+        assert_never(leaves)
 
 
-def _cost(*, order: tuple[NDArray[np.int64], ...], edges: Path) -> tuple[int, ...]:
-    """A route's totals of the criterion's costs, most important first, then its number of edges."""
-    at = np.asarray(edges, dtype=np.intp)
-    return (*(int(np.sum(c[at])) for c in order), len(edges))
+def _pending(*, walk: _Walk, label: _Label) -> _Limits:
+    """The most a label can remember after its next edge: its limits and the end of a remembered edge just ridden."""
+    ridden = label.last != _OFF
+    if ridden:
+        return _with_limit(limits=label.limits, entity=walk.entity[label.last], at=walk.s1[label.last])
+    elif not ridden:
+        return label.limits
+    else:
+        assert_never(ridden)
+
+
+def _with_limit(*, limits: _Limits, entity: str, at: float) -> _Limits:
+    """The limits with one more on a slope, the higher point of the two where it has one already."""
+    held = [q for s, q in limits if s == entity]
+    return tuple(sorted([*((s, q) for s, q in limits if s != entity), (entity, min([at, *held]))]))
+
+
+def _looser(*, a: _Limits, b: _Limits) -> bool:
+    """Whether limits a forbid nothing limits b allow: every slope a limits, b limits at the same point or higher up."""
+    return all(any(t == s and q <= at for t, q in b) for s, at in a)
+
+
+def _remembered(*, walk: _Walk, edge: int) -> int:
+    """An edge just ridden as a route remembers it: itself where it is a remembered one, else _OFF."""
+    remembered = edge in walk.left
+    if remembered:
+        return edge
+    elif not remembered:
+        return _OFF
+    else:
+        assert_never(remembered)
+
+
+def _edges_of(*, label: _Label) -> Path:
+    """The edges of the route that reached a label, its start first."""
+    edges: list[int] = []
+    at = label
+    while at.back is not None:
+        edges.append(at.edge)
+        at = at.back
+    return tuple(reversed(edges))
+
+
+def _left_by(*, graph: SkiGraph, edges: Path) -> int | None:
+    """The edge a route last leaves a slope by before it first comes back to it farther down; None where none."""
+    back = _rejoins_at(graph=graph, edges=edges)
+    rejoins = back < len(edges)
+    if rejoins:
+        entity, at = graph.edge_entity[edges[back]], graph.edge_s0.item(edges[back])
+        left = [
+            m
+            for m in range(back)
+            if graph.edge_kind[edges[m]] == EdgeKind.SLOPE
+            and graph.edge_entity[edges[m]] == entity
+            and graph.edge_entity[edges[m + 1]] != entity
+            and graph.edge_s1.item(edges[m]) <= at
+        ]
+        return edges[max(left)]
+    elif not rejoins:
+        return None
+    else:
+        assert_never(rejoins)
 
 
 def _rejoins_at(*, graph: SkiGraph, edges: Path) -> int:
@@ -375,21 +419,27 @@ def _rejoins_at(*, graph: SkiGraph, edges: Path) -> int:
 
 
 def no_route_cause(*, graph: SkiGraph, start: int, end: int) -> NoRoute:
-    """Why no edge chain leads from start to end: two separate networks, or only the way back.
+    """Why no edge chain leads from start to end: two separate networks, only the way back, or neither way.
+
+    A shared network says nothing of direction, so the way back is claimed only where an edge chain leads it.
 
     Args:
         graph: The resort graph.
         start: Graph index of the start.
         end: Graph index of the end.
     """
-    _, weak = connected_components(adjacency(n=graph.n_nodes, u=graph.edge_u, v=graph.edge_v), connection="weak")
+    adj = adjacency(n=graph.n_nodes, u=graph.edge_u, v=graph.edge_v)
+    _, weak = connected_components(adj, connection="weak")
     joined = bool(weak[start] == weak[end])
-    if joined:
-        return NoRoute.DIRECTION
-    elif not joined:
+    back = bool(np.isfinite(dijkstra(adj, directed=True, indices=end, unweighted=True)[start]))
+    if not joined:
         return NoRoute.SEPARATE
+    elif back:
+        return NoRoute.DIRECTION
+    elif not back:
+        return NoRoute.NEITHER
     else:
-        assert_never(joined)
+        assert_never(back)
 
 
 def walk_leg(*, graph: SkiGraph, edge: int) -> F64:
@@ -415,17 +465,33 @@ def walk_leg(*, graph: SkiGraph, edge: int) -> F64:
         raise ValueError(msg)
 
 
+def usable_at(*, graph: SkiGraph, classes: Mapping[str, RunClass], cap: RunClass) -> Arr:
+    """Per edge whether a skier capped at a class may use it: every edge but a slope harder than the cap.
+
+    Args:
+        graph: The resort graph.
+        classes: Every slope's class.
+        cap: The hardest class the skier skis.
+    """
+    allowed = CAPS[cap]
+    harder = [
+        k == EdgeKind.SLOPE and classes[e] not in allowed
+        for k, e in zip(graph.edge_kind, graph.edge_entity, strict=True)
+    ]
+    return ~np.asarray(harder, dtype=np.bool_)
+
+
 def _routes(
     *, graph: SkiGraph, classes: Mapping[str, RunClass], start: int, end: int
 ) -> dict[RunClass, dict[Criterion, Route | None]]:
-    """Per cap and criterion the best route, None where there is none."""
+    """Per cap and criterion the best route, None where there is none; the edges routes left slopes by hold for all."""
     costs = _costs(graph=graph)
+    left: set[int] = set()
     out: dict[RunClass, dict[Criterion, Route | None]] = {}
-    for cap, allowed in CAPS.items():
-        harder = [s and classes[e] not in allowed for s, e in zip(costs.slope.tolist(), graph.edge_entity, strict=True)]
-        usable = ~np.asarray(harder, dtype=np.bool_)
+    for cap in CAPS:
+        usable = usable_at(graph=graph, classes=classes, cap=cap)
         out[cap] = {
-            c: _route(graph=graph, usable=usable, order=_order(costs=costs, criterion=c), start=start, end=end)
+            c: _route(graph=graph, usable=usable, order=_order(costs=costs, criterion=c), ends=(start, end), left=left)
             for c in Criterion
         }
     return out

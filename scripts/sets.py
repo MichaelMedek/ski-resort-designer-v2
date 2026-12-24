@@ -208,7 +208,16 @@ def feature_ids(*, area_id: str) -> frozenset[Identity]:
     return frozenset([*(run_identity(run=r) for r in a.runs), *(lift_identity(lift=x) for x in a.lifts)])
 
 
-def _inside(*, box: tuple[float, ...], within: tuple[float, ...]) -> bool:
+def inside(*, box: tuple[float, ...], within: tuple[float, ...]) -> bool:
+    """Whether a (w, s, e, n) box lies inside another, edges included.
+
+    Args:
+        box: The inner box.
+        within: The outer box.
+
+    Returns:
+        True when box lies inside within.
+    """
     return within[0] <= box[0] and within[1] <= box[1] and box[2] <= within[2] and box[3] <= within[3]
 
 
@@ -218,7 +227,7 @@ def _learn_candidate(*, row: IndexRow) -> bool:
         not (row.cc not in LEARN_COUNTRIES or row.km < LEARN_MIN_KM or row.name in LEARN_UMBRELLA_NAMES)
         and LEARN_CENTRE_LON[0] <= row.lng <= LEARN_CENTRE_LON[1]
         and LEARN_CENTRE_LAT[0] <= row.lat <= LEARN_CENTRE_LAT[1]
-        and _inside(box=row.bbox, within=LEARN_BBOX)
+        and inside(box=row.bbox, within=LEARN_BBOX)
     )
 
 
@@ -227,7 +236,7 @@ def _valid_candidate(*, row: IndexRow) -> bool:
     return (
         row.cc in VALID_COUNTRIES
         and VALID_KM[0] <= row.km <= VALID_KM[1]
-        and not (row.n_lifts < VALID_MIN_LIFTS or not _inside(box=row.bbox, within=VALID_BBOX))
+        and not (row.n_lifts < VALID_MIN_LIFTS or not inside(box=row.bbox, within=VALID_BBOX))
     )
 
 

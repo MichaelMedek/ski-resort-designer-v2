@@ -15,11 +15,12 @@ from skicore.areas import AreaData
 from skicore.capacity import published_valid
 from skicore.constants import PROJECT_FORMAT, PROJECT_VERSION
 from skicore.errors import ContractError
-from skicore.geo import F64
+from skicore.geo import F64, pair_distance
 from skicore.jsonvalue import (
     JSON_VALUE,
     Json,
     json_arr,
+    json_bool,
     json_int,
     json_keys,
     json_line,
@@ -41,8 +42,8 @@ TOP_KEYS = frozenset(
     {"format", "version", "alpinfans_version", "resort_ids", "nodes", "slopes", "lifts", "deleted_sources", "counters"}
 )
 NODE_KEYS = frozenset({"lon", "lat", "z"})
-SLOPE_KEYS = frozenset({"name", "source", "nodes", "coords", "sketch", "difficulty"})
-LIFT_KEYS = frozenset({"name", "source", "type", "bottom", "top", "capacity", "occupancy"})
+SLOPE_KEYS = frozenset({"name", "placeholder", "source", "nodes", "coords", "sketch", "difficulty"})
+LIFT_KEYS = frozenset({"name", "placeholder", "source", "type", "bottom", "top", "capacity", "occupancy"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
 COUNTER_KEYS = frozenset(kind.value for kind in ID_PREFIX)
@@ -87,6 +88,7 @@ def save(*, model: Model) -> str:
         "slopes": {
             k: {
                 "name": s.name,
+                "placeholder": s.placeholder,
                 "source": _opt_source_doc(source=s.source),
                 "nodes": list(s.nodes),
                 "coords": _rows(a=s.coords),
@@ -98,6 +100,7 @@ def save(*, model: Model) -> str:
         "lifts": {
             k: {
                 "name": x.name,
+                "placeholder": x.placeholder,
                 "source": _opt_source_doc(source=x.source),
                 "type": x.lift_type.value,
                 "bottom": x.bottom,
@@ -196,6 +199,7 @@ def _chained_slope(*, sid: str, s: dict[str, Json], coords: F64, chain: list[str
     return Slope(
         id=sid,
         name=json_opt_str(value=s["name"], where=_at(where=f"slopes.{sid}.name")),
+        placeholder=json_bool(value=s["placeholder"], where=_at(where=f"slopes.{sid}.placeholder")),
         source=_opt_source(v=s["source"], where=f"slopes.{sid}.source"),
         nodes=tuple(chain),
         breaks=tuple(breaks),
@@ -211,7 +215,7 @@ def _lift(*, lid: str, raw: Json, nodes: dict[str, Node]) -> Lift:
     lift_type = json_str(value=x["type"], where=f"{where}.type")
     bottom = json_str(value=x["bottom"], where=f"{where}.bottom")
     top = json_str(value=x["top"], where=f"{where}.top")
-    known = lift_type in {t.value for t in LiftType} and bottom in nodes and top in nodes
+    known = lift_type in {t.value for t in LiftType} and bottom in nodes and top in nodes and bottom != top
     if not known:
         msg = f"{where}: bad type or station"
         raise ContractError(msg)
@@ -228,6 +232,7 @@ def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, to
     return Lift(
         id=lid,
         name=json_opt_str(value=x["name"], where=f"{where}.name"),
+        placeholder=json_bool(value=x["placeholder"], where=f"{where}.placeholder"),
         source=src,
         lift_type=LiftType(lift_type),
         bottom=bottom,
@@ -391,6 +396,30 @@ def check_heights(*, model: Model, window: DemWindow) -> None:
     else:
         msg = "unreachable: the heights agree or not"
         raise ValueError(msg)
+
+
+def check_ends(*, model: Model, rules: Rules) -> None:
+    """Every slope of a loaded design ends at its end nodes: each end vertex within the merge distance of its node.
+
+    The import clusters ends onto shared nodes within the merge distance and every edit ends a slope on its nodes, so a
+    stored end farther from its node is a file the planner never wrote.
+
+    Raises:
+        ContractError: A slope end lies farther than the merge distance from its end node.
+    """
+    slopes = list(model.slopes.values())
+    ends = np.asarray([x.coords[k, :2] for x in slopes for k in (0, -1)], dtype=np.float64).reshape(-1, 2)
+    nodes = model.lonlats(ids=[x.nodes[k] for x in slopes for k in (0, -1)])
+    gap = pair_distance(a=ends, b=nodes)
+    apart = bool(np.any(gap > rules.hubs.merge_m))
+    if apart:
+        k = int(np.argmax(gap))
+        msg = f"project file slopes.{slopes[k // 2].id}: an end lies {gap[k]:.1f} m from its node"
+        raise ContractError(msg)
+    elif not apart:
+        return
+    else:
+        assert_never(apart)
 
 
 def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_version: str) -> Model:

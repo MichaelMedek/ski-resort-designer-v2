@@ -82,6 +82,10 @@ const wireSearch = (app, root) => {
         item.textContent = `${row[1]} (${row[2]}) · ${row[7]} km`;
         if (position === shown.highlight) {
           item.className = "active";
+        } else if (position !== shown.highlight) {
+          // The other case leaves everything as it is.
+        } else {
+          throw new Error("unreachable: the condition holds or not");
         }
         item.addEventListener("click", () => {
           choose(row);
@@ -119,11 +123,19 @@ const wireSearch = (app, root) => {
       event.preventDefault();
       if (shown.matches.length > 0) {
         shown.highlight = (shown.highlight + highlightStep(event.key, shown.matches.length)) % shown.matches.length;
+      } else if (shown.matches.length === 0) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       showMatches();
     } else if (isEnter) {
       if (shown.matches.length > 0) {
         choose(itemAt(shown.matches, shown.highlight));
+      } else if (shown.matches.length === 0) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     } else if (isTyping) {
       // Any other key types into the search, which its input event answers.
@@ -176,6 +188,10 @@ const linesInto = (div) => (text, cls) => {
   paragraph.textContent = text;
   if (cls !== undefined) {
     paragraph.className = cls;
+  } else if (cls === undefined) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   div.append(paragraph);
 };
@@ -189,6 +205,10 @@ function figureLines(figures, line) {
   line(`${figures.n_slopes} slopes · ${figures.n_lifts} lifts`);
   if (figures.n_slopes + figures.n_lifts > 0) {
     designLines(figures, line);
+  } else if (figures.n_slopes + figures.n_lifts <= 0) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
 }
 
@@ -433,6 +453,10 @@ export const createSidebar = (app) => {
       let selected = null;
       if (app.selectedId !== null) {
         selected = findObject(state, app.selectedId);
+      } else if (app.selectedId === null) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       for (const liftButton of buttons(root, "[data-lift]")) {
         const type = dataOf(liftButton, "lift");

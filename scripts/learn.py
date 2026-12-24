@@ -44,18 +44,16 @@ from sets import (
     validation_set,
 )
 
-from skicore.areas import AreaData, RealLift, RealRun
+from skicore.areas import AreaData, RealLift, RealRun, run_grade
 from skicore.capacity import cycle_capacity, interval_capacity
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
     COMMON_PERCENTILES,
-    DEM_CELL_ARCSEC,
     IMPORT_STATUS,
     LEARN_CONNECTION_USE,
     LEARN_CONNECTOR_WORDS,
     M2_PER_KM2,
-    METRES_PER_DEG,
     RESAMPLE_SKETCH_POINTS,
     SERVE_RADIUS_PCT,
     STEEP_LONG_M,
@@ -111,16 +109,21 @@ from skicore.polyline import (
     points_to_polyline,
     resample,
     resample_n,
+    segment_lengths,
 )
 from skicore.progress import Recorder
 from skicore.router import corridor_edges
 from skicore.rules import Rules, load_rules
 from skicore.sites import Sites, cell_grades, cell_sides, site_measures
-from skicore.terrain import DemWindow, elevation, gradient_at, to_cell
+from skicore.terrain import CELL_NS_M, DemWindow, elevation, gradient_at, to_cell
 from skicore.terrain_file import cache_path
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+elif not TYPE_CHECKING:
+    pass  # the names serve only as annotations, so nothing is imported at run time
+else:
+    assert_never(TYPE_CHECKING)
 
 LABEL = ALPINFANS_DIFFICULTY  # the one map, shared with the import
 CALIBRATION_DEFAULTS = ROOT / "scripts" / "calibration_defaults.json"
@@ -287,6 +290,11 @@ def unique(*, items: Iterable[_Entity]) -> list[_Entity]:
     for x in items:
         if x.key not in out:
             out[x.key] = x
+        elif not (x.key not in out):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
     return list(out.values())
 
 
@@ -328,8 +336,17 @@ def learning_steps() -> Steps:
     Returns:
         The two steps, m.
     """
-    side = DEM_CELL_ARCSEC / 3600.0 * METRES_PER_DEG
-    return Steps(step=side / 2.0, h=side / 4.0)
+    return Steps(step=CELL_NS_M / 2.0, h=CELL_NS_M / 4.0)
+
+
+def name_words(*, name: str | None) -> str:
+    """A run's name in lower case for the connector words; a name the source omits holds none."""
+    if name is None:
+        return ""
+    elif isinstance(name, str):
+        return name.lower()
+    else:
+        assert_never(name)
 
 
 def run_exclusion(*, run: RealRun) -> str:
@@ -338,8 +355,8 @@ def run_exclusion(*, run: RealRun) -> str:
     Returns:
         The reason, empty when the run is kept.
     """
-    name = run.name.lower()
-    if any(w in name for w in LEARN_CONNECTOR_WORDS):
+    words = name_words(name=run.name)
+    if any(w in words for w in LEARN_CONNECTOR_WORDS):
         return "connector or ski path by name or use"
     elif run.diff not in LABEL:
         return "freeride or unclassified"
@@ -417,15 +434,23 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
             assert_never(uphill)
         xy, z_ends = xy[order], z_ends[order]
         out.endpoints += _ends(key=key, xy=xy[[0, -1], :], z=z_ends, is_lift=False)
-        if run.diff in LABEL:  # k counts every classified run piece, whatever its shape
-            out.pieces.append(RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run.diff]))
-        why = run_exclusion(run=run)
+        # k counts every classified run piece, whatever its shape.
+        classified = [run for run in (run,) if run.diff in LABEL]
+        out.pieces += [
+            RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run_grade(run=r)]) for r in classified
+        ]
         m = measure(window=window, frame=frame, xy=resample(xy=xy, step=steps.step), gradient_h=steps.h)
-        if not why:
-            why = shape_exclusion(m=m)
+        # The first reason that excludes the run: its attributes, then its shape.
+        why = run_exclusion(run=run) or shape_exclusion(m=m)
         out.exclusions[key] = why
         if not why:
-            out.runs.append(LearnRun(key=key, area_id=terrain.area_id, label=LABEL[run.diff], m=m, mapped_xy=xy))
+            label = LABEL[run_grade(run=run)]
+            out.runs.append(LearnRun(key=key, area_id=terrain.area_id, label=label, m=m, mapped_xy=xy))
+        elif why:
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: a run has an exclusion or none"
+            raise ValueError(msg)
     return out
 
 
@@ -469,6 +494,11 @@ def sample_area(*, area_id: str, a: AreaData, steps: Steps, level_eps_m: float) 
         z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
         if not lower_first(z=z):
             st, z = st[::-1], z[::-1]
+        elif lower_first(z=z):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
         xy = frame.xy_of(lonlat=st)
         endpoints += _ends(key=key, xy=xy, z=z, is_lift=True)
         lifts.append(_learn_lift(key=key, lift=lift, terrain=terrain, xy=xy, z=z))
@@ -1095,7 +1125,12 @@ def connection_ways(*, rows: tuple[IndexRow, ...], held_out: frozenset[Identity]
             key = identity(kind=Kind.SLOPE, source_id=run.source_id, line=run.lonlat)
             if run.use == LEARN_CONNECTION_USE and run.status in IMPORT_STATUS and key not in held_out:
                 xy = frame_for(lonlat=run.lonlat).xy_of(lonlat=run.lonlat)
-                out.append((key, float(np.sum(np.hypot(*np.diff(xy, axis=0).T)))))
+                out.append((key, float(np.sum(segment_lengths(xy=xy)))))
+            elif not (run.use == LEARN_CONNECTION_USE and run.status in IMPORT_STATUS and key not in held_out):
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
     return out
 
 
@@ -1147,6 +1182,11 @@ def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, Stat
         z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
         if not lower_first(z=z):
             st, z = st[::-1], z[::-1]
+        elif lower_first(z=z):
+            pass  # the other case leaves everything as it is
+        else:
+            msg = "unreachable: the condition holds or not"
+            raise ValueError(msg)
         out[key, StationRole.BOTTOM] = (st[0, :], z.item(0))
         out[key, StationRole.TOP] = (st[1, :], z.item(1))
     return out
@@ -1347,6 +1387,11 @@ def run_gaps(*, samples: list[AreaSample], link_m: float) -> F64:
                     a, b = smp.runs[i], smp.runs[j]
                     if a.key != b.key and (a.key, b.key) not in gaps:  # a pair's gap is the same in every domain
                         gaps[a.key, b.key] = mean_deviation(line_xy=a.m.xy, ref_xy=b.m.xy)
+                    elif not (a.key != b.key and (a.key, b.key) not in gaps):
+                        pass  # the other case leaves everything as it is
+                    else:
+                        msg = "unreachable: the condition holds or not"
+                        raise ValueError(msg)
     return np.asarray(list(gaps.values()), dtype=np.float64)
 
 
@@ -1590,6 +1635,11 @@ def _exclusions(*, samples: list[AreaSample]) -> Counter[str]:
         for k, v in smp.exclusions.items():
             if k not in why:
                 why[k] = v
+            elif not (k not in why):
+                pass  # the other case leaves everything as it is
+            else:
+                msg = "unreachable: the condition holds or not"
+                raise ValueError(msg)
     return Counter(v for v in why.values() if v)
 
 
@@ -1694,3 +1744,8 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+elif __name__ != "__main__":
+    pass  # the other case leaves everything as it is
+else:
+    msg = "unreachable: the condition holds or not"
+    raise ValueError(msg)

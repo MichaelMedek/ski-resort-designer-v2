@@ -98,21 +98,34 @@ const fileShare = (file) => {
 };
 
 /**
- * The weight of one file in its stage: its size where known, else the mean size of the files whose size is known, and an equal weight while no size is known.
- * @param {FileBytes} file - the file
+ * The weight a file of unknown size takes in its stage: the mean size of the files whose size is known, and an equal weight while no size is known; read once per report, so a report stays linear in the files.
  * @param {readonly FileBytes[]} files - the stage's files
  * @returns {number} the weight, positive
  */
-const fileWeight = (file, files) => {
-  const sized = files.filter((other) => other.total > 0);
-  if (file.total > 0) {
-    return file.total;
-  } else if (sized.length > 0) {
-    return sized.reduce((sum, other) => sum + other.total, 0) / sized.length;
+const unsizedWeight = (files) => {
+  const sized = files.filter((file) => file.total > 0);
+  if (sized.length > 0) {
+    return sized.reduce((sum, file) => sum + file.total, 0) / sized.length;
   } else if (sized.length === 0) {
     return 1;
   } else {
-    throw new Error("unreachable: a file has a size, or some other file has one, or none has");
+    throw new Error("unreachable: some file has a size or none has");
+  }
+};
+
+/**
+ * The weight of one file in its stage: its size where known, else the weight of a file of unknown size.
+ * @param {FileBytes} file - the file
+ * @param {number} unsized - the weight of a file of unknown size
+ * @returns {number} the weight, positive
+ */
+const fileWeight = (file, unsized) => {
+  if (file.total > 0) {
+    return file.total;
+  } else if (file.total <= 0) {
+    return unsized;
+  } else {
+    throw new Error("unreachable: a file has a size or not");
   }
 };
 
@@ -128,7 +141,8 @@ const filesPct = (files) => {
   } else if (!isWeighed) {
     return 0;
   } else if (isWeighed) {
-    const weights = files.map((file) => fileWeight(file, files));
+    const unsized = unsizedWeight(files);
+    const weights = files.map((file) => fileWeight(file, unsized));
     const arrived = files.reduce((sum, file, position) => sum + itemAt(weights, position) * fileShare(file), 0);
     return (PERCENT * arrived) / weights.reduce((sum, weight) => sum + weight, 0);
   } else {

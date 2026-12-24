@@ -40,7 +40,7 @@ This is a zero-tolerance gate: the owner must never have to hand-catch a fallbac
 
    **Single path: data:**
    - Any network request other than the HF alpinfans-derived dataset, HF `MichaelMedek/alps_eurodem`, OpenTopoMap tiles and the vendored runtime: no Overpass, no external geocoder, no other DEM, no live alpinfans or OpenSkiMap reads from the app.
-   - A second cache, a second download routine, or a retry loop outside the one shared bounded-retry helper; retries anywhere except external transient downloads; Cache Storage not versioned by the alpinfans data version.
+   - A second cache, a second download routine, or a retry loop outside the one shared bounded-retry helper; retries anywhere except external transient downloads; any persistent browser storage (Cache Storage, IndexedDB, local storage) of terrain, dataset files or code, since the browser stores nothing persistently.
    - A second branch, a build step for the Pages site, or a GitHub Actions workflow that is not technically needed or that bypasses publishing `main /docs`.
 
    **Single path: logic and parameters:**

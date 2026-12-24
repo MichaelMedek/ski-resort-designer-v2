@@ -5,11 +5,10 @@ On the reversed graph a field gives the cost to ski from a cell into the network
 the cost to ski from the network down to a cell (a new valley station). Predecessors are the slopelines.
 """
 
-import itertools
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Final, assert_never, cast
+from typing import Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -20,7 +19,7 @@ from scipy.spatial import cKDTree
 
 from skicore.constants import M2_PER_KM2, PERCENT, PLAN_ARRAY_BYTES
 from skicore.errors import ContractError
-from skicore.geo import F64, Arr, LocalFrame, polygon_mask
+from skicore.geo import F64, Arr, LocalFrame, ball_pairs, polygon_mask
 from skicore.kinds import RUN_CLASS_ORDER, RunClass
 from skicore.router import cross_penalty, grade_penalty
 from skicore.rules import Rules
@@ -421,8 +420,7 @@ def cells_near(*, pg: PlanGrid, xy: F64, radius: float) -> Arr:
         Per active cell whether it is near a point.
     """
     near = np.zeros(pg.n, dtype=np.bool_)
-    per_point = cast("list[list[int]]", pg.centres.query_ball_point(xy, r=radius))  # one list per point
-    near[np.fromiter(itertools.chain.from_iterable(per_point), dtype=np.intp)] = True
+    near[ball_pairs(tree=pg.centres, points=xy, r=radius)[1]] = True
     return near
 
 
@@ -474,6 +472,11 @@ def bounded_slopelines(
     if key not in searches or not (searches[key].complete or searches[key].settled(at=targets).all()):
         fresh = _search(pg=pg, run_class=run_class, source=source, targets=targets)
         _remember(searches=searches, key=key, search=fresh)
+    elif not (key not in searches or not (searches[key].complete or searches[key].settled(at=targets).all())):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     search = searches[key]
     reached = search.settled(at=targets)
     ok = reached.copy()
@@ -496,6 +499,11 @@ def _remember(*, searches: Searches, key: tuple[RunClass, int], search: Search) 
     """Keep a search in the memo, letting the oldest ones go until every kept search fits SEARCH_MEMO_BYTES."""
     if key in searches:
         del searches[key]
+    elif key not in searches:
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
     held = sum(x.nbytes for x in searches.values()) + search.nbytes
     while held > SEARCH_MEMO_BYTES and searches:
         held -= searches.pop(next(iter(searches))).nbytes

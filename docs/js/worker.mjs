@@ -313,6 +313,10 @@ const instrumentFetch = (files) => {
       received.set(path, bytes);
       if (path !== RULES_PATH) {
         report(stageOf(path));
+      } else if (path === RULES_PATH) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
     };
     const onSlow = () => {
@@ -443,11 +447,19 @@ const runtimeLoad = (async () => {
     runtimeFiles.push(...handed);
     // The settled promise keeps its value for good, so the handed list is emptied to release the bytes with the files.
     handed.length = 0;
+  } else if (!IS_ROUTE_WORKER) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   const booted = await bootRuntime();
   if (IS_ROUTE_WORKER) {
     // A route worker starts no worker, so the runtime files it booted from leave its memory.
     runtimeFiles.length = 0;
+  } else if (!IS_ROUTE_WORKER) {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   return booted;
 })();
@@ -496,6 +508,10 @@ const memberMessage = (member, data) => {
   if ("progress" in data) {
     if (data.pct === -1) {
       fatal(`route worker: ${data.progress}`);
+    } else if (data.pct !== -1) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
   } else if ("slow" in data) {
     // A stalled runtime download of a route worker shows the same watchdog message as the planner's own.
@@ -715,7 +731,15 @@ const plannerFor = async ({ method, args }) => {
     runtime.renew = renew;
     if (IS_PLANNER) {
       runtime.pool = createPool(planner, args);
+    } else if (!IS_PLANNER) {
+      // The other case leaves everything as it is.
+    } else {
+      throw new Error("unreachable: the condition holds or not");
     }
+  } else if (method !== "boot") {
+    // The other case leaves everything as it is.
+  } else {
+    throw new Error("unreachable: the condition holds or not");
   }
   if (runtime.planner === null) {
     throw new Error(`${method} arrived before boot`);
@@ -760,6 +784,32 @@ const replyText = async (planner, request) => {
 };
 
 /**
+ * Hand what a state reply changed to the route workers: every loaded design renews them, with or without terrain, before its window reaches them.
+ * @param {Pool} pool - the route workers
+ * @param {string} method - the request's method
+ * @param {WorkerRequest["args"]} args - its arguments
+ * @param {WorkerRequest["buf"]} buf - its terrain buffer, if any
+ */
+const relay = (pool, method, args, buf) => {
+  const isLoad = method === "load_project";
+  if (isLoad) {
+    pool.renew();
+  } else if (!isLoad) {
+    // Any other state keeps the route workers' sessions.
+  } else {
+    throw new Error("unreachable: a request loads a design or not");
+  }
+  const isWindow = buf !== null && WITH_BUFFER.has(method);
+  if (isWindow) {
+    pool.broadcast(args["dem_meta"], buf);
+  } else if (!isWindow) {
+    // The request brought no new terrain window.
+  } else {
+    throw new Error("unreachable: a request brings a terrain window or not");
+  }
+};
+
+/**
  * The reply of one request; a new terrain window also reaches every route worker.
  * @param {WorkerRequest} request - the request
  * @returns {Promise<import("./rpc.mjs").Reply | Record<string, never>>} the reply
@@ -781,14 +831,13 @@ const answer = async (request) => {
        */
       (parsed);
     const { pool } = runtime;
-    if (pool !== null && "state" in result) {
-      // Every loaded design renews the route workers, with or without terrain, before its window reaches them.
-      if (method === "load_project") {
-        pool.renew();
-      }
-      if (buf !== null && WITH_BUFFER.has(method)) {
-        pool.broadcast(args["dem_meta"], buf);
-      }
+    const isRelayed = pool !== null && "state" in result;
+    if (isRelayed) {
+      relay(pool, method, args, buf);
+    } else if (!isRelayed) {
+      // No route workers run, or the reply changed no state they hold.
+    } else {
+      throw new Error("unreachable: a reply reaches the route workers or not");
     }
     return result;
   } else {
@@ -869,6 +918,10 @@ addEventListener(
     } else if (!IS_ROUTE_WORKER || data.method !== "withdraw") {
       if (IS_ROUTE_WORKER) {
         jobGate.arrive(data.id);
+      } else if (!IS_ROUTE_WORKER) {
+        // The other case leaves everything as it is.
+      } else {
+        throw new Error("unreachable: the condition holds or not");
       }
       runtime.queue = after(runtime.queue, data);
     } else {
