@@ -139,7 +139,7 @@ def _mapped_name(*, name: str | None) -> str | None:
 
     A name the source omits is null and unnamed alike.
     """
-    unnamed = name is None or not name
+    unnamed = not name
     if unnamed:
         return None
     elif not unnamed:
@@ -544,10 +544,9 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
 def landed_on_lines(*, model: Model, nodes: list[str], window: DemWindow, rules: Rules) -> Model:
     """Every new end beside a slope line put on that line, as a drag lands: split there by a shared node.
 
-    An end within the merge distance of the interior of other slopes' lines, farther than the merge distance along each
-    from each of its chain nodes, is each such slope's new node at the foot of the point on its nearest segment, so the
-    run reaches the station or the run end and the design shows them joined. Ends near another node are joined by the
-    end clusters alone, which bound a node across, and an end that would make a lift end on itself stays.
+    An end within the merge distance of another slope's line, beyond it along the line from each chain node, becomes
+    that slope's node at its foot, so the design shows them joined. Ends near another node are joined by the end
+    clusters alone, and an end that would make a lift end on itself stays.
 
     Args:
         model: The design with the new pieces.

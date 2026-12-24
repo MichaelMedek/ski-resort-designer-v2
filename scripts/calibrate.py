@@ -335,10 +335,9 @@ def _relative(*, s: Score, start: Score) -> float:
 def coordinate_search(*, fit: Fit, cal: Calibration, sample: list[Sample]) -> tuple[Calibration, Score]:
     """Coordinate search over the router weights and grade-term constants, each trial completed before routing.
 
-    Factors 1/2 and 2 over fixed passes make the re-routed runs of jittered 6-point sketches under the learned
-    corridor most like the real ones, never routing fewer: as close, and as alike in side gradient and earthwork, each
-    term relative to its value at the start, so the data decides what a side gradient costs. Each grade term has one
-    coefficient per pp squared.
+    Factors 1/2 and 2 over fixed passes make the re-routed jittered sketches most like the real runs, never routing
+    fewer: as close and as alike in side gradient and earthwork, each term relative to its start value, so the data
+    decides what a side gradient costs.
 
     Returns:
         The complete calibration with the fitted values, and its score on the sample.

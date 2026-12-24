@@ -29,17 +29,15 @@ export const STAGE_LABEL = Object.freeze({
  */
 
 /**
- * The stages the app reports itself (runtime and data downloads); every other stage is one of the planner's progress
- * stages, which a unit test checks against the planner's enum both ways.
- * @type {readonly Stage[]}
- */
-export const CLIENT_STAGES = ["runtime", "packages", "planner", "data", "terrain"];
-
-/**
  * The stages of booting.
  * @type {readonly Stage[]}
  */
 export const BOOT_STAGES = ["runtime", "packages", "planner"];
+/**
+ * The stages the app reports itself, booting and the downloads; every other stage is one of the planner's progress stages, which a unit test checks against the planner's enum both ways.
+ * @type {readonly Stage[]}
+ */
+export const CLIENT_STAGES = [...BOOT_STAGES, "data", "terrain"];
 /**
  * The stages the planner reports while it derives the design: classifying slopes, building lifts and the network.
  * @type {readonly Stage[]}

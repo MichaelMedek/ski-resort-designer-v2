@@ -399,8 +399,7 @@ const stretchWarnings = (stretch) => {
 };
 
 /**
- * The warnings of a slope, exactly as its panel lists them: the connectivity warnings, the push it needs and the
- * vertical side cut its heavy earthwork needs.
+ * The warnings of a slope, exactly as its panel lists them: the connectivity warnings, the push it needs and the vertical side cut its heavy earthwork needs.
  * @param {Readonly<{reach: import("./protocol.mjs").Reach | null, push: number | null, earthwork: import("./protocol.mjs").SideCut | null}>} slope - the slope
  * @returns {string[]} the warnings
  */

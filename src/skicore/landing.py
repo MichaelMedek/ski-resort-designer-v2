@@ -17,7 +17,7 @@ from skicore.constants import COORD_STEP_M, GLIDE_FRICTION
 from skicore.errors import ContractError
 from skicore.geo import F64, frame_for, pair_distance, project_onto_segments
 from skicore.glide import AT_REST, push_head
-from skicore.junctions import crossings, runs_of, search_of
+from skicore.junctions import crossings, runs_of, search_of, starts
 from skicore.model import Builder, Model, Node, Slope
 from skicore.polyline import cumulative_length, measure, points_at, points_to_polyline, resample
 from skicore.rules import Rules
@@ -62,11 +62,11 @@ def point_z(*, window: DemWindow, lonlat: F64) -> float | None:
         assert_never(z)
 
 
-def _landing(*, slope: Slope, at: F64) -> tuple[F64, float]:
+def _landing(*, slope: Slope, at: F64) -> tuple[F64, float, F64]:
     """The point of the slope's line a point beside it lands on, its projection onto the nearest segment, lon and lat.
 
     Returns:
-        The landing point and its arc length along the line, m.
+        The landing point, its arc length along the line, m, and the arc length at every vertex of the line.
     """
     frame = frame_for(lonlat=slope.coords[:, :2])
     line = frame.xy_of(lonlat=slope.coords[:, :2])
@@ -74,7 +74,7 @@ def _landing(*, slope: Slope, at: F64) -> tuple[F64, float]:
     _, s_proj = points_to_polyline(points_xy=p, line_xy=line)
     cum = cumulative_length(xy=line)
     foot = points_at(xy=line, arc=cum, at=s_proj)
-    return frame.lonlat_of(xy=foot)[0], float(s_proj[0])
+    return frame.lonlat_of(xy=foot)[0], float(s_proj[0]), cum
 
 
 def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozenset[str]) -> str | None:
@@ -104,7 +104,7 @@ def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozense
         inner = np.ones(len(xy) - 1, dtype=np.bool_)
         inner[np.cumsum(segs + 1)[:-1] - 1] = False  # no segment joins one line's last vertex to the next one's first
         d, _, _ = project_onto_segments(points_xy=p, a=xy[:-1][inner], b=xy[1:][inner])
-        gaps = np.minimum.reduceat(d, np.cumsum(segs) - segs)
+        gaps = np.minimum.reduceat(d, starts(counts=segs))
         k = int(np.argmin(gaps))
         near = gaps.item(k) <= within
         if near:
@@ -133,8 +133,7 @@ def insert_node(*, model: Model, slope_id: str, at: F64, merge_m: float, window:
         window: The loaded DEM window the new vertex stands on.
     """
     s = model.slopes[slope_id]
-    cum = cumulative_length(xy=frame_for(lonlat=s.coords[:, :2]).xy_of(lonlat=s.coords[:, :2]))
-    foot, s_at = _landing(slope=s, at=at)
+    foot, s_at, cum = _landing(slope=s, at=at)
     gaps = np.abs(cum[list(s.breaks)] - s_at)
     nearest = int(np.argmin(gaps))
     on_node = gaps.item(nearest) <= merge_m
@@ -186,10 +185,9 @@ def _split_at(*, model: Model, slope: tuple[Slope, int]) -> EditResult:
 def ends_on_slopes(*, model: Model, window: DemWindow, rules: Rules) -> Model:
     """Every free slope end that a walk joins downhill to another slope's line made a node of that line.
 
-    Owner rule: where the walk rules take a skier from a run's end down to another slope's line, or from that line
-    down to a run's start, within the longest walk, the run reaches the line instead: it is extended along the walk to
-    the foot on the line, a chain node both slopes hold, so a drag moves both. A flat or uphill walk stays a walk, and
-    an end that a lift station or a second slope holds stays where it is.
+    Owner rule: where the walk rules take a skier down between a run's end and another slope's line within the longest
+    walk, the run is extended along the walk to a chain node both slopes hold, so a drag moves both. A flat or uphill
+    walk stays a walk, and an end that a lift station or a second slope holds stays where it is.
 
     Args:
         model: The design.
@@ -459,8 +457,7 @@ def _node_on(*, model: Model, slope: tuple[Slope, int]) -> EditResult:
 
 def _vertex_at(*, slope: Slope, at: F64, window: DemWindow) -> tuple[Slope, int]:
     """The slope with the foot of a point on its line as a vertex, and that vertex's index."""
-    cum = cumulative_length(xy=frame_for(lonlat=slope.coords[:, :2]).xy_of(lonlat=slope.coords[:, :2]))
-    foot, s_at = _landing(slope=slope, at=at)
+    foot, s_at, cum = _landing(slope=slope, at=at)
     return _with_vertex(slope=slope, foot=foot, s_at=s_at, cum=cum, window=window)
 
 

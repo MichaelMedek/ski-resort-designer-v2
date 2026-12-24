@@ -46,6 +46,7 @@ from skicore.connect import crossing_class
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
+    M_PER_KM,
     PERCENT,
     PROTOCOL_SEED,
     STEEP_SHORT_M,
@@ -536,7 +537,7 @@ def pylon_protocol(*, rows: tuple[IndexRow, ...], rules: Rules) -> PylonReport:
             strict += geo.strict
             short += (not geo.strict) and geo.length < min_length(lift_type=lift.lift_type)
             if geo.strict and lift.lift_type in GENERATABLE and geo.length > 0:
-                per_km[lift.lift_type.value].append(1000.0 * geo.n_pylons / geo.length)
+                per_km[lift.lift_type.value].append(M_PER_KM * geo.n_pylons / geo.length)
             elif not (geo.strict and lift.lift_type in GENERATABLE and geo.length > 0):
                 pass  # the other case leaves everything as it is
             else:

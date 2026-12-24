@@ -65,7 +65,8 @@ repos:
       - id: architecture
         name: architecture contracts (pytest tests/test_architecture.py)
         description: CLAUDE.md core principle 6 and the other repository-wide contracts, asserted over every Python file.
-        entry: .venv/bin/python -m pytest -q tests/test_architecture.py
+        # The contracts read only the sources, never the terrain or the dataset, so the data guard of the shared fixtures is not loaded.
+        entry: .venv/bin/python -m pytest -q -n 0 --noconftest tests/test_architecture.py
         language: system
         # The contracts span Python, the lint configs and rules.json, so the test runs on every invocation; it takes a second.
         always_run: true

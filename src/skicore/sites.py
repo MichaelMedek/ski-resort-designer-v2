@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Michael Medek
 """The ground a lift station stands on, measured alike on real stations and on proposed ones.
 
-A station's site is the terrain within the link distance of it. Rock is ground steeper than any real run crosses. A
-proposed station whose site is steeper, rises higher above it or holds more rock than every real station of its role,
-or whose ground is not loaded, is not buildable; within that support the commonness of its site ranks it.
+A site is the terrain within the link distance, rock the ground steeper than any real run crosses. A proposed station
+whose site is steeper, rises higher or holds more rock than every real station of its role, or is not loaded, is not
+buildable; within that support the commonness of its site ranks it.
 """
 
 from dataclasses import dataclass
@@ -92,9 +92,8 @@ class Sites:
 def site_measures(*, window: DemWindow, lonlat: F64, z: F64, radius: float, rock_grade: float) -> Sites:
     """The site of each station: its steepest ground, the ground rising above it and its share of rock.
 
-    A site is every DEM cell whose centre lies within the radius of the centre of the cell the station stands in, at
-    the station's own latitude, so a station's site never depends on the other stations measured with it; the sites
-    are read at once over the one stencil that holds the widest of them.
+    A site is every DEM cell centre within the radius of the station's cell centre at its own latitude, so it never
+    depends on the other stations; all are read over the one stencil that holds the widest.
 
     Args:
         window: The loaded DEM window.

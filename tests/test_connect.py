@@ -146,7 +146,6 @@ def _search(
         edges=SystemEdges(
             low=low,
             high=high,
-            rise=zz[high] - zz[low],
             liftable=np.ones(len(systems), dtype=np.bool_),
             preferred=np.asarray([k not in tram_only for k in range(len(systems))]),
             rarity=np.zeros(len(systems)),
@@ -182,8 +181,8 @@ def test_two_conflicting_systems_exclude_only_the_chains_that_hold_both() -> Non
     search = _square()
     assert _found(search=search, banned=set()) == ([0, 1], frozenset())
     # The old search banned B for its conflict with A, which left no chain at all.
-    assert search.cheapest(banned={1}, liftless=set()) is None
-    search.forbid(systems=frozenset({0, 1}))
+    assert search.cheapest_of(gone=search.mask_of(systems={1}), no_lift=search.mask_of(systems=set())) is None
+    search.forbidden.append(frozenset({0, 1}))
     assert _found(search=search, banned=set()) == ([1, 2, 3], frozenset({0}))
 
 
@@ -199,7 +198,7 @@ def test_a_lift_excluded_for_a_conflict_keeps_its_run_in_the_search() -> None:
         z=[300.0, 0.0, 600.0, 400.0],
         tram_only=frozenset(),
     )
-    search.forbid(systems=frozenset({0, 1}))
+    search.forbidden.append(frozenset({0, 1}))
     found = search.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[1]) == ([1, 2], frozenset({0}))
@@ -264,7 +263,6 @@ def test_the_run_of_a_pair_no_lift_may_serve_joins_only_where_lifts_leave_no_joi
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
-                rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
                 liftable=np.asarray(liftable, dtype=np.bool_),
                 preferred=np.asarray(liftable, dtype=np.bool_),
                 rarity=np.zeros(len(systems)),
@@ -287,8 +285,8 @@ def test_the_run_of_a_pair_no_lift_may_serve_joins_only_where_lifts_leave_no_joi
 
 def test_a_chain_search_ends_when_every_chain_holds_a_forbidden_combination() -> None:
     search = _square()
-    search.forbid(systems=frozenset({0, 1}))
-    search.forbid(systems=frozenset({1, 3}))
+    search.forbidden.append(frozenset({0, 1}))
+    search.forbidden.append(frozenset({1, 3}))
     assert search.next(banned=set(), liftless=set()) is None
 
 
@@ -319,7 +317,7 @@ def test_excluding_a_conflicting_strong_system_brings_its_weaker_sibling_into_vi
     systems that joined nothing ended the search.
     """
     search = _search(systems=[_A, _W, _X, _B, _C], xy=_XY, z=_Z, tram_only=frozenset())
-    search.forbid(systems=frozenset({0, 3}))
+    search.forbidden.append(frozenset({0, 3}))
     found = search.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[0].depth, found[1]) == ([1, 4], 0, frozenset({0}))
@@ -448,7 +446,6 @@ def test_a_run_skied_alone_joins_where_no_lift_with_its_own_run_could() -> None:
         edges=SystemEdges(
             low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
             high=np.asarray([hi for _, hi in systems], dtype=np.intp),
-            rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
             liftable=np.ones(len(systems), dtype=np.bool_),
             preferred=np.ones(len(systems), dtype=np.bool_),
             rarity=np.zeros(len(systems)),
@@ -473,7 +470,6 @@ def test_a_more_common_lift_decides_between_joins_of_equally_many_lifts() -> Non
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
-                rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
                 liftable=np.ones(len(systems), dtype=np.bool_),
                 preferred=np.ones(len(systems), dtype=np.bool_),
                 rarity=np.asarray(rarity),
@@ -502,7 +498,6 @@ def test_a_join_crossed_on_blue_and_red_wins_over_one_that_needs_black_and_a_lif
             edges=SystemEdges(
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
-                rise=np.asarray([z[hi] - z[lo] for lo, hi in systems]),
                 liftable=np.ones(len(systems), dtype=np.bool_),
                 preferred=np.ones(len(systems), dtype=np.bool_),
                 rarity=np.asarray([1.0, 1.0, 5.0, 5.0, 5.0, 5.0]),

@@ -28,9 +28,8 @@ import connectCases from "../../../scripts/connect_cases.json" with { type: "jso
 const { budget_ms: BUDGET_MS, cases: CASES } =
   /** @type {ConnectCases} */
   (/** @type {unknown} */ (connectCases));
-// The test may take this many extension budgets before it times out, so a slow run still reports its time.
+// The test may take this many connect budgets before it times out, so a slow run fails on its measured time.
 const TIMEOUT_BUDGETS = 60;
-const MS_PER_S = 1000;
 
 /**
  * Load a resort of the local data build that holds the named lift; the name, not the source id, which changes with
@@ -122,7 +121,6 @@ for (const { ends, pad_deg: PAD_DEG } of CASES) {
       Math.max(topA.lat, topB.lat) + PAD_DEG,
     ];
     const elapsed = await lassoBox(page, "🤝 Connect", box, TIMEOUT_BUDGETS * BUDGET_MS);
-    console.log(`${liftA} – ${liftB}: extension ${(elapsed / MS_PER_S).toFixed(1)} s`);
     expect((await appState(page)).proposals.length).toBeGreaterThan(0);
     await act(page, async () => page.getByRole("button", { name: "✅ Accept all" }).click());
 

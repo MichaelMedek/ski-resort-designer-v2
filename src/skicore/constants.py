@@ -28,8 +28,10 @@ DEM_DOWNLOAD_CHUNK: Final = 8192  # CHOICE architecture: streamed in 8 KB chunks
 DEM_DOWNLOAD_TIMEOUT_S: Final = 180.0  # CHOICE architecture
 METRES_PER_DEG: Final = 111320.0  # W equirectangular approximation
 PERCENT: Final = 100.0  # ENG a grade, an inclination or a share in percent is 100 per unit
+M_PER_KM: Final = 1000.0  # ENG metres per kilometre
 M2_PER_KM2: Final = 1.0e6  # ENG square metres per square kilometre
-# Terrain windows: initial window margin and the margin of work beyond it, in degrees (CHOICE architecture).
+# Terrain windows: the margin around a loaded resort's box and around a loaded design's stored lines, in degrees
+# (CHOICE architecture); the app pads its terrain rectangles by exactly these.
 WINDOW_MARGIN_DEG: Final = 0.05
 EXTENSION_MARGIN_DEG: Final = 0.025
 # Peak size of one candidate-by-sample matrix of line profiles; candidates are profiled in chunks below it, 32 MB
@@ -77,9 +79,8 @@ class LiftParams(NamedTuple):
 
 
 # The line speed is no parameter here: each type's mean speed is learned from the published ride times (rules.json).
-# W de.wikipedia Schlepplift: a surface lift's haul rope runs at about 6 to 7 m, so its pylons hold it at 7 m, its
-# stations at 6 m and it keeps 6 m where a pylon could stand; every other value is an owner rule without a cited
-# source, approved on a visual review of the pylons, clearances and sag it gives real lifts.
+# W de.wikipedia Schlepplift: a surface lift's haul rope runs at about 6 to 7 m, so pylons 7 m, stations and clearance
+# 6 m; every other value is an owner rule approved on a visual review of the pylons, clearances and sag of real lifts.
 LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
     {  # owner rule pylons and cable, but for the W surface-lift heights above
         LiftType.SURFACE_LIFT: LiftParams(7.0, 6.0, 30.0, 100.0, 6.0, 0.05),
@@ -208,8 +209,6 @@ ROUTER_SEARCH_RUNS: Final = 150
 PROTOCOL_SEED: Final = 20260101
 
 # --- real place names -----------------------------------------------------------------------------------------------
-# W statistical convention: the significance of every name statistic, a one-sided binomial test at the 1 % level.
-NAME_TEST_ALPHA: Final = 0.01
 # Derived from the frame's metres per degree (W equirectangular): the sphere radius whose degree of arc is
 # METRES_PER_DEG, so place distances agree with every frame.
 SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi

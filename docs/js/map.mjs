@@ -142,7 +142,12 @@ const LAYERS = [
     id: "sketch-points",
     type: "circle",
     source: "sketch-points",
-    paint: { "circle-radius": 5.5, "circle-color": ACCENT, "circle-stroke-color": "#ffffff", "circle-stroke-width": 2 },
+    paint: {
+      "circle-radius": NODE_RADIUS_PX,
+      "circle-color": ACCENT,
+      "circle-stroke-color": "#ffffff",
+      "circle-stroke-width": 2,
+    },
   },
   {
     id: "nodes",

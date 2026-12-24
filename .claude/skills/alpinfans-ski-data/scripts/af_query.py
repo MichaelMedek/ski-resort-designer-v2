@@ -19,11 +19,11 @@ from functools import cache
 from typing import Any
 
 from skicore.constants import ALPINFANS_DIFFICULTY, ALPINFANS_EXCLUDED_LIFT_TYPES, ALPINFANS_LIFT_TYPE, IMPORT_STATUS
-from skicore.kinds import LiftType
+from skicore.kinds import LiftType, RunClass
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
 AF = "https://explorer.alpinfans.com/"  # alpinfans explorer base (serves OpenSkiMap / OpenStreetMap)
-GROOMED = tuple(ALPINFANS_DIFFICULTY)  # novice, easy, intermediate, advanced, expert: green, blue, red, black, black
+GROOMED = tuple(ALPINFANS_DIFFICULTY)  # novice, easy, intermediate, advanced, expert, folded into the planner's classes
 ROUTES = ("freeride", "extreme")  # ski routes / off-piste
 DH_KEYS = frozenset({*GROOMED, *ROUTES, "other"})  # alpinfans omits a difficulty with 0 km from `dh`
 EXCLUDED = "excluded"  # the planner type of a documented exclusion
@@ -254,6 +254,11 @@ def _longest(runs: list[dict[str, Any]]) -> dict[str, Any] | None:
         raise ValueError(msg)
 
 
+def _grades(run_class: RunClass) -> tuple[str, ...]:
+    """The alpinfans grades the planner folds into one class, from its own table."""
+    return tuple(grade for grade, folded in ALPINFANS_DIFFICULTY.items() if folded == run_class)
+
+
 def facts(aid: str) -> dict[str, Any]:
     d = area(aid)
     dh = d["dh"]
@@ -263,11 +268,9 @@ def facts(aid: str) -> dict[str, Any]:
         "id": aid,
         "name": d["name"],
         "nearest_town": d["loc"],
-        "green_novice": _km(dh, ("novice",)),
-        "blue_easy": _km(dh, ("easy",)),
-        "red_intermediate": _km(dh, ("intermediate",)),
-        "black_advanced_expert": _km(dh, ("advanced", "expert")),
-        "blue_red_combined": _km(dh, ("easy", "intermediate")),
+        "blue_novice_easy": _km(dh, _grades(RunClass.EASY)),
+        "red_intermediate": _km(dh, _grades(RunClass.INTERMEDIATE)),
+        "black_advanced_expert": _km(dh, _grades(RunClass.ADVANCED)),
         "groomed_total": _km(dh, GROOMED),
         "ski_routes_freeride": _km(dh, ROUTES),
         "nordic": round(d["nordic"], 1),

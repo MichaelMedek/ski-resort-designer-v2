@@ -15,7 +15,8 @@ const POLL_MS = 200;
  */
 const isRefused = (error) =>
   error instanceof TypeError &&
-  error.cause instanceof Error &&
+  typeof error.cause === "object" &&
+  error.cause !== null &&
   "code" in error.cause &&
   error.cause.code === "ECONNREFUSED";
 
@@ -33,7 +34,7 @@ const answer = async (url) => {
     } else if (!isRefused(error)) {
       throw error;
     } else {
-      throw new Error("unreachable: a fetch failure is a refused connection or not");
+      throw new Error("unreachable: a fetch failure is a refused connection or not", { cause: error });
     }
   }
 };

@@ -5,7 +5,8 @@ It writes the file's header bytes, the raw LZW strips of a few rows that cross a
 import { DEM, HEADER_BYTES, readHeader, stripSpan } from "../../docs/js/eurodem.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { open } from "node:fs/promises";
-import { DEM_FILE } from "./e2e/routes.mjs";
+import { DEM_FILE, LOCAL_HF } from "./e2e/routes.mjs";
+import { pathToFileURL } from "node:url";
 import process from "node:process";
 
 /**
@@ -206,7 +207,7 @@ process.stdout.write(
 /*
 HF dataset fixture: two pairs of neighbouring resorts from the local data build, laid out exactly like the published dataset; the app loads only a resort's own area file.
 */
-const HF_SOURCE = new URL("../../data/hf/", import.meta.url);
+const HF_SOURCE = pathToFileURL(`${LOCAL_HF}/`);
 const HF_OUT = new URL("fixtures/hf/", import.meta.url);
 const AREA_SHARD_LENGTH = 2;
 const AREAS = new Set([

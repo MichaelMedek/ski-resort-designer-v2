@@ -225,11 +225,9 @@ def entry_heads(
 ) -> dict[str, float]:
     """The head a skier carries into each node of the design: the best over the runs that pass or end there.
 
-    A run passes every node the resort graph puts on it, its chain nodes and the stops the graph makes of nodes beside
-    it, so a run starting at a stop is entered with the head of the run it lies on, and a run passing a node another
-    run reaches carries on with the better head. A lift top is left at rest; heads are re-walked until none grows, at
-    most once per run of the runs that share nodes with it: a chain repeating no run is no longer, and a mapped cycle
-    can gain every lap, so the bound is the run's own group, never the whole design.
+    A run passes every node the resort graph puts on it and carries on past each with the better head; a lift top is
+    at rest. Heads are re-walked until none grows, at most once per run of its group of runs sharing nodes: a chain
+    repeating no run is no longer, and a mapped cycle could gain every lap.
 
     Args:
         model: The design.

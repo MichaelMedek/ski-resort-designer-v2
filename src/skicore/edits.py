@@ -163,9 +163,8 @@ def beyond_black(
 ) -> Refusal | None:
     """The refusal of an edit that makes a new or changed slope steeper over 300 m than black's cap and than it was.
 
-    Such a slope is no safe piste of any class, so no edit builds one, while a real run already that steep stays a
-    run as long as the edit makes it no steeper; a slope that kept its set or mapped difficulty is no steeper, and is
-    not judged.
+    Such a slope is no safe piste of any class, while a real run already that steep stays one as long as the edit makes
+    it no steeper; a slope that kept its set or mapped difficulty is no steeper and is not judged.
 
     Args:
         before: The design before the edit.

@@ -724,13 +724,9 @@ def test_a_retyped_system_carries_the_lift_and_score_of_its_final_type(
     net = design_network(ctx=ctx)
     p, others = next((q, o) for q in s.proposals if not q.depends_on and (o := other_types(ctx=ctx, s=s, p=q)))
     lift = p.lifts[0]
-    ends = [node_of(nodes=p.nodes, model=s.model, ref=n).lonlat for n in (lift.bottom, lift.top)]
-    fresh_xy = ctx.frame.xy_of(lonlat=ends[1][None, :])[0, :]
     near = served_by(ctx=ctx, net=net, runs=list(p.runs))
     opens = int(np.count_nonzero(near & ~net.served))
     first = System(
-        fresh_xy=fresh_xy,
-        network_xy=ctx.frame.xy_of(lonlat=ends[0][None, :])[0, :],
         nodes=p.nodes,
         runs=p.runs,
         lift=lift,
@@ -946,10 +942,7 @@ def system_of(*, ctx: Ctx, net: Network, p: Proposal, fitting: tuple[LiftType, .
     It serves every planning cell, so it opens more than real lifts serve per length and admission ranks it.
     """
     lift = p.lifts[0]
-    ends = [node_of(nodes=p.nodes, model=ctx.model, ref=n).lonlat for n in (lift.bottom, lift.top)]
     return System(
-        fresh_xy=ctx.frame.xy_of(lonlat=ends[1][None, :])[0, :],
-        network_xy=ctx.frame.xy_of(lonlat=ends[0][None, :])[0, :],
         nodes=p.nodes,
         runs=p.runs,
         lift=lift,

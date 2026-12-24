@@ -16,6 +16,7 @@ from scipy.sparse.csgraph import connected_components
 
 from skicore.constants import COORD_STEP_M, PERCENT
 from skicore.geo import F64, Arr
+from skicore.junctions import starts
 from skicore.kinds import RunClass
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation, patch_edges
@@ -45,7 +46,6 @@ class Pairs:
 class Walks:
     """The walkable directions of every pair, its kind, and whether it is gentle."""
 
-    pairs: Pairs
     kind: tuple[WalkKind, ...]
     gentle: Arr  # a mean grade at most the easiest class's target
     ij: Arr
@@ -72,9 +72,7 @@ def _line_samples(*, a: F64, b: F64) -> _Samples:
     t = np.concatenate((np.zeros(n.size), np.ones(n.size), share))
     order = np.lexsort((t, line))
     count = np.bincount(line, minlength=n.size).astype(np.intp)
-    return _Samples(
-        line=line[order], t=t[order], start=np.asarray(np.cumsum(count) - count, dtype=np.intp), count=count
-    )
+    return _Samples(line=line[order], t=t[order], start=starts(counts=count), count=count)
 
 
 def _turns(*, h0: F64, h_mid: F64, h1: F64) -> F64:
@@ -195,7 +193,6 @@ def walk_directions(*, pairs: Pairs, lonlat: F64, z: F64, window: DemWindow, rul
     ji = (station & (up_ji <= hubs.transfer_dz_m)) | (walk & (up_ji <= on_way) & (-rise <= hubs.level_eps_m))
     skied = _skied(sound=known & ~cliff, climbs=(up_ij, up_ji), rise=rise, eps=hubs.level_eps_m)
     return Walks(
-        pairs=pairs,
         kind=_kinds(transfer=pairs.transfer, far=far),
         gentle=np.asarray(gentle),
         ij=np.asarray(one_place | ij),

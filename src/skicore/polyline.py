@@ -9,7 +9,7 @@ from scipy.spatial import cKDTree
 
 from skicore.constants import PERCENT, STEEP_LONG_M, STEEP_SHORT_M
 from skicore.errors import ContractError
-from skicore.geo import F64, LocalFrame, project_onto_segments, row_blocks
+from skicore.geo import F64, TINY, LocalFrame, project_onto_segments, row_blocks
 from skicore.terrain import DemWindow, along_cross, elevation, fall_bearing, gradient_at
 
 PROJECTION_ARRAYS: Final = 8  # point-by-segment float64 values one projected point holds: offsets, projections, results
@@ -241,7 +241,7 @@ def _directions(*, xy: F64) -> F64:
     """The unit direction of a line at each vertex, its segment's, the last vertex taking the last segment's."""
     d = np.diff(xy, axis=0)
     seg = np.hypot(d[:, 0], d[:, 1])
-    u = np.where(seg[:, None] > 0, d / np.maximum(seg, 1e-12)[:, None], 0.0)
+    u = np.where(seg[:, None] > 0, d / np.maximum(seg, TINY)[:, None], 0.0)
     if len(u) > 0:
         return np.vstack([u, u[-1:]])
     elif len(u) == 0:

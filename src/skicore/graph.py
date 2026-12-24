@@ -187,18 +187,6 @@ class _Roles:
     walker: Arr  # a slope's last node that no station holds: what alone walks onto a run passing by
 
 
-def walks_onto_runs(*, station: Arr, last: Arr) -> Arr:
-    """Which nodes walk onto a run passing by: a slope's last node that no lift station holds (owner rule).
-
-    A run passing a lift station joins it only where it lands on it within the merge distance.
-
-    Args:
-        station: Per node whether it is a lift station.
-        last: Per node whether it is a slope's last node.
-    """
-    return np.asarray(last & ~station)
-
-
 def _roles(*, model: Model, index: Mapping[str, int]) -> _Roles:
     """Every model node's walk role, from the lifts and slopes that hold it."""
     n = len(index)
@@ -208,8 +196,8 @@ def _roles(*, model: Model, index: Mapping[str, int]) -> _Roles:
     first[[index[x.nodes[0]] for x in model.slopes.values()]] = True
     last = np.zeros(n, dtype=np.bool_)
     last[[index[x.nodes[-1]] for x in model.slopes.values()]] = True
-    walker = walks_onto_runs(station=station, last=last)
-    return _Roles(station=station, terminal=station | first | last, walker=walker)
+    # Owner rule: a run passing a lift station joins it only where it lands on it within the merge distance.
+    return _Roles(station=station, terminal=station | first | last, walker=last & ~station)
 
 
 def _transfers(*, model: Model, index: Mapping[str, int], station: Arr, i: Ints, j: Ints) -> Arr:
@@ -553,14 +541,19 @@ def core(*, graph: SkiGraph, model: Model) -> Core:
         graph: The resort graph.
         model: The design model whose lifts are counted.
     """
+    labels, cores = core_labels(graph=graph, model=model)
+    reached = _reached(graph=graph, sources=np.flatnonzero(np.isin(labels, list(cores))))
+    return Core(labels=labels, core_labels=cores, exists=bool(cores), reached=reached)
+
+
+def core_labels(*, graph: SkiGraph, model: Model) -> tuple[NDArray[np.int32], frozenset[int]]:
+    """Each graph node's strong-component label, and the labels of the components holding both stations of a lift."""
     labels = scc_labels(graph=graph)
     lifts = list(model.lifts.values())
     bottom = labels[np.asarray([graph.index(node_id=x.bottom) for x in lifts], dtype=np.intp)].astype(np.int64)
     top = labels[np.asarray([graph.index(node_id=x.top) for x in lifts], dtype=np.intp)].astype(np.int64)
     per = np.bincount(bottom[bottom == top], minlength=int(np.amax(labels, initial=-1)) + 1)
-    cores = frozenset(np.flatnonzero(per).tolist())
-    reached = _reached(graph=graph, sources=np.flatnonzero(np.isin(labels, list(cores))))
-    return Core(labels=labels, core_labels=cores, exists=bool(cores), reached=reached)
+    return labels, frozenset(np.flatnonzero(per).tolist())
 
 
 def _reached(*, graph: SkiGraph, sources: NDArray[np.intp]) -> NDArray[np.bool_]:

@@ -20,7 +20,7 @@ Arr = TypeAliasType("Arr", NDArray[np.bool_])
 
 # Floor of a squared length or a length (m², m): a zero-length segment or direction projects onto its one point
 # instead of dividing by zero.
-_TINY: float = 1e-12
+TINY: float = 1e-12
 # The longest stretch float rounding leaves where two lines only touch at one point, m: a point, not a stretch.
 _POINT_M: float = 1e-6
 
@@ -401,7 +401,7 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
         The distance, the position along the segment as a share of it, and the segment length.
     """
     ab = b - a
-    len2: F64 = np.maximum(np.add.reduce(ab * ab, axis=-1), _TINY)  # a zero-length segment projects onto its one point
+    len2: F64 = np.maximum(np.add.reduce(ab * ab, axis=-1), TINY)  # a zero-length segment projects onto its one point
     along: F64 = np.add.reduce((points_xy - a) * ab, axis=-1)
     t: F64 = np.clip(along / len2, 0.0, 1.0)
     proj = a + t[..., None] * ab
@@ -411,7 +411,7 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
 
 def _foot_interval(*, u0: F64, du: F64) -> tuple[F64, F64]:
     """The parameters along p, in [0, 1], whose foot u0 + t du on q lies inside q."""
-    flat = np.abs(du) < _TINY  # p is perpendicular to q: its foot never moves
+    flat = np.abs(du) < TINY  # p is perpendicular to q: its foot never moves
     safe = np.where(flat, 1.0, du)
     ta, tb = -u0 / safe, (1.0 - u0) / safe
     lo = np.where(flat, np.where((u0 >= 0) & (u0 <= 1), 0.0, 1.0), np.clip(np.minimum(ta, tb), 0.0, 1.0))
@@ -423,7 +423,7 @@ def _mean_abs_linear(*, f0: F64, df: F64, lo: F64, hi: F64) -> F64:
     """The mean of |f0 + df t| over t in [lo, hi], exact: one trapezoid, or two triangles where it changes sign."""
     a, b = f0 + df * lo, f0 + df * hi
     ga, gb = np.abs(a), np.abs(b)
-    mean = np.where(a * b >= 0, 0.5 * (ga + gb), (ga * ga + gb * gb) / np.maximum(2.0 * (ga + gb), _TINY))
+    mean = np.where(a * b >= 0, 0.5 * (ga + gb), (ga * ga + gb * gb) / np.maximum(2.0 * (ga + gb), TINY))
     return np.asarray(mean, dtype=np.float64)
 
 
@@ -436,7 +436,7 @@ def _stretch_on(*, p0: F64, p1: F64, q0: F64, q1: F64) -> tuple[F64, F64]:
         The (n,) stretch lengths and distance integrals.
     """
     dp, dq, off = p1 - p0, q1 - q0, p0 - q0
-    lq2 = np.maximum(np.sum(dq * dq, axis=-1), _TINY)
+    lq2 = np.maximum(np.sum(dq * dq, axis=-1), TINY)
     lo, hi = _foot_interval(u0=np.sum(off * dq, axis=-1) / lq2, du=np.sum(dp * dq, axis=-1) / lq2)
     lq = np.sqrt(lq2)
     f0 = cross2(u=dq, v=off) / lq
@@ -464,7 +464,7 @@ def common_stretch_separation(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[F6
     len_a, int_a = _stretch_on(p0=a0n, p1=a1n, q0=b0, q1=b1)
     len_b, int_b = _stretch_on(p0=b0, p1=b1, q0=a0n, q1=a1n)
     both = (len_a > _POINT_M) & (len_b > _POINT_M)  # lines that only touch at a shared end share no stretch
-    sep = np.where(both, (int_a + int_b) / np.maximum(len_a + len_b, _TINY), np.inf)
+    sep = np.where(both, (int_a + int_b) / np.maximum(len_a + len_b, TINY), np.inf)
     same: Arr = (b1 - b0) @ (a1 - a0) > 0
     return np.asarray(sep, dtype=np.float64), np.asarray(same)
 

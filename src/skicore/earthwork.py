@@ -27,9 +27,8 @@ def _wedge(*, width: F64 | float, depth: F64 | float) -> F64:
 def edge_cut(*, cross_slope: F64, bend: F64, band: WidthBand, c_ok: float) -> F64:
     """H per point: the deeper of the two edges of the level piste as built, B = max(W, W_min), against the terrain, m.
 
-    The terrain across the line is z + c x / 100 + k x^2 / 2, so the edges at x = +-B/2 lie |c| B / 200 + |k| B^2 / 8
-    from the level belt at the deeper one: the cut on a planar sidehill, the fill of both edges on a crest and the cut
-    of both in a gully.
+    The terrain across the line is z + c x / 100 + k x^2 / 2, so the deeper edge at x = +-B/2 lies |c| B / 200 +
+    |k| B^2 / 8 from the level belt: a sidehill's cut, a crest's fill or a gully's cut.
 
     Args:
         cross_slope: Cross-slope per point, %.

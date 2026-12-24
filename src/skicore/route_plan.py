@@ -27,7 +27,14 @@ from skicore.kinds import RUN_CLASS_ORDER, RefusalReason, RunClass
 CAPS: Mapping[RunClass, frozenset[RunClass]] = {
     cap: frozenset(RUN_CLASS_ORDER[: RUN_CLASS_ORDER.index(cap) + 1]) for cap in RUN_CLASS_ORDER
 }
-assert all(cap in allowed for cap, allowed in CAPS.items())
+# Per edge kind whether it is skied, a lift ride, a ride down and walked.
+_FLAGS: Mapping[EdgeKind, tuple[bool, bool, bool, bool]] = {
+    EdgeKind.SLOPE: (True, False, False, False),
+    EdgeKind.LIFT: (False, True, False, False),
+    EdgeKind.LIFT_DOWN: (False, True, True, False),
+    EdgeKind.WALK: (False, False, False, True),
+}
+assert set(_FLAGS) == set(EdgeKind)
 # A route as its graph edges in order.
 Path = tuple[int, ...]
 # Whole numbers in float64 are exact below this bound.
@@ -69,35 +76,13 @@ class _Costs:
 
 
 def _costs(*, graph: SkiGraph) -> _Costs:
-    slope, ride, down, walk = [], [], [], []
-    for kind in graph.edge_kind:
-        if kind == EdgeKind.SLOPE:
-            slope.append(True)
-            ride.append(False)
-            down.append(False)
-            walk.append(False)
-        elif kind == EdgeKind.LIFT:
-            slope.append(False)
-            ride.append(True)
-            down.append(False)
-            walk.append(False)
-        elif kind == EdgeKind.LIFT_DOWN:
-            slope.append(False)
-            ride.append(True)
-            down.append(True)
-            walk.append(False)
-        elif kind == EdgeKind.WALK:
-            slope.append(False)
-            ride.append(False)
-            down.append(False)
-            walk.append(True)
-        else:
-            assert_never(kind)
-    is_slope = np.asarray(slope, dtype=np.bool_)
-    on_foot_or_skis = is_slope | np.asarray(walk, dtype=np.bool_)
+    """The whole-number costs of every edge of a graph."""
+    flags: NDArray[np.bool_] = np.asarray([_FLAGS[k] for k in graph.edge_kind], dtype=np.bool_).reshape(-1, 4)
+    is_slope, ride, down, walk = flags[:, 0], flags[:, 1], flags[:, 2], flags[:, 3]
+    on_foot_or_skis = is_slope | walk
     return _Costs(
-        rides=np.asarray(ride, dtype=np.int64),
-        down=np.asarray(down, dtype=np.int64),
+        rides=ride.astype(np.int64),
+        down=down.astype(np.int64),
         travel=np.rint(np.where(on_foot_or_skis, graph.edge_length, 0.0) / COORD_STEP_M).astype(np.int64),
         drop=np.rint(np.where(is_slope, np.abs(graph.edge_drop), 0.0) / COORD_STEP_M).astype(np.int64),
     )
@@ -283,8 +268,7 @@ def _remembering(*, walk: _Walk, ends: tuple[int, int]) -> Path | None:
 
     A label-setting search over the nodes and what a route remembers (W Irnich and Desaulniers 2005): labels leave in
     the order of their costs, and a label is dropped where one taken before at its node remembers no more, since every
-    way on from it is open to the earlier one too. What a route remembers depends on its way there, which no search over
-    the nodes alone holds, so this search runs only where the least route breaks the rule.
+    way on from it is open to the earlier one too.
     """
     start, end = ends
     seq = itertools.count()
@@ -329,7 +313,7 @@ def _limits_after(*, walk: _Walk, label: _Label, edge: int) -> _Limits:
     """The limits as a route rides an edge: a remembered edge just ridden adds its end where the route leaves it."""
     leaves = label.last != _OFF and not (walk.slope[edge] and walk.entity[edge] == walk.entity[label.last])
     if leaves:
-        return _with_limit(limits=label.limits, entity=walk.entity[label.last], at=walk.s1[label.last])
+        return _pending(walk=walk, label=label)
     elif not leaves:
         return label.limits
     else:
@@ -526,12 +510,12 @@ def _planned(
     *, graph: SkiGraph, classes: Mapping[str, RunClass], start: int, end: int
 ) -> Done[dict[RunClass, dict[Criterion, Route | None]]] | Refusal:
     """The routes between two distinct nodes, or the NO_ROUTE refusal naming its cause when no cap has one."""
-    s, t = start, end
-    out = _routes(graph=graph, classes=classes, start=s, end=t)
+    out = _routes(graph=graph, classes=classes, start=start, end=end)
     found = any(r is not None for by in out.values() for r in by.values())
     if found:
         return Done(value=out)
     elif not found:
-        return Refusal(reason=RefusalReason.NO_ROUTE, detail={"why": no_route_cause(graph=graph, start=s, end=t).value})
+        why = no_route_cause(graph=graph, start=start, end=end).value
+        return Refusal(reason=RefusalReason.NO_ROUTE, detail={"why": why})
     else:
         assert_never(found)

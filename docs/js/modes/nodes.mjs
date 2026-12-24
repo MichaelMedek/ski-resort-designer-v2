@@ -46,7 +46,7 @@ const listenOutside = (view) => {
       if (!(event.target instanceof Node && container.contains(event.target))) {
         abandon();
       } else if (event.target instanceof Node && container.contains(event.target)) {
-        // The other case leaves everything as it is.
+        // The mouseup handler takes a release on the map.
       } else {
         throw new Error("unreachable: the condition holds or not");
       }
@@ -160,17 +160,12 @@ export const nodesMode = {
     if (drag === null) {
       // No node is pressed.
     } else if (typeof drag === "object") {
-      if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX) {
-        drag.moved = true;
-      } else if (Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) < DRAG_PX) {
-        // The other case leaves everything as it is.
-      } else {
-        throw new Error("unreachable: the condition holds or not");
-      }
+      // Once the press moved far enough it stays a drag, even back near where it started.
+      drag.moved ||= Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX;
       if (drag.moved) {
         viewOf(app).previewNode(drag.node, lngLatOf(event));
       } else if (!drag.moved) {
-        // The other case leaves everything as it is.
+        // A press that has not moved far enough is still a click.
       } else {
         throw new Error("unreachable: the condition holds or not");
       }

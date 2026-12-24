@@ -96,25 +96,22 @@ def shared_pistes(*, belts: list[tuple[F64, F64]], design: list[tuple[F64, F64]]
     return sum(
         shared_with(run=run, other=other, gauge=gauge) is not None
         for run, other in pairs
-        if within_reach(a=run, b=other)
+        if in_reach(a=run, belts=[other]).item(0)
     )
+
+
+def run_half(*, run: "GenRun", rules: Rules) -> F64:
+    """A generated run's built half-width per vertex, m."""
+    return belt_half(cross_slope=run.run.m.cross, run_class=run.run.label, runs=rules.runs)
 
 
 def run_belts(*, runs: "list[GenRun]", rules: Rules, frame: LocalFrame) -> list[tuple[F64, F64]]:
     """Each generated run as its line in the frame and its built half-width per vertex."""
-    return [
-        (frame.xy_of(lonlat=r.lonlat), belt_half(cross_slope=r.run.m.cross, run_class=r.run.label, runs=rules.runs))
-        for r in runs
-    ]
-
-
-def within_reach(*, a: tuple[F64, F64], b: tuple[F64, F64]) -> bool:
-    """Whether two belts' boxes, each grown by its widest half, meet: belts whose boxes do not can never overlap."""
-    return bool(in_reach(a=a, belts=[b]).item(0))
+    return [(frame.xy_of(lonlat=r.lonlat), run_half(run=r, rules=rules)) for r in runs]
 
 
 def in_reach(*, a: tuple[F64, F64], belts: list[tuple[F64, F64]]) -> Arr:
-    """Per belt, whether its box and a's, each grown by its widest half, meet; every box is taken in one pass."""
+    """Per belt, whether its box and a's, each grown by its widest half, meet, as two belts must to overlap."""
     if not belts:
         return np.zeros(0, dtype=np.bool_)
     elif belts:

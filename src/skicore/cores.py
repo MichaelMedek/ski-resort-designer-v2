@@ -95,9 +95,8 @@ def line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
     """Each loose line's least distance to the core's lines: 0 where they cross, else from a vertex to a segment.
 
     A segment nearer a point than a known bound has its middle within the bound plus half its length, so only those
-    segments are projected: the nearest core vertex bounds each loose vertex's search, and the gap found that way
-    bounds the search from the core's vertices back to the loose segments. Two lines can cross between their vertices,
-    so segments whose middles lie within their two half lengths are tested for a crossing too.
+    are projected, each direction bounded by the nearest vertex; lines can cross between vertices, so segments whose
+    middles lie within their two half lengths are tested for a crossing too.
     """
     la, lb, lowner = line_segments(lines=loose)
     ca, cb, _ = line_segments(lines=own)
@@ -200,9 +199,8 @@ def _groups(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[s
 def _homes(*, model: Model, areas: Collection[AreaData], tol: float) -> dict[str, frozenset[str]]:
     """Per real lift, the loaded resorts that list its feature; a lift two resorts share is listed by both.
 
-    A real lift is matched to its feature by the line it was imported with, the whole-line assignment of the same
-    object, so a data rebuild that moves a station or changes the id keeps its vote; one no loaded feature matches has
-    none.
+    A real lift is matched to its feature by the line it was imported with, so a data rebuild that moves a station or
+    changes the id keeps its vote; one no loaded feature matches has none.
     """
     holders: dict[Identity, set[str]] = {}
     for a in areas:
@@ -296,9 +294,8 @@ class _Namer:
 def core_names(*, groups: tuple[CoreGroup, ...], inputs: NameInputs) -> tuple[str, ...]:
     """Every core's name, unique and without a number: its home resorts' names joined by " + ", else the nearest place.
 
-    A core that joins several loaded resorts names them all, the one most of its lifts come from first, each unless an
-    earlier core holds it; a core none of whose home resorts is free, or one without real lifts, takes the nearest place
-    to its highest lift station that no earlier core holds.
+    A core names every home resort no earlier core holds, the one most of its lifts come from first; one with no free
+    home resort, or without real lifts, takes the nearest free place to its highest lift station.
     """
     homes = _homes(model=inputs.model, areas=inputs.areas, tol=inputs.tol)
     names = {a.id: a.name for a in inputs.areas}

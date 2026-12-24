@@ -21,7 +21,7 @@ from skicore.capacity import LiftCapacity, lift_capacity
 from skicore.classify import classify
 from skicore.commonness import log_low, log_type_posterior, log_upper
 from skicore.constants import M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
-from skicore.derive import DeriveCache, measure_slope, slope_class
+from skicore.derive import DeriveCache, measure_slope, memoized, slope_class
 from skicore.earthwork import graded_share
 from skicore.edits import nearest_node, snapped_measure
 from skicore.errors import ContractError, Done, Refusal
@@ -53,8 +53,8 @@ from skicore.geo import (
     segments_cross_many,
 )
 from skicore.glide import AT_REST, CRUISE_HEAD_M, can_glide, entry_heads, node_head, push_head
-from skicore.graph import EdgeKind, SkiGraph, build_graph, scc_labels, walks_onto_runs
-from skicore.junctions import ranks, slope_arc
+from skicore.graph import EdgeKind, SkiGraph, build_graph, core_labels, scc_labels
+from skicore.junctions import ranks, slope_arc, starts
 from skicore.kinds import (
     COMPASS_ORDER,
     GENERATABLE,
@@ -360,14 +360,9 @@ def design_networks(*, model: Model, window: DemWindow, rules: Rules) -> tuple[f
     if graph.n_nodes == 0:
         return ()
     elif graph.n_nodes != 0:
-        labels = scc_labels(graph=graph)
+        labels, cores = core_labels(graph=graph, model=model)
         ids = graph.node_ids[: graph.n_model]
-        with_lift = {
-            labels.item(graph.index(node_id=x.bottom))
-            for x in model.lifts.values()
-            if labels.item(graph.index(node_id=x.bottom)) == labels.item(graph.index(node_id=x.top))
-        }
-        nets = [frozenset(n for i, n in enumerate(ids) if labels.item(i) == lab) for lab in with_lift]
+        nets = [frozenset(n for i, n in enumerate(ids) if labels.item(i) == lab) for lab in cores]
         return tuple(sorted(nets, key=min))
     else:
         msg = "unreachable: a design graph has nodes or not"
@@ -389,9 +384,9 @@ def lasso_networks(
         The node ids of the touched networks.
     """
     ids = sorted(model.nodes)
-    lonlats: list[F64] = [model.nodes[n].lonlat for n in ids]
-    ll: F64 = np.asarray(lonlats, dtype=np.float64).reshape(-1, 2)
-    inside = points_in_polygon(points_xy=frame.xy_of(lonlat=ll), polygon_xy=lasso_xy)  # the drawn polygon itself
+    inside = points_in_polygon(
+        points_xy=frame.xy_of(lonlat=model.lonlats(ids=ids)), polygon_xy=lasso_xy
+    )  # the drawn polygon itself
     in_lasso = {n for i, n in enumerate(ids) if inside.item(i)}
     return frozenset(n for net in networks if net & in_lasso for n in net)
 
@@ -611,29 +606,19 @@ def _places(*, ctx: Ctx, model: Model, graph: SkiGraph, in_core: frozenset[str])
     out = _Places(core=[], clean=[], stations=[])
     black = black_runs(ctx=ctx, proposals=ctx.proposals)
     clean = non_black_reach(ctx=ctx, graph=graph, black=black)
-    for s in model.slopes.values():
+    for s in (s for s in model.slopes.values() if s.nodes[0] in in_core and s.nodes[-1] in in_core):
         pts = ctx.frame.xy_of(lonlat=s.coords[:, :2])
-        if s.nodes[0] in in_core and s.nodes[-1] in in_core:
-            out.core.append(pts)
-            out.clean.append(_clean_places(graph=graph, slope=s, pts=pts, black=black, clean=clean))
-        elif not (s.nodes[0] in in_core and s.nodes[-1] in in_core):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+        out.core.append(pts)
+        out.clean.append(_clean_places(graph=graph, slope=s, pts=pts, black=black, clean=clean))
     for lift in model.lifts.values():
         a, b = (ctx.frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0, :] for n in (lift.bottom, lift.top))
         out.stations.extend((a, b))
-        if lift.bottom in in_core and lift.top in in_core:
-            out.core.append(np.vstack((a, b)))
-            out.clean.extend(
-                xy[None, :] for n, xy in ((lift.bottom, a), (lift.top, b)) if clean.item(graph.index(node_id=n))
-            )
-        elif not (lift.bottom in in_core and lift.top in in_core):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+    for lift in (x for x in model.lifts.values() if x.bottom in in_core and x.top in in_core):
+        a, b = (ctx.frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0, :] for n in (lift.bottom, lift.top))
+        out.core.append(np.vstack((a, b)))
+        out.clean.extend(
+            xy[None, :] for n, xy in ((lift.bottom, a), (lift.top, b)) if clean.item(graph.index(node_id=n))
+        )
     return out
 
 
@@ -723,8 +708,10 @@ def run_stops(*, model: Model, graph: SkiGraph) -> RunStops:
     )
 
 
-def _nearest_on_runs(*, segs: RunSegments, xy: F64, radius: float) -> tuple[NDArray[np.intp], F64]:
-    """Each run's nearest segment to a point within a radius, and the share along it of the nearest place.
+def _nearest_on_runs(*, segs: RunSegments, xy: F64, radius: float) -> tuple[NDArray[np.intp], F64, F64]:
+    """Each run's nearest segment to a point within a radius, the distance and the share along it of the nearest place.
+
+    A segment within the radius has its bounding box within it, so only those segments are projected.
 
     Args:
         segs: The runs.
@@ -732,7 +719,7 @@ def _nearest_on_runs(*, segs: RunSegments, xy: F64, radius: float) -> tuple[NDAr
         radius: The distance, m.
 
     Returns:
-        The segments, one per run within the radius, and the shares.
+        The segments, one per run within the radius in run order, their distances and the shares.
     """
     keep = segs.around(xy=xy, radius=radius)
     d, share, _ = project_onto_segments(points_xy=xy[None, :], a=segs.a[keep], b=segs.b[keep])
@@ -741,7 +728,7 @@ def _nearest_on_runs(*, segs: RunSegments, xy: F64, radius: float) -> tuple[NDAr
     order = np.lexsort((d, segs.run[keep]))
     run = segs.run[keep][order]
     first = order[np.flatnonzero(np.r_[True, run[1:] != run[:-1]][: run.size])]
-    return keep[first], share[first]
+    return keep[first], d[first], share[first]
 
 
 def station_stops(*, ctx: Ctx, net: "Network", node: Node) -> tuple[NDArray[np.int64], NDArray[np.int64]]:
@@ -775,7 +762,7 @@ def stop_places(*, ctx: Ctx, net: "Network", node: Node) -> tuple[NDArray[np.int
     """
     st = net.stops
     xy = ctx.frame.xy_of(lonlat=node.lonlat[None, :])[0, :]
-    seg, share = _nearest_on_runs(segs=net.segs, xy=xy, radius=ctx.rules.hubs.merge_m)
+    seg, _, share = _nearest_on_runs(segs=net.segs, xy=xy, radius=ctx.rules.hubs.merge_m)
     arc = st.arc0[seg] + share * (st.arc1[seg] - st.arc0[seg])
     run = net.segs.run[seg]
     lo, hi = st.start[run], st.start[run + 1]
@@ -1032,15 +1019,11 @@ def snapped_run(*, ctx: Ctx, run: RoutedRun, start: Node, end: Node, entry_head:
         The run on its final line, or None when that line meets unknown terrain or fails a run gate.
     """
     key = (id(run), start.lon, start.lat, end.lon, end.lat, entry_head)
-    if key not in ctx.snapped:
-        line = _snapped_line(ctx=ctx, run=run, ends=(start, end), entry_head=entry_head)
-        ctx.snapped[key] = _Snapped(run=run, line=line)
-    elif not (key not in ctx.snapped):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    line = ctx.snapped[key].line
+    line = memoized(
+        table=ctx.snapped,
+        key=key,
+        make=lambda: _Snapped(run=run, line=_snapped_line(ctx=ctx, run=run, ends=(start, end), entry_head=entry_head)),
+    ).line
     if line is None:
         return None
     elif isinstance(line, tuple):
@@ -1083,22 +1066,19 @@ def node_entry(*, ctx: Ctx, node_id: str) -> float:
     """
     # Keyed by the proposals themselves, which the entry holds alive: backtracking reuses a proposal id for another
     # design, whose heads differ.
-    key = tuple(id(p) for p in ctx.proposals)
-    if key not in ctx.entries:
-        grown = grown_design(ctx=ctx, proposals=ctx.proposals)
-        model = grown.model
-        measures = {
-            s.id: measure_slope(slope=s, window=ctx.window, rules=ctx.rules, cache=ctx.cache)
-            for s in model.slopes.values()
-        }
-        heads = entry_heads(model=model, graph=grown.graph, measures=measures, memo=ctx.cache.glides)
-        ctx.entries[key] = _Entries(held=tuple(ctx.proposals), heads=heads)
-    elif not (key not in ctx.entries):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return node_head(heads=ctx.entries[key].heads, node=node_id)
+    entries = memoized(table=ctx.entries, key=tuple(id(p) for p in ctx.proposals), make=lambda: _entries_of(ctx=ctx))
+    return node_head(heads=entries.heads, node=node_id)
+
+
+def _entries_of(*, ctx: Ctx) -> "_Entries":
+    """The entry heads of the design grown by the admitted proposals."""
+    grown = grown_design(ctx=ctx, proposals=ctx.proposals)
+    model = grown.model
+    measures = {
+        s.id: measure_slope(slope=s, window=ctx.window, rules=ctx.rules, cache=ctx.cache) for s in model.slopes.values()
+    }
+    heads = entry_heads(model=model, graph=grown.graph, measures=measures, memo=ctx.cache.glides)
+    return _Entries(held=tuple(ctx.proposals), heads=heads)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1147,13 +1127,7 @@ def _snapped_line(
             m=m,
             deviation=run.deviation,
         )
-        passed = gate_run(ctx=ctx, run=final, entry_head=entry_head)
-        if not passed:
-            return None
-        elif passed:
-            return lonlat, final
-        else:
-            assert_never(passed)
+        return _gated(ok=gate_run(ctx=ctx, run=final, entry_head=entry_head), run=(lonlat, final))
     else:
         assert_never(m)
 
@@ -1201,32 +1175,30 @@ def _settle(*, ctx: Ctx, job: RouteJob, path: F64 | None) -> None:
         ctx: The extension state.
         job: The route job.
         path: The router's path, or None when the router found none.
+    """
+    ctx.routed[job.key] = _settled_run(ctx=ctx, job=job, path=path)
+
+
+def _settled_run(*, ctx: Ctx, job: RouteJob, path: F64 | None) -> RoutedRun | None:
+    """The routed run of a job's path when it passes the run gates.
 
     Raises:
         ContractError: The path no longer finishes on the terrain it was routed on.
     """
-    run = None
-    if path is not None:
+    if path is None:
+        return None
+    elif isinstance(path, np.ndarray):
         m = finish_line(window=ctx.window, frame=ctx.frame, path_xy=path, rules=ctx.rules)
         if m is None:
             msg = "a routed path no longer finishes on the same terrain"
             raise ContractError(msg)
         elif isinstance(m, LineMeasure):
             run = routed_run(m=m, run_class=job.run_class, sketch_xy=job.sketch_xy, rules=ctx.rules)
-            if not gate_run(ctx=ctx, run=run, entry_head=CRUISE_HEAD_M):
-                run = None
-            elif gate_run(ctx=ctx, run=run, entry_head=CRUISE_HEAD_M):
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+            return _gated(ok=gate_run(ctx=ctx, run=run, entry_head=CRUISE_HEAD_M), run=run)
         else:
             assert_never(m)
-    elif path is None:
-        pass  # the other case leaves everything as it is
     else:
         assert_never(path)
-    ctx.routed[job.key] = run
 
 
 def route_trace(*, ctx: Ctx, cells: NDArray[np.intp], run_class: RunClass) -> RoutedRun | None:
@@ -1269,18 +1241,9 @@ def route_all(*, ctx: Ctx, traces: list[Trace], report: Report) -> Routing:
     Raises:
         ContractError: The answer does not hold one path per job.
     """
-    jobs: list[RouteJob] = []
-    seen: set[tuple[RunClass, bytes]] = set()
-    for cells, cls in traces:
-        job = _job(ctx=ctx, cells=cells, run_class=cls)
-        if job is not None and job.key not in seen:
-            seen.add(job.key)
-            jobs.append(job)
-        elif not (job is not None and job.key not in seen):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+    found = (_job(ctx=ctx, cells=cells, run_class=cls) for cells, cls in traces)
+    # A job found twice is the same job: its key fixes its sketch and class.
+    jobs = list({job.key: job for job in found if job is not None}.values())
     if not jobs:
         report(done=1, total=1)
         return
@@ -1372,24 +1335,30 @@ def preferred_types(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[LiftType,
     Returns:
         The types, best first.
     """
-    key = _pair_key(bottom_ll=bottom_ll, top_ll=top_ll)
-    if key not in ctx.types:
-        lines = measure_lines(
-            window=ctx.window, frame=ctx.frame, bottom_ll=bottom_ll[None, :], top_ll=top_ll[None, :], rules=ctx.rules
-        )
-        masks = preferred_masks(lines=lines, rules=ctx.rules)
-        ok = [t for t in GENERATABLE if bool(masks[t].item(0))]
-        post = {
-            t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=ctx.rules).item(0)
-            for t in ok
-        }
-        ctx.types[key] = {t: post[t] for t in sorted(ok, key=lambda t: (-post[t], GENERATABLE.index(t)))}
-    elif not (key not in ctx.types):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return tuple(ctx.types[key])
+    return tuple(_type_posteriors(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll))
+
+
+def _type_posteriors(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType, float]:
+    """The admitted types of a line, best first, with their log posteriors, memoised per station pair."""
+    return memoized(
+        table=ctx.types,
+        key=_pair_key(bottom_ll=bottom_ll, top_ll=top_ll),
+        make=lambda: _posteriors_of(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll),
+    )
+
+
+def _posteriors_of(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType, float]:
+    """The types the type rule admits on a line, best first, with their log posteriors."""
+    lines = measure_lines(
+        window=ctx.window, frame=ctx.frame, bottom_ll=bottom_ll[None, :], top_ll=top_ll[None, :], rules=ctx.rules
+    )
+    masks = preferred_masks(lines=lines, rules=ctx.rules)
+    ok = [t for t in GENERATABLE if bool(masks[t].item(0))]
+    post = {
+        t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=ctx.rules).item(0)
+        for t in ok
+    }
+    return {t: post[t] for t in sorted(ok, key=lambda t: (-post[t], GENERATABLE.index(t)))}
 
 
 def log_mix(*, rules: Rules, lift_type: LiftType, counts: dict[LiftType, int]) -> float:
@@ -1425,8 +1394,7 @@ def ranked_types(
     Returns:
         The types, best first; of equal ranks the earlier of `types` first.
     """
-    preferred_types(ctx=ctx, bottom_ll=ends[0], top_ll=ends[1])
-    post = ctx.types[_pair_key(bottom_ll=ends[0], top_ll=ends[1])]
+    post = _type_posteriors(ctx=ctx, bottom_ll=ends[0], top_ll=ends[1])
     counts = {t: ctx.n_generated[t] + extra[t] for t in GENERATABLE}
     return sorted(types, key=lambda t: -(post[t] + log_mix(rules=ctx.rules, lift_type=t, counts=counts)))
 
@@ -1443,25 +1411,24 @@ def generated_lift(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, lift_type: LiftType
     Returns:
         The lift, or None when the line has no layout.
     """
-    key = (_pair_key(bottom_ll=bottom_ll, top_ll=top_ll), lift_type)
-    if key in ctx.lifts:
-        return ctx.lifts[key]
-    elif key not in ctx.lifts:
-        geo = build(
-            line=LiftLine(a=bottom_ll, b=top_ll, lift_type=lift_type, origin=LiftOrigin.GENERATED),
-            window=ctx.window,
-            rules=ctx.rules,
-        )
-        if geo.kind == Outcome.REFUSED:
-            ctx.lifts[key] = None
-        elif geo.kind == Outcome.DONE:
-            ctx.lifts[key] = geo.value
-        else:
-            assert_never(geo)
-        return ctx.lifts[key]
+    return memoized(
+        table=ctx.lifts,
+        key=(_pair_key(bottom_ll=bottom_ll, top_ll=top_ll), lift_type),
+        make=lambda: _layout(
+            ctx=ctx, line=LiftLine(a=bottom_ll, b=top_ll, lift_type=lift_type, origin=LiftOrigin.GENERATED)
+        ),
+    )
+
+
+def _layout(*, ctx: Ctx, line: LiftLine) -> LiftGeometry | None:
+    """The lift built on a line, or None when the line has no strict pylon layout."""
+    geo = build(line=line, window=ctx.window, rules=ctx.rules)
+    if geo.kind == Outcome.REFUSED:
+        return None
+    elif geo.kind == Outcome.DONE:
+        return geo.value
     else:
-        msg = "unreachable: the lift is built or not"
-        raise ValueError(msg)
+        assert_never(geo)
 
 
 def first_layout(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, types: list[LiftType]) -> LiftGeometry | None:
@@ -1529,8 +1496,6 @@ def lift_conflicts(*, ctx: Ctx, bottom: F64, top: F64, segs: tuple[F64, F64]) ->
 class System:
     """A lift with the generated runs it serves, scored, before admission."""
 
-    fresh_xy: F64
-    network_xy: F64
     nodes: dict[str, Node]
     runs: tuple[GenRun, ...]
     lift: GenLift
@@ -1735,7 +1700,7 @@ def further_runs(
     Returns:
         The runs that hold on their final lines, skipping those that start and end at one node.
     """
-    out: list[GenRun] = []
+    made: list[GenRun | None] = []
     _, lift_top = bottom_top(pattern=stations.pattern, fresh=stations.fresh, near=stations.near)
     for r in runs_in:
         _, (far_xy, far_z) = _ends(run=r, pattern=stations.pattern)
@@ -1744,23 +1709,19 @@ def further_runs(
         if top == bottom:
             continue
         elif top != bottom:
-            gen = snapped_run(
-                ctx=ctx,
-                run=r,
-                start=node_of(nodes=nodes, model=model, ref=top),
-                end=node_of(nodes=nodes, model=model, ref=bottom),
-                entry_head=start_head(ctx=ctx, start=top, lift_top=lift_top),
+            made.append(
+                snapped_run(
+                    ctx=ctx,
+                    run=r,
+                    start=node_of(nodes=nodes, model=model, ref=top),
+                    end=node_of(nodes=nodes, model=model, ref=bottom),
+                    entry_head=start_head(ctx=ctx, start=top, lift_top=lift_top),
+                )
             )
-            if isinstance(gen, GenRun):
-                out.append(gen)
-            elif not isinstance(gen, GenRun):
-                pass  # the other case leaves everything as it is
-            else:
-                assert_never(gen)
         else:
             msg = "unreachable: a run joins two stations or one"
             raise ValueError(msg)
-    return out
+    return [g for g in made if isinstance(g, GenRun)]
 
 
 def gen_widths(*, runs: tuple[GenRun, ...] | list[GenRun], rules: Rules) -> list[F64]:
@@ -1844,7 +1805,7 @@ def _on_crest(*, ctx: Ctx, model: Model, at: tuple[dict[str, Node], SystemStatio
             if stays:
                 return None
             elif not stays:
-                z = elevation(window=ctx.window, lon=ll[:1], lat=ll[1:]).item(0)
+                z = _height(ctx=ctx, lonlat=ll)
                 return Node(id=top.id, lon=ll.item(0), lat=ll.item(1), z=z)
             else:
                 assert_never(stays)
@@ -1861,8 +1822,6 @@ class Placed:
 
     nodes: dict[str, Node]  # the system's own nodes after its own run
     stations: SystemStations
-    fresh_xy: F64
-    network_xy: F64
     fitting: tuple[LiftType, ...]
     geo: LiftGeometry
     own: GenRun
@@ -1957,14 +1916,7 @@ def onto_run(*, ctx: Ctx, net: Network, node: Node) -> Node | None:
     """
     # A station is placed again for every system that holds it, each time beside the same runs.
     key = (node.id, node.lon, node.lat, node.z)
-    if key not in net.standing:
-        net.standing[key] = _onto_run(ctx=ctx, net=net, node=node)
-    elif not (key not in net.standing):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return net.standing[key]
+    return memoized(table=net.standing, key=key, make=lambda: _onto_run(ctx=ctx, net=net, node=node))
 
 
 def _onto_run(*, ctx: Ctx, net: Network, node: Node) -> Node | None:
@@ -2027,14 +1979,7 @@ def beside_runs(*, ctx: Ctx, segs: RunSegments, node: Node) -> Beside:
     """
     # A station is placed again for every system that holds it, each time beside the same runs.
     key = (node.lon, node.lat, node.z)
-    if key not in segs.beside:
-        segs.beside[key] = _beside_runs(ctx=ctx, segs=segs, node=node)
-    elif not (key not in segs.beside):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return segs.beside[key]
+    return memoized(table=segs.beside, key=key, make=lambda: _beside_runs(ctx=ctx, segs=segs, node=node))
 
 
 def _beside_runs(*, ctx: Ctx, segs: RunSegments, node: Node) -> Beside:
@@ -2048,18 +1993,16 @@ def _beside_runs(*, ctx: Ctx, segs: RunSegments, node: Node) -> Beside:
         place_z = elevation(window=ctx.window, lon=place_ll[:, 0], lat=place_ll[:, 1])
         walks = _place_walks(ctx=ctx, node=node, places=(place_ll, place_z))
         linked = np.hypot(places[:, 0] - xy[0], places[:, 1] - xy[1]) <= hubs.link_m
-        # A station is a lift station and may end a run: the graph's walk rule walks it onto no run passing by, so a
-        # skier gets between it and a run beside it only on a connecting slope.
-        station = np.ones(len(place_z), dtype=np.bool_)
-        role = walks_onto_runs(station=station, last=station)
+        # The graph walks no lift station onto a run passing by, so a skier gets between it and a run beside it only
+        # on a connecting slope.
         skied = walks.ski_ij | walks.ski_ji
         # Extend builds only inside the lasso, so a station or a run place beyond it asks no connecting slope.
         inside = points_in_polygon(points_xy=np.vstack((places, xy[None, :])), polygon_xy=ctx.lasso_xy)
         inside = inside[:-1] & inside[-1]
         return Beside(
-            linked=bool(np.any(linked & ~role & ~skied)),
-            down_from=place_ll[walks.ski_ij & ~role & inside],
-            down_to=place_ll[walks.ski_ji & ~role & inside],
+            linked=bool(np.any(linked & ~skied)),
+            down_from=place_ll[walks.ski_ij & inside],
+            down_to=place_ll[walks.ski_ji & inside],
         )
     elif not held:
         return Beside(linked=False, down_from=np.zeros((0, 2)), down_to=np.zeros((0, 2)))
@@ -2081,14 +2024,9 @@ def connector_run(*, ctx: Ctx, start: Node, end: Node) -> GenRun | None:
     # The same station joins the same run place for every system that holds it: the slope is built once per entry.
     entry = node_entry(ctx=ctx, node_id=start.id)
     key = (start.id, start.lon, start.lat, end.id, end.lon, end.lat, entry)
-    if key not in ctx.connectors:
-        ctx.connectors[key] = _connector(ctx=ctx, start=start, end=end, entry_head=entry)
-    elif not (key not in ctx.connectors):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    run = ctx.connectors[key]
+    run = memoized(
+        table=ctx.connectors, key=key, make=lambda: _connector(ctx=ctx, start=start, end=end, entry_head=entry)
+    )
     if run is None:
         return None
     elif isinstance(run, GenRun):
@@ -2121,7 +2059,7 @@ def _connector(*, ctx: Ctx, start: Node, end: Node, entry_head: float) -> GenRun
         assert_never(m)
 
 
-def _gated(*, ok: bool, run: GenRun) -> GenRun | None:
+def _gated(*, ok: bool, run: T) -> T | None:
     """The run when it passed its gates."""
     if ok:
         return run
@@ -2244,8 +2182,6 @@ def run_joins(
 def _places_beside(*, segs: RunSegments, xy: F64, near: float, far: float) -> F64:
     """Each run's nearest place to a point whose distance lies in (near, far], nearest first.
 
-    A segment within `far` has its bounding box within it, so only those segments are projected.
-
     Args:
         segs: The runs.
         xy: The point in the frame.
@@ -2255,20 +2191,11 @@ def _places_beside(*, segs: RunSegments, xy: F64, near: float, far: float) -> F6
     Returns:
         The places, (k, 2) in the frame.
     """
-    keep = segs.around(xy=xy, radius=far)
-    if not keep.size:
-        return np.zeros((0, 2))
-    elif keep.size:
-        a, b, run = segs.a[keep], segs.b[keep], segs.run[keep]
-        d, share, _ = project_onto_segments(points_xy=xy[None, :], a=a, b=b)
-        order = np.lexsort((d, run))
-        first = order[np.r_[True, run[order][1:] != run[order][:-1]]]  # each run's nearest segment
-        beside = first[(d[first] > near) & (d[first] <= far)]
-        beside = beside[np.argsort(d[beside], kind="stable")]
-        return np.asarray(a[beside] + share[beside, None] * (b[beside] - a[beside]), dtype=np.float64)
-    else:
-        msg = "unreachable: a segment lies within reach or not"
-        raise ValueError(msg)
+    seg, d, share = _nearest_on_runs(segs=segs, xy=xy, radius=far)
+    beside = np.flatnonzero(d > near)
+    beside = beside[np.argsort(d[beside], kind="stable")]
+    a, b = segs.a[seg[beside]], segs.b[seg[beside]]
+    return np.asarray(a + share[beside, None] * (b - a), dtype=np.float64)
 
 
 def _place_walks(*, ctx: Ctx, node: Node, places: tuple[F64, F64]) -> Walks:
@@ -2361,8 +2288,6 @@ def _placed_at(
                     return Placed(
                         nodes=nodes,
                         stations=stations,
-                        fresh_xy=fresh_xy,
-                        network_xy=net_xy,
                         fitting=fit,
                         geo=geo,
                         own=own,
@@ -2488,8 +2413,6 @@ def system_of(*, ctx: Ctx, model: Model, net: Network, placed: Placed, further: 
         runs=[placed.own, *placed.joins, *(x for r, j in joined if isinstance(j, list) for x in (r, *j))],
     )
     drafted = System(
-        fresh_xy=placed.fresh_xy,
-        network_xy=placed.network_xy,
         nodes=nodes,
         runs=(),
         lift=GenLift(
@@ -2644,15 +2567,11 @@ def _down_one_sub_edge(*, ctx: Ctx, net: Network, nodes: dict[str, Node], start:
 
 def _reach_to(*, net: Network, e: int) -> NDArray[np.bool_]:
     """The graph nodes skiing from which reaches graph node e, memoised per node id."""
-    key = net.graph.node_ids[e]
-    if key not in net.reach_to:
-        net.reach_to[key] = reached(adj=net.back, sources=np.asarray([e], dtype=np.intp))
-    elif not (key not in net.reach_to):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return net.reach_to[key]
+    return memoized(
+        table=net.reach_to,
+        key=net.graph.node_ids[e],
+        make=lambda: reached(adj=net.back, sources=np.asarray([e], dtype=np.intp)),
+    )
 
 
 def skis_to_a_bottom(*, ctx: Ctx, net: Network, nodes: dict[str, Node], ref: str) -> bool:
@@ -2720,11 +2639,6 @@ def _node_at(*, ctx: Ctx, nodes: dict[str, Node], ref: str) -> Node:
         assert_never(held)
 
 
-def _node_lonlat(*, ctx: Ctx, nodes: dict[str, Node], ref: str) -> F64:
-    """The (lon, lat) of a node of the system itself, of an admitted proposal, or of the design."""
-    return _node_at(ctx=ctx, nodes=nodes, ref=ref).lonlat
-
-
 # Each system built as each type, at most once per round.
 Typings = TypeAliasType("Typings", dict[tuple[System, LiftType], System | None])
 
@@ -2741,39 +2655,29 @@ def _as_type(*, ctx: Ctx, sys: System, lift_type: LiftType, memo: Typings) -> Sy
     Returns:
         The system of that type, or None when the type has no layout on its line.
     """
-    key = (sys, lift_type)
-    if key in memo:
-        return memo[key]
-    elif key not in memo:
-        out: System | None = sys
-        if lift_type != sys.lift.geo.lift_type:
-            ends = [_node_lonlat(ctx=ctx, nodes=sys.nodes, ref=r) for r in (sys.lift.bottom, sys.lift.top)]
-            geo = generated_lift(ctx=ctx, bottom_ll=ends[0], top_ll=ends[1], lift_type=lift_type)
-            out = None
-            if geo is not None:
-                out = replace(
-                    sys,
-                    lift=GenLift(
-                        bottom=sys.lift.bottom,
-                        top=sys.lift.top,
-                        geo=geo,
-                        capacity=generated_capacity(geo=geo, rules=ctx.rules),
-                    ),
-                    score=score(ctx=ctx, runs=list(sys.runs), geo=geo, opens=sys.opens, weight=sys.weight),
-                )
-            elif geo is None:
-                pass  # the other case leaves everything as it is
-            else:
-                assert_never(geo)
-        elif lift_type == sys.lift.geo.lift_type:
-            pass  # the other case leaves everything as it is
+    return memoized(table=memo, key=(sys, lift_type), make=lambda: _built_as(ctx=ctx, sys=sys, lift_type=lift_type))
+
+
+def _built_as(*, ctx: Ctx, sys: System, lift_type: LiftType) -> System | None:
+    """The system built as one type and scored for it, or None when the type has no layout on its line."""
+    if lift_type == sys.lift.geo.lift_type:
+        return sys
+    elif lift_type != sys.lift.geo.lift_type:
+        ends = [_node_at(ctx=ctx, nodes=sys.nodes, ref=r).lonlat for r in (sys.lift.bottom, sys.lift.top)]
+        geo = generated_lift(ctx=ctx, bottom_ll=ends[0], top_ll=ends[1], lift_type=lift_type)
+        if geo is None:
+            return None
+        elif isinstance(geo, LiftGeometry):
+            lift = GenLift(
+                bottom=sys.lift.bottom, top=sys.lift.top, geo=geo, capacity=generated_capacity(geo=geo, rules=ctx.rules)
+            )
+            return replace(
+                sys, lift=lift, score=score(ctx=ctx, runs=list(sys.runs), geo=geo, opens=sys.opens, weight=sys.weight)
+            )
         else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
-        memo[key] = out
-        return out
+            assert_never(geo)
     else:
-        msg = "unreachable: the type is memoised or not"
+        msg = "unreachable: a type is the system's own or not"
         raise ValueError(msg)
 
 
@@ -2798,8 +2702,8 @@ def retyped(*, ctx: Ctx, sys: System, extra: dict[LiftType, int], memo: Typings)
         return None
     elif buildable:
         ends = (
-            _node_lonlat(ctx=ctx, nodes=sys.nodes, ref=sys.lift.bottom),
-            _node_lonlat(ctx=ctx, nodes=sys.nodes, ref=sys.lift.top),
+            _node_at(ctx=ctx, nodes=sys.nodes, ref=sys.lift.bottom).lonlat,
+            _node_at(ctx=ctx, nodes=sys.nodes, ref=sys.lift.top).lonlat,
         )
         best = ranked_types(ctx=ctx, ends=ends, types=buildable, extra=extra)[0]
         return built[best]
@@ -2819,17 +2723,12 @@ def _traces(*, fields: dict[tuple[RunClass, Pattern], RunField], cand: Candidate
         The slopelines with the class each is routed as.
     """
     own = fields[cand.run_class, cand.pattern]
-    out: list[Trace] = [(own.trace(cell=cand.cell), cand.run_class)]
-    for cls in RUN_CLASS_ORDER:
-        fld = fields[cls, cand.pattern]
-        if cls != cand.run_class and np.isfinite(fld.dist.item(cand.cell)) and fld.source.item(cand.cell) >= 0:
-            out.append((fld.trace(cell=cand.cell), cls))
-        elif not (cls != cand.run_class and np.isfinite(fld.dist.item(cand.cell)) and fld.source.item(cand.cell) >= 0):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
-    return out
+    others = [(fields[cls, cand.pattern], cls) for cls in RUN_CLASS_ORDER if cls != cand.run_class]
+    return [(own.trace(cell=cand.cell), cand.run_class)] + [
+        (fld.trace(cell=cand.cell), cls)
+        for fld, cls in others
+        if np.isfinite(fld.dist.item(cand.cell)) and fld.source.item(cand.cell) >= 0
+    ]
 
 
 def _trace_lengths(*, pg: PlanGrid, paths: list[NDArray[np.intp]]) -> list[float]:
@@ -2843,7 +2742,7 @@ def _trace_lengths(*, pg: PlanGrid, paths: list[NDArray[np.intp]]) -> list[float
         sizes = np.asarray([p.size for p in paths], dtype=np.intp)
         xy = pg.xy(cells=np.concatenate(paths))
         step = segment_lengths(xy=xy)
-        first = np.cumsum(sizes) - sizes  # where each line starts in the concatenation
+        first = starts(counts=sizes)  # where each line starts in the concatenation
         row = np.repeat(np.arange(sizes.size), sizes - 1)
         col = ranks(counts=sizes - 1)
         padded = np.zeros((sizes.size, int(np.max(sizes)) - 1))
@@ -2930,15 +2829,8 @@ def lacking_first(
         The same slopelines, those of the lacking classes first, shortest first within each part.
     """
     lacking = math.ceil(classes) - len(held)
-    firsts: dict[RunClass, int] = {}
-    for i, (_, (_, cls)) in enumerate(offered):
-        if cls not in held and cls not in firsts:
-            firsts[cls] = i
-        elif not (cls not in held and cls not in firsts):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+    # Assigned latest first, so each class keeps its earliest index.
+    firsts = {cls: i for i, (_, (_, cls)) in reversed(list(enumerate(offered))) if cls not in held}
     ahead = sorted(firsts.values())[: max(lacking, 0)]
     return [offered[i] for i in ahead] + [x for i, x in enumerate(offered) if i not in set(ahead)]
 
@@ -2974,15 +2866,15 @@ def distinct_within(
             continue
         elif not held + length - budget > budget - held:
             xy = ctx.pg.xy(cells=path)
-            if all(mean_deviation(line_xy=xy, ref_xy=k) > gap for k in lines):
+            distinct = all(mean_deviation(line_xy=xy, ref_xy=k) > gap for k in lines)
+            if distinct:
                 lines.append(xy)
                 held += length
                 out += [(path, cls) for cls in classes]
-            elif not (all(mean_deviation(line_xy=xy, ref_xy=k) > gap for k in lines)):
-                pass  # the other case leaves everything as it is
+            elif not distinct:
+                pass  # one within the run gap of a kept line adds nothing
             else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+                assert_never(distinct)
         else:
             msg = "unreachable: a line overshoots the budget or not"
             raise ValueError(msg)
@@ -3208,9 +3100,8 @@ def _pieces(
 
 def _merge_node(*, ctx: Ctx, at: F64, prefix: str, k: int) -> Node:
     """A node where a run meets a run it braids with, at a point of the frame."""
-    ll = ctx.frame.lonlat_of(xy=at[None, :])
-    z = elevation(window=ctx.window, lon=ll[:, 0], lat=ll[:, 1]).item(0)
-    return Node(id=f"{prefix}{k}", lon=ll.item(0, 0), lat=ll.item(0, 1), z=z)
+    ll = ctx.frame.lonlat_of(xy=at[None, :])[0, :]
+    return Node(id=f"{prefix}{k}", lon=ll.item(0), lat=ll.item(1), z=_height(ctx=ctx, lonlat=ll))
 
 
 def piece(*, xy: F64, lo: tuple[float, F64], hi: tuple[float, F64]) -> F64:
@@ -3341,6 +3232,11 @@ class _Grown:
     labels: NDArray[np.int32]
 
 
+def grown_with(*, ctx: Ctx, prop: Proposal) -> _Grown:
+    """The design with the earlier proposals and one more."""
+    return grown_design(ctx=ctx, proposals=[*ctx.proposals, prop])
+
+
 def grown_design(*, ctx: Ctx, proposals: list[Proposal]) -> _Grown:
     """The design with the proposals applied, with its graph and components, the latest one built once.
 
@@ -3422,20 +3318,18 @@ def _gate(*, ctx: Ctx, proposals: list[Proposal]) -> _Gate:
     """
     held: tuple[object, ...] = (ctx.model, ctx.window, *proposals)
     key: _GateKey = (*(id(x) for x in held), ctx.networks, ctx.anchors)
-    if key not in ctx.gates:
-        grown = grown_design(ctx=ctx, proposals=proposals)
-        ctx.gates[key] = _Gate(
-            held=held,
-            kept=networks_kept(graph=grown.graph, labels=grown.labels, networks=ctx.networks),
-            reached=_reached(ctx=ctx, grown=grown, proposals=proposals),
-            clean=_clean(ctx=ctx, grown=grown, proposals=proposals),
-        )
-    elif not (key not in ctx.gates):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return ctx.gates[key]
+    return memoized(table=ctx.gates, key=key, make=lambda: _decided(ctx=ctx, held=held, proposals=proposals))
+
+
+def _decided(*, ctx: Ctx, held: tuple[object, ...], proposals: list[Proposal]) -> _Gate:
+    """The decisions on the design with the proposals applied, holding what they were decided on."""
+    grown = grown_design(ctx=ctx, proposals=proposals)
+    return _Gate(
+        held=held,
+        kept=networks_kept(graph=grown.graph, labels=grown.labels, networks=ctx.networks),
+        reached=_reached(ctx=ctx, grown=grown, proposals=proposals),
+        clean=_clean(ctx=ctx, grown=grown, proposals=proposals),
+    )
 
 
 def scc_gate(*, ctx: Ctx, proposals: list[Proposal]) -> bool:
@@ -3532,14 +3426,15 @@ def _closure(*, ctx: Ctx, ids: set[str]) -> list[Proposal]:
         The proposals accepted before any of them can be, and they themselves.
     """
     need = set(ids)
-    for p in reversed(ctx.proposals):  # a proposal depends on earlier ones only
-        if p.id in need:
+    # Latest first, and `need` grows while the loop runs, so a dependency of a dependency is reached too.
+    for p in reversed(ctx.proposals):
+        needed = p.id in need
+        if needed:
             need |= set(p.depends_on)
-        elif p.id not in need:
-            pass  # the other case leaves everything as it is
+        elif not needed:
+            pass  # a proposal nothing needs adds no dependency
         else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+            assert_never(needed)
     return [p for p in ctx.proposals if p.id in need]
 
 
@@ -3555,14 +3450,15 @@ def _without(*, ctx: Ctx, kept: list[Proposal], drop: set[str]) -> list[Proposal
         The rest, closed under their dependencies again.
     """
     gone = set(drop)
-    for p in ctx.proposals:  # in admission order, so a dependency is decided before the proposals built on it
-        if gone & set(p.depends_on):
+    # In admission order, and `gone` grows while the loop runs, so a dependent of a dependent goes too.
+    for p in ctx.proposals:
+        dependent = bool(gone & set(p.depends_on))
+        if dependent:
             gone.add(p.id)
-        elif not (gone & set(p.depends_on)):
-            pass  # the other case leaves everything as it is
+        elif not dependent:
+            pass  # a proposal built on nothing that goes stays
         else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+            assert_never(dependent)
     return [p for p in kept if p.id not in gone]
 
 
@@ -3579,8 +3475,7 @@ def depends(*, ctx: Ctx, prop: Proposal) -> tuple[str, ...]:
     Returns:
         The ids of the proposals it depends on, in admission order.
     """
-    refs = {r.start for r in prop.runs} | {r.end for r in prop.runs}
-    refs |= {x.bottom for x in prop.lifts} | {x.top for x in prop.lifts}
+    refs = _refs(prop=prop)
     used = _closure(ctx=ctx, ids={p.id for p in ctx.proposals if refs & set(p.nodes)})
     alone = reaches_network(ctx=ctx, proposals=[*used, prop])
     if alone:
@@ -3680,13 +3575,13 @@ def gated(*, ctx: Ctx, net: Network, sys: System) -> System | None:
 def _with_passing(*, ctx: Ctx, net: Network, sys: System, kept: tuple[GenRun, ...]) -> System:
     """The system with its own run and every further run the gate admits beside the ones kept before it."""
     for r in sys.runs[1:]:
-        if _passes(ctx=ctx, sys=with_runs(ctx=ctx, net=net, sys=sys, runs=(*kept, r))):
+        passes = _passes(ctx=ctx, sys=with_runs(ctx=ctx, net=net, sys=sys, runs=(*kept, r)))
+        if passes:
             kept = (*kept, r)
-        elif not (_passes(ctx=ctx, sys=with_runs(ctx=ctx, net=net, sys=sys, runs=(*kept, r)))):
-            pass  # the other case leaves everything as it is
+        elif not passes:
+            pass  # a further run the gate refuses is left out
         else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+            assert_never(passes)
     return with_runs(ctx=ctx, net=net, sys=sys, runs=kept)
 
 
@@ -3952,17 +3847,15 @@ def _admit_round(*, ctx: Ctx, plan: _Round) -> int:
         ctx: The extension state.
         plan: The round's plan, its slopelines routed.
     """
-    systems: list[System] = []
-    for cand, ts, at in zip(plan.cands, plan.traces, plan.placed, strict=True):
-        run = route_trace(ctx=ctx, cells=ts[0][0], run_class=cand.run_class)
-        if run is not None and at is not None:
-            more = extra_runs(ctx=ctx, traces=ts, run=run)
-            systems.append(system_of(ctx=ctx, model=plan.model, net=plan.net, placed=at, further=more))
-        elif not (run is not None and at is not None):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+    routed = (
+        (route_trace(ctx=ctx, cells=ts[0][0], run_class=cand.run_class), ts, at)
+        for cand, ts, at in zip(plan.cands, plan.traces, plan.placed, strict=True)
+    )
+    systems = [
+        system_of(ctx=ctx, model=plan.model, net=plan.net, placed=at, further=extra_runs(ctx=ctx, traces=ts, run=run))
+        for run, ts, at in routed
+        if run is not None and at is not None
+    ]
     return admit(ctx=ctx, net=plan.net, systems=systems)
 
 
@@ -4102,19 +3995,15 @@ def prune_dead_ends(*, ctx: Ctx) -> bool:
     removed = False
     while True:
         model = working_model(base=ctx.model, proposals=ctx.proposals)
-        dead: dict[str, set[int]] = {}
         needed = {d for p in ctx.proposals for d in p.depends_on}
         # A system later systems reach the network through has a top that leads to them.
-        for p in (p for p in ctx.proposals if p.id not in needed):
-            for k in range(len(p.lifts)):
-                lift = model.lifts[lift_id(proposal_id=p.id, k=k)]
-                if ways_on(ctx=ctx, model=model, lift=lift) < LEADS_SOMEWHERE:
-                    dead.setdefault(p.id, set()).add(k)
-                elif not (ways_on(ctx=ctx, model=model, lift=lift) < LEADS_SOMEWHERE):
-                    pass  # the other case leaves everything as it is
-                else:
-                    msg = "unreachable: the condition holds or not"
-                    raise ValueError(msg)
+        lifts = [(p.id, k) for p in ctx.proposals if p.id not in needed for k in range(len(p.lifts))]
+        ends = [
+            (pid, k)
+            for pid, k in lifts
+            if ways_on(ctx=ctx, model=model, lift=model.lifts[lift_id(proposal_id=pid, k=k)]) < LEADS_SOMEWHERE
+        ]
+        dead = {pid: {k for q, k in ends if q == pid} for pid, _ in ends}
         if not dead:
             return removed
         elif dead:

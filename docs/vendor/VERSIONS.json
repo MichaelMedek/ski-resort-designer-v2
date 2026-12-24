@@ -45,8 +45,8 @@
             "size": 14029750
         },
         "skicore/skicore-2.0.0-py3-none-any.whl": {
-            "sha256": "be4ecf5bceae68e3a5e073bd10da1eb4204f3c884f0117c9b97d1120a04239e7",
-            "size": 302087
+            "sha256": "dab4a463419bb48c29bcb9d143fa6b8698f39726b36eab05b4cc48ade20fe0e0",
+            "size": 300253
         }
     },
     "versions": {

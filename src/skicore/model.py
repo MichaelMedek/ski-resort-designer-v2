@@ -106,11 +106,9 @@ class Slope:
     def on_mapped_line(self, *, tol: float, end_tol: float) -> bool:
         """Whether the slope is real and runs along the mapped line it was imported with, in order.
 
-        Every vertex between its two ends lies within the same-object tolerance of the mapped line, in order along it,
-        and each end within the end tolerance: the import resamples the line by up to half a routing step and clusters
-        its ends onto shared nodes, so the ends may lie farther off, never farther than that. The whole line is judged,
-        so a slope without a vertex between its ends is mapped only while its ends are. Only such a slope is skied and
-        built as mapped; an edit that re-routes a real slope's line keeps its source but not this.
+        Every inner vertex lies within the same-object tolerance of the mapped line, in order along it, and each end
+        within the end tolerance, as the import clusters ends onto shared nodes. Only such a slope is skied and built as
+        mapped; an edit that re-routes a real slope's line keeps its source but not this.
 
         Args:
             tol: The same-object tolerance, m.

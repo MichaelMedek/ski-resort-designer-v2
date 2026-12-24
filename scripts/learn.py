@@ -480,6 +480,20 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
     )
 
 
+def _oriented_stations(*, lift: RealLift, window: DemWindow) -> tuple[Identity, F64, F64]:
+    """A real lift's identity and its two stations with their heights, the lower one first as import orients them."""
+    st = lift_stations(lift=lift)
+    z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
+    if not lower_first(z=z):
+        st, z = st[::-1], z[::-1]
+    elif lower_first(z=z):
+        pass  # the other case leaves everything as it is
+    else:
+        msg = "unreachable: the condition holds or not"
+        raise ValueError(msg)
+    return identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts)), st, z
+
+
 def sample_area(*, area_id: str, a: AreaData, steps: Steps, level_eps_m: float) -> AreaSample:
     """Everything one domain holds: kept runs, lifts, classified run pieces and object end points."""
     window = area_window(boxes=(a.bbox,))
@@ -489,16 +503,7 @@ def sample_area(*, area_id: str, a: AreaData, steps: Steps, level_eps_m: float) 
     endpoints = pieces.endpoints
     lifts: list[LearnLift] = []
     for lift in a.lifts:
-        key = identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts))
-        st = lift_stations(lift=lift)
-        z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
-        if not lower_first(z=z):
-            st, z = st[::-1], z[::-1]
-        elif lower_first(z=z):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+        key, st, z = _oriented_stations(lift=lift, window=window)
         xy = frame.xy_of(lonlat=st)
         endpoints += _ends(key=key, xy=xy, z=z, is_lift=True)
         lifts.append(_learn_lift(key=key, lift=lift, terrain=terrain, xy=xy, z=z))
@@ -1177,16 +1182,7 @@ def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, Stat
     """
     out: dict[tuple[Identity, StationRole], tuple[F64, float]] = {}
     for lift in (x for x in a.lifts if x.lift_type in GENERATABLE):
-        key = identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts))
-        st = lift_stations(lift=lift)
-        z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
-        if not lower_first(z=z):
-            st, z = st[::-1], z[::-1]
-        elif lower_first(z=z):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
+        key, st, z = _oriented_stations(lift=lift, window=window)
         out[key, StationRole.BOTTOM] = (st[0, :], z.item(0))
         out[key, StationRole.TOP] = (st[1, :], z.item(1))
     return out
@@ -1416,20 +1412,6 @@ def escalation(*, base: Calibration) -> Calibration:
     }
 
 
-@dataclass(frozen=True)
-class TableFacts:
-    """The learned table values the primitive calibration values read: no calibration value enters them."""
-
-    merge_m: float
-
-
-def table_facts(*, rules_dict: dict[str, Json]) -> TableFacts:
-    """The table values the calibration reads, from the learned tables."""
-    return TableFacts(
-        merge_m=json_num(value=json_obj(value=rules_dict["hubs"], where="hubs")["merge_m"], where="merge_m"),
-    )
-
-
 def sketch_lengths(*, runs: list[LearnRun]) -> F64:
     """The length of each real run's sketch: its mapped line resampled to the sketch points, m."""
     return np.asarray(
@@ -1536,7 +1518,6 @@ class Completion:
 
     runs: list[LearnRun]
     rules_dict: dict[str, Json]
-    facts: TableFacts
     lift_entries: Calibration  # the lift layout entries depend on no calibration value: learned once
 
     def __call__(self, *, base: Calibration) -> Calibration:
@@ -1684,15 +1665,15 @@ def learn_tables() -> Learned:
         "tram": tram.rules,
         "hubs": hub_rules(samples=samples, connections=connection_lengths(), level_eps_m=level_eps_m),
     }
-    facts = table_facts(rules_dict=rules)
-    link_m = json_num(value=json_obj(value=rules["hubs"], where="hubs")["link_m"], where="link_m")
+    hubs = json_obj(value=rules["hubs"], where="hubs")
+    merge_m = json_num(value=hubs["merge_m"], where="merge_m")
+    link_m = json_num(value=hubs["link_m"], where="link_m")
     rules["commonness"] = commonness_rules(lifts=lifts)
     rules["sites"] = site_rules(rows=rows, link_m=link_m)
     complete = Completion(
         runs=runs,
         rules_dict=rules,
-        facts=facts,
-        lift_entries=lift_calibration(samples=samples, merge_m=facts.merge_m, link_m=link_m),
+        lift_entries=lift_calibration(samples=samples, merge_m=merge_m, link_m=link_m),
     )
     return Learned(rows=rows, samples=samples, runs=runs, rules=rules, complete=complete)
 

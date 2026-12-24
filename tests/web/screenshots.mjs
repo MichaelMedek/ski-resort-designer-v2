@@ -1001,7 +1001,7 @@ const crashScreen = async (browser) => {
   const [id] = localRow(ISCHGL);
   const file = `areas/${id.slice(0, AREA_SHARD_LENGTH)}/${id}.geojson`;
   /** @type {unknown} */
-  const parsed = JSON.parse(readFileSync(`${LOCAL_HF}${file}`, "utf8"));
+  const parsed = JSON.parse(readFileSync(`${LOCAL_HF}/${file}`, "utf8"));
   const broken =
     /** @type {{ features: { properties: { kind: string } }[] }} */
     (parsed);

@@ -14,7 +14,8 @@ import process from "node:process";
  */
 
 export const FIXTURE_HF = fileURLToPath(new URL("../fixtures/hf/", import.meta.url));
-export const LOCAL_HF = fileURLToPath(new URL("../../../data/hf/", import.meta.url));
+// The local data build is gitignored and may be absent, so its path is joined rather than resolved as a module resource.
+export const LOCAL_HF = path.join(fileURLToPath(new URL("../../../", import.meta.url)), "data", "hf");
 const DATA_ROOT = process.env["SKIRESORT_DATA_ROOT"];
 /**
  * The cached DEM file: below SKIRESORT_DATA_ROOT when it is set, else in the user data folder.

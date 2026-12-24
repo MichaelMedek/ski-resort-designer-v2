@@ -1,5 +1,13 @@
 // The right panel: the selected object's statistics, profile, warnings, notes and actions; the refusal sentence of the last action; and the per-mode content (node editor, route planner, extension proposals).
-import { CLASS_CHOICES, COLOUR_EMOJI, COLOUR_NAME, LIFT_EMOJI, ROUTE_CRITERIA, lookup } from "../planner.mjs";
+import {
+  CLASS_CHOICES,
+  CLASS_COLOUR,
+  COLOUR_EMOJI,
+  LIFT_EMOJI,
+  ROUTE_CRITERIA,
+  colourLabel,
+  lookup,
+} from "../planner.mjs";
 import {
   capacityBasis,
   canAccept,
@@ -37,11 +45,11 @@ import { liftProfile, slopeProfile } from "./profile.mjs";
  * @typedef {Readonly<Record<string, string | boolean | ((event: Event) => void)>>} Attributes
  */
 
-// Route-planner caps in display order: the maximum class of each difficulty colour.
 /**
+ * Route-planner caps in display order: the maximum class of each difficulty colour.
  * @type {readonly RunClass[]}
  */
-export const ROUTE_CAPS = ["easy", "intermediate", "advanced"];
+export const ROUTE_CAPS = Object.freeze(/** @type {RunClass[]} */ (Object.keys(CLASS_COLOUR)));
 
 /**
  * The shown one of the planned routes: the route of the chosen difficulty cap and criterion, null where none reaches the end.
@@ -147,13 +155,6 @@ const h = (tag, attrs, ...children) => {
  * @returns {HTMLButtonElement} the button
  */
 const button = (label, onclick, disabled) => h("button", { class: "pill", onclick, disabled }, label);
-
-/**
- * The label of a difficulty colour.
- * @param {import("../planner.mjs").Colour} colour - the colour
- * @returns {string} its emoji and name
- */
-const colourLabel = (colour) => `${COLOUR_EMOJI[colour]} ${COLOUR_NAME[colour]}`;
 
 /**
  * The label of a lift type.
@@ -494,13 +495,13 @@ const capacityText = (stats) => {
 export const segmentDetails = (slope) =>
   h(
     "details",
-    { class: "segments", "data-segments": "" },
+    { class: "segments" },
     h("summary", {}, `📋 Segment details (${String(slope.segments.length)})`),
     h(
       "ol",
       {},
       ...segmentRows(slope).map((row) =>
-        h("li", {}, row.text, ...row.warnings.map((warning) => h("div", { class: "warning" }, `⚠️ ${warning}`))),
+        h("li", {}, row.text, ...row.warnings.map((warning) => h("div", {}, `⚠️ ${warning}`))),
       ),
     ),
   );
@@ -737,7 +738,7 @@ const browseRow = (label, browse, busy) =>
 const capButtons = (app, busy) =>
   h(
     "div",
-    { class: "row caps" },
+    { class: "row" },
     ...ROUTE_CAPS.map((cap) => {
       const colour = colourOf(cap);
       const capButton = button(
@@ -767,7 +768,7 @@ const OPAQUE = 255;
  * @returns {HTMLSpanElement} the swatch
  */
 const routeSwatch = (route) => {
-  const swatch = h("span", { class: "swatch" }, "⬤");
+  const swatch = h("span", {}, "⬤");
   const [red, green, blue, alpha] = routeRgba(route);
   swatch.style.color = `rgb(${String(red)} ${String(green)} ${String(blue)} / ${String(alpha / OPAQUE)})`;
   return swatch;

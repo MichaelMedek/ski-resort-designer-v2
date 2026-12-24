@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """The placeholder names of accepted objects: "New <adjectives> <noun> <type>", until the place rule names them.
 
-An accept never waits for names: each new object takes a placeholder no object of the design holds, drawn by a
-generator seeded from the design, and the background naming then gives it its place name. Whether a name is a
-placeholder is the object's own stored fact, never read from its text, so a name the user types is never one.
+An accept never waits for names: each new object takes a free placeholder, drawn by a generator seeded from the design,
+until the background naming gives it its place name. Being a placeholder is the object's stored fact, never its text.
 """
 
 import itertools

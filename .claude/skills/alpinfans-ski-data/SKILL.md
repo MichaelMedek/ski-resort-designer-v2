@@ -38,7 +38,7 @@ The `area/<id>.json` fields are:
 
 ## Data rules
 
-Colour mapping is `novice`=green, `easy`=blue, `intermediate`=red, `advanced`=black, `expert`=black.
+The planner folds the five grades into its three classes, `novice` and `easy` blue, `intermediate` red, `advanced` and `expert` black, and `facts` reports the km per class with this fold, taken from the planner's own table.
 Groomed km is the sum of `dh` over novice…expert, and it excludes `freeride`, `extreme` and `other`, which are ski routes, off-piste and unclassified.
 The `dh` sums are OpenSkiMap's published, de-duplicated lengths, so trust them and do not recompute by default.
 If you ever recompute from raw geometry, count LineString and MultiLineString only and exclude Polygon features, because snow parks and open fields mapped as areas contribute a meaningless perimeter that roughly doubles the total.

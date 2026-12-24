@@ -109,14 +109,14 @@ function instrument() {
  * @param {Page} page - the app page
  * @returns {Promise<number>} the number of completed actions
  */
-export const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
+const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
 
 /**
  * Wait until the app has completed `count` actions or crashed.
  * @param {Page} page - the app page
  * @param {number} count - the number of completed actions to wait for
  */
-export async function waitDone(page, count) {
+async function waitDone(page, count) {
   await page.waitForFunction(
     (wanted) => {
       const crash = document.querySelector("#crash");
@@ -155,8 +155,8 @@ export async function waitNamed(page, count) {
   );
 }
 
-// The placeholder an accepted object holds until it is named: "New <adjective> <noun> <type>".
-export const PLACEHOLDER = /^New [a-z]+ [a-z]+ (?:Lift|Run)$/v;
+// The placeholder an accepted object holds until it is named: "New <adjectives> <noun> <type>", one adjective or, once a design holds every such combination, more.
+export const PLACEHOLDER = /^New (?:[a-z]+ )+[a-z]+ (?:Lift|Run)$/v;
 
 /**
  * Open the app on routed fixtures and wait until it has booted.

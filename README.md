@@ -91,6 +91,7 @@ npm test                                 # web modules, the TIFF-LZW decoder aga
 npm run e2e                              # Playwright with real mouse input; HF, DEM and tiles served from local files
 LIVE=1 npm run e2e                       # plus the live-network smoke test against Hugging Face
 npm run preview                          # opens the app in Chrome with the local data build before it is published
+node screenshots.mjs                     # retakes the images of the README and the user guide from the local data build
 cd ../.. && python3 -m http.server 8000 --directory docs  # the static app as GitHub Pages serves it
 ```
 

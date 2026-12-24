@@ -179,27 +179,40 @@ const wireButtons = (app, root) => {
 };
 
 /**
- * A summary block that appends its lines to one element.
- * @param {HTMLElement} div - the element
- * @returns {(text: string, cls?: string) => void} appends one line, with its class where given
+ * One summary line.
+ * @param {string} text - the line
+ * @returns {HTMLParagraphElement} the paragraph
  */
-const linesInto = (div) => (text, cls) => {
+const summaryLine = (text) => {
   const paragraph = document.createElement("p");
   paragraph.textContent = text;
-  if (cls !== undefined) {
-    paragraph.className = cls;
-  } else if (cls === undefined) {
-    // The other case leaves everything as it is.
-  } else {
-    throw new Error("unreachable: the condition holds or not");
-  }
-  div.append(paragraph);
+  return paragraph;
+};
+
+/**
+ * A summary block that appends its lines to one element.
+ * @param {HTMLElement} div - the element
+ * @returns {(text: string) => void} appends one line
+ */
+const linesInto = (div) => (text) => {
+  div.append(summaryLine(text));
+};
+
+/**
+ * The badge line that counts the disconnected objects and the dead ends.
+ * @param {{n_disconnected: number, n_dead_end: number}} counts - the counts
+ * @returns {HTMLParagraphElement} the line
+ */
+const badgeLine = (counts) => {
+  const paragraph = summaryLine(`⚠️ ${counts.n_disconnected} disconnected · ${counts.n_dead_end} dead ends`);
+  paragraph.className = "badges";
+  return paragraph;
 };
 
 /**
  * The figures of some objects: their counts, then their elevation, slope and lift lines where there are any.
  * @param {Figures} figures - the figures
- * @param {(text: string, cls?: string) => void} line - appends one line
+ * @param {(text: string) => void} line - appends one line
  */
 function figureLines(figures, line) {
   line(`${figures.n_slopes} slopes · ${figures.n_lifts} lifts`);
@@ -282,14 +295,14 @@ function looseList(title, list, key) {
 /**
  * One core's summary: its own figures, then the loose objects nearest it, counted and named in two collapsed lists, the disconnected ones and the dead ends.
  * @param {CoreSummary} core - the core
- * @param {(text: string, cls?: string) => void} line - appends one line
+ * @param {(text: string) => void} line - appends one line
  * @param {HTMLElement} div - the element the lines go into
  */
 function coreLines(core, line, div) {
   figureLines(core.figures, line);
   const { loose } = core;
-  line(`⚠️ ${loose.n_disconnected} disconnected · ${loose.n_dead_end} dead ends`, "badges");
   div.append(
+    badgeLine(loose),
     looseList("Disconnected", loose.disconnected, "disconnected"),
     looseList("Dead ends", loose.dead_ends, "dead_ends"),
   );
@@ -372,7 +385,7 @@ function summaryOf(totals, picking) {
     coreLines(chosen, line, div);
   } else if (hasNoCore) {
     figureLines(totals.whole, line);
-    line(`⚠️ ${totals.whole.n_disconnected} disconnected · ${totals.whole.n_dead_end} dead ends`, "badges");
+    div.append(badgeLine(totals.whole));
   } else {
     throw new Error("unreachable: a design holds a core or none");
   }

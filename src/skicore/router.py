@@ -6,6 +6,7 @@ Automatic difficulty picks the feasible class whose run follows the sketch most 
 
 import math
 from dataclasses import dataclass
+from operator import itemgetter
 from typing import TypeAliasType, assert_never
 
 import numpy as np
@@ -455,10 +456,7 @@ def _search(
 ) -> tuple[F64, Ints] | None:
     """The bounded search that reaches an end state, or None when no end state is reachable.
 
-    The costs are reduced by the potential `rate` times the straight distance to the end, so a cost bound counts from
-    the start's potential. With no known path the bound grows from the cost floor by `factor` until an end settles,
-    settling only states below about `factor` times the cheapest; past the sum of all edge costs it is unbounded: an
-    unsettled end is unreachable.
+    A known path bounds the search by its own cost; with none the bound widens by `factor` until an end settles.
 
     Raises:
         ValueError: The known path is not within the bound it was costed at.
@@ -515,10 +513,9 @@ def _grown_limit(*, limit: float, past: bool) -> float:
 def _solve(*, cor: Corridor, weights: F64, known: Ints | None, rate: float, factor: float) -> _Solved | None:
     """The cheapest path for one grade weight, its cost per edge the class's fixed part plus the weighted grade part.
 
-    The search is A*: the costs are reduced by a consistent potential, `rate` times the straight distance to the end,
-    which keeps every cheapest path while the search settles only states whose cost plus potential stays within the
-    bound. States settle in cost order, so a search bounded by at least the cheapest cost settles every state of the
-    cheapest path at its exact cost and predecessor.
+    The search is A*: the consistent potential `rate` times the straight distance to the end keeps every cheapest path,
+    and states settle in cost order, so a bound of at least the cheapest cost settles every state of the cheapest path
+    at its exact cost and predecessor.
 
     Args:
         cor: The corridor.
@@ -838,33 +835,26 @@ def _route_classes(
     *, window: DemWindow, cor: Corridor, rules: Rules, classes: tuple[RunClass, ...]
 ) -> Done[RoutedRun] | Refusal:
     """The feasible class whose run lies closest to the sketch, or the refusal naming the closest certificate."""
-    feasible: list[RoutedRun] = []
-    certificate: dict[str, float | str] = {}
-    best_cert: float | None = None
-    for cls in classes:
-        res = route_class(window=window, cor=cor, run_class=cls, rules=rules, glide=False)
-        if isinstance(res.run, RoutedRun):
-            feasible.append(res.run)
-        elif res.run is None:
-            # The refusal names the class whose escalated search came closest to its cap.
-            if res.best_steep300 is not None and (best_cert is None or res.best_steep300 < best_cert):
-                best_cert = res.best_steep300
-                certificate = {
-                    "best": round(res.best_steep300, 1),
-                    "cap": round(rules.runs[cls].cap300, 1),
-                    "class": cls.value,
-                }
-            elif not (res.best_steep300 is not None and (best_cert is None or res.best_steep300 < best_cert)):
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
-        else:
-            assert_never(res.run)
+    routes = [(cls, route_class(window=window, cor=cor, run_class=cls, rules=rules, glide=False)) for cls in classes]
+    feasible = [res.run for _, res in routes if isinstance(res.run, RoutedRun)]
+    # The refusal names the class whose escalated search came closest to its cap, the first of equal ones.
+    certs = [(res.best_steep300, cls) for cls, res in routes if res.run is None and res.best_steep300 is not None]
     if not feasible:
-        return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail=certificate)
+        return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail=_certificate(certs=certs, rules=rules))
     elif feasible:
         return Done(value=min(feasible, key=lambda r: (r.deviation, RUN_CLASS_ORDER.index(r.routed_as))))
     else:
         msg = "unreachable: a class is feasible or none is"
         raise ValueError(msg)
+
+
+def _certificate(*, certs: list[tuple[float, RunClass]], rules: Rules) -> dict[str, float | str]:
+    """The closest a class's escalated search came to its cap, and that cap; empty where no search came near."""
+    closest = min(certs, key=itemgetter(0), default=None)
+    if closest is None:
+        return {}
+    elif isinstance(closest, tuple):
+        best, cls = closest
+        return {"best": round(best, 1), "cap": round(rules.runs[cls].cap300, 1), "class": cls.value}
+    else:
+        assert_never(closest)

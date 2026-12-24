@@ -25,13 +25,14 @@ const lassoMode = (method) => ({
       } else if (app.sketch.length >= MIN_LASSO) {
         const lasso = app.sketch;
         app.sketch = [];
-        // A new proposal set opens at its first proposal; a refusal keeps the open proposals and the one shown.
-        if ((await app.lassoTool(method, lasso)) !== null) {
+        // A new proposal set opens at its first proposal.
+        const reply = await app.lassoTool(method, lasso);
+        if (reply !== null) {
           app.proposal = 0;
-        } else if ((await app.lassoTool(method, lasso)) === null) {
-          // The other case leaves everything as it is.
+        } else if (reply === null) {
+          // A refusal keeps the open proposals and the one shown.
         } else {
-          throw new Error("unreachable: the condition holds or not");
+          throw new Error("unreachable: a lasso request is answered or refused");
         }
       } else {
         throw new Error("unreachable: a lasso closes or not");

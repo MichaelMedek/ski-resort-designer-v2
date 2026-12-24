@@ -8,7 +8,7 @@ from typing import Final, assert_never
 
 import numpy as np
 
-from skicore.constants import COORD_DECIMALS, PERCENT
+from skicore.constants import COORD_DECIMALS, M_PER_KM, PERCENT
 from skicore.cores import CoreGroup
 from skicore.derive import Derived
 from skicore.earthwork import SideCut
@@ -195,7 +195,7 @@ def _figures(*, model: Model, d: Derived, slopes: Collection[str], lifts: Collec
     """The summary figures of the given slopes and lifts."""
     km: dict[str, float] = {c.value: 0.0 for c in RUN_CLASS_ORDER}
     for sid in slopes:
-        km[d.slopes[sid].run_class.value] += d.slopes[sid].m.length / 1000.0
+        km[d.slopes[sid].run_class.value] += d.slopes[sid].m.length / M_PER_KM
     by_type = Counter(model.lifts[lid].lift_type.value for lid in lifts)
     nodes = {n for sid in slopes for n in model.slopes[sid].nodes}
     nodes |= {n for lid in lifts for n in (model.lifts[lid].bottom, model.lifts[lid].top)}

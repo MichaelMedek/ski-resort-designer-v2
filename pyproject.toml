@@ -16,6 +16,7 @@ dependencies = ["numpy==2.4.6", "scipy==1.18.0"]
 dev = [
     "pytest==9.2.0",
     "pytest-timeout==2.4.0",
+    "pytest-xdist==3.9.0",
     "pytest-cov==7.1.0",
     "hypothesis==6.177.1",
     "ruff==0.17.8",
@@ -115,7 +116,8 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-m 'not slow and not live' --timeout=900"
+# The suite runs on every core; work stealing balances its few long terrain tests against the many short ones.
+addopts = "-m 'not slow and not live' --timeout=900 -n auto --dist worksteal"
 markers = [
     "slow: backtest and other long-running regression runs",
     "live: needs network access to Hugging Face",

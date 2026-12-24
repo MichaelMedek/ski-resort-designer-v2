@@ -389,8 +389,7 @@ const setState = (state, isRenameOnly) => {
   app.state = state;
   dropGone(state);
   // The planner's loaded areas are the only record of what is loaded: an undone load forgets its areas, so loading them again fetches and imports them.
-  const areaIds = new Set(state.area_ids);
-  loaded.ids = areaIds;
+  loaded.ids = new Set(state.area_ids);
 };
 
 /**
@@ -412,9 +411,6 @@ const currentRoute = () => {
  */
 const ui = { sidebar: null, overlay: null };
 
-/**
- * Draw the sidebar, the panel, the map and the overlay from the app state.
- */
 /**
  * Give the keyboard back to the panel field of the same class as the one that held it, caret included, so a render while the user types (the background naming's) never takes the focus away.
  * @param {HTMLElement} panel - the panel
@@ -453,6 +449,9 @@ const keepingFocus = (panel, replace) => {
   }
 };
 
+/**
+ * Draw the sidebar, the panel, the map and the overlay from the app state.
+ */
 const render = () => {
   present(ui.sidebar, "the sidebar").render(app.busy);
   const panel = requireElement(document, "#panel-body", HTMLElement);
@@ -971,8 +970,8 @@ const growAt = async (edge) =>
   });
 
 /**
- * Whether the design holds anything a loaded design file would replace.
- * @returns {boolean} true while it holds a resort or a node
+ * Whether the design is empty, so a loaded design file replaces nothing.
+ * @returns {boolean} true while it holds no resort and no node
  */
 const isDesignEmpty = () => {
   const state = present(app.state, "the state");
@@ -988,18 +987,26 @@ const run = (work) => {
 };
 
 /**
+ * Clear the node selection once the planner applied a node request; a refusal keeps it.
+ * @param {object | null} reply - the reply, null for a refusal
+ */
+const clearNodesOnSuccess = (reply) => {
+  if (reply !== null) {
+    app.selectedNodes.clear();
+  } else if (reply === null) {
+    // A refusal keeps the selection.
+  } else {
+    throw new Error("unreachable: a node request is applied or refused");
+  }
+};
+
+/**
  * Request with the selected nodes and clear the selection once the planner did it.
  * @param {"merge_nodes" | "delete_nodes"} method - the node request
  */
 const nodesRequest = (method) => {
   run(async () => {
-    if ((await app.request(method, { node_ids: [...app.selectedNodes] }, null)) !== null) {
-      app.selectedNodes.clear();
-    } else if ((await app.request(method, { node_ids: [...app.selectedNodes] }, null)) === null) {
-      // The other case leaves everything as it is.
-    } else {
-      throw new Error("unreachable: the condition holds or not");
-    }
+    clearNodesOnSuccess(await app.request(method, { node_ids: [...app.selectedNodes] }, null));
   });
 };
 
@@ -1192,13 +1199,7 @@ function createActions() {
       whenConfirmed("Cut the connection between these two nodes?", () => {
         run(async () => {
           const [first, second] = app.selectedNodes;
-          if ((await app.request("cut_connection", { a: first, b: second }, null)) !== null) {
-            app.selectedNodes.clear();
-          } else if ((await app.request("cut_connection", { a: first, b: second }, null)) === null) {
-            // The other case leaves everything as it is.
-          } else {
-            throw new Error("unreachable: the condition holds or not");
-          }
+          clearNodesOnSuccess(await app.request("cut_connection", { a: first, b: second }, null));
         });
       });
     },
@@ -1412,7 +1413,7 @@ const boot = async () => {
   ui.overlay = createOverlay(view.map, (cursorState) => view.cursor(cursorState));
   await terrain.init(pinned.dem);
   app.index = parseIndex(await downloadJson({ url: `${pinned.areas}index.json`, onBytes: ignoreBytes, onSlow }));
-  // The planner names new objects after the places of the search index, so it boots with it.
+  // The planner names the summary's connected resorts after the search index and loads only its resorts, so it boots with it.
   const first = await rpc.call("boot", { index: app.index }, null);
   if (!hasState(first)) {
     throw new Error("boot answered without a state");

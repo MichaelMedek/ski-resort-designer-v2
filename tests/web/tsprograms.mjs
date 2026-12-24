@@ -61,7 +61,7 @@ const DECLARATIONS = new Map(
   ]),
 );
 
-export const CONFIGS = ["tsconfig.app.json", "tsconfig.worker.json", "tsconfig.node.json"];
+const CONFIGS = ["tsconfig.app.json", "tsconfig.worker.json", "tsconfig.node.json"];
 
 /**
  * Read one tsconfig next to this module.

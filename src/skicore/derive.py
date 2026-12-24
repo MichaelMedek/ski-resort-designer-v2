@@ -4,10 +4,10 @@
 It derives classes, lift geometry, graph, core flags, capacities, widths, names and stats.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import assert_never
+from typing import TypeVar, assert_never
 
 import numpy as np
 
@@ -40,6 +40,21 @@ from skicore.progress import Progress
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
 from skicore.width import run_widths
+
+K = TypeVar("K")
+V = TypeVar("V")
+
+
+def memoized(*, table: dict[K, V], key: K, make: Callable[[], V]) -> V:
+    """The table's value at the key, made and kept on its first use."""
+    known = key in table
+    if known:
+        return table[key]
+    elif not known:
+        table[key] = make()
+        return table[key]
+    else:
+        assert_never(known)
 
 
 @dataclass
@@ -153,21 +168,22 @@ def measure_line(*, coords: F64, window: DemWindow, rules: Rules, cache: DeriveC
         rules: The learned rules.
         cache: The session's derivation cache.
     """
-    key = _line_key(coords=coords)
-    if key not in cache.measures:
-        frame = frame_for(lonlat=coords[:, :2])
-        cache.measures[key] = measure(
-            window=window,
-            frame=frame,
-            xy=frame.xy_of(lonlat=coords[:, :2]),
-            gradient_h=rules.calibration.learn_gradient_m,
-        )
-    elif not (key not in cache.measures):
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return cache.measures[key]
+    return memoized(
+        table=cache.measures,
+        key=_line_key(coords=coords),
+        make=lambda: _measured_line(coords=coords, window=window, rules=rules),
+    )
+
+
+def _measured_line(*, coords: F64, window: DemWindow, rules: Rules) -> LineMeasure:
+    """A run line's measure in its own frame, made only on a cache miss."""
+    frame = frame_for(lonlat=coords[:, :2])
+    return measure(
+        window=window,
+        frame=frame,
+        xy=frame.xy_of(lonlat=coords[:, :2]),
+        gradient_h=rules.calibration.learn_gradient_m,
+    )
 
 
 def slope_class(*, slope: Slope, m: LineMeasure, rules: Rules) -> RunClass:
@@ -188,31 +204,31 @@ def _lift_key(*, lift: Lift, model: Model) -> tuple[str, bytes]:
 
 def lift_geometry(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache) -> LiftGeometry:
     """The lift as built from its stations; a stored lift always has a geometry (a real lift is never refused)."""
-    key = _lift_key(lift=lift, model=model)
-    if key not in cache.lifts:
-        geo = build(
-            line=LiftLine(
-                a=model.nodes[lift.bottom].lonlat,
-                b=model.nodes[lift.top].lonlat,
-                lift_type=lift.lift_type,
-                origin=lift.origin,
-            ),
-            window=window,
-            rules=rules,
-        )
-        if geo.kind == Outcome.REFUSED:
-            msg = f"stored lift {lift.id} cannot be built: {geo.reason}"
-            raise ContractError(msg)
-        elif geo.kind == Outcome.DONE:
-            cache.lifts[key] = geo.value
-        else:
-            assert_never(geo)
-    elif not (key not in cache.lifts):
-        pass  # the other case leaves everything as it is
+    return memoized(
+        table=cache.lifts,
+        key=_lift_key(lift=lift, model=model),
+        make=lambda: _built_lift(lift=lift, model=model, window=window, rules=rules),
+    )
+
+
+def _built_lift(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) -> LiftGeometry:
+    geo = build(
+        line=LiftLine(
+            a=model.nodes[lift.bottom].lonlat,
+            b=model.nodes[lift.top].lonlat,
+            lift_type=lift.lift_type,
+            origin=lift.origin,
+        ),
+        window=window,
+        rules=rules,
+    )
+    if geo.kind == Outcome.REFUSED:
+        msg = f"stored lift {lift.id} cannot be built: {geo.reason}"
+        raise ContractError(msg)
+    elif geo.kind == Outcome.DONE:
+        return geo.value
     else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
-    return cache.lifts[key]
+        assert_never(geo)
 
 
 def _prune(*, cache: DeriveCache, model: Model) -> None:
@@ -354,8 +370,7 @@ def heavy_earthwork(*, slope: Slope, m: LineMeasure, run_class: RunClass, rules:
     """The side cut of a slope off its mapped line that needs unrealistic earthwork anywhere; else None.
 
     Unrealistic earthwork is rare on real runs, so the warning marks slopes built across a sidehill; a real slope on its
-    mapped line is built as mapped and never carries it, and a generated one carries it on the short stretches its gate
-    allows.
+    mapped line is built as mapped and never carries it.
 
     Args:
         slope: The slope.

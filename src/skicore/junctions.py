@@ -24,8 +24,12 @@ from skicore.terrain import DemWindow, elevation
 Ints = NDArray[np.intp]
 
 
-def _starts(*, counts: Ints) -> Ints:
-    """The offset of each group in a concatenation of groups of the given sizes."""
+def starts(*, counts: Ints) -> Ints:
+    """The offset of each group in a concatenation of groups of the given sizes.
+
+    Args:
+        counts: The group sizes.
+    """
     return np.asarray(np.cumsum(counts) - counts, dtype=np.intp)
 
 
@@ -39,7 +43,7 @@ def ranks(*, counts: Ints) -> Ints:
         0, 1, ... within each group, groups one after the other.
     """
     total = int(np.sum(counts))
-    return np.asarray(np.arange(total, dtype=np.intp) - np.repeat(_starts(counts=counts), counts), dtype=np.intp)
+    return np.asarray(np.arange(total, dtype=np.intp) - np.repeat(starts(counts=counts), counts), dtype=np.intp)
 
 
 # A slope is immutable and every graph build measures each slope again, so its arc lengths are computed once.
@@ -124,7 +128,7 @@ def runs_of(*, model: Model, index: Mapping[str, int]) -> Runs:
     """
     slopes = list(model.slopes.values())
     n_vert = np.asarray([len(s.coords) for s in slopes], dtype=np.intp)
-    first = _starts(counts=n_vert)
+    first = starts(counts=n_vert)
     seg_run = np.repeat(np.arange(len(slopes), dtype=np.intp), n_vert - 1)
     seg_v = np.asarray(first[seg_run] + ranks(counts=n_vert - 1), dtype=np.intp)
     coords = np.concatenate([np.zeros((0, 3)), *(s.coords for s in slopes)])

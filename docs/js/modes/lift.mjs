@@ -1,4 +1,4 @@
-// 🎿 💺 🚡 🚠: two clicks in any order send one place_lift request with the active type.
+// 🎿 💺 🚡 🚠 🚞: two clicks in any order send one place_lift request with the active type.
 import { lngLatOf } from "./common.mjs";
 
 /**

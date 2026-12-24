@@ -42,6 +42,13 @@ class Ground:
     knot_z: F64  # terrain height at each knot, m
     mid_z: F64  # terrain height in the middle of each piece between neighbouring knots, m
 
+    def piece(self, *, k: Ints) -> tuple[F64, F64, F64, F64, F64]:
+        """Each piece's start, length and quadratic h0 + beta t + gamma t^2 on the share t along it, m."""
+        lo, hi = self.knot_s[k], self.knot_s[k + 1]
+        h0, h1, hm = self.knot_z[k], self.knot_z[k + 1], self.mid_z[k]
+        gamma = 2.0 * (h0 + h1 - 2.0 * hm)
+        return lo, hi - lo, h0, h1 - h0 - gamma, gamma
+
 
 @dataclass(frozen=True, eq=False)
 class PylonSolution:
@@ -56,11 +63,9 @@ class PylonSolution:
 def _quadratic(*, ground: Ground, x: F64) -> tuple[Ints, F64]:
     """The piece holding each position and the exact terrain height there."""
     k = np.clip(np.searchsorted(ground.knot_s, x, side="right") - 1, 0, ground.knot_s.size - 2)
-    lo, hi = ground.knot_s[k], ground.knot_s[k + 1]
-    h0, h1, hm = ground.knot_z[k], ground.knot_z[k + 1], ground.mid_z[k]
-    gamma = 2.0 * (h0 + h1 - 2.0 * hm)
-    t = (x - lo) / (hi - lo)
-    return k, np.asarray(h0 + (h1 - h0 - gamma) * t + gamma * t * t)
+    lo, length, h0, beta, gamma = ground.piece(k=k)
+    t = (x - lo) / length
+    return k, np.asarray(h0 + beta * t + gamma * t * t)
 
 
 def _with_knots(*, ground: Ground, extra: F64) -> Ground:
@@ -185,12 +190,8 @@ def _span_pieces(*, ground: Ground, spans: _Spans, sag: float) -> tuple[Ints, _P
     counts = spans.j - spans.i
     span = np.repeat(np.arange(spans.i.size, dtype=np.intp), counts)
     k = spans.i[span] + ranks(counts=counts)
-    lo, hi = ground.knot_s[k], ground.knot_s[k + 1]
-    h0, h1, hm = ground.knot_z[k], ground.knot_z[k + 1], ground.mid_z[k]
-    gamma = 2.0 * (h0 + h1 - 2.0 * hm)
-    return span, _Pieces(
-        lo=lo, length=hi - lo, h0=h0, beta=h1 - h0 - gamma, gamma=gamma, a=a[span], x_m=x_m[span], z_c=z_c[span]
-    )
+    lo, length, h0, beta, gamma = ground.piece(k=k)
+    return span, _Pieces(lo=lo, length=length, h0=h0, beta=beta, gamma=gamma, a=a[span], x_m=x_m[span], z_c=z_c[span])
 
 
 def _holding(*, ground: Ground, spans: _Spans, lift_type: LiftType) -> NDArray[np.bool_]:

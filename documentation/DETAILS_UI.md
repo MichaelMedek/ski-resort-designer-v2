@@ -111,13 +111,13 @@ The sketch is a **guide, not a rail**. The planner routes a realistic descending
 
 ![Finished slope](images/slope-finished.jpg)
 
-*The finished slope, selected: the planner made it red from the terrain and named it Gampen - Höllspitz after the places nearest it; it is not yet joined to a lift, so it carries the two connectivity warnings, and its sidehill stretch the heavy-earthwork warning with the vertical side cut it needs.*
+*The finished slope, selected: the planner made it red from the terrain and named it after the place nearest its start or its end; it is not yet joined to a lift, so it carries the two connectivity warnings, and its sidehill stretch the heavy-earthwork warning with the vertical side cut it needs.*
 
 You do not pick a colour while drawing. The planner tries every difficulty and keeps the **one whose run follows your sketch most closely**; on a tie, the easier one wins. The colour you see is then measured from the terrain the run actually crosses. You can set a different difficulty afterwards with ✏️ Edit.
 
 If no difficulty can produce a slope near your sketch, no slope is created and the right panel names the least steep 300 m section the planner found, for example "the least steep 300 m section found is 30.4 %, cap 20.0 %".
 A sketch too long to route in the browser is refused, and the panel asks for a shorter one.
-No slope is ever built steeper over 300 m than the black limit, because there is no difficulty above black and such a slope is no piste: a sketch that only such a line can follow creates no slope and the right panel names the least steep 300 m section found and the cap, and an edit that would make a slope steeper than the black limit and steeper than it was is refused, and the right panel names its steepness and the limit.
+No slope is ever built steeper over 300 m than the black limit, because there is no difficulty above black and such a slope is no piste: an edit that would make a slope steeper than the black limit and steeper than it was is refused, and the right panel names its steepness and the limit.
 A mapped run keeps its mapped line and difficulty however steep it is, and a drag that leaves a mapped run beyond the black limit no steeper than it was is applied, so real runs stay as they are.
 
 | Class | Meaning |
@@ -242,7 +242,7 @@ While a lift is selected, click another type button. Pylons, cable and capacity 
 
 ![Lift details panel](images/lift-details.jpg)
 
-*The chairlift built from the bottom to the top of the sketched slope, selected: named Gampenlift after the place at its top station, 311 m of rise on 8 pylons, 2,000 persons per hour estimated from its carriers, and its profile of terrain, cable and pylons.*
+*The chairlift built from the bottom to the top of the sketched slope, selected: named after the place nearest its top station, 311 m of rise on 8 pylons, 2,000 persons per hour estimated from its carriers, and its profile of terrain, cable and pylons.*
 
 | Metric | Description |
 |---|---|
@@ -416,14 +416,14 @@ Click anywhere on a slope to drop a new node there, for example to branch a new 
 
 A route never leaves a slope to come back to it farther down: where two slopes cross or touch, it stays on the slope it is on.
 The difficulty selector means "use only slopes up to this colour". So "shortest, max red" really is the shortest route over blue and red slopes.
-Browse routes with **◀ ▶**.
+Browse the two criteria with **◀ ▶**.
 The map draws the selected route as one thick, semi-transparent line that traces its slopes and lifts, 60 m wide and never thinner than 6 pixels with rounded ends, so it reads as an overlay wider than any piste, floating 100 m above the pistes and lifts it follows.
 Its colour names its criterion: bright cyan for the fewest lifts and bright gold for the shortest slope; a route that wins both criteria is cyan.
 The right panel shows a swatch in the route's colour, then what the route is best for and the difficulty it was planned with (for example "Best for: fewest lifts, shortest slope · max red"), then its lift rides and distance skied, then the route as legs.
 A lift leg shows the lift's type icon and name; a gondola, aerial tram or funicular ridden downhill shows as **(down)** and counts as a lift ride, separately from a ride up the same lift.
 The slopes between two lifts are one leg that names up to three of them, each after its difficulty's dot, followed by **…** when the leg has more.
 A walk between stations and slopes shows in its leg as **🚶 Walk** and is drawn on the route as a straight line from where you set off to where you arrive, so a route that is only a walk still shows its whole way.
-When no difficulty has a route, the panel says why: the two nodes lie in networks that nothing joins, or the end can only be reached the other way, for example uphill where no lift goes.
+When no difficulty has a route, the panel says why: the two nodes lie in networks that nothing joins, the end can only be reached the other way, for example uphill where no lift goes, or the two share a network in which nothing leads from one to the other either way.
 
 ---
 
