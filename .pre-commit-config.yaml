@@ -92,3 +92,11 @@ repos:
         language: system
         files: (\.(mjs|d\.ts)$|^tests/web/(tsconfig\..*|package)\.json$)
         pass_filenames: false
+      - id: markdown-math
+        name: markdown math renders on GitHub
+        description: Every macro is one GitHub's math renderer is proven to render, and no markdown pitfall breaks the math.
+        entry: .venv/bin/python scripts/check_markdown_math.py
+        language: system
+        files: \.md$
+        # Agent tooling is not linted (CLAUDE.md), and installed packages are not the repository's own prose.
+        exclude: (^\.claude/|(^|/)node_modules/)
