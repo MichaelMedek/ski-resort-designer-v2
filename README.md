@@ -78,13 +78,13 @@ tests/          pytest + node --test + Playwright
 rules.json      learned and theory-derived parameters
 ```
 
-Set up, test and run locally (Python 3.14, the version the vendored Pyodide ships, and Node 22+):
+Set up, test and run locally with uv (Python 3.14, the version the vendored Pyodide ships, and Node 26); every push and pull request runs the same gates in the test workflow on GitHub:
 
 ```bash
-python3.14 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,data]" && (cd tests/web && npm ci) && pre-commit install
+uv sync --extra dev --extra data && source .venv/bin/activate   # the locked dependencies of uv.lock, as the test workflow installs them
+(cd tests/web && npm ci) && pre-commit install
 pre-commit run --all-files               # the single lint gate: ruff (all rules), strict mypy, eslint, strict tsc --checkJs, prettier, file checks
-pytest                                   # planner, contracts, the worker protocol and the three must-join connections; needs the cached DEM and data/hf, and names their download if missing
+pytest                                   # planner, contracts, the worker protocol and the three must-join connections, on every core; needs the cached DEM and data/hf, and names their download if missing
 pytest -m slow                           # the backtest regression, every learning and validation domain loading, and the named real-resort network cases
 cd tests/web && npx playwright install chrome
 npm test                                 # web modules, the TIFF-LZW decoder against geotiff.js, and the route-pool scheduling
@@ -98,7 +98,6 @@ cd ../.. && python3 -m http.server 8000 --directory docs  # the static app as Gi
 Rebuild the data on your own machine (nothing runs on a schedule). The place layer reads the 18 Geofabrik extracts the build lists, 7.3 GB, from `data/src/osm`; a build that misses one stops and prints the `curl` command of every extract and its polygon, for example `curl -L -o data/src/osm/austria-latest.osm.pbf https://download.geofabrik.de/europe/austria-latest.osm.pbf` and `curl -L -o data/src/osm/austria.poly https://download.geofabrik.de/europe/austria.poly`.
 
 ```bash
-pip install -e '.[data]'                  # the laptop-only build tools, pyosmium among them
 python scripts/build_data.py             # alpinfans PMTiles + OSM extracts → data/hf, with the quality figures
 python scripts/build_data.py --upload    # publish data/hf to the Hugging Face dataset (needs `hf auth login`)
 cd scripts && python learn.py  # learn rules.json from the learning resorts

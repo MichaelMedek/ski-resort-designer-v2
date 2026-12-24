@@ -1,0 +1,138 @@
+# The tests on every push and pull request; it never deploys (GitHub Pages serves main /docs as is).
+# pre-commit gates every test; the Hugging Face data downloads meanwhile, so the tests without data start first.
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The DEM cache and the dataset snapshot live in the workspace, where the tests and the e2e routes read them.
+  SKIRESORT_DATA_ROOT: ${{ github.workspace }}/.skiresort-data
+  # One BLAS thread per test worker, so the xdist workers do not compete for the cores.
+  OMP_NUM_THREADS: "1"
+  UV_FROZEN: "1"
+
+jobs:
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: tests/web/package-lock.json
+      - run: uv sync --extra dev --extra data
+      - run: npm ci --prefix tests/web
+      - run: uv run pre-commit run --all-files --show-diff-on-failure
+
+  data:
+    # Only what the tests read: the published EuroDEM file and the dataset snapshot, cached by their Hugging Face revisions.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      key: ${{ steps.revisions.outputs.key }}
+    steps:
+      - id: revisions
+        run: |
+          dem=$(curl -sf https://huggingface.co/api/datasets/MichaelMedek/alps_eurodem | jq -r .sha)
+          areas=$(curl -sf https://huggingface.co/api/datasets/MichaelMedek/alpinfans_ski_areas | jq -r .sha)
+          echo "key=hf-data-$dem-$areas" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .skiresort-data
+            data/hf
+          key: ${{ steps.revisions.outputs.key }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .skiresort-data/data
+          curl -sfL --retry 3 -o .skiresort-data/data/alps_dem.tif https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif
+          uvx --from huggingface_hub==2.8.0 hf download MichaelMedek/alpinfans_ski_areas --repo-type dataset --local-dir data/hf
+
+  unit-js:
+    # The tests that need no data run as soon as pre-commit passed, while the data may still download.
+    needs: pre-commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: tests/web/package-lock.json
+      - run: npm ci --prefix tests/web
+      - run: npm test --prefix tests/web
+
+  pytest:
+    needs: [pre-commit, data]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .skiresort-data
+            data/hf
+          key: ${{ needs.data.outputs.key }}
+          fail-on-cache-miss: true
+      - run: uv sync --extra dev
+      - run: uv run pytest --splits 8 --group ${{ matrix.group }}
+
+  e2e:
+    needs: [pre-commit, data]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: tests/web/package-lock.json
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            .skiresort-data
+            data/hf
+          key: ${{ needs.data.outputs.key }}
+          fail-on-cache-miss: true
+      - run: npm ci
+        working-directory: tests/web
+      - run: npx playwright test --shard=${{ matrix.shard }}/3
+        working-directory: tests/web
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-${{ matrix.shard }}
+          path: tests/web/test-results

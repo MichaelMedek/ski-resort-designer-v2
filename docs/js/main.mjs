@@ -456,10 +456,21 @@ const keepingFocus = (panel, replace) => {
 };
 
 /**
+ * Whether the design is empty, so a loaded design file replaces nothing.
+ * @returns {boolean} true while it holds no resort and no node
+ */
+const isDesignEmpty = () => {
+  const state = present(app.state, "the state");
+  return state.resort_ids.length === 0 && state.nodes.length === 0;
+};
+
+/**
  * Draw the sidebar, the panel, the map and the overlay from the app state.
  */
 const render = () => {
   present(ui.sidebar, "the sidebar").render(app.busy);
+  // Until a resort is loaded the map is empty, so the centred card says how to start.
+  requireElement(document, "#welcome", HTMLElement).hidden = !isDesignEmpty();
   const panel = requireElement(document, "#panel-body", HTMLElement);
   const content = panelContent(app, app.busy);
   keepingFocus(panel, () => {
@@ -974,15 +985,6 @@ const growAt = async (edge) =>
     const win = plannerTerrain(await terrain.edge(edge));
     await app.request("set_dem", { dem_meta: win.meta }, win.values);
   });
-
-/**
- * Whether the design is empty, so a loaded design file replaces nothing.
- * @returns {boolean} true while it holds no resort and no node
- */
-const isDesignEmpty = () => {
-  const state = present(app.state, "the state");
-  return state.resort_ids.length === 0 && state.nodes.length === 0;
-};
 
 /**
  * Run an action without waiting for it; a failure inside it reaches the crash screen through act.

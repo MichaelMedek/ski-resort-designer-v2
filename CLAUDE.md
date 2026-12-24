@@ -24,6 +24,8 @@ Repository layout:
 | `scripts/` | Standalone laptop tools: `build_data`, `learn` (with `calibrate`), `backtest`, `make_fixtures`, `vendor_runtime`; `sets` holds the reproducible learning and validation sets and `connect_cases.json` the must-join connections. Never shipped, never scheduled. |
 | `tests/` | pytest (package, contracts, backtest regression), committed fixtures, and the web toolchain in `tests/web`: `node --test`, Playwright and the lint and type-check configs (the root `eslint.config.mjs` only re-exports its lint config). |
 | `rules.json` | Learned and theory-derived parameters, versioned; re-learning is a reviewed commit. |
+| `.github/workflows/` | The test workflow; it never deploys. |
+| `uv.lock` | The locked Python dependencies the test workflow installs. |
 
 ## Product rules (binding)
 
@@ -45,7 +47,7 @@ Repository layout:
 - **Every lift has valid pylons.** Every lift longer than three minimum pylon spacings has a strictly valid pylon layout with its cable above the ground everywhere; only a shorter real lift may keep its straight station-to-station cable.
 - **Hard time limits.** In the browser Connect finishes within 15 s and Extend over a valley the size of the Fimbatal within 30 s.
 - **One public page, no server state.** Everyone uses the same GitHub Pages site; each user saves and loads their own design files, independent of how many people use the site at once.
-- **Everything lives on `main`.** GitHub Pages deploys from branch `main`, folder `/docs`; there is no other branch and no build step. A GitHub Actions workflow is allowed only where technically needed and never to bypass this publishing setup. Data is built and uploaded on the owner's laptop by `scripts/`, run by hand; nothing runs on a schedule.
+- **Everything lives on `main`.** GitHub Pages deploys from branch `main`, folder `/docs`; there is no other branch and no build step. The one GitHub Actions workflow, the test workflow, runs on push and pull request and never deploys or bypasses this publishing setup. Data is built and uploaded on the owner's laptop by `scripts/`, run by hand; nothing runs on a schedule.
 
 ## Data contracts
 
@@ -90,7 +92,7 @@ Repository layout:
 - Playwright e2e uses real mouse input and serves CDN, HF and tile requests from local fixtures via `page.route` ("test only what you control"), plus one separate live-network smoke test. Waits key on an action-completion counter, never on status text.
 - The acceptance bar every change keeps, besides the regression thresholds: the data build gives a median stitched lift length ÷ alpinfans `length` of at least 0.99 and at most 2 % fragmented lifts; the browser TIFF-LZW decoder is bit-exact against geotiff.js on a test window; a property test shows that no hub link ever points uphill; the e2e suite covers search → load, a slope with any number of points, a lift of each type, a type change, an edit of name, difficulty and capacity, a node drag with linked runs following, a node move by mouse click and by touch tap, lasso connect and extend → accept, a save/load round trip, the route planner and undo, with 0 console errors, no main-thread task over 200 ms during planning, the crash screen on an injected contract violation, no crash on fuzzed valid drags and clicks, and a progress bar that advances monotonically.
 - Hygiene: `docs/` contains no validation, backtest or debug artefact, and the app shows the attribution for OpenStreetMap, OpenSkiMap and alpinfans (ODbL), OpenTopoMap (CC-BY-SA) and EuroDEM (© EuroGeographics).
-- Everything runs locally; there is no CI service.
+- The test workflow runs the same gates on GitHub: pre-commit first, which every test waits for, while only the data the tests read (the EuroDEM file and the dataset snapshot) downloads from Hugging Face in parallel, cached by their revisions; the tests that need no data start as soon as pre-commit passes, and pytest and Playwright run sharded once the data is there. Python dependencies install from `uv.lock`. The laptop run stays the gate before every commit.
 
 ## Workspace safety
 
