@@ -12,7 +12,7 @@ from typing import TypeVar, assert_never, cast
 import numpy as np
 import pytest
 from backtest import mix_most, proposed_shared_pistes
-from conftest import J, call, load_area, load_window, loaded_session
+from conftest import J, call, load_area, load_window, loaded_session, shared_fixture
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import shortest_path
 from scipy.spatial import cKDTree
@@ -130,7 +130,7 @@ def lasso_of(*, name: str, shrink: float) -> list[list[float]]:
     ]
 
 
-@pytest.fixture(scope="module")
+@shared_fixture
 def extended(rules_text: str) -> tuple[Session, J, list[list[float]], Recorder]:
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
     rec = Recorder(events=[])
@@ -383,7 +383,7 @@ def pair_session(*, rules_text: str) -> Session:
     )
 
 
-@pytest.fixture(scope="module")
+@shared_fixture
 def connected(rules_text: str) -> tuple[Session, J, list[list[float]]]:
     s = pair_session(rules_text=rules_text)
     lasso = lasso_of(name="pair", shrink=0.15)
@@ -1446,7 +1446,7 @@ def test_a_system_the_gate_refuses_only_for_a_further_run_keeps_its_own_runs_and
     assert [(r.start, r.end) for r in ctx.proposals[0].runs] == [(r.start, r.end) for r in own.runs]
 
 
-@pytest.fixture(scope="module")
+@shared_fixture
 def accepted(rules_text: str) -> tuple[Session, Model, list[list[float]]]:
     """The hochzeiger design with every proposal of its extension accepted, the design before and the lasso.
 

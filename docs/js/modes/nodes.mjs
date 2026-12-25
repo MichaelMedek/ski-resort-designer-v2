@@ -1,4 +1,4 @@
-// 🔗 Node editor: click or tap nodes to select them; drag a node with the mouse, or a selected node with a finger, to move it; with one node selected, a click or tap elsewhere moves it there; with none selected, a click on a slope inserts a node there. A drag released outside the map moves nothing and puts the node back.
+// 🔗 Node editor: click or tap nodes to select them; drag a node with the mouse, or a selected node with a finger, to move it; a click on a slope beside every node inserts a node there. A drag released outside the map moves nothing and puts the node back.
 import { lngLatOf, nodeAt, slopeAt, viewOf } from "./common.mjs";
 import { unreachable } from "../strict.mjs";
 
@@ -164,29 +164,20 @@ const toggleSelection = (app, node) => {
 };
 
 /**
- * A click or tap beside every node: it moves the one selected node there, or with none selected inserts a node on the slope it lands on.
+ * A click or tap beside every node inserts a node on the slope it lands on.
  * @param {App} app - the app
  * @param {MapMouseEvent} event - the click
  */
 const clickBesideNodes = (app, event) => {
-  const [only, ...more] = app.selectedNodes;
-  if (only !== undefined && more.length === 0) {
-    moveNode(app, only, lngLatOf(event));
-  } else if (only === undefined) {
-    const slope = slopeAt(app, event);
-    if (slope === null) {
-      // A click beside every slope inserts nothing.
-    } else if (typeof slope === "string") {
-      void app.act(async () => {
-        await app.request("insert_node", { object_id: slope, at: lngLatOf(event) }, null);
-      });
-    } else {
-      throw unreachable(slope);
-    }
-  } else if (more.length > 0) {
-    // Several selected nodes wait for Merge, Delete or Cut; a click beside them changes nothing.
+  const slope = slopeAt(app, event);
+  if (slope === null) {
+    // A click beside every slope inserts nothing.
+  } else if (typeof slope === "string") {
+    void app.act(async () => {
+      await app.request("insert_node", { object_id: slope, at: lngLatOf(event) }, null);
+    });
   } else {
-    throw new Error("unreachable: none, one or several nodes are selected");
+    throw unreachable(slope);
   }
 };
 

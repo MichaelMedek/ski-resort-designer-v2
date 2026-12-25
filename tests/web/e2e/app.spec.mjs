@@ -1549,30 +1549,22 @@ test("a click on each edge of the loaded terrain loads the next range beyond it 
 });
 
 /**
- * Select the first junction with one input, then move it with a second input beside it, and check the move.
+ * Select the first junction with one input, and check it is the one selected node.
  * @param {Page} page - the app page
  * @param {(point: ScreenPoint) => Promise<void>} input - one click or tap at a screen point
  */
-const selectThenMove = async (page, input) => {
+const selectJunction = async (page, input) => {
   await searchAndLoad(page, GRUENTEN);
   await enterMode(page, "🔗 Node editor");
-  const state = await appState(page);
-  const junction = firstJunction(state);
+  const junction = firstJunction(await appState(page));
   const point = await project(page, junction.lon, junction.lat);
   await act(page, async () => input(point));
   expect((await stableSnapshot(page)).selectedNodes).toEqual([junction.id]);
-  await act(page, async () => input({ x: point.x + 40, y: point.y + 20 }));
-  const moved = await appState(page);
-  expect(moved.version).toBeGreaterThan(state.version);
-  const after = nodeById(new Map(moved.nodes.map((node) => [node.id, node])), junction.id);
-  expect([after.lon, after.lat]).not.toEqual([junction.lon, junction.lat]);
 };
 
-test("node editor without dragging: a click selects a node and a click beside it moves it there; Close leaves the tool; the menu folds", async ({
-  page,
-}) => {
+test("node editor: a click selects a node; Close leaves the tool; the menu folds", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await selectThenMove(page, async (point) => clickAt(page, point));
+  await selectJunction(page, async (point) => clickAt(page, point));
   await act(page, async () => page.locator("#panel-body").getByRole("button", { name: "✖️ Close" }).click());
   expect((await stableSnapshot(page)).mode).toBeNull();
   await page.locator("#fold").click();
@@ -1688,9 +1680,9 @@ test("a selected node is drawn larger and filled in the accent colour, and a lif
 test.describe("on a touch screen", () => {
   test.use({ hasTouch: true });
 
-  test("a tap selects a node and a tap beside it moves it there", async ({ page }) => {
+  test("a tap selects a node", async ({ page }) => {
     const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-    await selectThenMove(page, async (point) => page.touchscreen.tap(point.x, point.y));
+    await selectJunction(page, async (point) => page.touchscreen.tap(point.x, point.y));
     await expectHealthy(page, errors);
   });
 });

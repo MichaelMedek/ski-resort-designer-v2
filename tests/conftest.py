@@ -3,9 +3,9 @@
 
 import json
 import sys
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
-from typing import assert_never
+from typing import ParamSpec, TypeVar, assert_never
 
 import numpy as np
 import pytest
@@ -18,6 +18,8 @@ from skicore.rules import Rules, load_rules
 from skicore.terrain import DemRect, DemWindow
 from skicore.terrain_file import cache_path
 
+P = ParamSpec("P")
+T = TypeVar("T")
 ROOT = Path(__file__).resolve().parents[1]
 FIX = ROOT / "tests" / "fixtures"
 HF_DATA = ROOT / "data" / "hf"
@@ -62,6 +64,45 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 
 
 sys.path.insert(0, str(ROOT / "scripts"))
+
+# The module fixtures every test that uses one shares; each is a Hochzeiger Extend, accept or Connect of minutes.
+SHARED_FIXTURES: set[str] = set()
+
+
+def shared_fixture(function: Callable[P, T]) -> object:
+    """A module fixture whose tests run on one xdist worker, so `--dist loadgroup` builds it once per run.
+
+    Args:
+        function: The fixture function.
+    """
+    SHARED_FIXTURES.add(function.__name__)
+    return pytest.fixture(scope="module")(function)
+
+
+def _linked(*, sets: list[frozenset[str]]) -> list[frozenset[str]]:
+    """The unions of the sets that share a member, directly or through further sets."""
+    out: list[frozenset[str]] = []
+    for names in sets:
+        touching = [c for c in out if c & names]
+        out = [*(c for c in out if not c & names), names.union(*touching)]
+    return out
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Every test of a shared fixture joins one xdist group with the other tests of its file that use it.
+
+    A test that uses several links their groups, so each shared fixture is built once per run, not once per worker.
+    """
+    used = [
+        (item, item.path.name, frozenset(item.fixturenames) & SHARED_FIXTURES)
+        for item in items
+        if isinstance(item, pytest.Function)
+    ]
+    shared = [(item, file, names) for item, file, names in used if names]
+    groups = {file: _linked(sets=[n for _, f, n in shared if f == file]) for file in {f for _, f, _ in shared}}
+    for item, file, names in shared:
+        group = next(g for g in groups[file] if names <= g)
+        item.add_marker(pytest.mark.xdist_group(name=f"{file}:{'+'.join(sorted(group))}"))
 
 
 class J:

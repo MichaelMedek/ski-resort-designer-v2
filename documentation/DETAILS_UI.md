@@ -288,7 +288,7 @@ Proposals stay until you accept or discard them or draw a new lasso, which asks 
 
 Click **🔗 Node editor** to show every node; click or tap a node to select or deselect it. **✖️ Close**, the tool's button again or another tool's button leaves it.
 
-- **Move:** drag a node with the left mouse button, or a selected node with one finger, or select one node and click where it goes. Every lift ending there is rebuilt and every slope through it re-routed at its difficulty, a harder one only where its own no longer reaches. A slope that can no longer descend to the new place stays as it was and detaches; objects joined only by a walk stay put. A drop near another node or slope snaps there by the snap rule, and is refused when nothing at the dragged node can follow it.
+- **Move:** drag a node with the left mouse button, or a selected node with one finger. Every lift ending there is rebuilt and every slope through it re-routed at its difficulty, a harder one only where its own no longer reaches. A slope that can no longer descend to the new place stays as it was and detaches; objects joined only by a walk stay put. A drop near another node or slope snaps there by the snap rule, and is refused when nothing at the dragged node can follow it.
 - **🔗 Merge:** select several nodes to collapse them to their median position; refused where a slope cannot descend there, where the nodes lie farther apart than the longest real walk, where it would turn a path into a loop or join a lift's two stations.
 - **🗑️ Delete node(s):** after you confirm, an interior node of a slope fuses its two parts and an end node trims that end; lift stations, shared junctions and single-segment paths are deleted with their lift or slope instead.
 - **✂️ Cut:** select two neighbouring nodes to remove the segment between them, after you confirm.
@@ -351,5 +351,5 @@ Gaps in the real map data are no errors and show as object warnings.
 | Place a lift | Two clicks in a lift mode |
 | Draw a lasso | Clicks in 🤝 or 🪄 mode, double-click closes |
 | Select | Click an object, or a node in 🔗 mode |
-| Move a node | Drag it in 🔗 mode, or select it and click where it goes |
+| Move a node | Drag it in 🔗 mode; on a touch screen select it first |
 | Load more terrain | Click an edge of the loaded terrain |

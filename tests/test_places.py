@@ -5,7 +5,17 @@ import json
 
 import numpy as np
 import pytest
-from conftest import booted_session, call, load_area, load_index, load_window, loaded_session, meta_of, no_progress
+from conftest import (
+    booted_session,
+    call,
+    load_area,
+    load_index,
+    load_window,
+    loaded_session,
+    meta_of,
+    no_progress,
+    shared_fixture,
+)
 from test_propose import lasso_of
 
 from skicore.api import Session, new_session
@@ -316,7 +326,7 @@ def _placeholder_names(*, s: Session) -> dict[str, str | None]:
     return slopes | {k: x.name for k, x in s.model.lifts.items() if x.placeholder}
 
 
-@pytest.fixture(scope="module")
+@shared_fixture
 def accepted(rules_text: str) -> tuple[Session, list[str], dict[str, str]]:
     """A Hochzeiger extension accepted whole: the session, the new object ids and the names the accept answered."""
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))

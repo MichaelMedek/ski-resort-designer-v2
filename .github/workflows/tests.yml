@@ -111,5 +111,9 @@ jobs:
           fail-on-cache-miss: true
       # The data extra too: the data-build tests import scripts/build_data and its tile readers.
       - run: uv sync --extra dev --extra data
-      # The 8 shards split the suite by test count.
-      - run: uv run pytest --splits 8 --group ${{ matrix.group }}
+      # The 8 shards split the suite by test count, dealing the tests out in turn so no shard takes a whole module of
+      # long Extend tests. On the 4 cores of a shard the tests of one shared fixture run on one worker, which builds
+      # that Extend once, where the laptop's many cores steal work; each test logs its own line, the slowest at the end.
+      - run: >-
+          uv run pytest --splits 8 --group ${{ matrix.group }} --splitting-algorithm least_duration --dist loadgroup
+          -v --durations=20

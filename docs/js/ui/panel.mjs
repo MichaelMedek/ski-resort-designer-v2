@@ -670,7 +670,7 @@ const nodesView = (app, busy) => {
   const out = [
     modeHeader("🔗 Node editor", app),
     hint(
-      "Click or tap nodes to select them. Drag a node, or with one node selected click or tap where it should go, to move it. With no node selected, click a slope to add a node on it.",
+      "Click or tap nodes to select them. Drag a node to move it; on a touch screen, select it first. Click a slope to add a node on it.",
     ),
     h("p", {}, nodeCount(count)),
     h(
