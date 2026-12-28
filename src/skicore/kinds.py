@@ -235,15 +235,17 @@ class StationRole(StrEnum):
 
 
 class SiteMeasure(StrEnum):
-    """The measures of a station's site whose learned support gates a proposed station and whose tails rank it."""
+    """The measures of a station's site whose learned support gates a proposed station and whose tails rank it.
 
-    STEEPEST = "steepest"  # the steepest grade of the ground within the link distance, %
-    RELIEF = "relief"  # the highest ground within the link distance above the station, m
-    ROCK = "rock"  # the share of that ground steeper than any real run crosses
+    The site's share of rock is no such measure: it is read at plan time against the learned rock grade alone, where
+    Connect ranks a top on a rocky crest apart, and no table of it is learned.
+    """
+
+    STEEPEST = "steepest"  # the steepest grade of the ground within the site, %
+    RELIEF = "relief"  # the highest ground within the site above the station, m
 
 
-# The steepest ground ranks where it is large and the relief at both ends (a col over a summit); rock has no tail and
-# gates, and Connect ranks a top on a rocky crest apart.
+# The steepest ground ranks where it is large and the relief at both ends (a col over a summit).
 SITE_RANKED: tuple[SiteMeasure, ...] = (SiteMeasure.STEEPEST, SiteMeasure.RELIEF)
 SITE_TWO_SIDED: frozenset[SiteMeasure] = frozenset({SiteMeasure.RELIEF})
 assert set(SITE_RANKED) >= SITE_TWO_SIDED

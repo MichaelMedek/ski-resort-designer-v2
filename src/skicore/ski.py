@@ -147,7 +147,7 @@ def exit_towers(*, geo: LiftGeometry) -> F64:
 def _layout_towers(*, geo: LiftGeometry, sol: PylonSolution) -> F64:
     """A laid-out lift's exit towers at its layout's exits; none for a tram's straight track ropes."""
     towers = np.asarray([sol.attach_s.item(0), sol.attach_s.item(-1)])
-    inner = _inner_knots(geo=geo)
+    inner = sol.s
     fits = bool(towers[0] < np.append(inner, towers[1])[0] and np.insert(inner, 0, towers[0])[-1] < towers[1])
     levelled = geo.lift_type in LEVEL_EXIT and fits
     if levelled:
@@ -156,17 +156,6 @@ def _layout_towers(*, geo: LiftGeometry, sol: PylonSolution) -> F64:
         return np.zeros(0)
     else:
         assert_never(levelled)
-
-
-def _inner_knots(*, geo: LiftGeometry) -> F64:
-    """The distances of a lift's pylons from its bottom station, m; none for a short real lift without a layout."""
-    sol = geo.solution
-    if sol is None:
-        return np.zeros(0)
-    elif isinstance(sol, PylonSolution):
-        return np.asarray(sol.attach_s[1:-1])
-    else:
-        assert_never(sol)
 
 
 def rope_heights(*, geo: LiftGeometry, at: F64, levels: tuple[float, float]) -> F64:
@@ -203,7 +192,7 @@ def _raised_ends(*, geo: LiftGeometry, at: F64, z: F64, levels: tuple[float, flo
         z: The cable's heights at them, m.
         levels: The bottom and the top station's platform level, m.
     """
-    inner = _inner_knots(geo=geo)
+    inner = geo.pylon_s
     after, before = np.append(inner, geo.length)[0], np.insert(inner, 0, 0.0)[-1]
     out = z + (levels[0] - geo.bottom.item(2)) * np.clip((after - at) / after, 0.0, 1.0)
     out += (levels[1] - geo.top.item(2)) * np.clip((at - before) / (geo.length - before), 0.0, 1.0)
@@ -223,7 +212,7 @@ def _level_exits(*, geo: LiftGeometry, at: F64, z: F64, towers: F64, levels: tup
     height = LIFT_PARAMS[geo.lift_type].station_height
     low, high = levels[0] + height, levels[1] + height
     sb, st = towers.item(0), towers.item(1)
-    inner = _inner_knots(geo=geo)
+    inner = geo.pylon_s
     after, before = np.append(inner, st)[0], np.insert(inner, 0, sb)[-1]
     zb, zt = cable_heights(geo=geo, at=towers)
     out = z + (low - zb) * np.clip((after - at) / (after - sb), 0.0, 1.0) * (at > sb)
@@ -271,17 +260,6 @@ def tower_holds(*, geo: LiftGeometry, at: F64, levels: tuple[float, float]) -> l
     before2, before1, head, after1, after2 = z.reshape(5, at.size)
     bend = (4.0 * (after1 + before1) - (after2 + before2) - 6.0 * head) / (2.0 * h)
     return [_hold(bend=b) for b in bend.tolist()]
-
-
-def _pylon_s(*, geo: LiftGeometry) -> F64:
-    """Where along a lift each of its line pylons stands, as the state lists them; none without a layout."""
-    sol = geo.solution
-    if sol is None:
-        return np.zeros(0)
-    elif isinstance(sol, PylonSolution):
-        return np.asarray(sol.s)
-    else:
-        assert_never(sol)
 
 
 def station_motion(*, lift_type: LiftType, speed: float, length: float) -> tuple[float, tuple[float, float]]:
@@ -352,7 +330,7 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
         "station_height": LIFT_PARAMS[geo.lift_type].station_height,
         "exit_towers": _towers(geo=geo, window=window, levels=info.levels),
         "exit_along": np.round(towers, ROPE_ALONG_DECIMALS).tolist(),
-        "pylon_holds": [h.value for h in tower_holds(geo=geo, at=_pylon_s(geo=geo), levels=info.levels)],
+        "pylon_holds": [h.value for h in tower_holds(geo=geo, at=geo.pylon_s, levels=info.levels)],
         "exit_holds": [h.value for h in tower_holds(geo=geo, at=towers, levels=info.levels)],
         "boxes": np.round(np.asarray(geo.boxes), ROPE_ALONG_DECIMALS).tolist(),
         "clearance": LIFT_PARAMS[geo.lift_type].clearance,
@@ -497,13 +475,13 @@ def ski_signs(
     g = derived.graph
     kinds = g.edge_kind
     # A guest boards at every lift's bottom and at the top of a lift that also rides down.
-    ride = np.asarray([k in _RIDES for k in kinds], dtype=np.bool_)
-    ground = np.asarray([k in _ON_FOOT_OR_SKIS for k in kinds], dtype=np.bool_)
+    ride = g.of_kind(kinds=_RIDES)
+    ground = g.of_kind(kinds=_ON_FOOT_OR_SKIS)
     boards = np.flatnonzero(ride)
     names = [g.edge_entity[x] for x in boards]
     reach = _Reach(ground=ground, stations=g.edge_u[boards], lifts=names, titles=[derived.lifts[x].name for x in names])
     ways: dict[str, list[_Way]] = {}
-    for e in (e for e in range(g.edge_u.size) if kinds[e] in _GUEST):
+    for e in np.flatnonzero(g.of_kind(kinds=_GUEST)).tolist():
         v = g.edge_v.item(e)
         coords = edge_line(model=model, derived=derived, edge=e)
         way = _Way(
@@ -631,21 +609,6 @@ def _station(
 _PLATFORM_KIND: dict[bool, str] = {False: "bottom_platform", True: "top_platform"}
 
 
-def _under_rope(*, geo: LiftGeometry, at: F64, levels: tuple[float, float]) -> F64:
-    """The height the station height under the drawn rope, at distances from the bottom station, m."""
-    return np.asarray(rope_heights(geo=geo, at=at, levels=levels) - LIFT_PARAMS[geo.lift_type].station_height)
-
-
-def cut_reach(*, geo: LiftGeometry, top: bool) -> float:
-    """How far from its line's end a station's cut reaches: to the end of its fixed protected box, m.
-
-    Args:
-        geo: The lift.
-        top: Whether the station is the top one.
-    """
-    return geo.boxes[int(top)]
-
-
 def _notch(*, geo: LiftGeometry, top: bool, levels: tuple[float, float], window: DemWindow, step: float) -> F64:
     """The graded rows of the cut a rope leaves its station through: a floor the station height under the rope.
 
@@ -660,11 +623,11 @@ def _notch(*, geo: LiftGeometry, top: bool, levels: tuple[float, float], window:
         step: The distance between two samples of a bank, m.
     """
     s0, inward, _ = station_end(geo=geo, top=top)
-    reach = min(cut_reach(geo=geo, top=top), geo.length / HALVES)
+    # The cut reaches to the end of the station's protected box, its floor the station height under the rope.
+    reach = min(geo.boxes[int(top)], geo.length / HALVES)
     at = s0 + inward * np.linspace(0.0, reach, math.ceil(reach / ROPE_STEP_M) + 1)
-    line = np.column_stack(
-        [np.interp(at, geo.along, geo.cable[:, k]) for k in (0, 1)] + [_under_rope(geo=geo, at=at, levels=levels)]
-    )
+    floor = rope_heights(geo=geo, at=at, levels=levels) - LIFT_PARAMS[geo.lift_type].station_height
+    line = np.column_stack([np.interp(at, geo.along, geo.cable[:, k]) for k in (0, 1)] + [floor])
     return graded_rows(
         window=window, line=line, half=np.full(at.size, STATION_PLAN[geo.lift_type].half), fills=False, step=step
     )
@@ -845,16 +808,11 @@ def _markers(*, model: Model, derived: Derived, rules: Rules) -> dict[str, dict[
             slope=slope,
             width=derived.slopes[sid].width,
             frame=frame,
-            others=_others(belts=belts, k=k),
+            others=_belts_where(belts=belts, keep=belts.owner != k),
             under=under_rock(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules),
         )
         for k, (sid, slope) in enumerate(model.slopes.items())
     }
-
-
-def _others(*, belts: _Belts, k: int) -> _Belts:
-    """The belts of every slope but the k-th."""
-    return _belts_where(belts=belts, keep=belts.owner != k)
 
 
 def _edge_stretches(
@@ -906,8 +864,7 @@ def _stretches(*, at: F64, free: NDArray[np.bool_]) -> list[list[float]]:
     A run shorter than the judging step is no stretch: where a sharp bend swings the edge across another belt, it is a
     sliver of it.
     """
-    edges = np.diff(np.concatenate(([0], free.astype(np.int8), [0])))
-    first, last = np.flatnonzero(edges == 1), np.flatnonzero(edges == -1) - 1
+    first, last = runs_of(flags=free)
     runs = at[last] - at[first] >= MARKER_STEP_M
     rows: list[list[float]] = np.round(np.column_stack((at[first[runs]], at[last[runs]])), ROPE_ALONG_DECIMALS).tolist()
     return rows
@@ -980,7 +937,7 @@ def _signs(*, model: Model, derived: Derived, reach: _Reach) -> dict[str, object
     """
     g = derived.graph
     leaving: dict[int, list[int]] = {}
-    for e in (e for e in range(g.edge_u.size) if g.edge_kind[e] == EdgeKind.SLOPE):
+    for e in np.flatnonzero(g.of_kind(kinds=(EdgeKind.SLOPE,))).tolist():
         leaving.setdefault(g.edge_u.item(e), []).append(e)
     forks = {u: edges for u, edges in leaving.items() if len({g.edge_v.item(e) for e in edges}) > 1}
     frame = frame_for(lonlat=g.lonlat)
@@ -1050,7 +1007,7 @@ class _Runs:
 
 def _runs(*, graph: SkiGraph) -> _Runs:
     """Where every slope ends and which slope edges leave every node."""
-    slopes = [e for e in range(graph.edge_u.size) if graph.edge_kind[e] == EdgeKind.SLOPE]
+    slopes: list[int] = np.flatnonzero(graph.of_kind(kinds=(EdgeKind.SLOPE,))).tolist()
     last: dict[str, int] = {}
     for e in sorted(slopes, key=graph.edge_s1.item):
         last[graph.edge_entity[e]] = e

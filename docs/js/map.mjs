@@ -11,14 +11,14 @@ import {
   rimRotation,
   ribbonWidth,
   slopeRibbon,
+  proposalLines,
   slopeSegments,
-  standInSegments,
   stationDotFeatures,
 } from "./state.mjs";
 import { COLOUR_HEX } from "./planner.mjs";
 import { COVERAGE, sampledBox, terrainEdges } from "./eurodem.mjs";
-import { SKI_TERRAIN_MAXZOOM, TERRAIN_MAXZOOM, TILE_PX } from "./drape.mjs";
-import { itemAt, present, unreachable } from "./strict.mjs";
+import { TERRAIN_MAXZOOM, TILE_PX } from "./drape.mjs";
+import { defined, itemAt, present, unreachable } from "./strict.mjs";
 import { LANDSCAPE_MAXZOOM } from "./landscape.mjs";
 import { pisteEdges } from "./ski.mjs";
 
@@ -45,7 +45,14 @@ import { pisteEdges } from "./ski.mjs";
 
 export const LIFT_COLOUR = "#7b3fe4";
 export const ACCENT = "#116149";
-const INK = "#15251d";
+export const INK = "#15251d";
+
+/**
+ * The terrain height the map shows under a point, null where it holds no terrain.
+ * @param {maplibregl.Map} map - the map
+ * @returns {(point: LonLat) => number | null} the height under a point, m
+ */
+export const shownHeight = (map) => (point) => map.queryTerrainElevation({ lng: point[0], lat: point[1] });
 const rect = (/** @type {string} */ id) => present(document.querySelector(id), id).getBoundingClientRect();
 // The tile path of a raster source; a plain string, since the braces are MapLibre's placeholders.
 const TILE_XYZ = "/{z}/{x}/{y}";
@@ -355,6 +362,21 @@ const tileOf = (url) => {
 };
 
 /**
+ * The zoom of a ski scene's graded tiles, null for the planner's own terrain.
+ * @param {{zoom: number} | null} ground - the ski scene's ground, null for none
+ * @returns {number | null} the zoom
+ */
+const gradedZoomOf = (ground) => {
+  if (ground === null) {
+    return null;
+  } else if (typeof ground === "object") {
+    return ground.zoom;
+  } else {
+    throw unreachable(ground);
+  }
+};
+
+/**
  * Serve terrain tiles through the eurodem:// protocol, graded with the planner's earthwork where the URL's version starts with g.
  * @param {(z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>} terrainTile - renders one terrarium tile
  */
@@ -503,10 +525,11 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     terrainVersion: 0,
     // The version of the ski scene's landscape tiles.
     landscapeVersion: 0,
-    // The sampled box of the mesh's terrain, null for none, and whether the ski scene grades it.
+    // The sampled box of the mesh's terrain, null for none, and the zoom of the ski scene's graded tiles, null while it is not graded.
     /** @type {Box | null} */
     terrainBox: null,
-    isGraded: false,
+    /** @type {number | null} */
+    gradedZoom: null,
     /** @type {NodeCollection} */
     nodes: EMPTY,
     /** @type {import("./protocol.mjs").State | null} */
@@ -687,14 +710,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       return null;
     } else if (typeof feature === "object") {
       const key = String(feature.properties["key"]);
-      const edge = drawn.edges.get(key);
-      if (edge === undefined) {
-        throw new Error(`the map shows an unknown terrain edge ${key}`);
-      } else if (typeof edge === "object") {
-        return edge;
-      } else {
-        throw unreachable(edge);
-      }
+      return defined(drawn.edges.get(key), `the map shows an unknown terrain edge ${key}`);
     } else {
       throw unreachable(feature);
     }
@@ -704,18 +720,19 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
    * @returns {{url: string, maxzoom: number}} the URL template and the zoom
    */
   const demTiles = () => {
-    if (drawn.isGraded) {
+    const zoom = drawn.gradedZoom;
+    if (typeof zoom === "number") {
       return {
         url: `eurodem://${GRADED_PREFIX}${String(drawn.terrainVersion)}${TILE_XYZ}`,
-        maxzoom: SKI_TERRAIN_MAXZOOM,
+        maxzoom: zoom,
       };
-    } else if (!drawn.isGraded) {
+    } else if (zoom === null) {
       return {
         url: `eurodem://v${String(drawn.terrainVersion)}${TILE_XYZ}`,
         maxzoom: TERRAIN_MAXZOOM,
       };
     } else {
-      throw unreachable(drawn.isGraded);
+      throw unreachable(zoom);
     }
   };
   /**
@@ -846,12 +863,13 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     },
     /**
      * Grade the mesh with the ground the terrain worker holds for the ski scene, the planner's lakes and earthwork, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay.
-     * @param {boolean} isGraded - whether the mesh is graded
+     * @param {{zoom: number} | null} ground - the ski scene's ground with the zoom of its deepest tiles, null for the planner's own terrain
      */
-    gradeTerrain(isGraded) {
-      const isRegraded = isGraded && drawn.isGraded;
+    gradeTerrain(ground) {
+      const zoom = gradedZoomOf(ground);
+      const isRegraded = zoom !== null && zoom === drawn.gradedZoom;
       drawn.terrainVersion += 1;
-      drawn.isGraded = isGraded;
+      drawn.gradedZoom = zoom;
       if (isRegraded) {
         rasterSource(map, "dem").setTiles([demTiles().url]);
       } else if (!isRegraded) {
@@ -940,16 +958,14 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
         {
           isStale: isNewState || currentProposal !== drawn.currentProposal || standIn !== drawn.standIn,
           draw: () => {
-            const proposalSlopes = state.proposals.flatMap(
-              (proposal, index) =>
-                slopeSegments(proposal.slopes, {
-                  current: index === currentProposal,
-                }).features,
-            );
-            update("proposal-slopes", {
-              type: "FeatureCollection",
-              features: [...proposalSlopes, ...standInSegments(standIn, INK)],
+            const { slopes } = proposalLines({
+              state,
+              currentProposal,
+              standIn,
+              colour: INK,
+              heightAt: shownHeight(map),
             });
+            update("proposal-slopes", { type: "FeatureCollection", features: slopes });
           },
         },
       ];
@@ -969,16 +985,13 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
      * @param {LonLat} lngLat - the mouse position
      */
     previewNode(id, lngLat) {
-      const feature = drawn.nodes.features.find((node) => node.properties.id === id);
-      if (feature === undefined) {
-        throw new Error(`the map shows no node ${id}`);
-      } else if (typeof feature === "object") {
-        feature.geometry.coordinates = lngLat;
-        drawn.isPreviewed = true;
-        update("nodes", drawn.nodes);
-      } else {
-        throw unreachable(feature);
-      }
+      const feature = defined(
+        drawn.nodes.features.find((node) => node.properties.id === id),
+        `the map shows no node ${id}`,
+      );
+      feature.geometry.coordinates = lngLat;
+      drawn.isPreviewed = true;
+      update("nodes", drawn.nodes);
     },
     /**
      * A drag that ends without a move puts its node back where the drawn state has it.

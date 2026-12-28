@@ -1,8 +1,10 @@
 # Copyright (c) 2026 Michael Medek
-"""Learn rules.json from the 60 learning resorts draped on EuroDEM (laptop only, deterministic).
+"""Learn rules.json from the 60 learning resorts draped on EuroDEM (laptop only, deterministic, one pass).
 
-Each domain is sampled with its full local context, so a relationship (nearest piste, station, run end) sees every
-neighbour; a feature shared by domains counts once, its relationships taken in their union, in any domain order.
+Every value is a statistic of the alpinfans data and the EuroDEM plus theory, or a theory value: no step reads a learned
+value, an earlier learning run or anything the planner computes, so a second run writes the same file. Each domain is
+sampled with its full local context, so a relationship (nearest piste, station, run end) sees every neighbour; a
+feature shared by domains counts once, its relationships taken in their union, in any domain order.
 """
 
 import argparse
@@ -21,9 +23,9 @@ from typing import TYPE_CHECKING, Protocol, TypeVar, assert_never, cast
 
 import numpy as np
 import scipy
-from calibrate import Calibration, derived, entry, fit_all, r
+from calibrate import Calibration, derived, entry, r
 from scipy.optimize import minimize
-from scipy.spatial import ConvexHull, cKDTree
+from scipy.spatial import ConvexHull, Delaunay, cKDTree
 from sets import (
     HF_DIR,
     ROOT,
@@ -59,20 +61,18 @@ from skicore.constants import (
     STEEP_LONG_M,
     TYPICAL_PCT,
 )
-from skicore.derive import new_cache
-from skicore.extension import design_classes
-from skicore.fields import lasso_fits, plan_grid, run_field, skiable_cells
 from skicore.geo import (
     F64,
     LocalFrame,
+    ball_pairs,
     common_stretch_separation,
     compass_sector,
     frame_for,
     pair_distance,
     segments_cross_many,
 )
-from skicore.graph import SkiGraph, build_graph
-from skicore.jsonvalue import Json, json_num, json_obj, load_json
+from skicore.graph import adjacency
+from skicore.jsonvalue import Json
 from skicore.kinds import (
     CARRIER,
     COMPASS_ORDER,
@@ -90,18 +90,8 @@ from skicore.kinds import (
     profile_key,
 )
 from skicore.lifts import bottom_first, profile_sag
-from skicore.loading import AreaLoad, Identity, identity, import_areas, lift_stations, mapped_uphill
-from skicore.model import Lift, Model, empty_model
-from skicore.patterns import (
-    edge_adjacency,
-    is_summit,
-    is_valley,
-    purposes,
-    reached_each,
-    ski_edges,
-    top_runs,
-    walk_edges,
-)
+from skicore.loading import Identity, identity, lift_stations, mapped_uphill
+from skicore.patterns import Adjacency, Ints, is_summit, is_valley, nearest_post, purposes, reached_each
 from skicore.polyline import (
     LineMeasure,
     cumulative_length,
@@ -112,10 +102,8 @@ from skicore.polyline import (
     resample_n,
     segment_lengths,
 )
-from skicore.progress import Recorder
-from skicore.router import corridor_edges
-from skicore.rules import Rules, load_rules
-from skicore.sites import Sites, cell_grades, cell_sides, site_measures
+from skicore.rules import load_rules
+from skicore.sites import PLACE_M, Sites, cell_grades, cell_sides, site_measures
 from skicore.terrain import CELL_NS_M, DemWindow, elevation, gradient_at, to_cell
 from skicore.terrain_file import cache_path
 from skicore.tunnels import find_tunnels, through_tunnels
@@ -128,16 +116,10 @@ else:
     assert_never(TYPE_CHECKING)
 
 LABEL = ALPINFANS_DIFFICULTY  # the one map, shared with the import
-CALIBRATION_DEFAULTS = ROOT / "scripts" / "calibration_defaults.json"
 HUB_NEIGHBOURS = 8  # nearest end points searched for the nearest end of another object
-# Stand in for the serving radius, the run length and the lift density while they are learned on the finished rules;
-# the fields they are learned with never read them, and they are replaced before the rules are written.
-UNLEARNED_RADIUS_M = 1.0
-UNLEARNED_RUN_M = 1.0
-UNLEARNED_LIFTS_PER_KM2 = 1.0
-# Stand in likewise for the design patterns, which are measured on the finished network scales.
-UNLEARNED_PURPOSE_WEIGHT = 1.0
-UNLEARNED_TOP_CLASSES = 1.0
+# Every radius learning needs is the planner's place radius PLACE_M (theory), never a learned distance.
+# Theory: learning orients a run or a lift by the sign of its raw end heights, a tie keeping the mapped order.
+SIGN_TIE_M = 0.0
 # The carrier-interval fit: a Nelder-Mead start (headway, boarding time per person, s), its tolerance and the rounding.
 INTERVAL_START_S = (4.0, 0.7)
 INTERVAL_TOL = 1e-8
@@ -247,6 +229,8 @@ class LearnLift:
     occupancy: float
     bottom_xy: F64
     top_xy: F64
+    summit: bool  # the grid post nearest its top is the highest within one place
+    valley: bool  # the grid post nearest its bottom is the lowest within one place
 
 
 @dataclass(frozen=True, eq=False)
@@ -257,6 +241,7 @@ class RunPiece:
     start: F64
     end: F64
     label: RunClass
+    xy: F64  # its mapped line, oriented downhill
 
 
 @dataclass(frozen=True, eq=False)
@@ -267,6 +252,34 @@ class Endpoint:
     xy: F64
     z: float  # its bilinear terrain height, m
     is_lift: bool
+
+
+@dataclass(frozen=True)
+class LiftContext:
+    """What one generatable lift's purposes rest on in one domain; two domains that share the lift combine theirs."""
+
+    back: frozenset[RunClass]  # the classes of the runs from its top that lead back to its own bottom
+    classes: frozenset[RunClass]  # the classes of the runs its top serves
+    connect: bool  # its top reaches another lift's bottom on skis
+    summit: bool
+    valley: bool
+
+    def joined(self, *, other: "LiftContext") -> "LiftContext":
+        """The lift in both domains at once: whatever either network gives it, it has."""
+        return LiftContext(
+            back=self.back | other.back,
+            classes=self.classes | other.classes,
+            connect=self.connect or other.connect,
+            summit=self.summit or other.summit,
+            valley=self.valley or other.valley,
+        )
+
+
+@dataclass(frozen=True)
+class DomainPatterns:
+    """The design patterns of one learning domain, per generatable lift."""
+
+    lifts: dict[Identity, LiftContext]  # each generatable lift by its feature identity, with its context here
 
 
 @dataclass(frozen=True, eq=False)
@@ -280,6 +293,7 @@ class AreaSample:
     endpoints: list[Endpoint]
     exclusions: dict[Key, str]  # why each run piece is not a learning run, empty when it is kept
     frame: LocalFrame
+    patterns: DomainPatterns  # its generatable lifts' purposes, measured on its raw network
 
 
 _Entity = TypeVar("_Entity", LearnRun, LearnLift)
@@ -324,11 +338,8 @@ def height_noise(*, window: DemWindow, lonlat: F64) -> F64:
     Returns:
         The absolute departure per point, m.
     """
-    col, row = to_cell(lon=lonlat[:, 0], lat=lonlat[:, 1])
-    i = np.asarray(np.rint(row - 0.5), dtype=np.intp)
-    j = np.asarray(np.rint(col - 0.5), dtype=np.intp)
-    post = window.cells(i=i, j=j)
-    return np.abs(elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1]) - post)
+    z = elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])
+    return np.abs(z - nearest_post(window=window, lonlat=lonlat))
 
 
 def learning_steps() -> Steps:
@@ -395,13 +406,12 @@ class _RunPieces:
 
 @dataclass(frozen=True)
 class _Terrain:
-    """One area's terrain, the frame its lines live in, the learning steps and the level tolerance runs orient by."""
+    """One area's terrain, the frame its lines live in and the learning steps."""
 
     area_id: str
     window: DemWindow
     frame: LocalFrame
     steps: Steps
-    level_eps_m: float
 
 
 def _ends(*, key: Key, xy: F64, z: F64, is_lift: bool) -> list[Endpoint]:
@@ -416,6 +426,9 @@ def _ends(*, key: Key, xy: F64, z: F64, is_lift: bool) -> list[Endpoint]:
 def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
     """Orient, classify and measure every run of an area.
 
+    A run is oriented by the sign of its raw end heights; its tunnels are found with the larger height noise of its
+    own two ends as the noise term, a property of this run's ends on the grid and no learned tolerance.
+
     Returns:
         The kept runs, the end points, the classified run pieces and each piece's exclusion.
     """
@@ -426,7 +439,7 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
         ends_ll = run.lonlat[[0, -1], :]
         z_ends = elevation(window=window, lon=ends_ll[:, 0], lat=ends_ll[:, 1])
         xy = frame.xy_of(lonlat=run.lonlat)
-        uphill = mapped_uphill(z_ends=z_ends, eps=terrain.level_eps_m)  # the one orientation rule import uses too
+        uphill = mapped_uphill(z_ends=z_ends, eps=SIGN_TIE_M)
         if uphill:
             order = slice(None, None, -1)
         elif not uphill:
@@ -438,14 +451,18 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
         # k counts every classified run piece, whatever its shape.
         classified = [run for run in (run,) if run.diff in LABEL]
         out.pieces += [
-            RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run_grade(run=r)]) for r in classified
+            RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run_grade(run=r)], xy=xy) for r in classified
         ]
-        # A tunnel's stretch lies on its floor, by the rule import shares; the resampled line lies within half a step
-        # of the mapped one.
+        # A tunnel's stretch lies on its floor; the resampled line lies within half a step of the mapped one.
         m = through_tunnels(
             m=measure(window=window, frame=frame, xy=resample(xy=xy, step=steps.step), gradient_h=steps.h),
             frame=frame,
-            tunnels=find_tunnels(lonlat=run.lonlat[order], window=window, eps=terrain.level_eps_m, step=steps.step),
+            tunnels=find_tunnels(
+                lonlat=run.lonlat[order],
+                window=window,
+                eps=float(np.max(height_noise(window=window, lonlat=ends_ll))),
+                step=steps.step,
+            ),
             tol=steps.step / 2.0,
         )
         # The first reason that excludes the run: its attributes, then its shape.
@@ -493,6 +510,7 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
     gx, gy = gradient_at(window=window, frame=frame, xy=xy, h=steps.h)
     slope = 100.0 * np.hypot(gx, gy)
     ground = line_ground(window=window, frame=frame, a=xy[0, :], b=xy[1, :], step=steps.step)
+    ll = frame.lonlat_of(xy=xy)
     return LearnLift(
         key=key,
         lift_type=lift.lift_type,
@@ -509,14 +527,16 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
         occupancy=_circulating(lift=lift, value=lift.occupancy),
         bottom_xy=xy[0, :],
         top_xy=xy[1, :],
+        summit=is_summit(window=window, lonlat=ll[1, :]),
+        valley=is_valley(window=window, lonlat=ll[0, :]),
     )
 
 
-def _oriented_stations(*, lift: RealLift, window: DemWindow, eps: float) -> tuple[Identity, F64, F64]:
-    """A real lift's identity and its two stations with their heights, the bottom first as import orients them."""
+def _oriented_stations(*, lift: RealLift, window: DemWindow) -> tuple[Identity, F64, F64]:
+    """A real lift's identity and its two stations with their heights, the bottom first by their raw heights' sign."""
     st = lift_stations(lift=lift)
     z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
-    mapped_first = bottom_first(z=z, eps=eps)
+    mapped_first = bottom_first(z=z, eps=SIGN_TIE_M)
     if not mapped_first:
         st, z = st[::-1], z[::-1]
     elif mapped_first:
@@ -526,28 +546,172 @@ def _oriented_stations(*, lift: RealLift, window: DemWindow, eps: float) -> tupl
     return identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts)), st, z
 
 
-def sample_area(*, area_id: str, a: AreaData, steps: Steps, level_eps_m: float) -> AreaSample:
-    """Everything one domain holds: kept runs, lifts, classified run pieces and object end points."""
+def sample_area(*, area_id: str, a: AreaData, steps: Steps) -> AreaSample:
+    """Everything one domain holds: kept runs, lifts, classified run pieces, object end points and design patterns."""
     window = area_window(boxes=(a.bbox,))
     frame = area_frame(a=a)
-    terrain = _Terrain(area_id=area_id, window=window, frame=frame, steps=steps, level_eps_m=level_eps_m)
+    terrain = _Terrain(area_id=area_id, window=window, frame=frame, steps=steps)
     pieces = _sample_runs(a=a, terrain=terrain)
     endpoints = pieces.endpoints
     lifts: list[LearnLift] = []
     for lift in a.lifts:
-        key, st, z = _oriented_stations(lift=lift, window=window, eps=level_eps_m)
+        key, st, z = _oriented_stations(lift=lift, window=window)
         xy = frame.xy_of(lonlat=st)
         endpoints += _ends(key=key, xy=xy, z=z, is_lift=True)
         lifts.append(_learn_lift(key=key, lift=lift, terrain=terrain, xy=xy, z=z))
+    ordered = sorted(pieces.pieces, key=lambda x: x.key)
+    measured = sorted(lifts, key=lambda x: x.key)
     return AreaSample(
         area_id=area_id,
         runs=sorted(pieces.runs, key=lambda x: x.key),
-        lifts=sorted(lifts, key=lambda x: x.key),
-        pieces=sorted(pieces.pieces, key=lambda x: x.key),
+        lifts=measured,
+        pieces=ordered,
         endpoints=sorted(endpoints, key=lambda x: x.key),
         exclusions=pieces.exclusions,
         frame=frame,
+        patterns=domain_patterns(pieces=ordered, lifts=measured),
     )
+
+
+def _within(*, points: F64, of: F64) -> tuple[Ints, Ints]:
+    """Every pair of a query point and a point lying within one place of it, as (query index, point index).
+
+    Args:
+        points: The points searched, (n, 2) m.
+        of: The query points, (k, 2) m.
+    """
+    return ball_pairs(tree=cKDTree(points), points=of.reshape(-1, 2), r=PLACE_M)
+
+
+@dataclass(frozen=True, eq=False)
+class _RawNetwork:
+    """A domain's raw ski network: the vertices of its oriented mapped runs, then every lift's bottom and top."""
+
+    forward: Adjacency  # skiing on along a run, onto another run within one place, out of a top, into a bottom
+    reverse: Adjacency  # the same edges, each reversed
+    owner: Ints  # per run vertex, the index of its run piece
+    out_top: tuple[Ints, Ints]  # (lift index, run vertex) of every run vertex within one place of a lift's top
+    bottoms: Ints  # per lift, the node of its bottom
+    tops: Ints  # per lift, the node of its top
+
+
+def _station_xy(*, lifts: list[LearnLift]) -> tuple[F64, F64]:
+    """Every lift's bottom and top, (n, 2) m each."""
+    bottom_xy = np.asarray([x.bottom_xy for x in lifts], dtype=np.float64).reshape(-1, 2)
+    return bottom_xy, np.asarray([x.top_xy for x in lifts], dtype=np.float64).reshape(-1, 2)
+
+
+def _run_vertices(*, pieces: list[RunPiece]) -> tuple[F64, Ints, Ints, Ints]:
+    """Every vertex of the runs in order, the run of each vertex, and each run's first and last vertex."""
+    sizes = np.asarray([len(p.xy) for p in pieces], dtype=np.intp)
+    first = np.cumsum(sizes) - sizes
+    owner = np.repeat(np.arange(len(pieces), dtype=np.intp), sizes)
+    return np.vstack([p.xy for p in pieces]), owner, first, first + sizes - 1
+
+
+def _run_edges(*, run_xy: F64, owner: Ints, first: Ints, last: Ints) -> tuple[Ints, Ints]:
+    """The skiing edges between run vertices: along each run, from its end onto another run, onto another run's start.
+
+    Args:
+        run_xy: Every run vertex, (n, 2) m.
+        owner: The run of each vertex.
+        first: Each run's first vertex.
+        last: Each run's last vertex.
+    """
+    along = np.flatnonzero(owner[:-1] == owner[1:])
+    q_end, at_end = _within(points=run_xy, of=run_xy[last])
+    q_start, at_start = _within(points=run_xy, of=run_xy[first])
+    arrive = owner[at_end] != q_end
+    leave = owner[at_start] != q_start
+    u = np.concatenate((along, last[q_end][arrive], at_start[leave]))
+    return u, np.concatenate((along + 1, at_end[arrive], first[q_start][leave]))
+
+
+def _station_edges(
+    *, run_xy: F64, lifts: list[LearnLift], out_top: tuple[Ints, Ints], bottoms: Ints
+) -> tuple[Ints, Ints]:
+    """The edges at the stations: out of a top onto runs and other lifts' bottoms, into a bottom from a run vertex.
+
+    Args:
+        run_xy: Every run vertex, (n, 2) m.
+        lifts: The domain's lifts.
+        out_top: (lift, run vertex) of every run vertex within one place of a lift's top.
+        bottoms: Each lift's bottom node; its top node follows the bottoms of all lifts.
+    """
+    tops = bottoms + len(lifts)
+    bottom_xy, top_xy = _station_xy(lifts=lifts)
+    q_bottom, at_bottom = _within(points=run_xy, of=bottom_xy)
+    q_walk, at_walk = _within(points=bottom_xy, of=top_xy)
+    walk = at_walk != q_walk
+    u = np.concatenate((tops[out_top[0]], at_bottom, tops[q_walk][walk]))
+    return u, np.concatenate((out_top[1], bottoms[q_bottom], bottoms[at_walk][walk]))
+
+
+def raw_network(*, pieces: list[RunPiece], lifts: list[LearnLift]) -> _RawNetwork:
+    """The raw network of a domain's mapped lines, joined only where two of them stand on one place.
+
+    A skier skis each run vertex to vertex downhill; leaves a run's end onto every vertex of another run within one
+    place, and a vertex onto another run starting within one place; leaves a lift's top onto every run vertex within one
+    place, or onto another lift's bottom within one place; and ends at a lift's bottom from every run vertex within one
+    place. Lifts are not ridden: every purpose is measured on skis.
+
+    Args:
+        pieces: The domain's classified run pieces, oriented downhill.
+        lifts: The domain's lifts.
+    """
+    run_xy, owner, first, last = _run_vertices(pieces=pieces)
+    out_top = _within(points=run_xy, of=_station_xy(lifts=lifts)[1])
+    bottoms = len(run_xy) + np.arange(len(lifts), dtype=np.intp)
+    run_u, run_v = _run_edges(run_xy=run_xy, owner=owner, first=first, last=last)
+    lift_u, lift_v = _station_edges(run_xy=run_xy, lifts=lifts, out_top=out_top, bottoms=bottoms)
+    u, v = np.concatenate((run_u, lift_u)), np.concatenate((run_v, lift_v))
+    n = len(run_xy) + 2 * len(lifts)
+    return _RawNetwork(
+        forward=adjacency(n=n, u=u, v=v),
+        reverse=adjacency(n=n, u=v, v=u),
+        owner=owner,
+        out_top=out_top,
+        bottoms=bottoms,
+        tops=bottoms + len(lifts),
+    )
+
+
+def domain_patterns(*, pieces: list[RunPiece], lifts: list[LearnLift]) -> DomainPatterns:
+    """The design patterns of one domain's generatable lifts, measured on its raw network alone.
+
+    A top serves the runs with a vertex within one place of it; such a run leads back when the lift's own bottom is
+    reached on skis from that vertex; a top connects when it reaches on skis the bottom of another lift standing on
+    another place than its own bottom.
+
+    Args:
+        pieces: The domain's classified run pieces, oriented downhill, sorted by identity.
+        lifts: The domain's lifts, sorted by identity.
+    """
+    gen = np.asarray([k for k, x in enumerate(lifts) if x.lift_type in GENERATABLE], dtype=np.intp)
+    held = bool(pieces) and bool(gen.size)
+    if not held:
+        return DomainPatterns(lifts={})
+    elif held:
+        net = raw_network(pieces=pieces, lifts=lifts)
+        skied = reached_each(adj=net.forward, sources=net.tops[gen])
+        back = reached_each(adj=net.reverse, sources=net.bottoms[gen])
+        bottom_xy, _ = _station_xy(lifts=lifts)
+        out: dict[Identity, LiftContext] = {}
+        for row, k in enumerate(gen.tolist()):
+            served = net.out_top[1][net.out_top[0] == k]
+            d = bottom_xy - bottom_xy[k, :]
+            elsewhere = np.hypot(d[:, 0], d[:, 1]) > PLACE_M
+            x = lifts[k]
+            out[x.key] = LiftContext(
+                back=frozenset(pieces[p].label for p in net.owner[served[back[row, served]]].tolist()),
+                classes=frozenset(pieces[p].label for p in net.owner[served].tolist()),
+                connect=bool(skied[row, net.bottoms[elsewhere]].any()),
+                summit=x.summit,
+                valley=x.valley,
+            )
+        return DomainPatterns(lifts=out)
+    else:
+        assert_never(held)
 
 
 def class_bounds(*, runs: list[LearnRun]) -> list[float]:
@@ -563,28 +727,16 @@ def class_bounds(*, runs: list[LearnRun]) -> list[float]:
     return [r(x=0.5 * (med[k] + med[k + 1])) for k in range(len(med) - 1)]
 
 
-def _upper_bound(*, bounds: list[float], i: int) -> float:
-    """The upper steep300 boundary of the i-th class; the steepest class has none."""
-    bounded = i < len(bounds)
-    if bounded:
-        return bounds[i]
-    elif not bounded:
-        return float("inf")
-    else:
-        assert_never(bounded)
-
-
-def run_rules(*, runs: list[LearnRun], bounds: list[float]) -> dict[str, Json]:
-    """The learned run table per class."""
+def run_rules(*, runs: list[LearnRun]) -> dict[str, Json]:
+    """The learned run table per class, every entry a statistic of the class's real runs alone."""
     out: dict[str, Json] = {}
-    for i, cls in enumerate(RUN_CLASS_ORDER):
+    for cls in RUN_CLASS_ORDER:
         ms = [x.m for x in runs if x.label == cls]
-        upper = _upper_bound(bounds=bounds, i=i)
         cross = concat(arrays=[m.cross for m in ms])
         out[cls.value] = {
             "target": pct(values=concat(arrays=[m.grade for m in ms]), q=50),
             "cap100": pct(values=[m.steep100 for m in ms], q=75),
-            "cap300": r(x=min(pct(values=[m.steep300 for m in ms], q=75), upper)),
+            "cap300": pct(values=[m.steep300 for m in ms], q=75),
             "cross_ok": pct(values=cross, q=50),
             "cross_max": pct(values=cross, q=90),
             "n": len(ms),
@@ -796,180 +948,59 @@ def _table(*, values: Sequence[float], what: str) -> list[Json]:
         assert_never(broken)
 
 
-def _skiable_xy(*, smp: AreaSample, rules: Rules) -> tuple[F64, float] | None:
-    """The (x, y) of each skiable cell of a domain's hull, and the cell area.
-
-    The skiable cells are those of the convex hull of the domain's lifts and runs that a slopeline of an admitted class
-    joins to them, either way, on the planning grid.
+def hull_lattice(*, smp: AreaSample, step: float) -> F64:
+    """The points of a square lattice of the given step inside the convex hull of a domain's lifts and runs.
 
     Args:
         smp: A learning domain with runs.
-        rules: The finished rules, whose planning grid and skiing graphs the fields run on.
+        step: The lattice step, m.
 
     Returns:
-        The cells' (x, y), m, and the area of one cell, m2, or None when no lasso can plan the hull.
+        The lattice points' (x, y), m.
     """
-    runs_xy = np.vstack([x.m.xy for x in smp.runs])
     pts = np.vstack(
-        [np.asarray([x.bottom_xy, x.top_xy], dtype=np.float64).reshape(-1, 2) for x in smp.lifts] + [runs_xy]
+        [np.asarray([x.bottom_xy, x.top_xy], dtype=np.float64).reshape(-1, 2) for x in smp.lifts]
+        + [x.m.xy for x in smp.runs]
     )
-    hull = pts[ConvexHull(pts).vertices]
-    fits = lasso_fits(lasso_xy=hull, rules=rules)
-    if not fits:
-        return None
-    elif fits:
-        pg = plan_grid(
-            window=area_window(boxes=(area(area_id=smp.area_id).bbox,)), frame=smp.frame, lasso_xy=hull, rules=rules
-        )
-        cells = pg.cells_of(xy=pts)
-        sources = np.unique(cells[cells >= 0])
-        fields = [
-            run_field(pg=pg, sources=sources, run_class=c, reverse=rev)
-            for c in RUN_CLASS_ORDER
-            for rev in (True, False)
-        ]
-        skiable = skiable_cells(pg=pg, fields=fields)
-        return pg.xy(cells=np.flatnonzero(skiable)), pg.terrain.step**2
-    else:
-        assert_never(fits)
+    hull = Delaunay(pts[ConvexHull(pts).vertices])
+    lo, hi = np.min(pts, axis=0), np.max(pts, axis=0)
+    xs = np.arange(lo.item(0), hi.item(0) + step, step)
+    ys = np.arange(lo.item(1), hi.item(1) + step, step)
+    gx, gy = np.meshgrid(xs, ys)
+    lattice = np.column_stack((gx.ravel(), gy.ravel()))
+    return lattice[hull.find_simplex(lattice) >= 0]
 
 
-def serving(*, samples: list[AreaSample], rules: Rules) -> tuple[float, float, float]:
-    """The serving radius (the median distance from a real skiable cell to its nearest run) and two medians.
+def serving(*, samples: list[AreaSample]) -> tuple[float, float, float]:
+    """The serving radius and two medians over the domains with runs and generatable lifts, from their lines alone.
 
-    The run length per lift length reads the mapped lines alone (each kept run's mapped plan length, each lift's
-    station distance) over every domain with runs and generatable lifts, so no planner value enters it; the radius and
-    the density still read the planner's skiable cells, and a domain whose hull no lasso can plan is left out of them.
+    A domain's area is the convex hull of its lifts and runs, sampled on the learning lattice of half the coarser post
+    spacing; the radius is the median distance from a lattice point to the nearest run of its domain.
 
     Args:
         samples: The learning domains.
-        rules: The finished rules, whose planning grid and skiing graphs the fields run on.
 
     Returns:
-        The radius, m, the median over the domains of their run length per length of generatable lift, m per m, and
-        the median over them of the number of those lifts per skiable area, per km2.
+        The radius, m, the median over the domains of their mapped run length per length of generatable lift, m per
+        m, and the median over them of the number of those lifts per area of their hull, per km2.
     """
-    per: list[tuple[F64, list[F64]]] = []
-    density: list[float] = []
+    step = learning_steps().step
     candidates = [(smp, [x for x in smp.lifts if x.lift_type in GENERATABLE]) for smp in samples]
     served = [(smp, lifts) for smp, lifts in candidates if smp.runs and lifts]
-    run_m = [
-        sum(float(np.sum(segment_lengths(xy=x.mapped_xy))) for x in smp.runs) / sum(x.length for x in lifts)
-        for smp, lifts in served
-    ]
-    # Lazily, domain by domain: a domain with runs and generatable lifts whose hull a lasso can plan.
-    hulls = ((smp, lifts, _skiable_xy(smp=smp, rules=rules)) for smp, lifts in served)
-    for smp, lifts, (xy, cell) in ((smp, lifts, cells) for smp, lifts, cells in hulls if cells is not None):
-        per.append((xy, [x.m.xy for x in smp.runs]))
-        density.append(len(lifts) / (len(xy) * cell / M2_PER_KM2))
-    d = [np.asarray(cKDTree(np.vstack(runs)).query(xy)[0], dtype=np.float64) for xy, runs in per]
-    radius = float(np.percentile(np.concatenate(d), SERVE_RADIUS_PCT))
+    d: list[F64] = []
+    run_m: list[float] = []
+    density: list[float] = []
+    for smp, lifts in served:
+        cells = hull_lattice(smp=smp, step=step)
+        d.append(nearest(points=cells, targets=np.vstack([x.m.xy for x in smp.runs])))
+        mapped = sum(float(np.sum(segment_lengths(xy=x.mapped_xy))) for x in smp.runs)
+        run_m.append(mapped / sum(x.length for x in lifts))
+        density.append(len(lifts) / (len(cells) * step**2 / M2_PER_KM2))
     return (
-        r(x=radius),
-        r(x=float(np.median(np.asarray(run_m, dtype=np.float64)))),
-        r(x=float(np.median(np.asarray(density, dtype=np.float64)))),
+        pct(values=np.concatenate(d), q=SERVE_RADIUS_PCT),
+        pct(values=run_m, q=50),
+        pct(values=density, q=50),
     )
-
-
-@dataclass(frozen=True)
-class LiftContext:
-    """What one generatable lift's purposes rest on in one domain; two domains that share the lift combine theirs."""
-
-    back: frozenset[RunClass]  # the classes of the runs from its top that lead back to its own bottom
-    classes: frozenset[RunClass]  # the classes of the runs its top serves
-    connect: bool  # its top reaches another lift's bottom on skis
-    summit: bool
-    valley: bool
-
-    def joined(self, *, other: "LiftContext") -> "LiftContext":
-        """The lift in both domains at once: whatever either network gives it, it has."""
-        return LiftContext(
-            back=self.back | other.back,
-            classes=self.classes | other.classes,
-            connect=self.connect or other.connect,
-            summit=self.summit or other.summit,
-            valley=self.valley or other.valley,
-        )
-
-
-@dataclass(frozen=True)
-class DomainPatterns:
-    """The design patterns of one learning domain, per generatable lift."""
-
-    lifts: dict[Identity, LiftContext]  # each generatable lift by its feature identity, with its context here
-
-
-def _lift_profiles(*, graph: SkiGraph, model: Model, window: DemWindow, rules: Rules) -> dict[Identity, LiftContext]:
-    """The context of every generatable lift's purposes and top classes, by the identity of its feature.
-
-    Args:
-        graph: The network graph.
-        model: The domain as imported.
-        window: Its terrain.
-        rules: The finished network scales.
-
-    Returns:
-        Each lift's context, by the identity of its feature.
-    """
-    classes = design_classes(model=model, window=window, rules=rules, cache=new_cache())
-    lifts = [x for x in model.lifts.values() if x.lift_type in GENERATABLE]
-    tops = np.asarray([graph.index(node_id=x.top) for x in lifts], dtype=np.intp)
-    bottoms = np.asarray([graph.index(node_id=x.bottom) for x in lifts], dtype=np.intp)
-    every_bottom = np.asarray(sorted({graph.index(node_id=x.bottom) for x in model.lifts.values()}), dtype=np.intp)
-    walked = reached_each(adj=edge_adjacency(graph=graph, edges=walk_edges(graph=graph), reverse=False), sources=tops)
-    skied = reached_each(adj=edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=False), sources=tops)
-    back = reached_each(adj=edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=True), sources=bottoms)
-    out: dict[Identity, LiftContext] = {}
-    for k, x in enumerate(lifts):
-        runs = top_runs(graph=graph, classes=classes, at=walked[k], back_to=back[k])
-        others = every_bottom[every_bottom != bottoms.item(k)]
-        top, bottom = model.nodes[x.top], model.nodes[x.bottom]
-        out[_lift_key(lift=x)] = LiftContext(
-            back=runs.back,
-            classes=runs.classes,
-            connect=bool(skied[k][others].any()),
-            summit=is_summit(window=window, lonlat=top.lonlat, z=top.z, rules=rules),
-            valley=is_valley(window=window, lonlat=bottom.lonlat, z=bottom.z, rules=rules),
-        )
-    return out
-
-
-def _lift_key(*, lift: Lift) -> Identity:
-    """The identity of an imported real lift's feature, the same in every domain that holds it.
-
-    Its kind, base id and imported stations.
-
-    Raises:
-        ValueError: The lift has no source; every lift of an imported domain is real.
-    """
-    real = len(lift.sources) == 1
-    if not real:
-        msg = f"unreachable: the imported lift {lift.id} has no source"
-        raise ValueError(msg)
-    elif real:
-        return identity(kind=Kind.LIFT, source_id=lift.sources[0].id, line=lift.sources[0].line)
-    else:
-        assert_never(real)
-
-
-def domain_patterns(*, area_id: str, rules: Rules) -> DomainPatterns:
-    """One learning domain imported as the app imports it, its network built, and its design patterns measured.
-
-    Args:
-        area_id: The learning domain.
-        rules: The finished network scales.
-    """
-    a = area(area_id=area_id)
-    window = area_window(boxes=(a.bbox,))
-    model = import_areas(
-        model=empty_model(alpinfans_version=alpinfans_version()),
-        load=AreaLoad(areas=[a], loaded=[]),
-        window=window,
-        rules=rules,
-        progress=Recorder(events=[]),
-    )
-    graph = build_graph(model=model, window=window, rules=rules)
-    return DomainPatterns(lifts=_lift_profiles(graph=graph, model=model, window=window, rules=rules))
 
 
 def combined_lifts(*, per: list[DomainPatterns]) -> list[LiftContext]:
@@ -1001,21 +1032,19 @@ def _merged(*, merged: dict[Identity, LiftContext], key: Identity, ctx: LiftCont
         raise ValueError(msg)
 
 
-def pattern_rules(*, rows: tuple[IndexRow, ...], rules: Rules) -> tuple[Json, float]:
+def pattern_rules(*, samples: list[AreaSample]) -> tuple[Json, float]:
     """The design patterns of real lifts and networks, each generatable lift once with all its domains' contexts.
 
     Profile shares, add-one smoothed (Laplace) so none is impossible, relative to the commonest; the median run classes
-    a top serves.
+    a top serves. Every context is measured on its domain's raw network.
 
     Args:
-        rows: The learning domains.
-        rules: The finished rules, whose network scales the networks are built with.
+        samples: The learning domains.
 
     Returns:
         The profile weights and the top's median class count.
     """
-    per = [domain_patterns(area_id=row.id, rules=rules) for row in rows]
-    contexts = combined_lifts(per=per)
+    contexts = combined_lifts(per=[smp.patterns for smp in samples])
     counts = Counter(
         profile_key(purposes=purposes(back=c.back, connect=c.connect, summit=c.summit, valley=c.valley))
         for c in contexts
@@ -1031,7 +1060,7 @@ def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
     """The learned distributions that rank generated lifts and choose their type.
 
     Every line measure per generatable type and each type's real lines as the points of its joint density; the serving
-    statistics are learned on the finished rules and stand in here.
+    statistics and the design patterns of the commonness table are learned from the domains beside them.
     """
     tables: dict[str, Json] = {}
     joint: dict[str, Json] = {}
@@ -1049,14 +1078,19 @@ def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
             LiftMeasure.SAG: [x.sag for x in ls],
         }
         tables[t.value] = {m.value: _table(values=by[m], what=f"lift {t.value} {m.value}") for m in LiftMeasure}
+    return {"lifts": tables, "joint": joint}
+
+
+def domain_rules(*, samples: list[AreaSample]) -> dict[str, Json]:
+    """The commonness entries learned from whole domains: the serving statistics and the design patterns."""
+    radius, run_m, density = serving(samples=samples)
+    purpose, top_classes = pattern_rules(samples=samples)
     return {
-        "lifts": tables,
-        "joint": joint,
-        "serve_radius_m": UNLEARNED_RADIUS_M,
-        "run_per_lift_m": UNLEARNED_RUN_M,
-        "lifts_per_km2": UNLEARNED_LIFTS_PER_KM2,
-        "purpose": dict.fromkeys(PROFILES, UNLEARNED_PURPOSE_WEIGHT),
-        "top_classes": UNLEARNED_TOP_CLASSES,
+        "serve_radius_m": radius,
+        "run_per_lift_m": run_m,
+        "lifts_per_km2": density,
+        "purpose": purpose,
+        "top_classes": top_classes,
     }
 
 
@@ -1097,15 +1131,15 @@ def _station_gaps(*, smp: AreaSample) -> list[Record]:
         assert_never(mixed)
 
 
-def _transfer_heights(*, smp: AreaSample, link_m: float) -> list[Record]:
-    """Per pair of stations of two different lifts at most the link distance apart, their height difference.
+def _transfer_heights(*, smp: AreaSample) -> list[Record]:
+    """Per pair of stations of two different lifts standing on one place, their height difference.
 
     Returns:
         The height differences, keyed by the station pair.
     """
     st = [e for e in smp.endpoints if e.is_lift]
     pts = np.asarray([e.xy for e in st], dtype=np.float64).reshape(-1, 2)
-    pairs = cKDTree(pts).query_pairs(r=link_m, output_type="ndarray")
+    pairs = cKDTree(pts).query_pairs(r=PLACE_M, output_type="ndarray")
     return [
         ((min(st[i].key, st[j].key), max(st[i].key, st[j].key)), abs(st[i].z - st[j].z))
         for i, j in pairs.tolist()
@@ -1164,18 +1198,17 @@ def connection_ways(*, rows: tuple[IndexRow, ...], held_out: frozenset[Identity]
 
 
 def hub_rules(*, samples: list[AreaSample], connections: list[Record], level_eps_m: float) -> dict[str, Json]:
-    """The network's scales learned from the object end points and the mapped connection ways.
+    """The network's scales learned from the object end points and the mapped connection ways, each on its own.
 
     Merge p75 gap to another object's end; link p95 station to run end; walk p99 connection way; level p95 end height
-    noise (nearby ends differ by relief); transfer p95 height step of two lifts' stations within link.
+    noise (nearby ends differ by relief); transfer p95 height step of two lifts' stations standing on one place.
     """
     gaps = least(records=[g for smp in samples for g in _end_gaps(smp=smp)])
     station = least(records=[s for smp in samples for s in _station_gaps(smp=smp)])
-    link_m = pct(values=station, q=95)
-    transfer = least(records=[t for smp in samples for t in _transfer_heights(smp=smp, link_m=link_m)])
+    transfer = least(records=[t for smp in samples for t in _transfer_heights(smp=smp)])
     return {
         "merge_m": pct(values=gaps, q=75),
-        "link_m": link_m,
+        "link_m": pct(values=station, q=95),
         "walk_m": pct(values=least(records=connections), q=99),
         "level_eps_m": level_eps_m,
         "transfer_dz_m": pct(values=transfer, q=95),
@@ -1198,31 +1231,28 @@ def _run_grades(*, a: AreaData, window: DemWindow, frame: LocalFrame) -> F64:
     return np.concatenate(out)
 
 
-def _stations_of(
-    *, a: AreaData, window: DemWindow, level_eps_m: float
-) -> dict[tuple[Identity, StationRole], tuple[F64, float]]:
-    """Each generatable real lift's two stations, oriented as import orients them, by lift identity and role.
+def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, StationRole], tuple[F64, float]]:
+    """Each generatable real lift's two stations, oriented by their raw heights, by lift identity and role.
 
     Returns:
         The (lon, lat) and height of every station.
     """
     out: dict[tuple[Identity, StationRole], tuple[F64, float]] = {}
     for lift in (x for x in a.lifts if x.lift_type in GENERATABLE):
-        key, st, z = _oriented_stations(lift=lift, window=window, eps=level_eps_m)
+        key, st, z = _oriented_stations(lift=lift, window=window)
         out[key, StationRole.BOTTOM] = (st[0, :], z.item(0))
         out[key, StationRole.TOP] = (st[1, :], z.item(1))
     return out
 
 
-def site_rules(*, rows: tuple[IndexRow, ...], link_m: float, level_eps_m: float) -> dict[str, Json]:
-    """The ground real stations stand on: the rock grade beyond every real run, and each site measure per role.
+def site_rules(*, rows: tuple[IndexRow, ...]) -> dict[str, Json]:
+    """The ground real stations stand on: the rock grade beyond every real run, and each learned site measure per role.
 
-    Every generatable real lift's stations count once, however many learning domains hold the lift.
+    Every generatable real lift's stations count once, however many learning domains hold the lift; a site is every
+    DEM cell within one place of its station. No table of the rock share is learned: it would read the rock grade.
 
     Args:
         rows: The learning domains.
-        link_m: The learned link distance, the site radius.
-        level_eps_m: The terrain's height noise, which orients a level lift as mapped.
     """
     every = np.concatenate(
         [
@@ -1240,7 +1270,7 @@ def site_rules(*, rows: tuple[IndexRow, ...], link_m: float, level_eps_m: float)
     for row in rows:
         a = area(area_id=row.id)
         window = area_window(boxes=(a.bbox,))
-        here = _stations_of(a=a, window=window, level_eps_m=level_eps_m)
+        here = _stations_of(a=a, window=window)
         for role in StationRole:
             keys = sorted(k for k in here if k[1] == role and k not in seen)
             seen.update(keys)
@@ -1248,7 +1278,7 @@ def site_rules(*, rows: tuple[IndexRow, ...], link_m: float, level_eps_m: float)
             z = np.asarray([here[k][1] for k in keys], dtype=np.float64)
             held = bool(keys)
             if held:
-                measured[role].append(site_measures(window=window, lonlat=ll, z=z, radius=link_m, rock_grade=rock))
+                measured[role].append(site_measures(window=window, lonlat=ll, z=z, radius=PLACE_M, rock_grade=rock))
             elif not held:
                 pass  # every station of this role was counted in an earlier domain
             else:
@@ -1342,10 +1372,10 @@ def turn_limit(*, runs: list[LearnRun], step: float) -> float:
     return percentile(values=concat(arrays=turns), q=99)
 
 
-def station_distances(*, samples: list[AreaSample], merge_m: float) -> tuple[list[float], list[float]]:
+def station_distances(*, samples: list[AreaSample]) -> tuple[list[float], list[float]]:
     """Distances from each real serious lift top to the nearest distinct other top and to the other lifts' stations.
 
-    Stations within the merge distance count as one hub.
+    Stations standing on one place count as one hub.
 
     Returns:
         The top-to-top and the top-to-station distances, one per lift.
@@ -1361,7 +1391,7 @@ def station_distances(*, samples: list[AreaSample], merge_m: float) -> tuple[lis
         own = np.arange(len(serious))
         d[own, own] = np.inf  # a lift's own bottom
         d[own, own + len(serious)] = np.inf  # and its own top
-        d[d <= merge_m] = np.inf
+        d[d <= PLACE_M] = np.inf
         near_top += zip(keys, floats(a=cast("F64", np.min(d[:, len(serious) :], axis=1))), strict=True)
         to_net += zip(keys, floats(a=cast("F64", np.min(d, axis=1))), strict=True)
     return least(records=near_top), least(records=to_net)
@@ -1390,12 +1420,11 @@ def side_by_side_gaps(*, samples: list[AreaSample], same_direction: bool) -> F64
     return np.asarray(least(records=near), dtype=np.float64)
 
 
-def run_gaps(*, samples: list[AreaSample], link_m: float) -> F64:
-    """Mean distance between pairs of distinct real runs that start within the walk-link distance of one lift top.
+def run_gaps(*, samples: list[AreaSample]) -> F64:
+    """Mean distance between pairs of distinct real runs that start on one place with a lift top.
 
     Args:
         samples: The sampled learning domains.
-        link_m: The learned walk-link distance, the reach of a station onto the runs it serves.
 
     Returns:
         One mean distance per pair.
@@ -1404,7 +1433,7 @@ def run_gaps(*, samples: list[AreaSample], link_m: float) -> F64:
     for smp in (x for x in samples if x.runs):
         tree = cKDTree(np.asarray([x.m.xy[0, :] for x in smp.runs], dtype=np.float64))  # indexed like smp.runs
         for lift in smp.lifts:
-            near = sorted(tree.query_ball_point(lift.top_xy, r=link_m))
+            near = sorted(tree.query_ball_point(lift.top_xy, r=PLACE_M))
             for n, i in enumerate(near):
                 for j in near[n + 1 :]:
                     a, b = smp.runs[i], smp.runs[j]
@@ -1416,27 +1445,6 @@ def run_gaps(*, samples: list[AreaSample], link_m: float) -> F64:
                         msg = "unreachable: the condition holds or not"
                         raise ValueError(msg)
     return np.asarray(list(gaps.values()), dtype=np.float64)
-
-
-def escalation(*, base: Calibration) -> Calibration:
-    """The penalty escalation from the router weights: a heuristic stopping rule, not a dominance bound.
-
-    Doubling stops once the grade weight at the cap exceeds the other per-metre weights at unit penalty; a cross
-    penalty beyond its maximum exceeds 1 and the turn cost is not counted, so it does not bound the other terms.
-    """
-    w = {
-        k: json_num(value=base[k]["value"], where=f"calibration {k}")
-        for k in ("router_w_cross", "router_w_sketch", "router_w_back", "grade_above_w")
-    }
-    others = 1.0 + w["router_w_cross"] + w["router_w_sketch"] + w["router_w_back"]
-    return {
-        "escalation_factor": derived(value=2.0, objective="doubling of exponential search (Bentley and Yao 1976)"),
-        "escalation_count": entry(
-            value=float(math.floor(math.log2(max(others / w["grade_above_w"], 1.0))) + 1),
-            objective="heuristic stopping rule: doublings until the grade weight at the cap exceeds 1 + the cross, "
-            "sketch and back weights",
-        ),
-    }
 
 
 def sketch_lengths(*, runs: list[LearnRun]) -> F64:
@@ -1475,47 +1483,37 @@ def corridor_calibration(*, runs: list[LearnRun]) -> Calibration:
     }
 
 
-def route_calibration(*, runs: list[LearnRun], rules: Rules) -> Calibration:
-    """The route budget: the corridor edges of the longest real run's sketch, so no real run's sketch is refused."""
-    longest = float(np.max(sketch_lengths(runs=runs)))
-    return {
-        "route_edges_max": {
-            "value": float(corridor_edges(length=longest, rules=rules)),
-            "objective": "corridor state-graph edges of the longest real run's sketch",
-            "fitted_on": "learning set",
-        }
-    }
-
-
-def run_calibration(*, runs: list[LearnRun], base: Calibration) -> Calibration:
-    """The calibration values learned from the real runs' shapes alone, given the routing step of the calibration.
+def run_calibration(*, runs: list[LearnRun]) -> Calibration:
+    """The calibration values learned from the real runs' shapes alone, at the routing step of theory.
 
     Returns:
-        The run-derived entries; none depends on another run-derived entry.
+        The run-derived entries; none depends on another learned entry.
     """
     out: Calibration = {}
     steps = learning_steps()
     out["learn_resample_m"] = derived(value=steps.step, objective="half the coarser DEM cell side (resolution)")
+    out["sketch_max_m"] = entry(
+        value=float(np.max(sketch_lengths(runs=runs))),
+        objective="the longest real run's sketch, whose corridor bound is the route budget",
+    )
     grades = concat(arrays=[x.m.grade for x in runs])
     out["grade_flat"] = entry(value=percentile(values=grades, q=5), objective="p5 along-grade of real runs")
     out.update(corridor_calibration(runs=runs))
     out["max_turn_deg"] = entry(
-        value=turn_limit(
-            runs=runs, step=json_num(value=base["grid_route_m"]["value"], where="calibration grid_route_m")
-        ),
+        value=turn_limit(runs=runs, step=steps.step),
         objective="p99 turn between consecutive routing-step segments of real runs",
     )
     return out
 
 
-def lift_calibration(*, samples: list[AreaSample], merge_m: float, link_m: float) -> Calibration:
-    """The calibration values learned from the real lifts' layout; none depends on another calibration value.
+def lift_calibration(*, samples: list[AreaSample]) -> Calibration:
+    """The calibration values learned from the real lifts' layout; none depends on another learned value.
 
     Returns:
         The lift-derived entries.
     """
     out: Calibration = {}
-    near_top, to_net = station_distances(samples=samples, merge_m=merge_m)
+    near_top, to_net = station_distances(samples=samples)
     out["ext_nms_m"] = entry(
         value=percentile(values=near_top, q=50),
         objective="median distance from a real lift top to the nearest distinct top",
@@ -1533,63 +1531,25 @@ def lift_calibration(*, samples: list[AreaSample], merge_m: float, link_m: float
         objective="p5 over real lifts of the mean common-stretch separation to the nearest lift running the same way",
     )
     out["ext_run_gap_m"] = entry(
-        value=percentile(values=run_gaps(samples=samples, link_m=link_m), q=5),
+        value=percentile(values=run_gaps(samples=samples), q=5),
         objective="p5 mean gap between distinct real runs from one lift top",
     )
     return out
 
 
-@dataclass(frozen=True, eq=False)
-class Completion:
-    """Completes a calibration with every value learned or derived from the others, so it is always consistent."""
+def calibration(*, runs: list[LearnRun], samples: list[AreaSample]) -> Calibration:
+    """Every calibration value: statistics of the real runs and lifts, and the escalation factor of theory.
 
-    runs: list[LearnRun]
-    rules_dict: dict[str, Json]
-    lift_entries: Calibration  # the lift layout entries depend on no calibration value: learned once
-
-    def __call__(self, *, base: Calibration) -> Calibration:
-        """The calibration with its learned and derived values recomputed from its other values.
-
-        The primitive values come first; the rules view is then built from them, and the values that read other
-        calibration values (the realism threshold) are derived from that view, so no value mixes two versions.
-
-        Args:
-            base: The fitted entries, or the start values of the fit; any learned or derived entry is replaced.
-        """
-        primitive = {
-            **base,
-            **run_calibration(runs=self.runs, base=base),
-            **self.lift_entries,
-            **escalation(base=base),
-        }
-        # The route budget is derived from the view, which holds it unbounded meanwhile.
-        view = {
-            **primitive,
-            "route_edges_max": entry(value=1.0, objective="not read while the budget is derived"),
-        }
-        rules = load_rules(text=json.dumps({**self.rules_dict, "calibration": view}))
-        return {
-            **primitive,
-            **route_calibration(runs=self.runs, rules=rules),
-        }
-
-
-def calibration_defaults() -> Calibration:
-    """The start entries: the start values of the fit; every other value is learned or derived."""
-    doc = json_obj(value=load_json(text=CALIBRATION_DEFAULTS.read_text()), where=CALIBRATION_DEFAULTS.name)
-    return {k: json_obj(value=v, where=f"{CALIBRATION_DEFAULTS.name} {k}") for k, v in doc.items()}
-
-
-def published_calibration(*, rules_text: str) -> Calibration:
-    """The calibration entries of a rules.json text, its reviewed fitted values among them.
+    The router weights, the routing step, the escalation count and the route budget are derived from these at load.
 
     Args:
-        rules_text: The rules.json text.
+        runs: The kept real runs.
+        samples: The learning domains.
     """
-    shipped = json_obj(value=load_json(text=rules_text), where="rules.json")
     return {
-        k: json_obj(value=v, where=f"rules.json calibration.{k}")
-        for k, v in json_obj(value=shipped["calibration"], where="rules.json calibration").items()
+        **run_calibration(runs=runs),
+        **lift_calibration(samples=samples),
+        "escalation_factor": derived(value=2.0, objective="doubling of exponential search (Bentley and Yao 1976)"),
     }
 
 
@@ -1614,7 +1574,7 @@ def _end_noise(*, a: AreaData) -> list[Record]:
 def level_noise(*, rows: tuple[IndexRow, ...]) -> float:
     """The level tolerance: p95 height noise of an object end point of the learning domains.
 
-    It is learned before any run is oriented, so learning orients runs by the same rule as import.
+    It depends on no orientation, and no other learning step reads it.
 
     Returns:
         The tolerance, m.
@@ -1622,12 +1582,12 @@ def level_noise(*, rows: tuple[IndexRow, ...]) -> float:
     return pct(values=least(records=[r for row in rows for r in _end_noise(a=area(area_id=row.id))]), q=95)
 
 
-def _sample_all(*, rows: tuple[IndexRow, ...], level_eps_m: float) -> list[AreaSample]:
+def _sample_all(*, rows: tuple[IndexRow, ...]) -> list[AreaSample]:
     """Sample every learning domain in order, each with its complete local context."""
     steps = learning_steps()
     samples: list[AreaSample] = []
     for i, row in enumerate(rows):
-        samples.append(sample_area(area_id=row.id, a=area(area_id=row.id), steps=steps, level_eps_m=level_eps_m))
+        samples.append(sample_area(area_id=row.id, a=area(area_id=row.id), steps=steps))
         report(line=f"  {i + 1}/{len(rows)} {row.name}: {len(samples[-1].runs)} runs, {len(samples[-1].lifts)} lifts")
     return samples
 
@@ -1653,25 +1613,20 @@ def _exclusions(*, samples: list[AreaSample]) -> Counter[str]:
 
 @dataclass(frozen=True)
 class Learned:
-    """The tables learned before any calibration, and the completion every calibration goes through."""
+    """Every value of one learning pass: the tables and the calibration."""
 
-    rows: tuple[IndexRow, ...]
-    samples: list[AreaSample]
-    runs: list[LearnRun]
-    rules: dict[str, Json]  # every table except the calibration and the tables that read it
-    complete: Completion
+    rules: dict[str, Json]  # every table but the calibration
+    calibration: Calibration
 
 
 def learn_tables() -> Learned:
-    """Learn every table of the learning set that no calibrated value enters."""
+    """Learn every value of the learning set in one pass, each from the data and theory alone."""
     assert_disjoint()
     rows = learning_set()
-    level_eps_m = level_noise(rows=rows)
-    samples = _sample_all(rows=rows, level_eps_m=level_eps_m)
+    samples = _sample_all(rows=rows)
     runs = unique(items=[x for s in samples for x in s.runs])
     lifts = unique(items=[x for s in samples for x in s.lifts])
     bounds = class_bounds(runs=runs)
-    lift_table = lift_rules(lifts=lifts)
     rules: dict[str, Json] = {
         "meta": {
             "alpinfans_version": alpinfans_version(),
@@ -1683,47 +1638,24 @@ def learn_tables() -> Learned:
             "kept_runs": len(runs),
             "excluded": dict(sorted(_exclusions(samples=samples).items())),
         },
-        "runs": run_rules(runs=runs, bounds=bounds),
+        "runs": run_rules(runs=runs),
         "classify300": list(bounds),
         "aspect_weight": aspect_weights(runs=runs),
-        "lifts": lift_table,
-        "hubs": hub_rules(samples=samples, connections=connection_lengths(), level_eps_m=level_eps_m),
+        "lifts": lift_rules(lifts=lifts),
+        "hubs": hub_rules(samples=samples, connections=connection_lengths(), level_eps_m=level_noise(rows=rows)),
+        "commonness": {**commonness_rules(lifts=lifts), **domain_rules(samples=samples)},
+        "sites": site_rules(rows=rows),
     }
-    hubs = json_obj(value=rules["hubs"], where="hubs")
-    merge_m = json_num(value=hubs["merge_m"], where="merge_m")
-    link_m = json_num(value=hubs["link_m"], where="link_m")
-    rules["commonness"] = commonness_rules(lifts=lifts)
-    rules["sites"] = site_rules(rows=rows, link_m=link_m, level_eps_m=level_eps_m)
-    complete = Completion(
-        runs=runs,
-        rules_dict=rules,
-        lift_entries=lift_calibration(samples=samples, merge_m=merge_m, link_m=link_m),
-    )
-    return Learned(rows=rows, samples=samples, runs=runs, rules=rules, complete=complete)
+    return Learned(rules=rules, calibration=calibration(runs=runs, samples=samples))
 
 
-def fit(*, learned: Learned) -> Calibration:
-    """The routing step, router weights and grade terms fitted on the learning set from the start values of the fit."""
-    base = learned.complete(base=calibration_defaults())
-    return fit_all(runs=learned.runs, rules_dict=learned.rules, base=base, complete=learned.complete)
-
-
-def build_rules(*, learned: Learned, calibration: Calibration) -> dict[str, Json]:
-    """Every table of rules.json from the learned tables and a calibration, completed from them first.
+def build_rules(*, learned: Learned) -> dict[str, Json]:
+    """Every table of rules.json from one learning pass, the whole file validated; derived values are not stored.
 
     Args:
-        learned: The tables of the learning set.
-        calibration: The fitted calibration of a learning run, or the published one the backtest regenerates under.
+        learned: The values of the learning pass.
     """
-    cal = learned.complete(base=calibration)
-    rules: dict[str, Json] = {**learned.rules, "calibration": dict(sorted(cal.items()))}
-    common = rules["commonness"] = dict(cast("dict[str, Json]", learned.rules["commonness"]))
-    common["serve_radius_m"], common["run_per_lift_m"], common["lifts_per_km2"] = serving(
-        samples=learned.samples, rules=load_rules(text=rules_text(rules=rules))
-    )
-    common["purpose"], common["top_classes"] = pattern_rules(
-        rows=learned.rows, rules=load_rules(text=rules_text(rules=rules))
-    )
+    rules: dict[str, Json] = {**learned.rules, "calibration": dict(sorted(learned.calibration.items()))}
     load_rules(text=rules_text(rules=rules))
     return rules
 
@@ -1738,12 +1670,11 @@ def rules_text(*, rules: dict[str, Json]) -> str:
 
 
 def main() -> None:
-    """Learn every table from the learning set, fit the calibration on it and write rules.json."""
+    """Learn every value from the learning set in one pass and write rules.json."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.parse_args()
     out = ROOT / "rules.json"
-    learned = learn_tables()
-    out.write_text(rules_text(rules=build_rules(learned=learned, calibration=fit(learned=learned))))
+    out.write_text(rules_text(rules=build_rules(learned=learn_tables())))
     report(line=f"wrote {out} at {dt.datetime.now(dt.UTC):%Y-%m-%d %H:%M} UTC")
 
 

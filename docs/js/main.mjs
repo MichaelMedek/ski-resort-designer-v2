@@ -314,47 +314,26 @@ const onSlow = () => {
   }
 };
 
-/**
- * The client of the terrain worker.
- * @returns {{init: (dem: string, dataset: string) => Promise<Record<string, never>>, mosaic: (boxes: Box[], keep: boolean) => Promise<LoadedMosaic>, edge: (edge: TerrainEdge) => Promise<LoadedMosaic>, tile: (z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>, grade: (ground: import("./protocol.mjs").SceneGround | null) => Promise<Record<string, never>>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>, landscape: (z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>, enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<import("./meshes.mjs").Mesh>, leave: () => Promise<Record<string, never>>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>}} its operations
- */
-const createTerrainClient = () => {
-  const send = createClient({
-    worker: new Worker(new URL("terrain_worker.mjs", import.meta.url), { type: "module" }),
-    name: "terrain worker",
-    onProgress,
-    onSlow,
-    onFatal: (message) => {
-      crash("The terrain worker stopped", message);
-    },
-  });
-  /**
-   * One request of the terrain worker.
-   * @template {keyof TerrainOps} O
-   * @param {O} op - the operation
-   * @param {TerrainOps[O]["args"]} args - its arguments
-   * @returns {Promise<TerrainOps[O]["result"]>} its answer
-   */
-  const call = async (op, args) =>
-    // The terrain worker answers each operation with the result of that operation.
-    /** @type {Promise<TerrainOps[O]["result"]>} */ (send({ op, args }, []));
-  return {
-    init: async (dem, dataset) => call("init", { dem, dataset }),
-    mosaic: async (boxes, keep) => call("mosaic", { boxes, keep }),
-    edge: async ({ rect, side }) => call("edge", { rect, side }),
-    tile: async (z, x, y, graded) => call("tile", { z, x, y, graded }),
-    grade: async (ground) => call("grade", { ground }),
-    drape: async (z, x, y) => call("drape", { z, x, y }),
-    drop: async () => call("drop", {}),
-    landscape: async (z, x, y) => call("landscape", { z, x, y }),
-    enter: async () => call("enter", {}),
-    lay: async (lanes) => call("lay", { lanes }),
-    leave: async () => call("leave", {}),
-    trees: async (lon, lat) => call("trees", { lon, lat }),
-  };
-};
+const sendTerrain = createClient({
+  worker: new Worker(new URL("terrain_worker.mjs", import.meta.url), { type: "module" }),
+  name: "terrain worker",
+  onProgress,
+  onSlow,
+  onFatal: (message) => {
+    crash("The terrain worker stopped", message);
+  },
+});
 
-const terrain = createTerrainClient();
+/**
+ * One request of the terrain worker.
+ * @template {keyof TerrainOps} O
+ * @param {O} op - the operation
+ * @param {TerrainOps[O]["args"]} args - its arguments
+ * @returns {Promise<TerrainOps[O]["result"]>} its answer
+ */
+const terrain = async (op, args) =>
+  // The terrain worker answers each operation with the result of that operation.
+  /** @type {Promise<TerrainOps[O]["result"]>} */ (sendTerrain({ op, args }, []));
 
 /**
  * Show a loaded mosaic as the terrain mesh, with its edges, and hand it to the planner as {meta, values}: the rectangles and their values in the same order. A mosaic of the same rectangles leaves the mesh as it is.
@@ -556,11 +535,12 @@ const render = () => {
 const isFenced = () => app.busy || app.drawing || isCrashed();
 
 /**
- * Count one completed action on <body> for the end-to-end tests.
+ * Count one completed action, naming after an accept, landscape laid out or scene loaded on <body> for the end-to-end tests.
+ * @param {"done" | "named" | "landscapes" | "scenes"} counter - what is counted
  */
-const countDone = () => {
-  progress.done += 1;
-  document.body.dataset["done"] = String(progress.done);
+const tally = (counter) => {
+  progress[counter] += 1;
+  document.body.dataset[counter] = String(progress[counter]);
 };
 
 /**
@@ -601,7 +581,7 @@ async function runAction(work) {
   app.drawing = false;
   // Held input that starts the next action does so before this one counts as done, so a completed action never leaves input waiting unseen.
   replayInput();
-  countDone();
+  tally("done");
 }
 
 /**
@@ -644,18 +624,19 @@ const hasState = (reply) => "state" in reply;
 const isConfirmation = (reply) => "confirm" in reply;
 
 /**
- * The question before an edit that discards the open proposals it touches.
- * @param {number} discards - the proposals it discards
- * @returns {string} the question
+ * The sentence for one thing or for several.
+ * @param {number} amount - how many
+ * @param {string} one - the sentence for one
+ * @param {string} many - the sentence for several
+ * @returns {string} the sentence
  */
-const discardEditQuestion = (discards) => {
-  const isOne = discards === 1;
-  if (isOne) {
-    return "This edit touches where an open proposal attaches and discards it. Apply the edit?";
-  } else if (!isOne) {
-    return `This edit touches where ${discards} open proposals attach and discards them. Apply the edit?`;
+const byAmount = (amount, one, many) => {
+  if (amount === 1) {
+    return one;
+  } else if (amount !== 1) {
+    return many;
   } else {
-    throw new Error("unreachable: one proposal or several");
+    throw new Error("unreachable: one or several");
   }
 };
 
@@ -680,7 +661,14 @@ async function request(method, args, buf) {
  */
 async function confirmedReply(method, result) {
   if (isConfirmation(result)) {
-    const isDeclined = !confirm(discardEditQuestion(result.confirm.discards));
+    const { discards } = result.confirm;
+    const isDeclined = !confirm(
+      byAmount(
+        discards,
+        "This edit touches where an open proposal attaches and discards it. Apply the edit?",
+        `This edit touches where ${discards} open proposals attach and discards them. Apply the edit?`,
+      ),
+    );
     if (isDeclined) {
       return null;
     } else if (!isDeclined) {
@@ -782,14 +770,6 @@ function nameOf(id) {
 }
 
 /**
- * Count one landscape the ski scene laid out on <body> for the end-to-end tests.
- */
-const countLandscape = () => {
-  progress.landscapes += 1;
-  document.body.dataset["landscapes"] = String(progress.landscapes);
-};
-
-/**
  * The ski scene's loading screen: the loading card over the scene with its stages, which the running operation's progress moves on, and the number of scenes loaded on <body> for the end-to-end tests.
  * @type {import("./skier.mjs").SceneLoading}
  */
@@ -806,17 +786,8 @@ const sceneLoading = {
     progress.active = null;
   },
   loaded: () => {
-    progress.scenes += 1;
-    document.body.dataset["scenes"] = String(progress.scenes);
+    tally("scenes");
   },
-};
-
-/**
- * Count one naming after an accept on <body> for the end-to-end tests.
- */
-const countNamed = () => {
-  progress.named += 1;
-  document.body.dataset["named"] = String(progress.named);
 };
 
 /**
@@ -829,7 +800,7 @@ const applyNamed = (reply) => {
   } else if (hasState(reply)) {
     setState(reply.state, true);
     render();
-    countNamed();
+    tally("named");
   } else {
     throw new Error("unreachable: a reply carries a state or not");
   }
@@ -976,20 +947,6 @@ const selectedObject = () => {
 };
 
 /**
- * The question before the selected nodes are deleted.
- * @param {number} count - the number of selected nodes
- */
-const deleteNodesQuestion = (count) => {
-  if (count === 1) {
-    return "Delete this node?";
-  } else if (count !== 1) {
-    return `Delete these ${String(count)} nodes?`;
-  } else {
-    throw new Error("unreachable: one node is selected or several");
-  }
-};
-
-/**
  * The ids of the search index, the only resorts the app downloads.
  * @returns {Set<string>} the ids
  */
@@ -1001,7 +958,9 @@ const indexIds = () => new Set(present(app.index, "the search index").map((row) 
  */
 const importAreas = async (fresh) => {
   // The loaded terrain stays, and the new resorts' terrain joins it.
-  const win = plannerTerrain(await terrain.mosaic(loadBoxes(fresh.map((area) => bboxOf(area.bbox))), true));
+  const win = plannerTerrain(
+    await terrain("mosaic", { boxes: loadBoxes(fresh.map((area) => bboxOf(area.bbox))), keep: true }),
+  );
   const result = await app.request("load_areas", { areas: fresh, dem_meta: win.meta }, win.values);
   if (result === null) {
     throw new Error("load_areas was refused");
@@ -1065,11 +1024,11 @@ const designTerrain = async ({ areas, lines }) => {
   const hasNoTerrain = !hasTerrain;
   if (hasTerrain) {
     const boxes = [...loadBoxes(resortBoxes), ...lineBoxes(lines).map((box) => pad(box, GROWTH_MARGIN_DEG))];
-    return plannerTerrain(await terrain.mosaic(boxes, false));
+    return plannerTerrain(await terrain("mosaic", { boxes, keep: false }));
   } else if (hasNoTerrain) {
     loaded.rects = [];
     // The terrain worker drops its terrain before the map asks it for the drape of the reloaded topo tiles.
-    await terrain.drop();
+    await terrain("drop", {});
     present(app.view, "the map").clearTerrain();
     return { meta: null, values: null };
   } else {
@@ -1132,7 +1091,7 @@ const restoreKept = async () => {
  */
 const growAt = async (edge) =>
   onCard(workCard, GROW_STAGES, async () => {
-    const win = plannerTerrain(await terrain.edge(edge));
+    const win = plannerTerrain(await terrain("edge", { rect: edge.rect, side: edge.side }));
     await app.request("set_dem", { dem_meta: win.meta }, win.values);
   });
 
@@ -1184,22 +1143,6 @@ const nodesRequest = (method) => {
 };
 
 /**
- * The sentence of a discard that took the proposals built on the discarded ones with it.
- * @param {number} count - how many went with them
- * @returns {string} the sentence
- */
-const dependantsSentence = (count) => {
-  const isOne = count === 1;
-  if (isOne) {
-    return "Also discarded 1 proposal built on it.";
-  } else if (!isOne) {
-    return `Also discarded ${String(count)} proposals built on it.`;
-  } else {
-    throw new Error("unreachable: one proposal or several");
-  }
-};
-
-/**
  * Discard proposals; the right panel names how many proposals built on them went with them.
  * @param {string[]} ids - the proposals
  */
@@ -1210,7 +1153,11 @@ const discardProposals = (ids) => {
     const hasDependants = reply.dependants > 0;
     if (hasDependants) {
       // A proposal that built on a discarded one could no longer be accepted, so it went with it.
-      app.message = dependantsSentence(reply.dependants);
+      app.message = byAmount(
+        reply.dependants,
+        "Also discarded 1 proposal built on it.",
+        `Also discarded ${String(reply.dependants)} proposals built on it.`,
+      );
     } else if (!hasDependants) {
       // Only the chosen proposals went.
     } else {
@@ -1403,7 +1350,8 @@ function createActions() {
       nodesRequest("merge_nodes");
     },
     deleteNodes: () => {
-      whenConfirmed(deleteNodesQuestion(app.selectedNodes.size), () => {
+      const { size } = app.selectedNodes;
+      whenConfirmed(byAmount(size, "Delete this node?", `Delete these ${String(size)} nodes?`), () => {
         nodesRequest("delete_nodes");
       });
     },
@@ -1642,9 +1590,9 @@ const boot = async () => {
     pinVersion(),
     createMap({
       container: requireElement(document, "#map", HTMLElement),
-      terrainTile: async (z, x, y, graded) => crashing(terrain.tile(z, x, y, graded)),
-      drape: async (z, x, y) => crashing(terrain.drape(z, x, y)),
-      landscapeTile: async (z, x, y) => crashing(terrain.landscape(z, x, y)),
+      terrainTile: async (z, x, y, graded) => crashing(terrain("tile", { z, x, y, graded })),
+      drape: async (z, x, y) => crashing(terrain("drape", { z, x, y })),
+      landscapeTile: async (z, x, y) => crashing(terrain("landscape", { z, x, y })),
     }),
   ]);
   loaded.pinned = pinned;
@@ -1661,19 +1609,21 @@ const boot = async () => {
     },
     freePadding: () => view.freePadding(),
     grade: (ground) => {
-      void crashing(terrain.grade(ground));
-      view.gradeTerrain(ground !== null);
+      void crashing(terrain("grade", { ground }));
+      view.gradeTerrain(ground);
     },
     landscape: createSceneLandscape(view, {
-      enter: async () => crashing(terrain.enter()),
-      lay: async (lanes) => crashing(terrain.lay(lanes)),
-      leave: async () => crashing(terrain.leave()),
-      trees: async (lon, lat) => crashing(terrain.trees(lon, lat)),
-      laid: countLandscape,
+      enter: async () => crashing(terrain("enter", {})),
+      lay: async (lanes) => crashing(terrain("lay", { lanes })),
+      leave: async () => crashing(terrain("leave", {})),
+      trees: async (lon, lat) => crashing(terrain("trees", { lon, lat })),
+      laid: () => {
+        tally("landscapes");
+      },
     }),
     loading: sceneLoading,
   });
-  await terrain.init(pinned.dem, pinned.areas);
+  await terrain("init", { dem: pinned.dem, dataset: pinned.areas });
   app.index = parseIndex(await downloadJson({ url: `${pinned.areas}index.json`, onBytes: ignoreBytes, onSlow }));
   // The planner names the summary's connected resorts after the search index and loads only its resorts, so it boots with it.
   const first = await rpc.call("boot", { index: app.index }, null);

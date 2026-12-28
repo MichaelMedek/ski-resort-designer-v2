@@ -54,10 +54,6 @@ def _line(*, s: F64, z: F64) -> LineMeasure:
         cross=zeros,
         bend=zeros,
         fall_bearing=zeros,
-        length=float(s[-1]),
-        drop=float(z[0] - z[-1]),
-        steep100=0.0,
-        steep300=0.0,
     )
 
 
@@ -202,7 +198,7 @@ def _valley() -> tuple[Model, dict[str, LineMeasure]]:
                 top="A",
                 capacity=None,
                 seats=None,
-                rides_down=None,
+                rides_down=False,
             )
         },
         deleted=[],

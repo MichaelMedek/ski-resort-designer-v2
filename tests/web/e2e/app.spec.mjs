@@ -713,9 +713,8 @@ const routeSteps = async (page) =>
  */
 async function planRoute(page, start, end) {
   await enterMode(page, "🧭 Route planner");
-  for (const node of [start, end]) {
-    await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
-  }
+  await act(page, async () => clickAt(page, await project(page, start.lon, start.lat)));
+  await act(page, async () => clickAt(page, await project(page, end.lon, end.lat)));
 }
 
 test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift down only where it rides down", async ({
@@ -749,9 +748,8 @@ test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift 
   const [nearLon, nearLat] = itemAt(placed.cable, Math.max(1, Math.round(placed.cable.length * 0.1)));
   await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
   expect(await selectedId(page)).toBe(placed.id);
-  // The details and the summary's lift overview show which way it rides, read from its riding down.
+  // Its details show which way it rides, read from its riding down.
   await expect(page.locator("#panel-body")).toContainText("⬆️ Up only");
-  await expect(page.locator("[data-summary]")).toContainText(/⬆️ \d+ up only · ⬆️⬇️ \d+ up and down/u);
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
   await expect(page.locator(".edit-rides-down")).toBeEnabled();
   await expect(page.locator(".edit-rides-down")).not.toBeChecked();
@@ -1143,7 +1141,7 @@ async function setRidesDown(page, isChecked) {
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
 }
 
-test("the rides-down box: a chairlift set to ride down rides down until a type change, a surface lift's is disabled", async ({
+test("the rides-down box: a chairlift set to ride down rides down until a type change, and a surface lift's is set and cleared too", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1159,7 +1157,7 @@ test("the rides-down box: a chairlift set to ride down rides down until a type c
   await expect(page.getByRole("checkbox", { name: "Rides down" })).not.toBeChecked();
   await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeEnabled();
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-  // Applying an untouched box sets nothing: the lift still rides as its type does.
+  // Applying an untouched box sets nothing: the lift still rides as it did.
   expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
   await setRidesDown(page, true);
   expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
@@ -1167,20 +1165,25 @@ test("the rides-down box: a chairlift set to ride down rides down until a type c
   await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeChecked();
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
   expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
-  // A type change gives the lift its new type's riding down: a gondola rides down, a chairlift again only up.
-  await changeType(page, liftById(await appState(page), chair.id));
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
-  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
+  // Any lift of any type may ride down, a surface lift too.
   const surface = itemAt(
     lifts.filter((lift) => lift.type === "surface_lift"),
     0,
   );
-  expect(surface.can_ride_down).toBe(false);
+  // The open panel covers part of the map, so it is closed before the next lift is clicked.
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
   await selectLift(page, surface);
-  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeDisabled();
-  await expect(page.getByRole("checkbox", { name: "Rides down" })).not.toBeChecked();
+  for (const down of [!surface.rides_down, surface.rides_down]) {
+    await setRidesDown(page, down);
+    expect(liftById(await appState(page), surface.id).rides_down).toBe(down);
+  }
+  // Owner rule: a type change sets the lift to ride up only, whatever its new type.
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  await selectLift(page, chair);
+  await changeType(page, liftById(await appState(page), chair.id));
+  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
+  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
   await expectHealthy(page, errors);
 });
 

@@ -18,7 +18,7 @@ from typing import Final, NotRequired, Protocol, TypedDict, assert_never, cast
 
 import numpy as np
 from calibrate import WORKERS, jittered_sketch
-from learn import build_rules, learn_tables, published_calibration
+from learn import build_rules, learn_tables
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
@@ -954,15 +954,14 @@ def _both_fit(*, s: Session) -> Counter[str]:
 
 def _half_one(task: tuple[str, str]) -> HalfResort:
     rules_text, area_id = task
-    rules = load_rules(text=rules_text)
-    a = designed_area(area_id=area_id, merge_m=rules.hubs.merge_m)  # the halves of the resort as the app imports it
+    a = designed_area(area_id=area_id, merge_m=load_rules(text=rules_text).hubs.merge_m)  # as the app imports it
     keep, hide, lasso = half_split(a=a)
     win = area_window(boxes=(a.bbox,))
     kept_file = kept_area_json(keep=keep, hide=hide, full=area_json(area_id=area_id))
     s = session_for(rules_text=rules_text, areas=[kept_file], win=win)
     opportunity = _opportunity(s=s, hide=hide, lasso=lasso)
     refused, props, seconds = _extend_half(s=s, lasso=lasso, name=a.name)
-    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, rules=rules)
+    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, rules=load_rules(text=rules_text))
     types = Counter(lf.type for p in props for lf in p.lifts)
     return {
         "refused": refused,
@@ -1493,8 +1492,8 @@ def _differences(*, shipped: Json, fresh: Json, path: str) -> Diff:
 def learning_check(*, rules_text: str) -> LearningReport:
     """The documented learning bar: the documented boundaries, and every value regenerated from the learning set.
 
-    The regeneration keeps the shipped calibration's CHOICE and fitted values and recomputes everything else, so it
-    reproduces every learned table and every learned or derived calibration value; the fit itself is not re-run.
+    Learning is one pass over the data and theory that reads nothing of the shipped file, so a fresh pass reproduces
+    every value of it.
 
     Args:
         rules_text: The shipped rules.json text.
@@ -1504,7 +1503,7 @@ def learning_check(*, rules_text: str) -> LearningReport:
     """
     rules = load_rules(text=rules_text)
     shipped = json_obj(value=load_json(text=rules_text), where="rules.json")
-    fresh = build_rules(learned=learn_tables(), calibration=published_calibration(rules_text=rules_text))
+    fresh = build_rules(learned=learn_tables())
     # The class boundaries are compared like every learned value, against the shipped ones within their tolerance.
     compared, misses = _differences(shipped=shipped, fresh=fresh, path="")
     return {

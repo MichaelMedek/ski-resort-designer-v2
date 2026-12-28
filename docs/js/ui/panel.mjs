@@ -23,7 +23,7 @@ import {
   routeLines,
   routeRgba,
 } from "../state.mjs";
-import { itemAt, present, unreachable } from "../strict.mjs";
+import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
 
 /**
@@ -721,16 +721,7 @@ const slopeView = (app, slope, busy) => {
  * @param {Map<string, import("../protocol.mjs").PlanNode>} nodes - the nodes by id
  * @param {string} id - the station node
  */
-const stationZ = (nodes, id) => {
-  const node = nodes.get(id);
-  if (node === undefined) {
-    throw new Error(`the state holds no station node ${id}`);
-  } else if (typeof node === "object") {
-    return node.z;
-  } else {
-    throw unreachable(node);
-  }
-};
+const stationZ = (nodes, id) => defined(nodes.get(id), `the state holds no station node ${id}`).z;
 
 /**
  * The panel of a lift.

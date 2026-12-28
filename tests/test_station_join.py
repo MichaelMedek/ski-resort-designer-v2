@@ -127,7 +127,8 @@ def test_runs_meeting_at_a_node_beside_a_station_join_it_by_one_connecting_slope
 def test_a_site_beyond_every_real_station_of_its_role_or_on_unloaded_ground_is_not_buildable(rules_text: str) -> None:
     """Owner rule: a proposed station stands only where some real station of its role stands.
 
-    The support is the observed maximum of each site measure, and a site whose ground is not loaded is never buildable.
+    The support is the observed maximum of each learned site measure, and a site whose ground is not loaded is never
+    buildable; the share of rock has no learned table, so it gates nothing.
     """
     s = connect_session(rules_text=rules_text, case=CONNECT_CASES[0])
     for role in StationRole:
@@ -135,7 +136,7 @@ def test_a_site_beyond_every_real_station_of_its_role_or_on_unloaded_ground_is_n
         at = Sites(
             steepest=np.asarray([top[SiteMeasure.STEEPEST], top[SiteMeasure.STEEPEST] + 1.0, np.nan]),
             relief=np.asarray([top[SiteMeasure.RELIEF], 0.0, np.nan]),
-            rock=np.asarray([top[SiteMeasure.ROCK], 0.0, np.nan]),
+            rock=np.asarray([1.0, 0.0, np.nan]),
         )
         assert site_feasible(sites=at, role=role, rules=s.rules).tolist() == [True, False, False]
 
@@ -229,4 +230,5 @@ def test_a_sites_measures_depend_on_the_station_alone_never_on_the_stations_meas
     batch = site_measures(window=win, lonlat=both, z=np.append(z, 2000.0), radius=150.0, rock_grade=100.0)
     for measure in SiteMeasure:
         assert alone.of(measure=measure).item(0) == batch.of(measure=measure).item(0), measure
+    assert alone.rock.item(0) == batch.rock.item(0)
     assert np.isnan(batch.of(measure=SiteMeasure.STEEPEST).item(1))  # unloaded ground stays unknown

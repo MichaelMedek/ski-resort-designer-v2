@@ -26,7 +26,7 @@ from skicore.kinds import (
 )
 from skicore.landing import EditResult, point_z, points_z
 from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build
-from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of
+from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of, successor
 from skicore.polyline import (
     LineMeasure,
     cumulative_length,
@@ -346,10 +346,8 @@ def _join_chain(*, b: Builder, chain: list[Slope], nodes: frozenset[str], ctx: E
         for s in chain:
             del b.slopes[s.id]  # joined, not deleted: every source lives on in the joined slope
         sources = tuple(x for s in chain for x in s.sources)
-        b.slopes[longest.id] = Slope(
-            id=longest.id,
-            name=longest.name,
-            placeholder=longest.placeholder,
+        b.slopes[longest.id] = replace(
+            longest,
             sources=sources,
             nodes=tuple(chain_nodes[k] for k in kept),
             breaks=tuple(breaks[k] for k in kept),
@@ -430,14 +428,17 @@ def _route_snapped(
     if loop:
         return Refusal(reason=RefusalReason.SKETCH_LOOP, detail={})
     elif not loop:
-        _snap_sketch(model=model, frame=frame, xy=xy, ends=ends)
+        snapped = {k: n for k, n in ((0, ends[0]), (-1, ends[1])) if n is not None}
+        for k, n in snapped.items():  # the sketch's ends move, in place, onto the nodes they snapped to
+            xy[k] = frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0]
         routed = route_auto(window=window, frame=frame, sketch_xy=xy, rules=rules, classes=RUN_CLASS_ORDER)
         if routed.kind == Outcome.REFUSED:
             return routed
         elif routed.kind == Outcome.DONE:
             res = routed.value
             ll = frame.lonlat_of(xy=res.xy)
-            _snap_line(model=model, ll=ll, ends=ends)
+            for k, n in snapped.items():  # and so do the routed line's
+                ll[k] = model.nodes[n].lonlat
             final = _final_run(window=window, frame=frame, lonlat=ll, run_class=res.routed_as, rules=rules)
             if final.kind == Outcome.REFUSED:
                 return final
@@ -449,28 +450,6 @@ def _route_snapped(
             assert_never(routed)
     else:
         assert_never(loop)
-
-
-def _snap_sketch(*, model: Model, frame: LocalFrame, xy: F64, ends: list[str | None]) -> None:
-    """Move the sketch's ends, in place, onto the nodes they snapped to."""
-    for i, n in ((0, ends[0]), (-1, ends[1])):
-        if n is not None:
-            xy[i] = frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0]
-        elif n is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(n)
-
-
-def _snap_line(*, model: Model, ll: F64, ends: list[str | None]) -> None:
-    """Move the routed line's ends, in place, onto the nodes the sketch snapped to."""
-    for n, k in ((ends[0], 0), (ends[1], -1)):
-        if n is not None:
-            ll[k] = model.nodes[n].lonlat
-        elif n is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(n)
 
 
 def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sketch: F64) -> Done[EditResult]:
@@ -790,8 +769,8 @@ def edit(*, model: Model, object_id: str, props: PropertyEdit) -> Done[Model] | 
     """Set an object's name, and a slope's difficulty or a lift's capacity, seats and whether it rides down.
 
     A circulating lift's capacity is a whole number of capacity steps within its type's range and an aerial tram has
-    none to set; anything else is refused, the only refusals. Any lift of any type may be set to ride down or not. A chairlift's seats
-    are one of the chair sizes, as Edit offers them. A set value holds as the model states.
+    none to set; anything else is refused, the only refusals. Any lift of any type may be set to ride down or not. A
+    chairlift's seats are one of the chair sizes, as Edit offers them. A set value holds as the model states.
     """
     b = Builder.of(model=model)
     _known_object(model=model, object_id=object_id)
@@ -845,7 +824,7 @@ def _edited_lift(*, lift: Lift, props: PropertyEdit) -> Lift | Refusal:
             lift,
             capacity=_set_or_kept(value=capacity, current=lift.capacity),
             seats=_set_or_kept(value=seats, current=lift.seats),
-            rides_down=_kept_flag(value=down, current=lift.rides_down),
+            rides_down=_set_or_kept(value=down, current=lift.rides_down),
         )
     else:
         assert_never(refused)
@@ -882,17 +861,7 @@ def _off_range(*, capacity: float, span: CapacityRange) -> Refusal | None:
         assert_never(within)
 
 
-def _kept_flag(*, value: bool | None, current: bool) -> bool:
-    """The flag an edit sets, or the current one where it sets none."""
-    if value is None:
-        return current
-    elif isinstance(value, bool):
-        return value
-    else:
-        assert_never(value)
-
-
-def _set_or_kept(*, value: Kept | None, current: Kept | None) -> Kept | None:
+def _set_or_kept(*, value: Kept | None, current: Kept) -> Kept:
     """The value an edit sets, or the current one where it sets none."""
     if value is None:
         return current
@@ -1117,7 +1086,7 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, ctx: EditContext)
         _merge_slope(
             b=b,
             slope=s,
-            chain=[_merged(node=n, group=group, target=target) for n in s.nodes],
+            chain=[successor(ref=n, renames=dict.fromkeys(group, target)) for n in s.nodes],
             ctx=ctx,
         )
         for s in through
@@ -1159,17 +1128,6 @@ def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], ctx: EditContext
     return None
 
 
-def _merged(*, node: str, group: set[str], target: str) -> str:
-    """The node a chain or station passes after a merge: the target for every merged node."""
-    if node in group:
-        return target
-    elif node not in group:
-        return node
-    else:
-        msg = f"unreachable: node {node}"
-        raise ValueError(msg)
-
-
 def _merge_target(*, group: set[str]) -> str:
     """The node a merge keeps: the smallest id."""
     return min(group)
@@ -1182,13 +1140,13 @@ def _merge_lifts(
 
     All are moved first, so each rebuild sees the merged model; had tells which lifts had a pylon layout before.
     """
-    target = _merge_target(group=group)
+    renames = dict.fromkeys(group, _merge_target(group=group))
     moved: list[tuple[Lift, bool]] = []
     for lift in [x for x in list(b.lifts.values()) if x.bottom in group or x.top in group]:
         bottom, top = _upright(
             nodes=b.nodes,
-            a=_merged(node=lift.bottom, group=group, target=target),
-            b=_merged(node=lift.top, group=group, target=target),
+            a=successor(ref=lift.bottom, renames=renames),
+            b=successor(ref=lift.top, renames=renames),
             eps=ctx.rules.hubs.level_eps_m,
         )
         new = _reestimated(old=lift, new=replace(lift, bottom=bottom, top=top), before=before, after=b.nodes)
@@ -1253,14 +1211,8 @@ def _merge_at(*, model: Model, node_ids: list[str], med: F64, z: float, ctx: Edi
     if isinstance(refused, Refusal):
         return refused
     elif refused is None:
-        for n in node_ids:
-            if n != target:
-                del b.nodes[n]
-            elif n == target:
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+        for n in (n for n in node_ids if n != target):  # the merged nodes leave, the target stays
+            del b.nodes[n]
         return _merge_lifts(b=b, before=model.nodes, group=group, had=had, ctx=ctx)
     else:
         assert_never(refused)

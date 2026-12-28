@@ -63,10 +63,10 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        (("calibration", "grid_route_m", "value"), 0),
-        (("calibration", "grade_over_w", "value"), 0),
+        (("calibration", "learn_resample_m", "value"), 0),
+        (("calibration", "grade_flat", "value"), 0),  # it standardises the grade terms
         (("calibration", "corridor_max_m", "value"), 100),  # below the corridor minimum
-        (("calibration", "escalation_count", "value"), 2.5),
+        (("calibration", "sketch_max_m", "value"), 0),
         (("calibration", "ext_run_gap_m", "value"), 0),
         (("commonness", "run_per_lift_m"), 0),
         (("commonness", "joint", "chairlift", "length"), [1000.0, 2000.0]),  # one vertical per length

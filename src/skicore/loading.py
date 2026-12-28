@@ -23,9 +23,9 @@ from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, ball_pairs, frame_for, pair_distance, row_blocks
 from skicore.junctions import frame_pad, terrain_height
 from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass, Stage
-from skicore.landing import insert_node, line_through, nearest_slope, push_at_rest
+from skicore.landing import insert_node, line_through, nearest_slope, node_replaced, push_at_rest
 from skicore.lifts import LiftLine, bottom_first, keeps_layout
-from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source, frozen_map
+from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source, frozen_map, successor
 from skicore.polyline import hausdorff, resample
 from skicore.progress import Progress
 from skicore.rules import Rules
@@ -440,9 +440,10 @@ def _matched(*, stored: list[Source], fresh: list[Source], tol: float) -> dict[i
     edges = (np.ones(len(pairs)), (pairs[:, 0], len(stored) + pairs[:, 1]))
     _, label = connected_components(csr_array(edges, shape=(n, n)), directed=False)
     component = label[pairs[:, 0]]
+    by_component = np.argsort(component, kind="stable")
+    _, starts = np.unique(component[by_component], return_index=True)
     out: dict[int, int] = {}
-    for c in np.unique(component).tolist():
-        edge = component == c
+    for edge in (g for g in np.split(by_component, starts[1:]) if g.size):
         out.update(_assigned(pairs=pairs[edge], dist=dist[edge], same_id=same_id[edge], tol=tol))
     return out
 
@@ -552,11 +553,6 @@ def known_features(*, areas: list[AreaData], merge_m: float) -> frozenset[Identi
     return frozenset([run_identity(run=r) for r in runs] + [lift_identity(lift=x) for x in lifts])
 
 
-def _new_node(*, b: Builder, lonlat: F64, window: DemWindow) -> str:
-    z = terrain_height(window=window, lonlat=lonlat[None, :], what="a junction")
-    return b.new_node(lon=float(lonlat[0]), lat=float(lonlat[1]), z=float(z[0]))
-
-
 def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: float) -> list[tuple[str, str]]:
     """The start and end node of every new piece: its mapped ends clustered with each other and the existing nodes.
 
@@ -572,19 +568,44 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
         ),
     )
     root = end_clusters(ends=ends, radius=merge_m)
-    node_of: dict[int, str] = {}
-    for r in np.unique(root).tolist():
-        members = np.flatnonzero(root == r)
-        old = members[members < len(existing)]
-        held = bool(old.size)
-        if held:
-            node_of[r] = existing[int(old[0])]
-        elif not held:
-            node_of[r] = _new_node(b=b, lonlat=_centre(members=members, ends=ends), window=window)
-        else:
-            assert_never(held)
+    node_of = _cluster_nodes(b=b, existing=existing, ends=ends, root=root, window=window)
     first = len(existing)
     return [(node_of[int(root[first + 2 * k])], node_of[int(root[first + 2 * k + 1])]) for k in range(len(new))]
+
+
+def _cluster_nodes(
+    *, b: Builder, existing: list[str], ends: Ends, root: NDArray[np.intp], window: DemWindow
+) -> dict[int, str]:
+    """The node of every cluster root, in root order: its existing node, else a new node at its centre.
+
+    The clusters are grouped by one stable sort, and every new node's height is read in one terrain call.
+
+    Args:
+        b: The builder, which holds the existing nodes and takes the new ones.
+        existing: The existing nodes, the first ends.
+        ends: Every end, the existing nodes first.
+        root: Each end's cluster root.
+        window: The terrain.
+    """
+    by_root = np.argsort(root, kind="stable")
+    roots, starts = np.unique(root[by_root], return_index=True)
+    groups = np.split(by_root, starts[1:])
+    olds = [members[members < len(existing)] for members in groups]
+    fresh = [k for k, old in enumerate(olds) if not old.size]
+    slot = {k: at for at, k in enumerate(fresh)}
+    centres = np.asarray([_centre(members=groups[k], ends=ends) for k in fresh], dtype=np.float64).reshape(-1, 2)
+    z = terrain_height(window=window, lonlat=centres, what="a junction")
+    node_of: dict[int, str] = {}
+    for k, r in enumerate(roots.tolist()):
+        held = bool(olds[k].size)
+        if held:
+            node_of[r] = existing[int(olds[k][0])]
+        elif not held:
+            at = slot[k]
+            node_of[r] = b.new_node(lon=float(centres[at, 0]), lat=float(centres[at, 1]), z=float(z[at]))
+        else:
+            assert_never(held)
+    return node_of
 
 
 def _resorts_of(*, areas: list[AreaData], members: list[Identity], merge_m: float) -> list[frozenset[str]]:
@@ -930,23 +951,11 @@ def _if_gliding(*, pushes: bool, model: Model, done: tuple[str, str, Mapping[str
     """The design with the node replaced where no slope needs more pushing for it, else as it was."""
     if pushes:
         old, new, lifts, slopes = done
-        return _replaced(model=model, old=old, new=new, lifts=lifts, slopes=slopes)
+        return node_replaced(model=model, old=old, new=new, lifts=lifts, slopes=slopes)
     elif not pushes:
         return model
     else:
         assert_never(pushes)
-
-
-def _replaced(*, model: Model, old: str, new: str, lifts: Mapping[str, Lift], slopes: Mapping[str, Slope]) -> Model:
-    """The design with a node replaced at the lifts and by the slopes given."""
-    b = Builder.of(model=model)
-    for k, x in lifts.items():
-        b.lifts[k] = replace(
-            x, bottom=_renamed(ref=x.bottom, old=old, new=new), top=_renamed(ref=x.top, old=old, new=new)
-        )
-    b.slopes.update(slopes)
-    del b.nodes[old]
-    return b.done()
 
 
 def _joined_end(*, slope: Slope, old: str, new: Node) -> Slope:
@@ -962,24 +971,13 @@ def _joined_end(*, slope: Slope, old: str, new: Node) -> Slope:
         coords, sketch = slope.coords.copy(), slope.sketch.copy()
         coords[ends, :] = row
         sketch[ends, :] = row[:2]
-        nodes = tuple(_renamed(ref=n, old=old, new=new.id) for n in slope.nodes)
+        nodes = tuple(successor(ref=n, renames={old: new.id}) for n in slope.nodes)
         return replace(slope, nodes=nodes, coords=coords, sketch=sketch)
     elif not held:
         msg = f"slope {slope.id}: node {old} is no end of it"
         raise ContractError(msg)
     else:
         assert_never(held)
-
-
-def _renamed(*, ref: str, old: str, new: str) -> str:
-    """A node reference with one node replaced by another."""
-    if ref == old:
-        return new
-    elif ref != old:
-        return ref
-    else:
-        msg = "unreachable: a reference is the node or not"
-        raise ValueError(msg)
 
 
 def _add_piece(*, b: Builder, p: Piece, start: str, end: str, window: DemWindow) -> None:

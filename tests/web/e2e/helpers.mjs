@@ -54,14 +54,40 @@ function instrument() {
   }).observe({ type: "longtask", buffered: true });
   /** @type {("loading" | "work")[]} */
   const panels = ["loading", "work"];
+  // The operation each panel's bar showed when it was last recorded, none before the first.
+  const operations = { loading: "", work: "" };
   /**
-   * Record the value of a shown panel's progress bar when it changed.
+   * End the recorded operation of a panel's bar, once; it stays in this function, which the page runs on its own.
+   * @param {"loading" | "work"} id - the panel's id
+   */
+  const endRun = (id) => {
+    const seq = harness.harnessProgress[id];
+    if (seq.length > 0 && seq.at(-1) !== "end") {
+      seq.push("end");
+    } else if (seq.length === 0 || seq.at(-1) === "end") {
+      // Nothing recorded, or its end already.
+    } else {
+      throw new Error("unreachable: the bar's last operation is ended or not");
+    }
+  };
+  /**
+   * Record the value of a shown panel's progress bar when it changed, after the end of the operation before where the panel shows another one, which may follow it within one frame.
    * @param {HTMLElement} panel - the shown panel
    * @param {"loading" | "work"} id - the panel's id
    * @throws {TypeError} when the panel holds no progress bar
    */
   const recordBar = (panel, id) => {
     const seq = harness.harnessProgress[id];
+    const operation = String(panel.dataset["operation"]);
+    const isNewOperation = operation !== operations[id];
+    if (isNewOperation) {
+      endRun(id);
+      operations[id] = operation;
+    } else if (!isNewOperation) {
+      // The same operation goes on.
+    } else {
+      throw new Error("unreachable: the panel shows the same operation or another");
+    }
     const bar = panel.querySelector("progress");
     if (bar === null) {
       throw new TypeError(`#${id} holds no progress bar`);
@@ -84,7 +110,6 @@ function instrument() {
    */
   const record = (id) => {
     const panel = document.querySelector(`#${id}`);
-    const seq = harness.harnessProgress[id];
     const isParsed = panel instanceof HTMLElement;
     const isUnparsed = !isParsed;
     const isHiddenPanel = isParsed && panel.hidden !== false;
@@ -93,13 +118,7 @@ function instrument() {
     } else if (panel.hidden === false) {
       recordBar(panel, id);
     } else if (isHiddenPanel) {
-      if (seq.length > 0 && seq.at(-1) !== "end") {
-        seq.push("end");
-      } else if (seq.length === 0 || seq.at(-1) === "end") {
-        // The other case leaves everything as it is.
-      } else {
-        throw new Error("unreachable: the condition holds or not");
-      }
+      endRun(id);
     } else {
       throw new Error("unreachable: a parsed panel is shown or hidden");
     }

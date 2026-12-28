@@ -5,10 +5,12 @@ Runs split at every junction, and walks join lift stations both ways, no directi
 but a station transfer between real lifts nothing else replaces; all of it follows from the geometry and the terrain.
 """
 
-from collections.abc import Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import assert_never
+from functools import cached_property
+from types import MappingProxyType
+from typing import Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -48,6 +50,10 @@ class EdgeKind(StrEnum):
     WALK = "walk"
 
 
+# Each edge kind's code in SkiGraph.edge_code, in the kinds' order.
+EDGE_CODE: Final[Mapping[EdgeKind, int]] = MappingProxyType({k: code for code, k in enumerate(EdgeKind)})
+
+
 @dataclass(frozen=True, eq=False)
 class SkiGraph:
     """The resort graph, its edges as parallel arrays; edge e leads from edge_u[e] to edge_v[e]."""
@@ -82,6 +88,43 @@ class SkiGraph:
             node_id: A model or virtual node id.
         """
         return self.positions[node_id]
+
+    @cached_property
+    def edge_code(self) -> NDArray[np.int8]:
+        """Each edge's kind as its EDGE_CODE, built once per graph, so every kind mask is one vector comparison."""
+        return np.fromiter((EDGE_CODE[k] for k in self.edge_kind), dtype=np.int8, count=len(self.edge_kind))
+
+    def of_kind(self, *, kinds: Collection[EdgeKind]) -> NDArray[np.bool_]:
+        """Per edge whether its kind is one of the given ones.
+
+        Args:
+            kinds: The edge kinds.
+        """
+        codes = np.fromiter((EDGE_CODE[k] for k in kinds), dtype=np.int8, count=len(kinds))
+        return np.isin(self.edge_code, codes)
+
+    @cached_property
+    def entities(self) -> tuple[tuple[str, ...], NDArray[np.intp]]:
+        """The distinct slope and lift ids of the edges, in first use, and each edge's index into them."""
+        first: dict[str, int] = {}
+        inverse = np.fromiter(
+            (first.setdefault(e, len(first)) for e in self.edge_entity), dtype=np.intp, count=len(self.edge_entity)
+        )
+        return tuple(first), inverse
+
+    def entity_mask(self, *, kinds: Collection[EdgeKind], holds: Callable[[str], bool]) -> NDArray[np.bool_]:
+        """Per edge whether its kind is one of the given ones and its slope or lift holds, asked once per id.
+
+        Args:
+            kinds: The edge kinds.
+            holds: Whether a slope or lift id of an edge of these kinds holds.
+        """
+        of = self.of_kind(kinds=kinds)
+        names, inverse = self.entities
+        used = np.unique(inverse[of])
+        held = np.zeros(len(names), dtype=np.bool_)
+        held[used] = np.fromiter((holds(names[i]) for i in used.tolist()), dtype=np.bool_, count=used.size)
+        return of & held[inverse]
 
 
 @dataclass(frozen=True, eq=False)
@@ -335,24 +378,47 @@ def _completing_transfers(*, walk: tuple[I64, I64], z: F64, candidate: Arr, kept
     """
     u, v = walk
     tails, heads = [ways.u, u[kept]], [ways.v, v[kept]]
-    _, label = connected_components(
-        adjacency(n=z.size, u=np.concatenate(tails), v=np.concatenate(heads)), directed=True, connection="strong"
-    )
+    adj = adjacency(n=z.size, u=np.concatenate(tails), v=np.concatenate(heads))
+    _, label = connected_components(adj, directed=True, connection="strong")
     # A pair inside one strong component is joined already, and building a walk only ever joins more.
     tried = np.flatnonzero(candidate & ~kept & (label[u] != label[v]))
     out = np.zeros(u.size, dtype=np.bool_)
+    # Each start's reach over the ways so far; a built walk changes the ways, so it forgets every reach.
+    reach: dict[int, NDArray[np.bool_]] = {}
     for k in tried[np.argsort(z[v[tried]] - z[u[tried]], kind="stable")].tolist():
-        adj = adjacency(n=z.size, u=np.concatenate(tails), v=np.concatenate(heads))
-        joined = bool(np.isin(v[k], breadth_first_order(adj, int(u[k]), directed=True, return_predecessors=False)))
+        start = int(u[k])
+        known = start in reach
+        if not known:
+            reach[start] = _reach_from(adj=adj, start=start, n=z.size)
+        elif known:
+            pass  # the ways are unchanged since this start's reach was found
+        else:
+            assert_never(known)
+        joined = bool(reach[start][v[k]])
         if joined:
             pass  # another way leads there already, so this walk is not built
         elif not joined:
             out[k] = True
             tails.append(u[k : k + 1])
             heads.append(v[k : k + 1])
+            adj = adjacency(n=z.size, u=np.concatenate(tails), v=np.concatenate(heads))
+            reach.clear()
         else:
             assert_never(joined)
     return out
+
+
+def _reach_from(*, adj: csr_array[np.float64, tuple[int, int]], start: int, n: int) -> NDArray[np.bool_]:
+    """Per graph node whether the ways lead to it from a start node.
+
+    Args:
+        adj: The ways.
+        start: The start node.
+        n: The number of graph nodes.
+    """
+    seen = np.zeros(n, dtype=np.bool_)
+    seen[breadth_first_order(adj, start, directed=True, return_predecessors=False)] = True
+    return seen
 
 
 @dataclass(frozen=True, eq=False)
@@ -576,9 +642,7 @@ def skiable_within(*, graph: SkiGraph, usable: Arr) -> NDArray[np.int32]:
         graph: The resort graph.
         usable: Per edge whether a skier may use it.
     """
-    return strong_labels(
-        graph=graph, keep=usable & np.asarray([k != EdgeKind.LIFT_DOWN for k in graph.edge_kind], dtype=np.bool_)
-    )
+    return strong_labels(graph=graph, keep=usable & ~graph.of_kind(kinds=(EdgeKind.LIFT_DOWN,)))
 
 
 @dataclass(frozen=True, eq=False)
@@ -640,12 +704,13 @@ def core(*, graph: SkiGraph, model: Model) -> Core:
     """
     labels, cores = core_labels(graph=graph, model=model)
     sources = np.flatnonzero(np.isin(labels, list(cores)))
+    n, u, v = graph.n_nodes, graph.edge_u, graph.edge_v
     return Core(
         labels=labels,
         core_labels=cores,
         exists=bool(cores),
-        reached=_reached(graph=graph, sources=sources, into=False),
-        feeds=_reached(graph=graph, sources=sources, into=True),
+        reached=reached(adj=adjacency(n=n, u=u, v=v), sources=sources),
+        feeds=reached(adj=adjacency(n=n, u=v, v=u), sources=sources),
     )
 
 
@@ -659,32 +724,19 @@ def core_labels(*, graph: SkiGraph, model: Model) -> tuple[NDArray[np.int32], fr
     return labels, frozenset(np.flatnonzero(per).tolist())
 
 
-def _reached(*, graph: SkiGraph, sources: NDArray[np.intp], into: bool) -> NDArray[np.bool_]:
-    """Per graph node whether a way from one of the sources leads to it, or from it into one, over every edge.
+def reached(*, adj: csr_array[np.float64, tuple[int, int]], sources: Ints) -> Arr:
+    """The nodes an adjacency leads to from any source, the sources included.
 
     Args:
-        graph: The resort graph.
-        sources: The graph nodes the ways start or end at.
-        into: Whether the ways lead into the sources, searched on the edges reversed, rather than out of them.
+        adj: The adjacency.
+        sources: The source node indices.
     """
-    if sources.size == 0:
-        return np.zeros(graph.n_nodes, dtype=np.bool_)
-    elif sources.size > 0:
-        tails, heads = _directed(graph=graph, into=into)
-        adj = adjacency(n=graph.n_nodes, u=tails, v=heads)
-        dist = dijkstra(adj, directed=True, indices=sources, unweighted=True, min_only=True)
-        out: NDArray[np.bool_] = np.isfinite(np.asarray(dist, dtype=np.float64))
-        return out
+    if not sources.size:
+        none: Arr = np.zeros(adj.shape[0], dtype=np.bool_)
+        return none
+    elif sources.size:
+        dist = dijkstra(adj, indices=np.unique(sources), unweighted=True, min_only=True)
+        return np.asarray(np.isfinite(dist))
     else:
         msg = "unreachable: there are sources or none"
         raise ValueError(msg)
-
-
-def _directed(*, graph: SkiGraph, into: bool) -> tuple[I64, I64]:
-    """The edges' tails and heads, swapped for a search of the ways that lead into the sources."""
-    if into:
-        return graph.edge_v, graph.edge_u
-    elif not into:
-        return graph.edge_u, graph.edge_v
-    else:
-        assert_never(into)

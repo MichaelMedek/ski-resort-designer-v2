@@ -94,13 +94,18 @@ def shared_pistes(*, belts: list[tuple[F64, F64]], design: list[tuple[F64, F64]]
         The number of such pairs, of two generated runs the shorter one first.
     """
     order = sorted(range(len(belts)), key=lambda k: -cumulative_length(xy=belts[k][0]).item(-1))
-    pairs = [(belts[a], belts[b]) for i, a in enumerate(order) for b in order[:i]]
-    pairs += [(run, slope) for run in belts for slope in design]
-    return sum(
-        shared_with(run=run, other=other, gauge=gauge) is not None
-        for run, other in pairs
-        if in_reach(a=run, belts=[other]).item(0)
-    )
+    # Every belt's box is read once, and each run meets all boxes of the runs and of the design in one comparison.
+    own, slopes = belt_boxes(belts=belts), belt_boxes(belts=design)
+    near_own = [in_reach_of(a=run, boxes=own).tolist() for run in belts]
+    near_design = [in_reach_of(a=run, boxes=slopes).tolist() for run in belts]
+    pairs = [(belts[a], belts[b]) for i, a in enumerate(order) for b in order[:i] if near_own[a][b]]
+    pairs += [
+        (run, slope)
+        for run, near in zip(belts, near_design, strict=True)
+        for slope, ok in zip(design, near, strict=True)
+        if ok
+    ]
+    return sum(shared_with(run=run, other=other, gauge=gauge) is not None for run, other in pairs)
 
 
 def run_half(*, run: "GenRun", rules: Rules) -> F64:

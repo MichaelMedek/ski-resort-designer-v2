@@ -213,13 +213,10 @@ export const drapeOf = (tile, heightAt) => {
 
 // --- the graded terrain of the ski scene ----------------------------------------------------------------------------
 
-// CHOICE rendering: the ski scene draws its terrain from tiles this deep, about 3 m per pixel in the Alps, so the narrowest piste spans six pixels and its banks show; the planner's own terrain needs no deeper tile than TERRAIN_MAXZOOM.
-export const SKI_TERRAIN_MAXZOOM = 15;
-// CHOICE drawing: the final smoothing pass over the groomed area as a whole, damped Jacobi relaxation of its Laplacian; each pass carries a pixel's height one pixel on, so the grid holds that many pixels round the tile and neighbouring tiles agree at their seam, and half the step to the neighbours' mean damps the finest ripples too.
-const SMOOTH_PASSES = 48;
-const SMOOTH_DAMPING = 0.5;
-const GRADE_PX = TILE_PX + 2 * SMOOTH_PASSES;
-const GRADE_SAMPLES = GRADE_PX * GRADE_PX;
+// CHOICE rendering: the ski scene draws its terrain from tiles this deep, about 3 m per pixel in the Alps, so the narrowest piste spans six pixels and its banks show, and one level deeper, about 1.5 m per pixel, where the device's memory budget holds that scene; the planner's own terrain needs no deeper tile than TERRAIN_MAXZOOM.
+export const SKI_TERRAIN_ZOOMS = Object.freeze({ shallow: 15, deep: 16 });
+// CHOICE drawing: the final smoothing pass over the groomed area as a whole, damped Jacobi relaxation of its Laplacian, set in passes over the shallower ski zoom's pixels and the same in metres at every zoom: after n passes a height has spread by h√n/2 over pixels h metres wide, so each level deeper takes four times the passes. Each pass carries a pixel's height one pixel on, so the grid holds that many pixels round the tile at the shallower ski zoom and the same metres at every zoom, fourteen times the smoothing's spread, where a seam's two tiles agree to far below a float's precision; half the step to the neighbours' mean damps the finest ripples too.
+const SMOOTH = Object.freeze({ passes: 48, damping: 0.5 });
 // The four neighbours of a pixel in the graded grid, west, east, north and south, as column and row steps, and the mark of a neighbour that takes no part.
 /** @type {ReadonlyArray<readonly [number, number]>} */
 const NEIGHBOURS = Object.freeze([
@@ -245,6 +242,10 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {readonly [number, number, number]} GradePoint
  */
 /**
+ * The grid a tile is graded on: the tile's pixels and a margin round them, its side and samples, and the final smoothing's passes at the tile's zoom.
+ * @typedef {{tile: Tile, margin: number, side: number, samples: number, passes: number}} GradeGrid
+ */
+/**
  * A piece of the planner's earthwork as ski_signs sends it: a surface lift's track, a slope, a bottom or top station's platform or the notch under a rope leaving a station, and its graded rows, the first and last its end banks.
  * @typedef {{kind: "track" | "slope" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
  */
@@ -253,8 +254,8 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {{layer: "track" | "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
  */
 /**
- * Per pixel of a tile: the surface a layer of earthwork lies on, the natural terrain its banks were graded against, and the highest fill and the lowest cut over it.
- * @typedef {{terrain: Float64Array, natural: Float64Array, fill: Float64Array, cut: Float64Array}} GradeField
+ * Per pixel of a tile's grid of this side: the surface a layer of earthwork lies on, the natural terrain its banks were graded against, and the highest fill and the lowest cut over it.
+ * @typedef {{side: number, terrain: Float64Array, natural: Float64Array, fill: Float64Array, cut: Float64Array}} GradeField
  */
 /**
  * A point of a graded row in a tile's pixels, with its height.
@@ -307,32 +308,54 @@ export const gradingOf = (pieces) =>
   });
 
 /**
- * A point in a tile's pixels, a pixel's centre at its whole column and row.
+ * The final smoothing's passes and margin at a zoom, the same in metres at every zoom: four times the passes and twice the margin per level deeper than the shallower ski zoom.
+ * @param {number} z - the zoom
+ * @returns {{passes: number, margin: number}} the passes, and the margin round a tile, px
+ */
+export const smoothingAt = (z) => {
+  const scale = TILE_SPLIT ** (z - SKI_TERRAIN_ZOOMS.shallow);
+  return { passes: Math.round(SMOOTH.passes * scale ** 2), margin: Math.ceil(SMOOTH.passes * scale) };
+};
+
+/**
+ * The grid a tile is graded on.
  * @param {Tile} tile - the tile
+ * @returns {GradeGrid} the grid
+ */
+const gridOf = (tile) => {
+  const { passes, margin } = smoothingAt(tile.z);
+  const side = TILE_PX + 2 * margin;
+  return { tile, margin, side, samples: side * side, passes };
+};
+
+/**
+ * A point in a tile's grid, a pixel's centre at its whole column and row.
+ * @param {GradeGrid} grid - the grid
  * @param {GradePoint} point - lon, lat, z
  * @returns {PixelPoint} column, row, z
  */
-const pixelOf = ({ z, x, y }, [lon, lat, height]) => [
-  (tileX(lon, z) - x) * TILE_PX - PIXEL_CENTRE + SMOOTH_PASSES,
-  (tileY(lat, z) - y) * TILE_PX - PIXEL_CENTRE + SMOOTH_PASSES,
+const pixelOf = ({ tile: { z, x, y }, margin }, [lon, lat, height]) => [
+  (tileX(lon, z) - x) * TILE_PX - PIXEL_CENTRE + margin,
+  (tileY(lat, z) - y) * TILE_PX - PIXEL_CENTRE + margin,
   height,
 ];
 
 /**
- * Visit every pixel centre of a tile inside a triangle with the triangle's height there, interpolated linearly between its corners.
+ * Visit every pixel centre of a grid inside a triangle with the triangle's height there, interpolated linearly between its corners.
+ * @param {number} side - the grid's side, px
  * @param {readonly [PixelPoint, PixelPoint, PixelPoint]} corners - the three corners
  * @param {(pixel: number, height: number) => void} visit - called per pixel inside
  */
-const eachInside = ([a, b, c], visit) => {
+const eachInside = (side, [a, b, c], visit) => {
   // A degenerate triangle of no area holds no pixel: every weight over its zero area is infinite or NaN.
   const area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
   const columns = [
     Math.max(0, Math.ceil(Math.min(a[0], b[0], c[0]))),
-    Math.min(GRADE_PX - 1, Math.floor(Math.max(a[0], b[0], c[0]))),
+    Math.min(side - 1, Math.floor(Math.max(a[0], b[0], c[0]))),
   ];
   const rows = [
     Math.max(0, Math.ceil(Math.min(a[1], b[1], c[1]))),
-    Math.min(GRADE_PX - 1, Math.floor(Math.max(a[1], b[1], c[1]))),
+    Math.min(side - 1, Math.floor(Math.max(a[1], b[1], c[1]))),
   ];
   for (let row = numberAt(rows, 0); row <= numberAt(rows, 1); row += 1) {
     for (let column = numberAt(columns, 0); column <= numberAt(columns, 1); column += 1) {
@@ -340,7 +363,7 @@ const eachInside = ([a, b, c], visit) => {
       const wc = ((b[0] - a[0]) * (row - a[1]) - (b[1] - a[1]) * (column - a[0])) / area;
       const isInside = wb >= 0 && wc >= 0 && wb + wc <= 1;
       if (isInside) {
-        visit(row * GRADE_PX + column, (1 - wb - wc) * a[2] + wb * b[2] + wc * c[2]);
+        visit(row * side + column, (1 - wb - wc) * a[2] + wb * b[2] + wc * c[2]);
       } else if (!isInside) {
         // A pixel beside the triangle keeps what it holds.
       } else {
@@ -351,13 +374,14 @@ const eachInside = ([a, b, c], visit) => {
 };
 
 /**
- * Visit every pixel of a tile inside a quad, as its two triangles.
+ * Visit every pixel of a grid inside a quad, as its two triangles.
+ * @param {number} side - the grid's side, px
  * @param {readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint]} quad - its corners in order round it
  * @param {(pixel: number, height: number) => void} visit - called per pixel inside
  */
-const eachInQuad = ([p, q, r, s], visit) => {
-  eachInside([p, q, r], visit);
-  eachInside([p, r, s], visit);
+const eachInQuad = (side, [p, q, r, s], visit) => {
+  eachInside(side, [p, q, r], visit);
+  eachInside(side, [p, r, s], visit);
 };
 
 /**
@@ -434,9 +458,9 @@ const paintPiece = (field, { fills, rows }, { toPixel, belt }) => {
       const quad = /** @type {const} */ ([itemAt(row, k), itemAt(row, k + 1), itemAt(next, k + 1), itemAt(next, k)]);
       const isBelt = k === BELT_QUAD && !isEnd;
       if (isBelt) {
-        eachInQuad(quad, belt);
+        eachInQuad(field.side, quad, belt);
       } else if (!isBelt) {
-        eachInQuad(quad, bankPainter(field, fills));
+        eachInQuad(field.side, quad, bankPainter(field, fills));
       } else {
         throw unreachable(isBelt);
       }
@@ -480,7 +504,7 @@ const carryCuts = (field, { rows }, { toPixel, top }) => {
       if (a === null || a === undefined || b === null || b === undefined) {
         // A bank that is no cut on both rows, or already above every fill, caps nothing beyond its toe.
       } else if (typeof a === "object" && typeof b === "object") {
-        eachInQuad([itemAt(row, toe), a, b, itemAt(next, toe)], (pixel, height) => {
+        eachInQuad(field.side, [itemAt(row, toe), a, b, itemAt(next, toe)], (pixel, height) => {
           const terrain = numberAt(field.terrain, pixel);
           const isFilled = numberAt(field.fill, pixel) > terrain;
           if (isFilled) {
@@ -530,15 +554,16 @@ const reaches = ({ box }, bounds) =>
  * The surface of one layer of earthwork over a terrain: min(lowest cut, max(terrain, highest fill)), each belt painted by its own painter, and every cut bank carried on beyond its toe over the layer's fill.
  * @param {{terrain: Float64Array, natural: Float64Array}} ground - the surface under the layer and the natural terrain per pixel, NaN without data
  * @param {readonly Grading[]} pieces - the layer's pieces
- * @param {{toPixel: (point: GradePoint) => PixelPoint, belt: (field: GradeField, piece: Grading) => (pixel: number, height: number) => void}} paint - a point in the tile's pixels, and each piece's belt painter
+ * @param {{toPixel: (point: GradePoint) => PixelPoint, side: number, belt: (field: GradeField, piece: Grading) => (pixel: number, height: number) => void}} paint - a point in the tile's grid, the grid's side, and each piece's belt painter
  * @returns {Float64Array} the surface per pixel
  */
-const layerSurface = ({ terrain, natural }, pieces, { toPixel, belt }) => {
+const layerSurface = ({ terrain, natural }, pieces, { toPixel, side, belt }) => {
   const field = {
+    side,
     terrain,
     natural,
-    fill: new Float64Array(GRADE_SAMPLES).fill(-Infinity),
-    cut: new Float64Array(GRADE_SAMPLES).fill(Infinity),
+    fill: new Float64Array(side * side).fill(-Infinity),
+    cut: new Float64Array(side * side).fill(Infinity),
   };
   for (const piece of pieces) {
     paintPiece(field, piece, { toPixel, belt: belt(field, piece) });
@@ -628,17 +653,17 @@ const smoothRoles = (carved, belts, platforms) =>
 
 /**
  * One neighbour of a groomed pixel if it takes part in its smoothing: on the grid, and groomed or fixed, or any neighbour of a pixel where a bank cuts through a belt.
- * @param {Uint8Array} roles - the role per pixel
+ * @param {{roles: Uint8Array, side: number}} grid - the role per pixel and the grid's side
  * @param {number} pixel - the groomed pixel
  * @param {readonly [number, number]} step - the column and row step to the neighbour
  * @returns {number} the neighbour, NO_NEIGHBOUR where it takes no part
  */
-const neighbourOf = (roles, pixel, [columnStep, rowStep]) => {
-  const column = (pixel % GRADE_PX) + columnStep;
-  const row = Math.floor(pixel / GRADE_PX) + rowStep;
-  const isOnGrid = column >= 0 && column < GRADE_PX && row >= 0 && row < GRADE_PX;
+const neighbourOf = ({ roles, side }, pixel, [columnStep, rowStep]) => {
+  const column = (pixel % side) + columnStep;
+  const row = Math.floor(pixel / side) + rowStep;
+  const isOnGrid = column >= 0 && column < side && row >= 0 && row < side;
   if (isOnGrid) {
-    const neighbour = row * GRADE_PX + column;
+    const neighbour = row * side + column;
     const isTaken = numberAt(roles, pixel) === SMOOTH_ROLE.cut || numberAt(roles, neighbour) !== SMOOTH_ROLE.out;
     if (isTaken) {
       return neighbour;
@@ -655,65 +680,79 @@ const neighbourOf = (roles, pixel, [columnStep, rowStep]) => {
 };
 
 /**
- * The neighbours of every groomed pixel that take part in its smoothing, NO_NEIGHBOUR for one that does not: off the grid, or left out beside a belt, whose edge so stays level across.
- * @param {Uint8Array} roles - the role per pixel
+ * The known neighbours of every groomed pixel that take part in its smoothing, west, east, north and south in turn: on the grid, not left out beside a belt, whose edge so stays level across, and with data. No pass changes which pixels hold data, so they are found once.
+ * @param {{roles: Uint8Array, side: number}} grid - the role per pixel and the grid's side
  * @param {Int32Array} free - the groomed pixels
- * @returns {Int32Array} four per groomed pixel
+ * @param {Float64Array} surface - the graded surface per pixel
+ * @returns {{starts: Int32Array, known: Int32Array}} each groomed pixel's neighbours, from its start to the next one's
  */
-const smoothNeighbours = (roles, free) =>
-  Int32Array.from({ length: free.length * NEIGHBOURS.length }, (_unused, k) =>
-    neighbourOf(roles, numberAt(free, Math.floor(k / NEIGHBOURS.length)), itemAt(NEIGHBOURS, k % NEIGHBOURS.length)),
+const smoothNeighbours = (grid, free, surface) => {
+  const steps = Array.from(free, (pixel) =>
+    NEIGHBOURS.map((step) => neighbourOf(grid, pixel, step)).filter(
+      (neighbour) => neighbour !== NO_NEIGHBOUR && Number.isFinite(numberAt(surface, neighbour)),
+    ),
   );
+  const starts = new Int32Array(free.length + 1);
+  for (const [k, known] of steps.entries()) {
+    starts[k + 1] = numberAt(starts, k) + known.length;
+  }
+  return { starts, known: Int32Array.from(steps.flat()) };
+};
 
 /**
- * One damped Jacobi pass over the groomed pixels: each moves half way to the mean of its known neighbours.
- * @param {Float64Array} surface - the heights before the pass
+ * One damped Jacobi pass over the groomed pixels: each moves half way to the mean of its known neighbours, summed in their order, and one without any keeps its height; every other pixel holds its height in both buffers.
+ * @param {{from: Float64Array, to: Float64Array}} buffers - the heights before the pass, and the buffer for those after it
  * @param {Int32Array} free - the groomed pixels
- * @param {Int32Array} neighbours - four per groomed pixel, NO_NEIGHBOUR for none
- * @returns {Float64Array} the heights after it
+ * @param {{starts: Int32Array, known: Int32Array}} neighbours - each groomed pixel's known neighbours
  */
-const smoothPass = (surface, free, neighbours) => {
-  const next = Float64Array.from(surface);
+const smoothPass = ({ from, to }, free, { starts, known }) => {
   for (const [k, pixel] of free.entries()) {
-    const known = neighbours
-      .subarray(k * NEIGHBOURS.length, (k + 1) * NEIGHBOURS.length)
-      .filter((neighbour) => neighbour !== NO_NEIGHBOUR && Number.isFinite(numberAt(surface, neighbour)));
-    const isAlone = known.length === 0;
+    const start = numberAt(starts, k);
+    const end = numberAt(starts, k + 1);
+    const height = numberAt(from, pixel);
+    let sum = 0;
+    for (let j = start; j < end; j += 1) {
+      sum += numberAt(from, numberAt(known, j));
+    }
+    const isAlone = end === start;
     if (isAlone) {
-      // A groomed pixel without a known neighbour keeps its height.
+      to[pixel] = height;
     } else if (!isAlone) {
-      const mean = known.reduce((sum, neighbour) => sum + numberAt(surface, neighbour), 0) / known.length;
-      next[pixel] = numberAt(surface, pixel) + SMOOTH_DAMPING * (mean - numberAt(surface, pixel));
+      to[pixel] = height + SMOOTH.damping * (sum / (end - start) - height);
     } else {
       throw unreachable(isAlone);
     }
   }
-  return next;
 };
 
 /**
  * The final smoothing pass over the groomed area as a whole, after every slope and platform is graded: it no longer knows single slopes, so where many meet their joins run on without a bump or a hole; a level belt and an even fall stay exactly as they are, and every platform stays at its level.
  * @param {Float64Array} surface - the graded surface per pixel of the grid
- * @param {Uint8Array} roles - each pixel's part in it
+ * @param {{roles: Uint8Array, side: number, passes: number}} grid - each pixel's part in it, the grid's side and the passes
  * @returns {Float64Array} the smoothed surface
  */
-const smoothed = (surface, roles) => {
-  const free = Int32Array.from(roles.keys()).filter((pixel) => numberAt(roles, pixel) >= SMOOTH_ROLE.belt);
-  const neighbours = smoothNeighbours(roles, free);
-  return Array.from({ length: SMOOTH_PASSES }).reduce(
-    (/** @type {Float64Array} */ heights) => smoothPass(heights, free, neighbours),
-    surface,
-  );
+const smoothed = (surface, grid) => {
+  const free = Int32Array.from(grid.roles.keys()).filter((pixel) => numberAt(grid.roles, pixel) >= SMOOTH_ROLE.belt);
+  const neighbours = smoothNeighbours(grid, free, surface);
+  const buffers = { from: Float64Array.from(surface), to: Float64Array.from(surface) };
+  for (let pass = 0; pass < grid.passes; pass += 1) {
+    smoothPass(buffers, free, neighbours);
+    const { from } = buffers;
+    buffers.from = buffers.to;
+    buffers.to = from;
+  }
+  return buffers.from;
 };
 
 /**
  * The tile's own pixels of the graded grid round it.
- * @param {Float64Array} grid - the grid's heights
+ * @param {Float64Array} heights - the grid's heights
+ * @param {GradeGrid} grid - the grid
  * @returns {Float64Array} the tile's heights
  */
-const tileOf = (grid) =>
+const tileOf = (heights, { margin, side }) =>
   Float64Array.from({ length: TILE_SAMPLES }, (_unused, pixel) =>
-    numberAt(grid, (Math.floor(pixel / TILE_PX) + SMOOTH_PASSES) * GRADE_PX + (pixel % TILE_PX) + SMOOTH_PASSES),
+    numberAt(heights, (Math.floor(pixel / TILE_PX) + margin) * side + (pixel % TILE_PX) + margin),
   );
 
 /**
@@ -741,7 +780,7 @@ export const tileBounds = (tile) => boundsOf(tile, 0);
  * @param {Tile} tile - the tile
  * @returns {{west: number, south: number, east: number, north: number}} the bounds
  */
-export const gradedBounds = (tile) => boundsOf(tile, SMOOTH_PASSES);
+export const gradedBounds = (tile) => boundsOf(tile, smoothingAt(tile.z).margin);
 
 /**
  * The graded terrain of a tile: the natural terrain where no earthwork lies, else the planner's graded rows painted on it in three passes, then smoothed over the groomed area as a whole.
@@ -756,35 +795,37 @@ export const gradedBounds = (tile) => boundsOf(tile, SMOOTH_PASSES);
  */
 export const gradedHeights = (tile, heightAt, pieces) => {
   const near = pieces.filter((piece) => reaches(piece, gradedBounds(tile)));
+  const grid = gridOf(tile);
+  const { side } = grid;
   /**
    * A point of a graded row in the grid's pixels.
    * @param {GradePoint} point - lon, lat, z
    */
-  const toPixel = (point) => pixelOf(tile, point);
+  const toPixel = (point) => pixelOf(grid, point);
   const belts = {
-    low: new Float64Array(GRADE_SAMPLES).fill(Infinity),
-    high: new Float64Array(GRADE_SAMPLES).fill(-Infinity),
+    low: new Float64Array(grid.samples).fill(Infinity),
+    high: new Float64Array(grid.samples).fill(-Infinity),
   };
-  const terrain = sampledHeights(tile, heightAt, SMOOTH_PASSES);
+  const terrain = sampledHeights(tile, heightAt, grid.margin);
   // Each step grades on the surface the one before it left: the tracks on the terrain, the slopes over the tracks.
   const natural = layerSurface(
     { terrain, natural: terrain },
     near.filter((piece) => piece.layer === "track"),
-    { toPixel, belt: (field, { fills }) => beltPainter(field, fills) },
+    { toPixel, side, belt: (field, { fills }) => beltPainter(field, fills) },
   );
   const carved = layerSurface(
     { terrain: natural, natural },
     near.filter((piece) => piece.layer === "earth"),
-    { toPixel, belt: (field, piece) => earthPainter(field, piece, belts) },
+    { toPixel, side, belt: (field, piece) => earthPainter(field, piece, belts) },
   );
   const platforms = {
-    top: new Float64Array(GRADE_SAMPLES).fill(-Infinity),
-    bottom: new Float64Array(GRADE_SAMPLES).fill(Infinity),
+    top: new Float64Array(grid.samples).fill(-Infinity),
+    bottom: new Float64Array(grid.samples).fill(Infinity),
   };
   const banked = layerSurface(
     { terrain: carved, natural },
     near.filter((piece) => piece.layer === "bottom" || piece.layer === "top"),
-    { toPixel, belt: (_field, { layer }) => platformPainter(platforms, layer) },
+    { toPixel, side, belt: (_field, { layer }) => platformPainter(platforms, layer) },
   );
   const surface = Float64Array.from(banked, (height, pixel) => {
     // A top platform prevails over a bottom one.
@@ -799,7 +840,7 @@ export const gradedHeights = (tile, heightAt, pieces) => {
       throw new Error("unreachable: a pixel lies on a platform or not");
     }
   });
-  return tileOf(smoothed(surface, smoothRoles(carved, belts, platforms)));
+  return tileOf(smoothed(surface, { roles: smoothRoles(carved, belts, platforms), side, passes: grid.passes }), grid);
 };
 
 // --- the range of a coarse tile -------------------------------------------------------------------------------------

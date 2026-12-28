@@ -5,6 +5,7 @@ Drags, placed stations, sketch ends and imported ends land alike: within the mer
 line, split there by a shared node.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Final, assert_never
 from weakref import WeakKeyDictionary
@@ -16,7 +17,7 @@ from skicore.errors import ContractError
 from skicore.geo import F64, content_key, frame_for, pair_distance, project_onto_segments
 from skicore.glide import AT_REST, push_head
 from skicore.junctions import Approaches, approaches, crossings, node_stops, runs_of, search_of, starts
-from skicore.model import Builder, Model, Node, Slope
+from skicore.model import Builder, Lift, Model, Node, Slope, successor
 from skicore.polyline import cumulative_length, measure, points_at, points_to_polyline, resample
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation
@@ -579,19 +580,32 @@ def _one_node(*, model: Model, old: str, new: Node) -> Model:
     if same:
         return model
     elif not same:
-        b = Builder.of(model=model)
-        b.slopes.update({k: _renamed_in(slope=x, old=old, new=new) for k, x in model.slopes.items() if old in x.nodes})
-        b.lifts.update(
-            {
-                k: replace(x, bottom=_ref(ref=x.bottom, old=old, new=new.id), top=_ref(ref=x.top, old=old, new=new.id))
-                for k, x in model.lifts.items()
-                if old in {x.bottom, x.top}
-            }
-        )
-        del b.nodes[old]
-        return b.done()
+        slopes = {k: _renamed_in(slope=x, old=old, new=new) for k, x in model.slopes.items() if old in x.nodes}
+        lifts = {k: x for k, x in model.lifts.items() if old in {x.bottom, x.top}}
+        return node_replaced(model=model, old=old, new=new.id, lifts=lifts, slopes=slopes)
     else:
         assert_never(same)
+
+
+def node_replaced(*, model: Model, old: str, new: str, lifts: Mapping[str, Lift], slopes: Mapping[str, Slope]) -> Model:
+    """The design with a node replaced by another at the lifts given, and with the slopes given.
+
+    Args:
+        model: The design.
+        old: The node replaced, which leaves the design.
+        new: The node that replaces it.
+        lifts: The lifts at the old node, which move their station there onto the new one.
+        slopes: The slopes through the old node, already through the new one.
+    """
+    renames = {old: new}
+    b = Builder.of(model=model)
+    for k, x in lifts.items():
+        b.lifts[k] = replace(
+            x, bottom=successor(ref=x.bottom, renames=renames), top=successor(ref=x.top, renames=renames)
+        )
+    b.slopes.update(slopes)
+    del b.nodes[old]
+    return b.done()
 
 
 def _renamed_in(*, slope: Slope, old: str, new: Node) -> Slope:
@@ -600,19 +614,8 @@ def _renamed_in(*, slope: Slope, old: str, new: Node) -> Slope:
     coords, sketch = slope.coords.copy(), slope.sketch.copy()
     coords[slope.breaks[i], :] = (new.lon, new.lat, new.z)
     sketch[[k for k, j in ((0, 0), (-1, len(slope.nodes) - 1)) if j == i], :] = (new.lon, new.lat)
-    nodes = tuple(_ref(ref=n, old=old, new=new.id) for n in slope.nodes)
+    nodes = tuple(successor(ref=n, renames={old: new.id}) for n in slope.nodes)
     return replace(slope, nodes=nodes, coords=coords, sketch=sketch)
-
-
-def _ref(*, ref: str, old: str, new: str) -> str:
-    """A node reference with one node replaced by another."""
-    if ref == old:
-        return new
-    elif ref != old:
-        return ref
-    else:
-        msg = "unreachable: a reference is the node or not"
-        raise ValueError(msg)
 
 
 def _node_on(*, model: Model, slope: tuple[Slope, int]) -> EditResult:
@@ -646,17 +649,8 @@ def _split_by(*, b: Builder, slope: tuple[Slope, int], nid: str) -> EditResult:
         raise ContractError(msg)
     elif not held:
         j = int(np.searchsorted(np.asarray(s.breaks), k))
-        b.slopes[s.id] = Slope(
-            id=s.id,
-            name=s.name,
-            placeholder=s.placeholder,
-            sources=s.sources,
-            nodes=(*s.nodes[:j], nid, *s.nodes[j:]),
-            breaks=tuple(sorted([*s.breaks, k])),
-            coords=s.coords,
-            sketch=s.sketch,
-            difficulty=s.difficulty,  # a node on the line changes no geometry
-        )
+        # A node on the line changes no geometry, so the slope keeps everything else.
+        b.slopes[s.id] = replace(s, nodes=(*s.nodes[:j], nid, *s.nodes[j:]), breaks=tuple(sorted([*s.breaks, k])))
         return EditResult(model=b.done(), new_id=nid, detached=())
     else:
         assert_never(held)

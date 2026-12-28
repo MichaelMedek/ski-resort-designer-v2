@@ -385,10 +385,6 @@ const CAPACITY_BASIS = Object.freeze({
  */
 export const capacityBasis = (lift) => lookup(CAPACITY_BASIS, lift.capacity_basis, "capacity basis")(lift);
 
-// The marks of a lift ridden up only and of one ridden up and down, in its details and in the resort summary.
-const UP_ONLY = "⬆️";
-const UP_AND_DOWN = "⬆️⬇️";
-
 /**
  * Which way riders ride a lift, as its details name it, read straight from its riding down.
  * @param {Readonly<{rides_down: boolean}>} lift - the lift
@@ -397,21 +393,13 @@ const UP_AND_DOWN = "⬆️⬇️";
 export const liftDirection = (lift) => {
   const down = lift.rides_down;
   if (down) {
-    return `${UP_AND_DOWN} Up and down`;
+    return "⬆️⬇️ Up and down";
   } else if (!down) {
-    return `${UP_ONLY} Up only`;
+    return "⬆️ Up only";
   } else {
     throw unreachable(down);
   }
 };
-
-/**
- * The resort summary's line of how many of its lifts ride up only and how many up and down.
- * @param {Readonly<{n_lifts: number, lifts_down: number}>} figures - the summary's figures
- * @returns {string} e.g. "⬆️ 18 up only · ⬆️⬇️ 2 up and down"
- */
-export const directionLine = (figures) =>
-  `${UP_ONLY} ${String(figures.n_lifts - figures.lifts_down)} up only · ${UP_AND_DOWN} ${String(figures.lifts_down)} up and down`;
 
 /**
  * The connectivity warning of a slope or lift, exactly as the object panel lists it: a disconnected object is disconnected from the core area, and a dead end a one-way trip.
@@ -574,94 +562,118 @@ export const liftsByType = (byType) => {
 export const pxPerMetreZ0 = (lat) => WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.cos(lat * RAD_PER_DEG));
 
 /**
+ * One feature per segment of one line in one colour, each carrying its segment's real width.
+ * @param {Readonly<{id: string, coords: ReadonlyArray<ReadonlyArray<number>>, width: ReadonlyArray<number>}>} line - the slope or stand-in line, each point lon and lat first
+ * @param {string} colour - its colour
+ * @param {Readonly<{current?: boolean}>} extra - properties every segment carries as well
+ * @returns {SegmentCollection["features"]} the segments
+ */
+const segmentsOf = (line, colour, extra) =>
+  line.coords.slice(0, -1).map((start, index) => {
+    const end = itemAt(line.coords, index + 1);
+    const width = (itemAt(line.width, index) + itemAt(line.width, index + 1)) / 2;
+    return {
+      type: /** @type {const} */ ("Feature"),
+      properties: {
+        id: line.id,
+        fid: `${line.id}/${String(index)}`,
+        colour,
+        k: width * pxPerMetreZ0((itemAt(start, 1) + itemAt(end, 1)) / 2),
+        ...extra,
+      },
+      geometry: {
+        type: /** @type {const} */ ("LineString"),
+        coordinates: [start.slice(0, 2), end.slice(0, 2)],
+      },
+    };
+  });
+
+/**
  * One feature per segment, so each segment carries its own real width.
  * @param {readonly Pick<import("./protocol.mjs").Slope, "id" | "class" | "coords" | "width">[]} slopes - the slopes
  * @param {Readonly<{current?: boolean}>} extra - properties every segment carries as well
  * @returns {SegmentCollection} the segments
  */
-export const slopeSegments = (slopes, extra) => {
-  /** @type {SegmentCollection["features"]} */
-  const features = [];
-  for (const slope of slopes) {
-    const colour = COLOUR_HEX[colourOf(slope.class)];
-    for (const [index, start] of slope.coords.slice(0, -1).entries()) {
-      const end = itemAt(slope.coords, index + 1);
-      const width = (itemAt(slope.width, index) + itemAt(slope.width, index + 1)) / 2;
-      features.push({
-        type: "Feature",
-        properties: {
-          id: slope.id,
-          fid: `${slope.id}/${String(index)}`,
-          colour,
-          k: width * pxPerMetreZ0((start[1] + end[1]) / 2),
-          ...extra,
-        },
-        geometry: {
-          type: "LineString",
-          coordinates: [start.slice(0, 2), end.slice(0, 2)],
-        },
-      });
-    }
-  }
-  return { type: "FeatureCollection", features };
-};
+export const slopeSegments = (slopes, extra) => ({
+  type: "FeatureCollection",
+  features: slopes.flatMap((slope) => segmentsOf(slope, COLOUR_HEX[colourOf(slope.class)], extra)),
+});
 
 /**
  * The lift or slope a completing click builds, drawn as a proposal from that click until the planner's state with it, or its refusal, arrives: a lift's straight line between its two clicked stations, a slope's sketched polyline.
- * @typedef {{kind: "lift", line: [LonLat, LonLat]} | {kind: "slope", line: LonLat[]}} StandIn
+ * @typedef {{kind: "lift", type: LiftType, line: [LonLat, LonLat]} | {kind: "slope", line: LonLat[]}} StandIn
  */
 
 // The id the stand-in's features carry; no object of the planner has it.
 export const STAND_IN_ID = "stand-in";
+// CHOICE drawing: the spacing of the points a lift's stand-in samples the terrain under its line at, about a terrain cell.
+const STAND_IN_STEP_M = 25;
 
 /**
- * The stand-in of a sketched slope as the proposal layer draws a current proposal's segments, in the given colour, as its difficulty follows only from the planner; a lift or none gives no segment.
- * @param {StandIn | null} standIn - the stand-in, null for none
- * @param {string} colour - the colour it is drawn in
- * @returns {SegmentCollection["features"]} its segments
+ * A proposal's lift line as the proposal layer draws it, with its proposal's index, null for the stand-in of a lift being built, drawn as the current proposal's.
+ * @typedef {{cable: import("./protocol.mjs").LonLatZ[], k: number | null}} ProposalCable
  */
-export const standInSegments = (standIn, colour) => {
-  if (standIn === null) {
+
+/**
+ * A lift's stand-in line: its straight plan line sampled about every STAND_IN_STEP_M at its station height over the terrain under it; none where the map holds no terrain under a point.
+ * @param {object} lift - the lift being built
+ * @param {[LonLat, LonLat]} lift.line - its two stations
+ * @param {number} lift.height - its type's station height over the terrain, m, as the planner gives it
+ * @param {(point: LonLat) => number | null} lift.heightAt - the map's terrain height under a point
+ * @returns {ProposalCable[]} its line, none or one
+ */
+const standInCable = ({ line, height, heightAt }) => {
+  const [first, second] = line;
+  const metres = Math.hypot(
+    (second[0] - first[0]) * METRES_PER_DEGREE * Math.cos(first[1] * RAD_PER_DEG),
+    (second[1] - first[1]) * METRES_PER_DEGREE,
+  );
+  const count = Math.max(1, Math.ceil(metres / STAND_IN_STEP_M));
+  /** @type {LonLat[]} */
+  const points = Array.from({ length: count + 1 }, (_unused, step) => [
+    first[0] + (step / count) * (second[0] - first[0]),
+    first[1] + (step / count) * (second[1] - first[1]),
+  ]);
+  const ground = points.map((point) => heightAt(point));
+  const known = ground.filter((z) => typeof z === "number");
+  const isKnown = known.length === points.length;
+  if (isKnown) {
+    return [{ cable: points.map(([lon, lat], index) => [lon, lat, itemAt(known, index) + height]), k: null }];
+  } else if (!isKnown) {
     return [];
-  } else if (standIn.kind === "lift") {
-    return [];
-  } else if (standIn.kind === "slope") {
-    return standIn.line.slice(0, -1).map((start, index) => ({
-      type: "Feature",
-      properties: { id: STAND_IN_ID, fid: `${STAND_IN_ID}/${String(index)}`, colour, k: 0, current: true },
-      geometry: { type: "LineString", coordinates: [start, itemAt(standIn.line, index + 1)] },
-    }));
   } else {
-    throw unreachable(standIn);
+    throw new Error("unreachable: the map holds terrain under every point or not");
   }
 };
 
 /**
- * The stand-in of a placed lift as the proposal layer draws a proposal's cable: its straight station-to-station line at the heights the map's terrain gives under its stations; a slope, none, or a station where the map holds no terrain gives no cable, as the planner then refuses the lift.
- * @param {StandIn | null} standIn - the stand-in, null for none
- * @param {(point: LonLat) => number | null} heightAt - the map's terrain height under a point, null where it holds none
- * @returns {import("./protocol.mjs").LonLatZ[][]} its cables, none or one
+ * What the proposal layers draw: every open proposal's slopes and lift lines, and the stand-in of the lift or slope a completing click builds as one more, current proposal; a slope's stand-in is its sketched polyline on the terrain in the given colour, as its difficulty follows only from the planner, and a lift's its straight line at its type's station height over the terrain under it, as the planner draws a proposal's lift, none where the map holds no terrain under it, as the planner then refuses the lift.
+ * @param {object} drawn - what is drawn
+ * @param {import("./protocol.mjs").State} drawn.state - the planner state with the open proposals and every type's station height
+ * @param {number} drawn.currentProposal - the index of the current proposal
+ * @param {StandIn | null} drawn.standIn - the stand-in, null for none
+ * @param {string} drawn.colour - the colour a slope's stand-in is drawn in
+ * @param {(point: LonLat) => number | null} drawn.heightAt - the map's terrain height under a point, null where it holds none
+ * @returns {{slopes: SegmentCollection["features"], cables: ProposalCable[]}} the slope segments and lift lines
  */
-export const standInCables = (standIn, heightAt) => {
+export const proposalLines = ({ state, currentProposal, standIn, colour, heightAt }) => {
+  const slopes = state.proposals.flatMap(
+    (proposal, index) => slopeSegments(proposal.slopes, { current: index === currentProposal }).features,
+  );
+  /** @type {ProposalCable[]} */
+  const cables = state.proposals.flatMap((proposal, k) => proposal.lifts.map((lift) => ({ cable: lift.cable, k })));
   if (standIn === null) {
-    return [];
+    return { slopes, cables };
   } else if (standIn.kind === "slope") {
-    return [];
+    const line = { id: STAND_IN_ID, coords: standIn.line, width: standIn.line.map(() => 0) };
+    return { slopes: [...slopes, ...segmentsOf(line, colour, { current: true })], cables };
   } else if (standIn.kind === "lift") {
-    const heights = standIn.line.map((point) => heightAt(point));
-    const known = heights.filter((height) => typeof height === "number");
-    const isKnown = known.length === standIn.line.length;
-    if (isKnown) {
-      return [
-        standIn.line.map(
-          ([lon, lat], index) => /** @type {import("./protocol.mjs").LonLatZ} */ ([lon, lat, itemAt(known, index)]),
-        ),
-      ];
-    } else if (!isKnown) {
-      return [];
-    } else {
-      throw new Error("unreachable: the map holds terrain under both stations or not");
-    }
+    const lift = standInCable({
+      line: standIn.line,
+      height: lookup(state.station_heights, standIn.type, "lift type"),
+      heightAt,
+    });
+    return { slopes, cables: [...cables, ...lift] };
   } else {
     throw unreachable(standIn);
   }

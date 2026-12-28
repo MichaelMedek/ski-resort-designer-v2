@@ -49,7 +49,6 @@ class Ground:
     """
 
     s: F64  # profile positions, m, from 0 at the bottom station
-    z: F64  # terrain height at each profile position, m
     knot_s: F64  # every profile position and patch-edge crossing, ascending, m
     knot_z: F64  # terrain height at each knot, m
     mid_z: F64  # terrain height in the middle of each piece between neighbouring knots, m
@@ -68,11 +67,15 @@ class Ground:
 class PylonSolution:
     """A pylon layout: strict where it keeps the type's full clearance, else the greatest clearance any layout keeps."""
 
-    s: F64  # pylon positions along the line, m (stations excluded)
     height: F64  # pylon heights, m
     attach_z: F64  # cable attachment heights at stations and pylons, m (len = pylons + 2)
     attach_s: F64
     full: bool  # whether it keeps the type's full clearance, else the greatest clearance any layout keeps
+
+    @property
+    def s(self) -> F64:
+        """The pylon positions along the line, m, stations excluded."""
+        return self.attach_s[1:-1]
 
 
 def _quadratic(*, ground: Ground, x: F64) -> tuple[Ints, F64]:
@@ -1094,8 +1097,10 @@ def _cheapest(*, grid: _Grid, ii: Ints, jj: Ints, least: Ints) -> tuple[Ints, In
         back=np.full((m, n, 2), -1, dtype=np.intp),
     )
     costs.at[0], costs.suffix[0, :n], costs.arg[0, :n] = 0.0, 0.0, np.arange(n)
+    by_end = np.argsort(jj, kind="stable")
+    bounds = np.searchsorted(jj[by_end], np.arange(m + 1)).tolist()
     for j in range(1, m - 1):
-        into = np.flatnonzero(jj == j)
+        into = by_end[bounds[j] : bounds[j + 1]]
         reached = into.size > 0
         if reached:
             costs.at[j], costs.back[j] = _arrive(costs=costs, ii=ii[into], least=least[into], unit=unit)
@@ -1104,7 +1109,7 @@ def _cheapest(*, grid: _Grid, ii: Ints, jj: Ints, least: Ints) -> tuple[Ints, In
             pass  # no span reaches this place, so it stays unreachable
         else:
             assert_never(reached)
-    into = np.flatnonzero(jj == m - 1)
+    into = by_end[bounds[m - 1] : bounds[m]]
     total, k, h = _top_arrival(costs=costs, ii=ii[into], least=least[into])
     held = bool(np.isfinite(total))
     if not held:
@@ -1299,7 +1304,6 @@ def place(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
     )
     (path, height), full = _best(grid=grid, rule=rule)
     return PylonSolution(
-        s=anchors.x[path[1:-1]],
         height=grid.heights[height[1:-1]],
         attach_z=grid.attach(k=path, h=height),
         attach_s=anchors.x[path],

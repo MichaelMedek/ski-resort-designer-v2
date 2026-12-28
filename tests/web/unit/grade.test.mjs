@@ -1,8 +1,18 @@
 // The ski scene's graded terrain: the planner's graded rows painted into a terrain tile, each belt level across its line, its banks out to the terrain, and overlapping earthwork joined without a step.
-import { TILE_PX, gradedHeights, gradingOf, tileHeights, tileX, tileY } from "../../../docs/js/drape.mjs";
+import {
+  SKI_TERRAIN_ZOOMS,
+  TILE_PX,
+  gradedHeights,
+  gradingOf,
+  smoothingAt,
+  tileHeights,
+  tileX,
+  tileY,
+} from "../../../docs/js/drape.mjs";
 import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
 import { pisteSurfaces, trackLines } from "../../../docs/js/ski.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 
 const ZOOM = 15;
@@ -387,8 +397,8 @@ await test("a surface lift's track is graded level across its whole width, and p
     const row = Math.floor((tileY(pointLat, tile.z) - tile.y) * TILE_PX);
     return numberAt(heights, row * TILE_PX + column);
   };
-  const across = [-1.5, -0.5, 0.5, 1.5].map((x) => drawn(x));
-  assert.ok(Math.max(...across) - Math.min(...across) < 0.05, "level across the track");
+  const flat = [-1.5, -0.5, 0.5, 1.5].map((x) => drawn(x));
+  assert.ok(Math.max(...flat) - Math.min(...flat) < 0.05, "level across the track");
   assert.ok(Math.abs(drawn(4) - drawn(-4)) > EAST * 4, "the sidehill rises across it beyond its banks");
   // The track is drawn as a piste is: its belt's quads painted groomed, the powder beside it not.
   const [line] = trackLines([piece]);
@@ -404,4 +414,63 @@ await test("a surface lift's track is graded level across its whole width, and p
     [-4, 4].every((x) => !painted(x)),
     "powder beside it",
   );
+});
+
+// The SHA-256 of a graded fixture tile at the ski scene's shallower zoom as the grading yielded it with its smoothing set in pixels; the metric smoothing yields it byte for byte.
+const FROZEN_Z15_SHA256 = "4ebabc62c7efb881cdcc5cf820a28bd4a63f6fcc7b3f7b770a8288b47ee1431d";
+
+/**
+ * A wavy sidehill, so the final smoothing has bumps to remove.
+ * @param {number} x - east, m
+ * @param {number} y - north, m
+ * @returns {number} the elevation, m
+ */
+const waved = (x, y) => terrainAt(x, y) + 2 * Math.sin(x / 7) * Math.cos(y / 5);
+
+await test("the ski scene's shallower zoom grades tracks, joined slopes, a notch and platforms byte for byte as the smoothing set in pixels did", () => {
+  const pieces = [
+    track(-40),
+    { ...run(0), rows: runRows(0, { half: HALF_M, fills: true, level: (y) => waved(0, y) }) },
+    { ...run(20), rows: runRows(20, { half: HALF_M, fills: true, level: (y) => waved(20, y) - 1 }) },
+    {
+      kind: /** @type {const} */ ("notch"),
+      id: "n",
+      rows: runRows(0, { half: 2, fills: false, level: () => terrainAt(0, 0) - 4 }),
+    },
+    platformAt("top_platform", 1),
+    platformAt("bottom_platform", -1),
+  ];
+  const { tile } = pixelOf(0, 0);
+  const heights = gradedHeights(tile, sidehill, gradingOf(pieces));
+  assert.equal(
+    createHash("sha256")
+      .update(new Uint8Array(heights.buffer, heights.byteOffset, heights.byteLength))
+      .digest("hex"),
+    FROZEN_Z15_SHA256,
+  );
+});
+
+/**
+ * A pixel's width at the origin's latitude on tiles of a zoom.
+ * @param {number} z - the zoom
+ * @returns {number} the width, m
+ */
+const pixelM = (z) => (40_075_016 * Math.cos((ORIGIN.lat * Math.PI) / 180)) / (TILE_PX * 2 ** z);
+
+await test("the final smoothing spreads a height as far in metres at the deeper ski zoom as at the shallower, over a margin of the same metres", () => {
+  const { shallow, deep } = SKI_TERRAIN_ZOOMS;
+  // After n damped Jacobi passes a height has spread by h√n/2 over pixels h metres wide.
+  const spread = (/** @type {number} */ z) => (pixelM(z) * Math.sqrt(smoothingAt(z).passes)) / 2;
+  const margin = (/** @type {number} */ z) => pixelM(z) * smoothingAt(z).margin;
+  assert.ok(
+    Math.abs(spread(deep) - spread(shallow)) < 1e-9,
+    `${String(spread(deep))} m and ${String(spread(shallow))} m`,
+  );
+  assert.ok(
+    Math.abs(margin(deep) - margin(shallow)) < 1e-9,
+    `${String(margin(deep))} m and ${String(margin(shallow))} m`,
+  );
+  assert.deepEqual(smoothingAt(shallow), { passes: 48, margin: 48 });
+  // The margin holds many spreads, so a seam's two tiles agree.
+  assert.ok(margin(deep) > 10 * spread(deep));
 });

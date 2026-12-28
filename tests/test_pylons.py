@@ -167,7 +167,7 @@ def _hugged_profile(*, margin: float, bulge: float) -> Ground:
     z[3:5] = _CABLE.z(x=s[3:5]) - margin
     mid = 0.5 * (z[:-1] + z[1:])
     mid[3] += bulge
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=mid, covers=np.zeros((0, 3)), fills=NO_FILLS)
+    return Ground(s=s, knot_s=s, knot_z=z, mid_z=mid, covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_a_cable_dipping_below_the_ground_between_profile_points_takes_a_pylon() -> None:
@@ -242,7 +242,7 @@ def _bowl(*, length: float, step: float) -> Ground:
     s = np.arange(0.0, length + step / 2, step)
     z = np.full(s.size, -500.0)
     z[0] = z[-1] = 0.0
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
+    return Ground(s=s, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_a_line_of_twice_the_least_spacing_adds_its_two_spacing_knots_once() -> None:
@@ -255,7 +255,7 @@ def test_a_line_of_twice_the_least_spacing_adds_its_two_spacing_knots_once() -> 
         warnings.simplefilter("error")
         place(
             ground=Ground(
-                s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS
+                s=s, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS
             ),
             lift_type=LiftType.CHAIRLIFT,
         )
@@ -265,7 +265,7 @@ def _flat(*, length: float, step: float) -> Ground:
     """Level ground at 0 m between two stations."""
     s = np.arange(0.0, length + step / 2, step)
     z = np.zeros(s.size)
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
+    return Ground(s=s, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_over_a_deep_bowl_every_pylon_stands_at_the_least_height_and_no_more_stand_than_needed() -> None:
@@ -329,9 +329,7 @@ def test_a_line_over_a_station_standing_far_above_its_terrain_still_gets_a_layou
     s = np.arange(0.0, 401.0, 10.0)
     z = 0.2 * s
     plan = (195.0, 215.0, float(np.max(z)) + p.pylon_height + 100.0)
-    ground = Ground(
-        s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.asarray([plan]), fills=NO_FILLS
-    )
+    ground = Ground(s=s, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.asarray([plan]), fills=NO_FILLS)
     sol = place(ground=ground, lift_type=lift_type)
     assert not sol.full
     assert not np.any((sol.s > plan[0]) & (sol.s < plan[1]))
@@ -418,7 +416,7 @@ def test_the_cable_clears_a_fill_where_it_crosses_the_terrain_inside_a_profile_p
     p = LIFT_PARAMS[lift_type]
     length = 2.0 * p.span_max
     ground = _flat(length=length, step=10.0)
-    rising = replace(ground, z=0.05 * ground.s, knot_z=0.05 * ground.knot_s, mid_z=0.05 * (ground.knot_s[:-1] + 5.0))
+    rising = replace(ground, knot_z=0.05 * ground.knot_s, mid_z=0.05 * (ground.knot_s[:-1] + 5.0))
     level = 0.05 * 203.0  # the terrain reaches the fill's level 3 m into the piece from 200 to 210 m
     banked = replace(rising, fills=np.asarray([[150.0, 260.0, level, level]]))
     lo, hi = station_boxes(ground=banked, lift_type=lift_type)
@@ -474,7 +472,7 @@ def _top_bank(*, lift_type: LiftType, length: float, grade: float) -> tuple[Grou
         The ground with the bank as its fill, and the bank's stretch [toe, front, z0, z1] along the line, m.
     """
     ground = _flat(length=length, step=10.0)
-    rising = replace(ground, z=grade * ground.s, knot_z=grade * ground.knot_s, mid_z=grade * (ground.knot_s[:-1] + 5.0))
+    rising = replace(ground, knot_z=grade * ground.knot_s, mid_z=grade * (ground.knot_s[:-1] + 5.0))
     front = length - STATION_PLAN[lift_type].front
     toe = length - (BANK_SLOPE * STATION_PLAN[lift_type].front) / (BANK_SLOPE - grade)
     bank = np.asarray([[toe, front, grade * toe, grade * length]])

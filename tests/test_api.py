@@ -190,10 +190,13 @@ def test_a_lasso_too_large_to_plan_is_refused_before_any_terrain_is_requested(ho
     assert state(s=hochzeiger).value == before.value
 
 
-@pytest.mark.parametrize("key", ["grid_plan_m", "learn_gradient_m"])
+@pytest.mark.parametrize(
+    "key", ["grid_plan_m", "learn_gradient_m", "grid_route_m", "router_w_cross", "escalation_count", "route_edges_max"]
+)
 def test_a_rules_file_storing_a_value_its_definition_derives_is_a_contract_error(rules_text: str, key: str) -> None:
     # Regression: the planning grid and the gradient step were stored beside the values that define them (twice the
-    # routing step, half the resample step), free to disagree.
+    # routing step, half the resample step), free to disagree; the routing step, the theory weights, the escalation
+    # count and the route budget are derived at load alike.
     doc = json_obj(value=load_json(text=rules_text), where="rules.json")
     cal = json_obj(value=doc["calibration"], where="calibration")
     cal[key] = {"value": 1.0, "objective": "stored beside its definition", "fitted_on": "learning set"}
@@ -1051,7 +1054,7 @@ def test_an_imported_lift_rides_down_exactly_where_no_blue_or_red_way_leads_from
         assert hochzeiger.model.lifts[lid].rides_down is (not back), lifts[lid]["name"].text
         assert lifts[lid]["rides_down"].value is (not back)
         assert _rides_down(s=hochzeiger, lid=lid) == int(not back)
-        assert "can_ride_down" not in lifts[lid].value
+        assert "can_ride_down" not in json_obj(value=lifts[lid].value, where="lift")
 
 
 @pytest.mark.parametrize("lift_type", [LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA])
@@ -1094,7 +1097,7 @@ def test_a_placed_lift_of_any_type_rides_up_only(hochzeiger: Session) -> None:
         out = call(
             session=hochzeiger,
             method="place_lift",
-            args={"a": ends[0], "b": ends[1], "lift_type": lift_type.value},
+            args={"a": ends[0], "b": ends[1], "type": lift_type.value},
             buf=None,
         )
         assert "state" in out, out.value
@@ -2003,7 +2006,7 @@ def _with_lift_beside(*, s: Session, doc: dict[str, Json], mid: NDArray[np.float
         "top": top_id,
         "capacity": None,
         "seats": None,
-        "rides_down": None,
+        "rides_down": False,
     }
     counters["node"], counters["lift"] = (
         int(json_num(value=counters["node"], where="node")) + 1,

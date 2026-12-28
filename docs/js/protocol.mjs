@@ -190,7 +190,6 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number} total_drop - summed drop
  * @property {number} total_slope_length - summed slope length
  * @property {Readonly<Record<string, number>>} lifts_by_type - number of lifts per type
- * @property {number} lifts_down - number of lifts that ride up and down, as their riding down sets it; the others ride up only
  * @property {number} total_lift_length - summed lift length
  * @property {number} total_rise - summed rise
  */
@@ -243,6 +242,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {{rects: import("./eurodem.mjs").WindowMeta[]} | null} dem_window - the rectangles of the planner's terrain mosaic, null without terrain
  * @property {number} undo_depth - number of undoable steps
  * @property {string[]} area_ids - every loaded resort area
+ * @property {Readonly<Record<string, number>>} station_heights - each lift type's station height over the terrain, m, which a proposal's straight lift line keeps
  */
 
 /**
@@ -353,8 +353,8 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], markers: Readonly<Record<string, SkiMarkers>>, tunnels: SkiTunnel[]}} SkiSigns
  */
 /**
- * The ground the ski scene's terrain is graded with: the planner's earthwork and its lakes, whose basins the drawn terrain sinks under first.
- * @typedef {{earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[]}} SceneGround
+ * The ground the ski scene's terrain is graded with: the planner's earthwork and its lakes, whose basins the drawn terrain sinks under first, and the zoom of its deepest tiles, chosen on entry by the device's memory budget.
+ * @typedef {{earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], zoom: number}} SceneGround
  */
 /**
  * The reply of a save.

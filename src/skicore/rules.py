@@ -19,6 +19,7 @@ from skicore.constants import (
     COMMON_PERCENTILES,
     COMMON_TAIL_PCT,
     JOINT_MEASURES,
+    ROUTER_UNIT_WEIGHT,
     TYPICAL_PCT,
 )
 from skicore.errors import ContractError
@@ -42,6 +43,7 @@ from skicore.kinds import (
     SiteMeasure,
     StationRole,
 )
+from skicore.landscape import need
 
 META_KEYS = frozenset(
     {
@@ -175,29 +177,16 @@ class HubRules:
 
 @dataclass(frozen=True)
 class Calibration:
-    """The calibrated values: learned on the learning set, derived from other values, or a listed CHOICE value."""
+    """The router and layout values: learned from the real runs and lifts, a theory value, or derived from them."""
 
-    grid_route_m: float
-    learn_resample_m: float
-    router_w_cross: float
-    router_w_earth: float
-    router_w_sketch: float
-    router_w_back: float
-    router_w_turn: float
-    grade_uphill_base: float
-    grade_uphill_slope: float
-    grade_below_w: float
-    grade_above_w: float
-    grade_over_w: float  # the over-cap coefficient per percentage point squared
-    grade_flat: float
-    grade_flat_w: float  # the below-flat coefficient per percentage point squared
+    learn_resample_m: float  # theory: half the coarser DEM post spacing
+    grade_flat: float  # learned p5 along-grade of real runs, %
     max_turn_deg: float
     corridor_share: float
     corridor_min_m: float
     corridor_max_m: float
-    route_edges_max: float  # the corridor edges of the longest real run: the route budget
+    sketch_max_m: float  # learned: the longest real run's sketch, whose corridor bound is the route budget
     escalation_factor: float
-    escalation_count: float
     ext_nms_m: float
     ext_run_gap_m: float
     ext_station_sep_m: float
@@ -206,9 +195,71 @@ class Calibration:
 
     # The dependent values are defined by others, so they are derived, never stored beside them.
     @property
+    def grid_route_m(self) -> float:
+        """The routing step: the resample step, two samples per coarser post spacing (theory)."""
+        return self.learn_resample_m
+
+    @property
     def grid_plan_m(self) -> float:
         """The planning grid step: twice the routing step."""
         return 2.0 * self.grid_route_m
+
+    # Theory: every cost term at the bound real runs keep costs one metre per metre, as the length itself does.
+    @property
+    def router_w_cross(self) -> float:
+        """The cross-slope weight: the term at the class's p90 cross-slope costs one metre per metre."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def router_w_earth(self) -> float:
+        """The earthwork weight: a metre of earthwork-equivalent piste costs one metre."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def router_w_sketch(self) -> float:
+        """The sketch weight: a move at the corridor's edge costs one metre more per metre."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def router_w_back(self) -> float:
+        """The backtracking weight: a metre skied back along the sketch is skied again."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def grade_below_w(self) -> float:
+        """The below-target weight: level ground below the class target costs one metre more per metre."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def grade_above_w(self) -> float:
+        """The above-target weight: the grade at the class's short-window cap costs one metre more per metre."""
+        return ROUTER_UNIT_WEIGHT
+
+    @property
+    def grade_flat_w(self) -> float:
+        """The below-flat coefficient per percentage point squared: the shortfall standardised by the flat grade."""
+        return ROUTER_UNIT_WEIGHT / self.grade_flat**2
+
+    @property
+    def grade_over_w(self) -> float:
+        """The over-cap coefficient per percentage point squared: the excess standardised by the flat grade."""
+        return ROUTER_UNIT_WEIGHT / self.grade_flat**2
+
+    @property
+    def grade_uphill_base(self) -> float:
+        """The grade term at level ground, its below-target and below-flat parts there, so it is continuous at 0."""
+        return self.grade_below_w + self.grade_flat_w * self.grade_flat**2
+
+    @property
+    def grade_uphill_slope(self) -> float:
+        """The slope of the below-flat term at level ground per percentage point, carried on uphill."""
+        return 2.0 * self.grade_flat_w * self.grade_flat
+
+    @property
+    def escalation_count(self) -> int:
+        """The doublings until the grade weight at the cap exceeds 1 plus the cross, sketch and back weights."""
+        others = 1.0 + self.router_w_cross + self.router_w_sketch + self.router_w_back
+        return math.floor(math.log2(max(others / self.grade_above_w, 1.0))) + 1
 
     @property
     def learn_gradient_m(self) -> float:
@@ -217,43 +268,25 @@ class Calibration:
 
 
 CALIBRATION_KEYS = frozenset(f.name for f in fields(Calibration))
-COUNT_KEYS = frozenset({"escalation_count", "route_edges_max"})  # stored as numbers, used as counts
-# Steps, divisors, distances and lengths: zero or less has no meaning.
+# Steps, divisors, distances and lengths: zero or less has no meaning; the flat grade divides the grade terms.
 POSITIVE_KEYS = frozenset(
     {
-        "grid_route_m",
         "learn_resample_m",
-        "grade_over_w",
-        "grade_above_w",
+        "grade_flat",
         "corridor_share",
         "corridor_min_m",
+        "sketch_max_m",
         "ext_nms_m",
         "ext_run_gap_m",
         "ext_station_sep_m",
         "max_turn_deg",
     }
 )
-# Weights, tolerances and the realism threshold: zero switches a term or gate off, a negative value would reward what
-# it penalises. Realism is an ideal over an actual cost, so it exceeds 1 for a line steeper than its target: no share.
-NON_NEGATIVE_KEYS = frozenset(
-    {
-        "router_w_cross",
-        "router_w_earth",
-        "router_w_sketch",
-        "router_w_back",
-        "router_w_turn",
-        "grade_below_w",
-        "grade_uphill_base",
-        "grade_uphill_slope",
-        "grade_flat",
-        "grade_flat_w",
-        "ext_opposite_gap_m",
-        "ext_parallel_gap_m",
-    }
-)
+# Gaps: zero switches a gate off, a negative value has no meaning.
+NON_NEGATIVE_KEYS = frozenset({"ext_opposite_gap_m", "ext_parallel_gap_m"})
 ORDERED_KEYS = (("corridor_min_m", "corridor_max_m"),)
 MAX_TURN_DEG: Final = 180.0
-_DOMAIN_KEYS = POSITIVE_KEYS | NON_NEGATIVE_KEYS | COUNT_KEYS | {k for p in ORDERED_KEYS for k in p}
+_DOMAIN_KEYS = POSITIVE_KEYS | NON_NEGATIVE_KEYS | {k for p in ORDERED_KEYS for k in p}
 _SPECIAL_KEYS = frozenset({"escalation_factor"})  # their own domain checks in _calibration
 assert _DOMAIN_KEYS | _SPECIAL_KEYS == CALIBRATION_KEYS, (
     f"calibration keys without a domain: {sorted(CALIBRATION_KEYS - _DOMAIN_KEYS - _SPECIAL_KEYS)}"
@@ -271,7 +304,7 @@ class Meta:
 
 @dataclass(frozen=True)
 class SiteRules:
-    """The ground real lift stations stand on: the grade no real run crosses, and every site measure per role."""
+    """The ground real stations stand on: the grade no real run crosses, and every learned site measure per role."""
 
     rock_grade: float  # the steepest DEM-cell grade any real run crosses, %
     tables: Mapping[StationRole, Mapping[SiteMeasure, Quantiles]]
@@ -313,14 +346,8 @@ def _s(*, v: Json, where: str) -> str:
 
 
 def _need(*, ok: bool, where: str, rule: str) -> None:
-    """A mathematical domain or relationship every parameter must satisfy; a violation is a broken contract."""
-    if not ok:
-        msg = f"rules.json {where}: {rule}"
-        raise ContractError(msg)
-    elif ok:
-        return
-    else:
-        assert_never(ok)
+    """A mathematical domain or relationship every parameter must satisfy, a broken contract named in rules.json."""
+    need(ok=ok, where=f"rules.json {where}", rule=rule)
 
 
 def _pair(*, v: Json, where: str) -> tuple[float, float]:
@@ -388,7 +415,7 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
     share = r["share"]
     _need(ok=(share is None) == (t not in GENERATABLE), where=f"{where}.share", rule="exactly generated types have one")
     interval = r["interval"]
-    _need(
+    need(
         ok=(interval is None) == (CARRIER[t] != Carrier.INTERVAL),
         where=f"{where}.interval",
         rule="exactly the interval carrier types have one",
@@ -434,7 +461,7 @@ def _interval(*, v: Json, where: str) -> Interval:
         n=_i(v=d["n"], where=f"{where}.n"),
         objective=_s(v=d["objective"], where=f"{where}.objective"),
     )
-    _need(
+    need(
         ok=out.headway_s > 0 and out.per_person_s >= 0,
         where=where,
         rule="the headway is positive and the boarding time per person not negative, none for one carrier size",
@@ -468,14 +495,12 @@ def _calibration(*, v: Json, runs: Mapping[RunClass, RunRules]) -> Calibration:
         _need(ok=values[k] > 0, where=f"calibration.{k}", rule="must be positive")
     for k in NON_NEGATIVE_KEYS:
         _need(ok=values[k] >= 0, where=f"calibration.{k}", rule="must not be negative")
-    for k in COUNT_KEYS:
-        _need(ok=count(value=values[k]) >= 1, where=f"calibration.{k}", rule="a count of at least 1")
     for lo, hi in ORDERED_KEYS:
         _need(ok=values[lo] < values[hi], where=f"calibration.{lo}", rule=f"must be below {hi}")
     _need(ok=cal.escalation_factor > 1, where="calibration.escalation_factor", rule="an escalation grows the weight")
     _need(ok=cal.max_turn_deg <= MAX_TURN_DEG, where="calibration.max_turn_deg", rule="a turn is at most 180 degrees")
     # F(g) vanishes at every class target and cap only when the flat grade lies at or below each target.
-    _need(
+    need(
         ok=all(cal.grade_flat <= r.target for r in runs.values()),
         where="calibration.grade_flat",
         rule="must not exceed a class target",
@@ -512,10 +537,7 @@ def _classify300(*, v: Json, runs: Mapping[RunClass, RunRules]) -> tuple[float, 
     _need(ok=len(bounds) == CLASSIFY_BOUNDS, where="classify300", rule="expected two boundaries")
     b = [_f(v=x, where="classify300") for x in bounds]
     _need(ok=b[0] > 0 and all(x < y for x, y in itertools.pairwise(b)), where="classify300", rule="must increase")
-    # cap300 = min(p75, upper boundary): a class's cap never lies above its upper boundary.
-    for c, upper in zip(RUN_CLASS_ORDER, b, strict=False):
-        _need(ok=runs[c].cap300 <= upper, where=f"runs.{c.value}.cap300", rule="must not exceed its upper boundary")
-    # Black has no upper boundary; its cap, the steepest a piste may be, lies within black terrain.
+    # Black has no upper boundary; its cap, the p75 of its steep300, lies above its median and so in black terrain.
     black = RUN_CLASS_ORDER[-1]
     _need(ok=runs[black].cap300 > b[-1], where=f"runs.{black.value}.cap300", rule="must exceed the red|black boundary")
     return b[0], b[1]
@@ -612,7 +634,7 @@ def _commonness(*, v: Json) -> Commonness:
 
 
 def _sites(*, v: Json) -> SiteRules:
-    """The station-site tables; the ranked measures need the tails they rank by, rock only gates."""
+    """The station-site tables; the ranked measures need the tails they rank by; rock has the grade and no table."""
     d = _obj(v=v, keys=frozenset({"rock_grade", *(r.value for r in StationRole)}), where="sites")
     rock = _f(v=d["rock_grade"], where="sites.rock_grade")
     _need(ok=rock > 0, where="sites.rock_grade", rule="> 0 required")
@@ -667,7 +689,7 @@ def _summaries_agree(*, lifts: Mapping[LiftType, LiftRules], commonness: Commonn
             extreme = (q[top - COMMON_EXTREME_PCT], q[COMMON_EXTREME_PCT])
             where = f"lifts.{t.value}.{m.value}"
             _need(ok=tuple(getattr(lifts[t], m.value)) == typical, where=where, rule="must be its commonness p10-p90")
-            _need(
+            need(
                 ok=tuple(getattr(lifts[t].extreme, m.value)) == extreme,
                 where=f"lifts.{t.value}.extreme.{m.value}",
                 rule="must be its commonness p1-p99",
@@ -696,18 +718,6 @@ def load_rules(*, text: str) -> Rules:
         hubs=hubs,
         calibration=_calibration(v=d["calibration"], runs=runs),
     )
-
-
-def count(*, value: float) -> int:
-    """A calibrated count stored as a number; it must be a non-negative integer."""
-    whole = value == math.floor(value) and value >= 0
-    if not whole:
-        msg = f"calibrated count {value} is not a non-negative integer"
-        raise ContractError(msg)
-    elif whole:
-        return int(value)
-    else:
-        assert_never(whole)
 
 
 def generated_share(*, rules: Rules, lift_type: LiftType) -> float:

@@ -13,6 +13,8 @@ from typing import assert_never
 import numpy as np
 from numpy.typing import NDArray
 from scipy.optimize import nnls
+from scipy.sparse import csr_array
+from scipy.sparse.csgraph import connected_components
 
 from skicore.constants import BANK_SLOPE, STATION_PLAN, STATION_TOUCH_M, StationPlan
 from skicore.geo import F64, LocalFrame, frame_for
@@ -268,7 +270,9 @@ def station_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool]
     Several pairs take the least total square of motion parting each by its displacement; a pair left or made
     overlapping raises its displacement and all are solved again. Each round raises one by more than the resolution and
     none passes the pair's overlap along its direction, so the rounds end; the least motion is unique, so no order
-    matters.
+    matters. The lifts whose boxes meet form groups, each solved in a frame of its own lifts, so a lift elsewhere never
+    moves a station by a rounding and an unchanged group's stations stand exactly where they stood; a pair that two
+    groups' moved boxes make overlap joins them into one group, solved again.
 
     Args:
         geos: Every lift built between its nodes, by lift id; at least one.
@@ -276,6 +280,47 @@ def station_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool]
     Returns:
         Per (lift id, whether the top station) the move forward into its line and to its left, m.
     """
+    boxes = _boxes(geos=geos)
+    links = _lift_pairs(boxes=boxes, pairs=_overlaps(boxes=boxes, motion=np.zeros_like(boxes.axis)))
+    shifts, crossing = _grouped_shifts(geos=geos, boxes=boxes, links=links)
+    while crossing.size:
+        links = np.vstack([links, crossing])
+        shifts, crossing = _grouped_shifts(geos=geos, boxes=boxes, links=links)
+    return shifts
+
+
+def _lift_pairs(*, boxes: _Boxes, pairs: list[tuple[int, int]]) -> NDArray[np.intp]:
+    """The lifts of every pair of stations, (k, 2) lift indices of the boxes."""
+    stations = np.asarray(pairs, dtype=np.intp).reshape(-1, 2)
+    return np.asarray(boxes.lift[stations], dtype=np.intp).reshape(-1, 2)
+
+
+def _grouped_shifts(
+    *, geos: Mapping[str, LiftGeometry], boxes: _Boxes, links: NDArray[np.intp]
+) -> tuple[dict[tuple[str, bool], tuple[float, float]], NDArray[np.intp]]:
+    """Every station's shift, each group of lifts the links join solved alone, and the lift pairs groups meet at.
+
+    Args:
+        geos: Every lift built between its nodes, by lift id.
+        boxes: Every station's protected box in the frame of all lifts, which only tells which boxes meet.
+        links: Pairs of lifts whose stations' boxes meet, (k, 2) lift indices of the boxes.
+    """
+    lifts = sorted(geos)
+    n = len(lifts)
+    joined = csr_array((np.ones(links.shape[0]), (links[:, 0], links[:, 1])), shape=(n, n))
+    _, group = connected_components(joined, directed=False)
+    shifts: dict[tuple[str, bool], tuple[float, float]] = {}
+    for g in np.unique(group).tolist():
+        shifts |= _solved_shifts(geos={lifts[i]: geos[lifts[i]] for i in np.flatnonzero(group == g).tolist()})
+    motion = np.asarray(
+        [shifts[key][0] * boxes.axis[k] + shifts[key][1] * _left(d=boxes.axis[k]) for k, key in enumerate(boxes.keys)]
+    ).reshape(-1, 2)
+    met = _lift_pairs(boxes=boxes, pairs=_overlaps(boxes=boxes, motion=motion))
+    return shifts, met[group[met[:, 0]] != group[met[:, 1]]]
+
+
+def _solved_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool], tuple[float, float]]:
+    """The shifts of one group of lifts, its boxes in a frame of its own lifts, by the rounds that raise each pair."""
     boxes = _boxes(geos=geos)
     bounds: dict[tuple[int, int], float] = {}
     motion = np.zeros_like(boxes.axis)
@@ -300,15 +345,17 @@ def stepped_ends(*, geo: LiftGeometry, shifts: tuple[tuple[float, float], tuple[
     return ends[0], ends[1]
 
 
-def station_levels(*, geos: Mapping[str, LiftGeometry]) -> dict[str, tuple[float, float]]:
+def station_levels(*, geos: Mapping[str, LiftGeometry], merge: float) -> dict[str, tuple[float, float]]:
     """The level of every station's platform: its terrain, unless a neighbour's platform at the same end is too close.
 
-    Two top or two bottom platforms whose gap holds no norm bank between their levels share one level: the highest of
-    their tops, so a skier skis out of every top, and the lowest of their bottoms, so a skier skis into every bottom.
-    Sharing spreads over chains of such neighbours until no two platforms of different levels conflict.
+    Owner rule: two top or two bottom platforms whose plans lie within the merge distance of each other and whose gap
+    holds no norm bank between their terrain levels share one level, the highest of their tops, so a skier skis out of
+    every top, and the lowest of their bottoms, so a skier skis into every bottom; the platforms sharing one level are
+    the connected groups of such pairs, never chained beyond that distance.
 
     Args:
         geos: Every lift built where its stations stand, by lift id; at least one.
+        merge: The learned merge distance within which a place is a station's own, m.
 
     Returns:
         Per lift id its bottom and its top platform's level, m.
@@ -319,41 +366,44 @@ def station_levels(*, geos: Mapping[str, LiftGeometry]) -> dict[str, tuple[float
         plans=[station_plan(geo=geos[lift_id], top=top, frame=frame) for lift_id, top in keys],
         ground=np.asarray([station_end(geo=geos[lift_id], top=top)[2] for lift_id, top in keys]),
         tops=np.asarray([top for _lift_id, top in keys], dtype=np.bool_),
+        merge=merge,
     )
     return {lift_id: (level.item(2 * k), level.item(2 * k + 1)) for k, lift_id in enumerate(geos)}
 
 
-def _shared_levels(*, plans: list[F64], ground: F64, tops: NDArray[np.bool_]) -> F64:
-    """The platform levels of stations, neighbours at the same end too close for a bank sharing their extreme level.
+def _shared_levels(*, plans: list[F64], ground: F64, tops: NDArray[np.bool_], merge: float) -> F64:
+    """The platform levels of stations: each group of neighbours at the same end sharing its extreme terrain level.
+
+    Two platforms are neighbours where their plans lie within the merge distance and closer than a norm bank between
+    their terrain levels needs; a group is a connected component of that relation, so no level spreads beyond it.
 
     Args:
         plans: Each station's plan corners in one frame, m.
         ground: Each station's terrain, m.
         tops: Whether each is a top station.
+        merge: The learned merge distance, m.
     """
-    group = np.arange(ground.size)
-    level = ground.copy()
     centres = np.asarray([p.mean(axis=0) for p in plans])
     radii = np.asarray([float(np.max(np.hypot(*(p - p.mean(axis=0)).T))) for p in plans])
-    # Two plans whose enclosing circles hold a bank between them hold one between the plans too.
+    # Two plans whose enclosing circles lie farther apart lie at least that far apart too.
     far = np.hypot(*(centres[:, None] - centres[None]).transpose(2, 0, 1)) - radii[:, None] - radii[None]
-    same_end = tops[:, None] == tops[None]
-    merged = True
-    while merged:
-        dz = np.abs(level[:, None] - level[None])
-        near = (far < dz / BANK_SLOPE) & same_end & (group[:, None] != group[None])
-        pairs = [
-            (i, j)
-            for i, j in zip(*np.nonzero(np.triu(near)), strict=True)
-            if plan_gap(a=plans[i], b=plans[j]) < dz[i, j] / BANK_SLOPE
-        ]
-        merged = bool(pairs)
-        for i, j in pairs:
-            group[group == group[j]] = group[i]
-        for g in np.unique(group):
-            members = group == g
-            level[members] = np.where(tops[members], ground[members].max(), ground[members].min())
-    return level
+    reach = np.minimum(np.abs(ground[:, None] - ground[None]) / BANK_SLOPE, merge)
+    near = np.triu((far < reach) & (tops[:, None] == tops[None]), k=1)
+    pairs = [(i, j) for i, j in zip(*np.nonzero(near), strict=True) if plan_gap(a=plans[i], b=plans[j]) < reach[i, j]]
+    first, second = np.asarray([p[0] for p in pairs], dtype=np.intp), np.asarray([p[1] for p in pairs], dtype=np.intp)
+    links = csr_array((np.ones(first.size), (first, second)), shape=(ground.size, ground.size))
+    _count, group = connected_components(links, directed=False)
+    high = np.full(ground.size, -np.inf)
+    low = np.full(ground.size, np.inf)
+    np.maximum.at(high, group, ground)
+    np.minimum.at(low, group, ground)
+    return np.asarray(np.where(tops, high[group], low[group]), dtype=np.float64)
+
+
+def _plan_lonlat(*, geo: LiftGeometry, top: bool) -> F64:
+    """A station's plan corners (lon, lat), drawn in its own lift's frame, so they move only with their own lift."""
+    frame = frame_for(lonlat=geo.cable[:, :2])
+    return frame.lonlat_of(xy=station_plan(geo=geo, top=top, frame=frame))
 
 
 def station_covers(*, geos: Mapping[str, LiftGeometry], levels: Mapping[str, tuple[float, float]]) -> dict[str, F64]:
@@ -367,12 +417,11 @@ def station_covers(*, geos: Mapping[str, LiftGeometry], levels: Mapping[str, tup
         Per lift id the stations of other lifts its line crosses, (k, 9): four corners' lon and lat, then the top's
         height, m.
     """
-    frame = lifts_frame(geos=geos)
     rows = {
         lift_id: np.asarray(
             [
                 [
-                    *frame.lonlat_of(xy=station_plan(geo=geo, top=top, frame=frame)).ravel().tolist(),
+                    *_plan_lonlat(geo=geo, top=top).ravel().tolist(),
                     levels[lift_id][int(top)] + STATION_PLAN[geo.lift_type].top,
                 ]
                 for top in (False, True)
@@ -380,8 +429,10 @@ def station_covers(*, geos: Mapping[str, LiftGeometry], levels: Mapping[str, tup
         )
         for lift_id, geo in geos.items()
     }
+    stacked = np.vstack([np.zeros((0, 9)), *rows.values()])
+    owner = np.repeat(np.arange(len(rows)), [r.shape[0] for r in rows.values()])
     out: dict[str, F64] = {}
-    for lift_id, geo in geos.items():
-        others = np.vstack([np.zeros((0, 9)), *(r for other, r in rows.items() if other != lift_id)])
+    for k, (lift_id, geo) in enumerate(geos.items()):
+        others = stacked[owner != k]
         out[lift_id] = others[crossed(a=geo.bottom[:2], b=geo.top[:2], covers=others)]
     return out

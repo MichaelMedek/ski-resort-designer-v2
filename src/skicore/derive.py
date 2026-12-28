@@ -78,11 +78,14 @@ class DeriveCache:
     lifts: dict[tuple[str, bytes], LiftGeometry]
     glides: GlideMemo
     tunnels: dict[bytes, tuple[Tunnel, ...]]  # by a real run's imported line
+    # The lift keys the derivation before the last one used, kept through one more pruning, so an undo, which derives
+    # that design again, reuses its layouts instead of laying every lift out anew.
+    previous_lifts: set[tuple[str, bytes]]
 
 
 def new_cache() -> DeriveCache:
     """An empty cache, one per session."""
-    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo(), tunnels={})
+    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo(), tunnels={}, previous_lifts=set())
 
 
 def in_core(*, reach: Reach | None) -> bool | None:
@@ -163,10 +166,6 @@ class Derived:
     cores: tuple[CoreGroup, ...]  # the core areas with their own and their loose objects, in summary order
     slopes: Mapping[str, SlopeInfo]
     lifts: Mapping[str, LiftInfo]
-
-
-def _slope_key(*, slope: Slope) -> bytes:
-    return _line_key(coords=slope.coords, sources=slope.sources)
 
 
 def _line_key(*, coords: F64, sources: tuple[Source, ...]) -> bytes:
@@ -293,8 +292,9 @@ def _built_lift(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) ->
 
 
 def _prune(*, cache: DeriveCache, model: Model, lift_keys: set[tuple[str, bytes]]) -> None:
-    keep_m = {_slope_key(slope=s) for s in model.slopes.values()}
-    keep_l = {_lift_key(lift=x, model=model) for x in model.lifts.values()} | lift_keys
+    keep_m = {_line_key(coords=s.coords, sources=s.sources) for s in model.slopes.values()}
+    used = {_lift_key(lift=x, model=model) for x in model.lifts.values()} | lift_keys
+    keep_l = used | cache.previous_lifts
     for k in [k for k in cache.measures if k not in keep_m]:
         del cache.measures[k]
     keep_t = {s.line.tobytes() for x in model.slopes.values() for s in x.sources}
@@ -302,6 +302,7 @@ def _prune(*, cache: DeriveCache, model: Model, lift_keys: set[tuple[str, bytes]
         del cache.tunnels[k]
     for k2 in [k for k in cache.lifts if k not in keep_l]:
         del cache.lifts[k2]
+    cache.previous_lifts = used
     prune_glides(memo=cache.glides)
 
 
@@ -359,7 +360,7 @@ def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: _Graded, buil
             )
             for k, g in base.items()
         }
-        levels = station_levels(geos=stepped)
+        levels = station_levels(geos=stepped, merge=builds.rules.hubs.merge_m)
         covers = station_covers(geos=stepped, levels=levels)
         graded = _graded(model=model, stepped=stepped, levels=levels, slopes=slopes, builds=builds)
         geos = {

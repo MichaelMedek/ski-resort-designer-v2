@@ -23,6 +23,7 @@ from skicore.areas import validate
 from skicore.capacity import lift_capacity
 from skicore.commonness import log_lower, log_two_sided, log_type_posterior, log_upper
 from skicore.constants import (
+    BANK_SLOPE,
     COMMON_TAIL_PCT,
     COORD_STEP_M,
     DEM_CELL_ARCSEC,
@@ -46,7 +47,7 @@ from skicore.geo import (
     segment_inside_polygon,
 )
 from skicore.glide import AT_REST, CRUISE_HEAD_M, entry_heads, new_glide_memo, node_head, push_head
-from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, scc_labels, skiable_labels
+from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, reached, scc_labels, skiable_labels
 from skicore.junctions import crossings, node_stops, runs_of, search_of
 from skicore.kinds import (
     GENERATABLE,
@@ -63,7 +64,7 @@ from skicore.kinds import (
 from skicore.lifts import LiftLine, Lines, build, crest_top, measure_lines, straight
 from skicore.loading import landed_on_lines
 from skicore.model import Builder, Lift, Model, Node, Slope
-from skicore.patterns import edge_adjacency, non_black_edges, reached, ski_edges
+from skicore.patterns import edge_adjacency, non_black_edges, ski_edges
 from skicore.pistes import run_half
 from skicore.polyline import measure
 from skicore.progress import Recorder
@@ -1543,6 +1544,21 @@ def test_a_proposal_draws_its_lifts_straight_and_accepting_lays_out_their_pylons
     assert sum(len(x["pylons"]) for x in built) > 0
 
 
+def test_an_accepted_lifts_platforms_stand_on_their_own_terrain_not_on_a_far_station_level(accepted: Accepted) -> None:
+    """Owner rule: only neighbouring platforms within the merge distance share a level, never chained beyond it.
+
+    Regression (owner): the Hochzeiger extension's top stations chained over two kilometres onto the highest top, so
+    platforms stood up to 1.3 km above their own terrain on fill banks falling to the valley, and no cable cleared
+    them; every platform now stands within a norm bank across the merge distance of its own terrain.
+    """
+    s, before, _, _ = accepted
+    reach = BANK_SLOPE * s.rules.hubs.merge_m
+    for key, info in s.der().lifts.items():
+        terrain = (info.geo.bottom.item(2), info.geo.top.item(2))
+        assert all(abs(level - z) <= reach for level, z in zip(info.levels, terrain, strict=True)), key
+        assert info.geo.strict or key in before.lifts, key
+
+
 def stations_beside_runs(*, ctx: Ctx, s: Session) -> list[Node]:
     """Stations halfway between the merge and the link distance beside the middle of each run in the lasso."""
     hubs = s.rules.hubs
@@ -1606,7 +1622,7 @@ def station_on_run(*, model: Model, slope: Slope) -> tuple[Model, Node]:
         top=node.id,
         capacity=None,
         seats=None,
-        rides_down=None,
+        rides_down=False,
     )
     return b.done(), node
 

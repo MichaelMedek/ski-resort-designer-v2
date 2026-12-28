@@ -20,7 +20,7 @@ from scipy.sparse.csgraph import connected_components, dijkstra
 from skicore.constants import COORD_STEP_M, WALK_DOWN_COST, WALK_UP_COST
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, Arr
-from skicore.graph import EdgeKind, SkiGraph, adjacency
+from skicore.graph import EDGE_CODE, EdgeKind, SkiGraph, adjacency
 from skicore.kinds import RUN_CLASS_ORDER, RefusalReason, RunClass
 
 # The caps the user picks, blue, red and black, and the classes each allows: every class up to the cap.
@@ -87,7 +87,7 @@ def walk_cost(*, length: F64, drop: F64) -> F64:
 
 def _costs(*, graph: SkiGraph) -> _Costs:
     """The whole-number costs of every edge of a graph, a walk's distance weighed by its walk cost."""
-    flags: NDArray[np.bool_] = np.asarray([_FLAGS[k] for k in graph.edge_kind], dtype=np.bool_).reshape(-1, 4)
+    flags: NDArray[np.bool_] = np.asarray([_FLAGS[k] for k in EDGE_CODE], dtype=np.bool_)[graph.edge_code]
     is_slope, ride, down, walk = flags[:, 0], flags[:, 1], flags[:, 2], flags[:, 3]
     travel = np.select(
         [is_slope, walk], [graph.edge_length, walk_cost(length=graph.edge_length, drop=graph.edge_drop)], default=0.0
@@ -251,7 +251,7 @@ class _Walk:
         for e in np.flatnonzero(usable).tolist():
             out[graph.edge_u.item(e)].append(e)
         return _Walk(
-            slope=[k == EdgeKind.SLOPE for k in graph.edge_kind],
+            slope=graph.of_kind(kinds=(EdgeKind.SLOPE,)).tolist(),
             entity=graph.edge_entity,
             s0=graph.edge_s0.tolist(),
             s1=graph.edge_s1.tolist(),
@@ -468,11 +468,7 @@ def usable_at(*, graph: SkiGraph, classes: Mapping[str, RunClass], cap: RunClass
         cap: The hardest class the skier skis.
     """
     allowed = CAPS[cap]
-    harder = [
-        k == EdgeKind.SLOPE and classes[e] not in allowed
-        for k, e in zip(graph.edge_kind, graph.edge_entity, strict=True)
-    ]
-    return ~np.asarray(harder, dtype=np.bool_)
+    return ~graph.entity_mask(kinds=(EdgeKind.SLOPE,), holds=lambda e: classes[e] not in allowed)
 
 
 def _routes(

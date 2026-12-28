@@ -447,15 +447,7 @@ const verticesOf = ({ boxes, prisms, limbs, balls, lofts, caps, strips }) => {
 };
 
 // Parts of no kind, which a group's own kinds fill.
-const NO_PARTS = Object.freeze({
-  boxes: [],
-  prisms: [],
-  limbs: [],
-  balls: [],
-  lofts: [],
-  caps: [],
-  strips: [],
-});
+const NO_PARTS = Object.freeze({ boxes: [], prisms: [], limbs: [], balls: [], lofts: [], caps: [], strips: [] });
 
 /**
  * The parts of several groups joined, each kind in the groups' order.
@@ -477,18 +469,14 @@ const parts = (groups) => {
 };
 
 /**
- * The mesh of some parts, moved up by a height.
+ * The mesh of some parts.
  * @param {Partial<Parts>} some - the parts
- * @param {number} up - metres up
  * @returns {Mesh} the mesh
  */
-const meshOf = (some, up) => {
+const meshOf = (some) => {
   const { positions, normals, colors } = verticesOf(parts([some]));
   return {
-    positions: {
-      value: new Float32Array(positions.map((value, k) => value + up * itemAt(UP, k % XYZ))),
-      size: XYZ,
-    },
+    positions: { value: new Float32Array(positions), size: XYZ },
     normals: { value: new Float32Array(normals), size: XYZ },
     colors: { value: new Float32Array(colors), size: XYZ },
   };
@@ -558,15 +546,7 @@ const joinedMesh = (meshes) => {
  * @param {string} colour - its colour
  * @returns {Box3} the box
  */
-const box = ([x0, y0, z0], [x1, y1, z1], colour) => ({
-  x0,
-  y0,
-  z0,
-  x1,
-  y1,
-  z1,
-  colour,
-});
+const box = ([x0, y0, z0], [x1, y1, z1], colour) => ({ x0, y0, z0, x1, y1, z1, colour });
 
 /**
  * A box centred on the upright axis: its half sizes across and along, between two heights.
@@ -805,7 +785,7 @@ export const ROPE_HEX = COLOUR.rope;
 // --- the guest ----------------------------------------------------------------------------------------------------
 
 // The skis stand this far either side of the guest's line, 0.25 m apart centre to centre, m.
-export const SKI_SIDE_M = 0.125;
+const SKI_SIDE_M = 0.125;
 // CHOICE rendering: a plain ski 1.65 m long, 8.5 cm wide and 2 cm thick, its tail turning up 3 cm behind the tail turn and its tip 8 cm over its last 18 cm, m.
 const SKI_M = Object.freeze({
   half: 0.0425,
@@ -934,7 +914,7 @@ const SKI_SPLAY_DEG = 2.5;
 // A guest's skis and boots, which follow the snow's slope under the figure.
 export const SKIS_MESH = joinedMesh(
   [-1, 1].map((side) =>
-    yawedMesh(meshOf(skiParts(side, 0), 0), {
+    yawedMesh(meshOf(skiParts(side, 0)), {
       x: side * SKI_SIDE_M,
       angle: side * SKI_SPLAY_DEG * RAD_PER_DEG,
     }),
@@ -946,7 +926,7 @@ const WEDGE = Object.freeze({ spreadM: 0.2, tipInDeg: 15 });
 export const SKIS_WEDGE_MESH = joinedMesh(
   [-1, 1].map((side) =>
     yawedMesh(
-      movedMesh(meshOf(skiParts(side, 0), 0), {
+      movedMesh(meshOf(skiParts(side, 0)), {
         point: (v) => plus(v, [side * WEDGE.spreadM, 0, 0], 1),
         normal: (v) => v,
       }),
@@ -1212,7 +1192,6 @@ const skierMesh = ({ shift, spread }) => {
       armAndPole(-1, { shoulder: chest, shift, spread }),
       armAndPole(1, { shoulder: chest, shift, spread }),
     ]),
-    0,
   );
 };
 // The guest running straight, carving a right turn with its pelvis shifted into it, a left turn drawn mirrored, and braking in a wedge with its boots apart.
@@ -1272,7 +1251,6 @@ export const SEATED_MESH = meshOf(
     },
     headParts([0, 0, SEATED.head]),
   ]),
-  0,
 );
 
 // CHOICE rendering: the guest in a gondola's or a tram's station and cabin, its skis off, from its boots' soles: standing upright, its legs nearly straight and its torso upright, its left hand hanging at its side and its right hand on its skis, which stand upright beside it base to base with its poles, their tails on the floor and their tips up, this far to its right and ahead, m.
@@ -1298,7 +1276,7 @@ const CARRY = Object.freeze({
  * @returns {Mesh} the ski
  */
 const uprightSki = (facing) =>
-  movedMesh(meshOf(skiBoardParts(0, 0), 0), {
+  movedMesh(meshOf(skiBoardParts(0, 0)), {
     point: ([x = 0, y = 0, z = 0]) => [CARRY.skisX - facing * x, CARRY.skisY + facing * z, y - SKI_M.tail],
     normal: ([x = 0, y = 0, z = 0]) => [-facing * x, facing * z, y],
   });
@@ -1341,7 +1319,6 @@ export const SKIER_CARRY_MESH = joinedMesh([
         }),
       ),
     ]),
-    0,
   ),
   uprightSki(-1),
   uprightSki(1),
@@ -1444,7 +1421,6 @@ const chairMesh = (seats, { barY, barZ }, hang) => {
         [half, CHAIR_M.backY1, CHAIR_BACK_Z1],
       ]),
     ]),
-    0,
   );
 };
 // The chairs built so far by their seats and their bar raised or lowered, as each lift's chairs are first drawn.
@@ -1539,23 +1515,14 @@ const cabinOf = (hang) =>
     meshOf(
       parts([
         cabinParts(GONDOLA_OUTLINE, GONDOLA_M, COLOUR.cabin),
-        hangerParts({
-          y: 0,
-          z: GONDOLA_M.roof,
-          rope: hang,
-          r: GONDOLA_M.hanger,
-        }),
+        hangerParts({ y: 0, z: GONDOLA_M.roof, rope: hang, r: GONDOLA_M.hanger }),
       ]),
-      0,
     ),
   );
 // A gondola cabin's tinted glass band, darker below and paler towards its top like a reflection of the sky.
-const CABIN_GLASS_MESH = meshOf(
-  {
-    lofts: [wall(GONDOLA_OUTLINE, [GONDOLA_M.body, GONDOLA_M.glassTop], [COLOUR.glass, COLOUR.glassTop])],
-  },
-  0,
-);
+const CABIN_GLASS_MESH = meshOf({
+  lofts: [wall(GONDOLA_OUTLINE, [GONDOLA_M.body, GONDOLA_M.glassTop], [COLOUR.glass, COLOUR.glassTop])],
+});
 
 // CHOICE rendering: an aerial tram's cabin 4.4 m tall: a red body with rounded corners, a white stripe at its waist under one tall band of tinted glass round it up to near its roof, so the guests inside stand in view, and a pale deck on its flat roof, the guest standing this far above its floor, from its own bottom, m.
 const TRAM_M = Object.freeze({
@@ -1641,37 +1608,29 @@ const tramHangerParts = (hang) => {
   };
 };
 // A tram cabin's carriage from its joint on the track rope: the dark beam the rope runs through and its wheels either side of the rope, which its layer turns along the rope's slope there, so it follows the rope as a gondola's grip does while the cabin hangs plumb below.
-export const TRAM_CARRIAGE_MESH = meshOf(
-  {
-    boxes: [
-      centredBox(
-        {
-          x: TRAM_HANGER_M.wide / 2,
-          y: TRAM_HANGER_M.length / 2,
-          z0: -TRAM_HANGER_M.deep,
-          z1: TRAM_HANGER_M.above,
-        },
-        COLOUR.carriage,
-      ),
-    ],
-    prisms: Array.from(
-      { length: TRAM_HANGER_M.wheels },
-      (_unused, k) => -TRAM_HANGER_M.length / 2 + ((k + HALF) * TRAM_HANGER_M.length) / TRAM_HANGER_M.wheels,
-    ).flatMap((y) =>
-      [-1, 1].map((side) =>
-        wheel({
-          x: side * (TRAM_HANGER_M.wide + TRAM_HANGER_M.wheelThick) * HALF,
-          y,
-          z: 0,
-          r: TRAM_HANGER_M.wheelR,
-          thick: TRAM_HANGER_M.wheelThick,
-          colour: COLOUR.sheave,
-        }),
-      ),
+const TRAM_CARRIAGE_MESH = meshOf({
+  boxes: [
+    centredBox(
+      { x: TRAM_HANGER_M.wide / 2, y: TRAM_HANGER_M.length / 2, z0: -TRAM_HANGER_M.deep, z1: TRAM_HANGER_M.above },
+      COLOUR.carriage,
     ),
-  },
-  0,
-);
+  ],
+  prisms: Array.from(
+    { length: TRAM_HANGER_M.wheels },
+    (_unused, k) => -TRAM_HANGER_M.length / 2 + ((k + HALF) * TRAM_HANGER_M.length) / TRAM_HANGER_M.wheels,
+  ).flatMap((y) =>
+    [-1, 1].map((side) =>
+      wheel({
+        x: side * (TRAM_HANGER_M.wide + TRAM_HANGER_M.wheelThick) * HALF,
+        y,
+        z: 0,
+        r: TRAM_HANGER_M.wheelR,
+        thick: TRAM_HANGER_M.wheelThick,
+        colour: COLOUR.sheave,
+      }),
+    ),
+  ),
+});
 // The tram cabins built so far by their hang, as each lift's cabins are first drawn.
 /** @type {Map<number, {body: Mesh, glass: Mesh}>} */
 const TRAM_CABINS = new Map();
@@ -1684,13 +1643,10 @@ const TRAM_CABINS = new Map();
 const tramCabinOf = (hang) =>
   memo(TRAM_CABINS, hang, () => {
     const { body, glass } = tramParts();
-    return {
-      body: meshOf(parts([body, tramHangerParts(hang)]), 0),
-      glass: meshOf(glass, 0),
-    };
+    return { body: meshOf(parts([body, tramHangerParts(hang)])), glass: meshOf(glass) };
   });
 // The tram cabin's body alone, which the ride camera frames, its hanger reaching up to the rope however far it hangs.
-const TRAM_FRAMED = meshOf(tramParts().body, 0);
+const TRAM_FRAMED = meshOf(tramParts().body);
 
 // CHOICE rendering: a T-bar hangs from its grip on the rope 3 m above its carrier point: a recoil box this wide and tall under the grip, its cord drawn in this far, and the bar this wide and thick across the top of a stem this long, the bar this high above the snow when it tows a skier, m.
 const TBAR_M = Object.freeze({
@@ -1755,11 +1711,10 @@ const TBAR_MESH = meshOf(
     },
     tbarParts(TBAR_STOWED_M),
   ]),
-  0,
 );
 // The guest's own T-bar: its head on the rope, and its bar at the guest's hips on the snow, its cord drawn out between them.
-export const TBAR_HEAD_MESH = meshOf(TBAR_HEAD, 0);
-export const TBAR_BAR_MESH = meshOf(tbarParts(TBAR_M.hip + TBAR_M.stem), 0);
+export const TBAR_HEAD_MESH = meshOf(TBAR_HEAD);
+export const TBAR_BAR_MESH = meshOf(tbarParts(TBAR_M.hip + TBAR_M.stem));
 export const TBAR_CORD = Object.freeze({
   r: TBAR_M.cordR,
   hex: COLOUR.frame,
@@ -1772,33 +1727,18 @@ export const TBAR_CORD = Object.freeze({
 const COLUMN_M = Object.freeze({ foot: 0.45, top: 0.3, clear: 0.05 });
 export const COLUMN_MESH = meshOf(
   columnParts({ x: 0, r0: COLUMN_M.foot, r1: COLUMN_M.top, z0: 0, z1: 1, capped: true }, COLOUR.column),
-  0,
 );
 // CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower on a piste, from the snow up, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
 const PLINTH_M = Object.freeze({ half: 0.6, sink: 50 });
 const PAD_M = Object.freeze({ r: 0.95, tall: 2.4 });
 
 // A tower's plinth from its level top, where its layer places it, down into the ground.
-export const PLINTH_MESH = meshOf(
-  {
-    boxes: [centredBox({ x: PLINTH_M.half, y: PLINTH_M.half, z0: -PLINTH_M.sink, z1: 0 }, COLOUR.plinth)],
-  },
-  0,
-);
+export const PLINTH_MESH = meshOf({
+  boxes: [centredBox({ x: PLINTH_M.half, y: PLINTH_M.half, z0: -PLINTH_M.sink, z1: 0 }, COLOUR.plinth)],
+});
 // A tower's pad round its plinth from the snow up, placed at the snow under the tower.
 export const PAD_MESH = meshOf(
-  columnParts(
-    {
-      x: 0,
-      r0: PAD_M.r,
-      r1: PAD_M.r,
-      z0: 0,
-      z1: PAD_M.tall,
-      capped: true,
-    },
-    COLOUR.pad,
-  ),
-  0,
+  columnParts({ x: 0, r0: PAD_M.r, r1: PAD_M.r, z0: 0, z1: PAD_M.tall, capped: true }, COLOUR.pad),
 );
 // CHOICE rendering: the head of a tower, the rope at its height, one simple style on every lift, its layer turning it along the rope's slope there: a box-beam crossarm between the two ropes, reaching this far beyond each, on a collar on its column, and under each rope a short dark rocker along the rope carrying two sheaves, their tops at the rope, so the rope rests on them; a compression head is the same mirrored over the rope, the sheaves' bottoms at the rope and its column rising past the rope to its crossarm, and a combined head carries both; the column ends inside the crossarm, m.
 const HEAD_M = Object.freeze({
@@ -1880,7 +1820,7 @@ export const towerHeadOf = (hold, gauge) =>
   memo(HEADS, `${hold}|${String(gauge)}`, () => {
     const sides = lookup(HOLD_SIDES, hold, "tower hold");
     return {
-      mesh: meshOf(parts(sides.map((side) => towerHeadParts(side, gauge))), 0),
+      mesh: meshOf(parts(sides.map((side) => towerHeadParts(side, gauge)))),
       drop: -Math.max(...sides) * Math.abs(ARM_MIDDLE_M),
     };
   });
@@ -1957,34 +1897,28 @@ const latticeMesh = (bays) =>
     // Each face of the plan between a corner and the next one round.
     const faces = foot.map((_corner, a) => ({ a, b: (a + 1) % foot.length }));
     return {
-      mesh: meshOf(
-        {
-          limbs: levels.slice(1).flatMap((level, k) => {
-            const below = itemAt(levels, k);
-            return [
-              ...level.map((corner, c) => rod(itemAt(below, c), corner, legLook)),
-              ...faces.flatMap(({ a, b }) => [
-                rod(itemAt(level, a), itemAt(level, b), braceLook),
-                rod(itemAt(below, a), itemAt(level, b), braceLook),
-                rod(itemAt(below, b), itemAt(level, a), braceLook),
-              ]),
-            ];
-          }),
-        },
-        0,
-      ),
-      footings: meshOf(
-        {
-          boxes: foot.map(([x = 0, y = 0]) =>
-            box(
-              [x - LATTICE_M.footing, y - LATTICE_M.footing, -PLINTH_M.sink],
-              [x + LATTICE_M.footing, y + LATTICE_M.footing, 0],
-              COLOUR.plinth,
-            ),
+      mesh: meshOf({
+        limbs: levels.slice(1).flatMap((level, k) => {
+          const below = itemAt(levels, k);
+          return [
+            ...level.map((corner, c) => rod(itemAt(below, c), corner, legLook)),
+            ...faces.flatMap(({ a, b }) => [
+              rod(itemAt(level, a), itemAt(level, b), braceLook),
+              rod(itemAt(below, a), itemAt(level, b), braceLook),
+              rod(itemAt(below, b), itemAt(level, a), braceLook),
+            ]),
+          ];
+        }),
+      }),
+      footings: meshOf({
+        boxes: foot.map(([x = 0, y = 0]) =>
+          box(
+            [x - LATTICE_M.footing, y - LATTICE_M.footing, -PLINTH_M.sink],
+            [x + LATTICE_M.footing, y + LATTICE_M.footing, 0],
+            COLOUR.plinth,
           ),
-        },
-        0,
-      ),
+        ),
+      }),
     };
   });
 
@@ -2022,31 +1956,28 @@ const LATTICE_HEADS = new Map();
  */
 export const latticeHeadOf = (gauge) =>
   memo(LATTICE_HEADS, gauge, () =>
-    meshOf(
-      {
-        boxes: [
-          centredBox(
-            {
-              x: gauge / 2 + LATTICE_HEAD_M.armOut,
-              y: LATTICE_M.top + LATTICE_M.leg,
-              z0: LATTICE_HEAD_M.armZ0,
-              z1: LATTICE_HEAD_M.armZ1,
-            },
-            COLOUR.crossarm,
-          ),
-        ],
-        prisms: [-1, 1].map((side) => ({
-          points: SADDLE_SHOE,
-          u: /** @type {const} */ (1),
-          v: /** @type {const} */ (2),
-          w: /** @type {const} */ (0),
-          w0: (side * gauge) / 2 - LATTICE_HEAD_M.saddleThick / 2,
-          w1: (side * gauge) / 2 + LATTICE_HEAD_M.saddleThick / 2,
-          colour: COLOUR.sheave,
-        })),
-      },
-      0,
-    ),
+    meshOf({
+      boxes: [
+        centredBox(
+          {
+            x: gauge / 2 + LATTICE_HEAD_M.armOut,
+            y: LATTICE_M.top + LATTICE_M.leg,
+            z0: LATTICE_HEAD_M.armZ0,
+            z1: LATTICE_HEAD_M.armZ1,
+          },
+          COLOUR.crossarm,
+        ),
+      ],
+      prisms: [-1, 1].map((side) => ({
+        points: SADDLE_SHOE,
+        u: /** @type {const} */ (1),
+        v: /** @type {const} */ (2),
+        w: /** @type {const} */ (0),
+        w0: (side * gauge) / 2 - LATTICE_HEAD_M.saddleThick / 2,
+        w1: (side * gauge) / 2 + LATTICE_HEAD_M.saddleThick / 2,
+        colour: COLOUR.sheave,
+      })),
+    }),
   );
 
 // --- stations -------------------------------------------------------------------------------------------------------
@@ -2076,12 +2007,9 @@ export const HOOD = Object.freeze({
   pillar: Object.freeze({ ahead: 2.5, across: 0.7, along: 1.1 }),
 });
 // The hood's concrete pillar, its foot at the snow, which its layer stretches up to the hood's underside.
-export const HOOD_PILLAR_MESH = meshOf(
-  {
-    boxes: [centredBox({ x: HOOD.pillar.across, y: HOOD.pillar.along, z0: 0, z1: 1 }, COLOUR.concrete)],
-  },
-  0,
-);
+export const HOOD_PILLAR_MESH = meshOf({
+  boxes: [centredBox({ x: HOOD.pillar.across, y: HOOD.pillar.along, z0: 0, z1: 1 }, COLOUR.concrete)],
+});
 
 /**
  * A share held between 0 and 1.
@@ -2128,49 +2056,26 @@ export const hoodOf = (plan) =>
     const outline = hoodOutline(plan);
     const band = (/** @type {[number, number]} */ heights, /** @type {string} */ colour) =>
       wall(outline, heights, [colour, colour]);
-    return meshOf(
-      {
-        lofts: [
-          [
-            {
-              outline: grown(outline, -HOOD.footIn),
-              z: 0,
-              tilt: EDGE_TILT.down,
-              colour: COLOUR.shell,
-            },
-            { outline, z: HOOD.footIn, tilt: 0, colour: COLOUR.shell },
-            { outline, z: HOOD.stripeFrom, tilt: 0, colour: COLOUR.shell },
-          ],
-          band([HOOD.stripeFrom, HOOD.stripeTo], COLOUR.skirt),
-          band([HOOD.stripeTo, HOOD.windowFrom], COLOUR.shell),
-          band([HOOD.windowFrom, HOOD.windowTo], COLOUR.window),
-          [
-            { outline, z: HOOD.windowTo, tilt: 0, colour: COLOUR.shell },
-            {
-              outline: grown(outline, -HOOD.roofIn),
-              z: HOOD.tall,
-              tilt: EDGE_TILT.roof,
-              colour: COLOUR.shell,
-            },
-          ],
+    return meshOf({
+      lofts: [
+        [
+          { outline: grown(outline, -HOOD.footIn), z: 0, tilt: EDGE_TILT.down, colour: COLOUR.shell },
+          { outline, z: HOOD.footIn, tilt: 0, colour: COLOUR.shell },
+          { outline, z: HOOD.stripeFrom, tilt: 0, colour: COLOUR.shell },
         ],
-        caps: [
-          {
-            outline: grown(outline, -HOOD.footIn),
-            z: 0,
-            facing: "down",
-            colour: COLOUR.shell,
-          },
-          {
-            outline: grown(outline, -HOOD.roofIn),
-            z: HOOD.tall,
-            facing: "up",
-            colour: COLOUR.shell,
-          },
+        band([HOOD.stripeFrom, HOOD.stripeTo], COLOUR.skirt),
+        band([HOOD.stripeTo, HOOD.windowFrom], COLOUR.shell),
+        band([HOOD.windowFrom, HOOD.windowTo], COLOUR.window),
+        [
+          { outline, z: HOOD.windowTo, tilt: 0, colour: COLOUR.shell },
+          { outline: grown(outline, -HOOD.roofIn), z: HOOD.tall, tilt: EDGE_TILT.roof, colour: COLOUR.shell },
         ],
-      },
-      0,
-    );
+      ],
+      caps: [
+        { outline: grown(outline, -HOOD.footIn), z: 0, facing: "down", colour: COLOUR.shell },
+        { outline: grown(outline, -HOOD.roofIn), z: HOOD.tall, facing: "up", colour: COLOUR.shell },
+      ],
+    });
   });
 // CHOICE rendering: a surface lift's bull wheel lies open at rope height on its column, as wide as the gauge: a dark rim ring this wide and tall, and a pale hub this wide on eight pale spokes this thick, m; it always lies level (owner rule), whatever its line's slope.
 const BULL_M = Object.freeze({
@@ -2182,36 +2087,27 @@ const BULL_M = Object.freeze({
 });
 const BULL_R = TERMINAL_GAUGE_M / 2;
 const BULL_RINGS = [circle(BULL_R, ORIGIN), circle(BULL_R - BULL_M.rim, ORIGIN)];
-export const BULL_WHEEL_MESH = meshOf(
-  {
-    lofts: [
-      ...BULL_RINGS.map((ring) => wall(ring, [-BULL_M.halfZ, BULL_M.halfZ], [COLOUR.bullWheel, COLOUR.bullWheel])),
-      ...[-1, 1].map((side) =>
-        BULL_RINGS.toReversed().map((outline) => ({
-          outline,
-          z: side * BULL_M.halfZ,
-          tilt: side * QUARTER_TURN,
-          colour: COLOUR.bullWheel,
-        })),
-      ),
-    ],
-    limbs: [
-      ...Array.from({ length: BULL_M.spokes }, (_unused, k) => {
-        const angle = (2 * Math.PI * k) / BULL_M.spokes;
-        const r = BULL_R - BULL_M.rim;
-        return rod([0, 0, 0], [r * Math.cos(angle), r * Math.sin(angle), 0], {
-          r: BULL_M.spoke,
-          colour: COLOUR.hub,
-        });
-      }),
-      rod([0, 0, -BULL_M.halfZ * 2], [0, 0, BULL_M.halfZ * 2], {
-        r: BULL_M.hub,
-        colour: COLOUR.hub,
-      }),
-    ],
-  },
-  0,
-);
+export const BULL_WHEEL_MESH = meshOf({
+  lofts: [
+    ...BULL_RINGS.map((ring) => wall(ring, [-BULL_M.halfZ, BULL_M.halfZ], [COLOUR.bullWheel, COLOUR.bullWheel])),
+    ...[-1, 1].map((side) =>
+      BULL_RINGS.toReversed().map((outline) => ({
+        outline,
+        z: side * BULL_M.halfZ,
+        tilt: side * QUARTER_TURN,
+        colour: COLOUR.bullWheel,
+      })),
+    ),
+  ],
+  limbs: [
+    ...Array.from({ length: BULL_M.spokes }, (_unused, k) => {
+      const angle = (2 * Math.PI * k) / BULL_M.spokes;
+      const r = BULL_R - BULL_M.rim;
+      return rod([0, 0, 0], [r * Math.cos(angle), r * Math.sin(angle), 0], { r: BULL_M.spoke, colour: COLOUR.hub });
+    }),
+    rod([0, 0, -BULL_M.halfZ * 2], [0, 0, BULL_M.halfZ * 2], { r: BULL_M.hub, colour: COLOUR.hub }),
+  ],
+});
 // CHOICE rendering: a ski tunnel's portal, drawn comic style as an arch in the rock: a rounded boulder this far across either side, this tall and this deep into the hill, a dark opening this far across either side whose round arch springs at this height, framed by a ring of stones of this radius, and its curves of this many sides, m; its opening faces along its heading, out of the tunnel.
 const PORTAL_M = Object.freeze({ rockHalf: 7, rockTall: 9, rockDeep: 6, half: 3, spring: 2, stone: 0.6, sides: 12 });
 const PORTAL_COLOUR = Object.freeze({ rock: "#8a8176", hole: "#111417", stone: "#bdb5a8" });
@@ -2230,37 +2126,34 @@ const archOutline = ({ half, spring, rise }) => [
   [-half, 0],
 ];
 const PORTAL_OPENING = archOutline({ half: PORTAL_M.half, spring: PORTAL_M.spring, rise: PORTAL_M.half });
-export const PORTAL_MESH = meshOf(
-  {
-    prisms: [
-      {
-        points: archOutline({ half: PORTAL_M.rockHalf, spring: 0, rise: PORTAL_M.rockTall }),
-        u: 0,
-        v: 2,
-        w: 1,
-        w0: -PORTAL_M.rockDeep,
-        w1: -PORTAL_M.stone,
-        colour: PORTAL_COLOUR.rock,
-      },
-      {
-        points: PORTAL_OPENING,
-        u: 0,
-        v: 2,
-        w: 1,
-        w0: -PORTAL_M.rockDeep,
-        w1: -PORTAL_M.stone / 2,
-        colour: PORTAL_COLOUR.hole,
-      },
-    ],
-    ...bentTube(
-      PORTAL_OPENING.map(([x, z]) => [x, 0, z]),
-      { r: PORTAL_M.stone, colour: PORTAL_COLOUR.stone },
-    ),
-  },
-  0,
-);
+export const PORTAL_MESH = meshOf({
+  prisms: [
+    {
+      points: archOutline({ half: PORTAL_M.rockHalf, spring: 0, rise: PORTAL_M.rockTall }),
+      u: 0,
+      v: 2,
+      w: 1,
+      w0: -PORTAL_M.rockDeep,
+      w1: -PORTAL_M.stone,
+      colour: PORTAL_COLOUR.rock,
+    },
+    {
+      points: PORTAL_OPENING,
+      u: 0,
+      v: 2,
+      w: 1,
+      w0: -PORTAL_M.rockDeep,
+      w1: -PORTAL_M.stone / 2,
+      colour: PORTAL_COLOUR.hole,
+    },
+  ],
+  ...bentTube(
+    PORTAL_OPENING.map(([x, z]) => [x, 0, z]),
+    { r: PORTAL_M.stone, colour: PORTAL_COLOUR.stone },
+  ),
+});
 // CHOICE rendering: a station's name in black capitals on its walls, 2 cm proud of them, in one band as tall on every station, a hood's pale band between its stripe and its windows: on both sides of a hood along half its length in the middle of its straight sides; on a hall's pale bands along both its sides along half its length in the middle, and across its back wall between its columns, the band's middle this high up, above its carriages, m.
-export const STATION_NAME_M = Object.freeze({
+const STATION_NAME_M = Object.freeze({
   proud: 0.02,
   band: HOOD.windowFrom - HOOD.stripeTo,
   hallMiddle: 12.4,
@@ -2380,84 +2273,71 @@ export const hallOf = (plan) =>
         colour,
       );
     // The side bands run on from the back band's inner face, so the bands meet but share no face.
-    const hall = meshOf(
-      {
-        boxes: [
-          box([-half, back, low], [half, inner, high], COLOUR.shell),
-          ...sides.map((side) =>
-            box(
-              [Math.min(side * half, side * (half - HALL_M.bandThick)), inner, low],
-              [Math.max(side * half, side * (half - HALL_M.bandThick)), front, high],
-              COLOUR.shell,
-            ),
-          ),
-        ],
-        prisms: [roof(0, HALL_M.soffit, COLOUR.soffit), roof(HALL_M.soffit, HALL_M.roof, COLOUR.roof)],
-        limbs: sides.flatMap((side) =>
-          hallColumnsAlong(plan).flatMap((y) =>
-            [-1, 1].map((way) => {
-              const top = y + way * HALL_M.spread;
-              return limbOf(
-                [side * column, y, HALL_M.base - HALL_M.soffit],
-                [side * column, top, under(top) + HALL_M.soffit / 2],
-                {
-                  r0: HALL_M.column,
-                  r1: HALL_M.columnTop,
-                  colour: COLOUR.steel,
-                },
-              );
-            }),
+    const hall = meshOf({
+      boxes: [
+        box([-half, back, low], [half, inner, high], COLOUR.shell),
+        ...sides.map((side) =>
+          box(
+            [Math.min(side * half, side * (half - HALL_M.bandThick)), inner, low],
+            [Math.max(side * half, side * (half - HALL_M.bandThick)), front, high],
+            COLOUR.shell,
           ),
         ),
-      },
-      0,
-    );
+      ],
+      prisms: [roof(0, HALL_M.soffit, COLOUR.soffit), roof(HALL_M.soffit, HALL_M.roof, COLOUR.roof)],
+      limbs: sides.flatMap((side) =>
+        hallColumnsAlong(plan).flatMap((y) =>
+          [-1, 1].map((way) => {
+            const top = y + way * HALL_M.spread;
+            return limbOf(
+              [side * column, y, HALL_M.base - HALL_M.soffit],
+              [side * column, top, under(top) + HALL_M.soffit / 2],
+              { r0: HALL_M.column, r1: HALL_M.columnTop, colour: COLOUR.steel },
+            );
+          }),
+        ),
+      ),
+    });
     const pane = half - HALL_M.bandThick / 2;
     const into = HALL_M.roof / 2;
     return {
       hall,
-      glass: meshOf(
-        {
-          prisms: sides.map((side) =>
-            alongPrism(
-              {
-                y0: inner,
-                y1: front - HALL_M.glass,
-                z0: [high - HALL_M.bandPad / 2, high - HALL_M.bandPad / 2],
-                z1: [under(inner) + into, under(front) + into],
-                w0: side * pane - HALL_M.glass / 2,
-                w1: side * pane + HALL_M.glass / 2,
-              },
-              COLOUR.glassTop,
-            ),
+      glass: meshOf({
+        prisms: sides.map((side) =>
+          alongPrism(
+            {
+              y0: inner,
+              y1: front - HALL_M.glass,
+              z0: [high - HALL_M.bandPad / 2, high - HALL_M.bandPad / 2],
+              z1: [under(inner) + into, under(front) + into],
+              w0: side * pane - HALL_M.glass / 2,
+              w1: side * pane + HALL_M.glass / 2,
+            },
+            COLOUR.glassTop,
           ),
-          boxes: [
-            box(
-              [HALL_M.glass - half, back + (HALL_M.wall - HALL_M.glass) / 2, HALL_M.base - HALL_M.bandPad],
-              [half - HALL_M.glass, back + (HALL_M.wall + HALL_M.glass) / 2, under(back) + into],
-              COLOUR.glassTop,
-            ),
-          ],
-        },
-        0,
-      ),
-      footing: meshOf(
-        {
-          boxes: [
-            box([-half, back, -PLINTH_M.sink], [half, back + HALL_M.baseDeep, HALL_M.base], COLOUR.concrete),
-            ...sides.flatMap((side) =>
-              hallColumnsAlong(plan).map((y) =>
-                box(
-                  [side * column - HALL_M.plinth / 2, y - HALL_M.plinth / 2, -PLINTH_M.sink],
-                  [side * column + HALL_M.plinth / 2, y + HALL_M.plinth / 2, HALL_M.base],
-                  COLOUR.concrete,
-                ),
+        ),
+        boxes: [
+          box(
+            [HALL_M.glass - half, back + (HALL_M.wall - HALL_M.glass) / 2, HALL_M.base - HALL_M.bandPad],
+            [half - HALL_M.glass, back + (HALL_M.wall + HALL_M.glass) / 2, under(back) + into],
+            COLOUR.glassTop,
+          ),
+        ],
+      }),
+      footing: meshOf({
+        boxes: [
+          box([-half, back, -PLINTH_M.sink], [half, back + HALL_M.baseDeep, HALL_M.base], COLOUR.concrete),
+          ...sides.flatMap((side) =>
+            hallColumnsAlong(plan).map((y) =>
+              box(
+                [side * column - HALL_M.plinth / 2, y - HALL_M.plinth / 2, -PLINTH_M.sink],
+                [side * column + HALL_M.plinth / 2, y + HALL_M.plinth / 2, HALL_M.base],
+                COLOUR.concrete,
               ),
             ),
-          ],
-        },
-        0,
-      ),
+          ),
+        ],
+      }),
     };
   });
 
@@ -2557,7 +2437,6 @@ export const hallSaddlesOf = (plan, gauge, slope) =>
           };
         }),
       ),
-      0,
     );
   });
 
@@ -2789,30 +2668,16 @@ const PLATE_POLE_M = Object.freeze({
   cap: 2,
 });
 const PLATE_POLE_RING = circle(PLATE_POLE_M.r, ORIGIN);
-export const PLATE_POLE_MESH = meshOf(
-  {
-    lofts: [
-      [
-        { z0: 0, z1: PLATE_POLE_M.orange, colour: COLOUR.plateWhite },
-        {
-          z0: PLATE_POLE_M.orange,
-          z1: PLATE_POLE_M.top,
-          colour: COLOUR.plateOrange,
-        },
-        { z0: PLATE_POLE_M.top, z1: PLATE_POLE_M.cap, colour: COLOUR.plateCap },
-      ].flatMap(({ z0, z1, colour }) => wall(PLATE_POLE_RING, [z0, z1], [colour, colour])),
-    ],
-    caps: [
-      {
-        outline: PLATE_POLE_RING,
-        z: PLATE_POLE_M.cap,
-        facing: "up",
-        colour: COLOUR.plateCap,
-      },
-    ],
-  },
-  0,
-);
+export const PLATE_POLE_MESH = meshOf({
+  lofts: [
+    [
+      { z0: 0, z1: PLATE_POLE_M.orange, colour: COLOUR.plateWhite },
+      { z0: PLATE_POLE_M.orange, z1: PLATE_POLE_M.top, colour: COLOUR.plateOrange },
+      { z0: PLATE_POLE_M.top, z1: PLATE_POLE_M.cap, colour: COLOUR.plateCap },
+    ].flatMap(({ z0, z1, colour }) => wall(PLATE_POLE_RING, [z0, z1], [colour, colour])),
+  ],
+  caps: [{ outline: PLATE_POLE_RING, z: PLATE_POLE_M.cap, facing: "up", colour: COLOUR.plateCap }],
+});
 
 // The silhouettes made so far of the meshes that cast them.
 /** @type {WeakMap<Shape, Mesh>} */
@@ -2840,22 +2705,6 @@ export const silhouetteOf = (mesh) =>
  * @returns {number[]} the values
  */
 const valuesAlong = (mesh, axis) => [...mesh.positions.value.filter((_value, k) => k % XYZ === axis)];
-
-/**
- * The corners of a mesh's plan across and along, the box round its points seen from above.
- * @param {Mesh} mesh - the mesh
- * @returns {{x: number, y: number}[]} its four corners
- */
-export const planCorners = (mesh) => {
-  const [xs, ys] = [valuesAlong(mesh, 0), valuesAlong(mesh, 1)];
-  const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
-  return [
-    { x: x0, y: y0 },
-    { x: x1, y: y0 },
-    { x: x1, y: y1 },
-    { x: x0, y: y1 },
-  ];
-};
 
 /**
  * The height of a mesh, from its lowest to its highest point, and the height of its middle, m: the size a camera frames it by.

@@ -2,6 +2,7 @@
 """Polyline geometry: resampling, draping, the steepest window, Chaikin smoothing and distances."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Final, assert_never
 
 import numpy as np
@@ -171,10 +172,26 @@ class LineMeasure:
     cross: F64  # cross-slope per vertex, %
     bend: F64  # the terrain's curvature across the line per vertex, 1/m: negative on a crest, positive in a gully
     fall_bearing: F64  # per vertex, degrees
-    length: float
-    drop: float
-    steep100: float
-    steep300: float
+
+    @property
+    def length(self) -> float:
+        """The line's length in plan, m."""
+        return float(self.s[-1])
+
+    @property
+    def drop(self) -> float:
+        """The height its first vertex lies above its last, m."""
+        return float(self.z[0] - self.z[-1])
+
+    @cached_property
+    def steep100(self) -> float:
+        """The steepest grade over the short window, %."""
+        return steepest_window(s=self.s, z=self.z, w=STEEP_SHORT_M)
+
+    @cached_property
+    def steep300(self) -> float:
+        """The steepest grade over the long window, %."""
+        return steepest_window(s=self.s, z=self.z, w=STEEP_LONG_M)
 
 
 def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
@@ -188,21 +205,15 @@ def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
     Returns:
         The stretch's measure, its distance along it counted from its first vertex.
     """
-    s = m.s[start : end + 1] - m.s[start]
-    z = m.z[start : end + 1]
     return LineMeasure(
         xy=m.xy[start : end + 1],
-        z=z,
-        s=s,
+        z=m.z[start : end + 1],
+        s=m.s[start : end + 1] - m.s[start],
         grade=m.grade[start:end],
         steepness=m.steepness[start : end + 1],
         cross=m.cross[start : end + 1],
         bend=m.bend[start : end + 1],
         fall_bearing=m.fall_bearing[start : end + 1],
-        length=float(s[-1]),
-        drop=float(z[0] - z[-1]),
-        steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
-        steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
     )
 
 
@@ -263,10 +274,6 @@ def _measured(*, xy: F64, z: F64, gx: F64, gy: F64, bend: F64) -> LineMeasure:
         cross=cross,
         bend=bend,
         fall_bearing=fall_bearing(gx=gx, gy=gy),
-        length=float(s[-1]),
-        drop=float(z[0] - z[-1]),
-        steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
-        steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
     )
 
 
@@ -299,8 +306,4 @@ def on_floor(*, m: LineMeasure, inside: NDArray[np.bool_], z: F64, fall: F64) ->
         cross=np.where(inside, 0.0, m.cross),
         bend=np.where(inside, 0.0, m.bend),
         fall_bearing=np.where(inside, fall_bearing(gx=gx, gy=gy), m.fall_bearing),
-        length=m.length,
-        drop=float(heights[0] - heights[-1]),
-        steep100=steepest_window(s=m.s, z=heights, w=STEEP_SHORT_M),
-        steep300=steepest_window(s=m.s, z=heights, w=STEEP_LONG_M),
     )

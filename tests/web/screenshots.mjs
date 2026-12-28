@@ -48,7 +48,7 @@ import { terrainEdges } from "../../docs/js/eurodem.mjs";
  */
 
 const PORT = "8128";
-const OUT = new URL("../../documentation/images/", import.meta.url);
+const OUT = new URL("images/", new URL("../../documentation/", import.meta.url));
 const VIEW = { width: 1600, height: 1000 };
 const ISCHGL = "Ischgl/Samnaun – Silvretta Arena";
 const SCUOL = "Scuol Motta Naluns";

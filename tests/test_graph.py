@@ -1302,11 +1302,12 @@ def test_the_soelden_glacier_valley_stations_walk_both_ways(rules_text: str) -> 
     assert (low, high) in got
 
 
-# 4 Vallées as the search index names it, its Tortin chairlift, and a lift of each of the two sides it joins.
-FOUR_VALLEES = "4 Vallées"
+# 4 Vallées as the search index names it, its Tortin chairlift, and a lift of each of the two sides it joins:
+# Siviez on the Nendaz side, where the chairlift starts, and Médran above Verbier.
+FOUR_VALLEES = "4 Vallées \u2013 Verbier/La Tzoumaz/Nendaz/Veysonnaz/Thyon"
 TORTIN = "Tortin"
-NENDAZ = ("Tracouet",)
-VERBIER = ("Médran 1",)
+NENDAZ = ("Siviez",)
+VERBIER = ("Médran 2",)
 
 
 @pytest.mark.slow
@@ -1328,17 +1329,19 @@ def test_the_tortin_chairlift_rides_down_so_the_nendaz_side_joins_verbier(rules_
 
 
 @pytest.mark.slow
-def test_soeldens_glacier_and_town_are_one_resort_in_which_every_lift_but_the_seiterjoechl_lies_in_the_core(
+def test_soeldens_glacier_and_town_are_one_resort_in_which_every_lift_lies_in_the_core(
     rules_text: str,
 ) -> None:
     """Owner rule: every real resort is one network; the Rettenbach transfer joins Sölden's glacier and town.
 
-    Owner decision: skiers board the Seiterjöchl T-bar at an entrance halfway along its line that the data does not
-    map, and no run reaches its valley station, so it stays apart as expected.
+    Skiers board the Seiterjöchl T-bar at an entrance halfway along its line that the data does not map, and no run
+    reaches its valley station, so no way leads from its top back to its bottom: the import's way-back check sets it
+    to ride down (owner rule), and its ride down holds it in the core.
     """
     s = _resort(area_id=SOELDEN, rules_text=rules_text)
     apart = {str(s.model.lifts[k].name) for k, info in s.der().lifts.items() if not info.in_core}
-    assert apart == {"Seiterjöchl"}
+    assert apart == set()
+    assert all(x.rides_down for x in s.model.lifts.values() if x.name == "Seiterjöchl")
     # Run 21a ends only beside another run, with no shared node and no lift station there: it stays apart.
     assert apart_sources(s=s) == {"932b7055ac"}
 

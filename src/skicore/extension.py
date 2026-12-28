@@ -11,7 +11,7 @@ from typing import assert_never
 
 import numpy as np
 
-from skicore.connect import MIN_NETWORKS, components, connect_networks
+from skicore.connect import MIN_NETWORKS, components, connect_networks, ride_design_pistes
 from skicore.derive import DeriveCache, measure_slope, slope_class
 from skicore.errors import Done, Refusal
 from skicore.fields import PlanGrid, lasso_fits, plan_grid
@@ -288,7 +288,8 @@ def _join(
     elif not few:
         joined = yield from connect_networks(ctx=ctx, progress=progress)
         if joined:
-            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ctx.proposals)))
+            ridden = ride_design_pistes(ctx=ctx, proposals=ctx.proposals)
+            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ridden)))
         elif not joined:
             return Refusal(reason=RefusalReason.NO_LIFT_FITS, detail={})
         else:

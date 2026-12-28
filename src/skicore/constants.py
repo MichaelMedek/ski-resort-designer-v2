@@ -42,9 +42,12 @@ PROFILE_MATRIX_BYTES: Final = 32 * 2**20
 STEEP_LONG_M: Final = 300.0  # ENG steep300 window
 STEEP_SHORT_M: Final = 100.0  # ENG steep100 window
 CHAIKIN_PASSES: Final = 3  # W Chaikin smoothing passes
-# CHOICE protocol: the points of the sketches the router is fitted and its corridor learned on; a sketch the
-# planner builds itself (a moved run, a slopeline) has the same, so the fitted weights hold for it.
+# CHOICE protocol: the points of the sketches the routing corridor is learned on; a sketch the planner builds itself
+# (a moved run, a slopeline) has the same, so the learned corridor holds for it.
 RESAMPLE_SKETCH_POINTS: Final = 6
+# ENG, theory: the unit weight of the router's cost terms. A term at the bound real runs keep (its cap, its comfortable
+# maximum, the corridor's edge, a metre skied again) costs one metre per metre, as the length itself does.
+ROUTER_UNIT_WEIGHT: Final = 1.0
 # CHOICE architecture: the largest array one vectorised planning step holds, bytes. A step holds a few such arrays at
 # once, so this keeps a lasso tool well inside the 4 GiB address space of the 32-bit WebAssembly runtime.
 PLAN_ARRAY_BYTES: Final = 16 * 2**20
@@ -373,7 +376,6 @@ TYPICAL_PCT: Final = 90
 # Definition, no free parameter: the serving radius is the median distance from a real skiable cell to its nearest
 # run.
 SERVE_RADIUS_PCT: Final = 50
-ROUTER_SEARCH_RUNS: Final = 150
 PROTOCOL_SEED: Final = 20260101
 
 # --- lakes: each mapped lake one flat sheet of water at its lowest shore ------------------------------------------

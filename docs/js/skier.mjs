@@ -6,6 +6,7 @@ import {
   CORDUROY,
   MOST_BOARDINGS,
   QUARTER_TURN_DEG,
+  alightingOf,
   boardAt,
   carrierAt,
   carrierPlacesNear,
@@ -50,8 +51,6 @@ import {
 import {
   BULL_WHEEL_MESH,
   COLUMN_MESH,
-  HALL_M,
-  hallRoofAt,
   HOOD,
   HOOD_PILLAR_MESH,
   LATTICE_DROP_M,
@@ -92,21 +91,11 @@ import {
   towerHeadOf,
   TRAM_WAIT_BEHIND_M,
 } from "./meshes.mjs";
-import {
-  CHANNEL_MAX,
-  DEGREES_PER_HALF_TURN,
-  MS_PER_S,
-  RAD_PER_DEG,
-  fmtDuration,
-  fmtM,
-  pxPerMetreZ0,
-  rgbOf,
-  ribbonWidth,
-} from "./state.mjs";
+import { CHANNEL_MAX, MS_PER_S, RAD_PER_DEG, fmtDuration, fmtM, pxPerMetreZ0, rgbOf, ribbonWidth } from "./state.mjs";
 import { COLOUR_HEX, LIFT_EMOJI, lookup } from "./planner.mjs";
 import { EMPTY, MAP_LAYER_IDS, geojsonSource } from "./map.mjs";
 import { defined, itemAt, memo, present, unreachable } from "./strict.mjs";
-import { SKI_TERRAIN_MAXZOOM } from "./drape.mjs";
+import { deviceGib, skiTerrainZoom } from "./pool.mjs";
 import { PERCENT } from "./loading.mjs";
 import { LngLat } from "../vendor/maplibre-gl/maplibre-gl.mjs";
 
@@ -232,8 +221,6 @@ const CAMERA = Object.freeze({
 });
 // CHOICE the chase camera just above head height: this far behind the skier and this far above it or the snow behind it, m.
 const CHASE = Object.freeze({ backM: 6, upM: 2.2 });
-// CHOICE the ride camera, scaled by its carrier's height over a chair's: this far behind the carrier and this far out beyond its rope, so neither its hanger nor a tower's column fills the view, this far above its middle, and this far above the ground and the roof of a station it stands in; in a hall at most this far inside its back wall, m.
-const RIDE = Object.freeze({ backM: 7, outM: 6, upM: 1, clearM: 3, wallM: 0.5 });
 // A frame after a pause in the browser advances the simulation by at most this much real time, so the skier never jumps.
 const MAX_FRAME_MS = 100;
 // Kilometres per hour in one metre per second.
@@ -417,15 +404,13 @@ const SKY = Object.freeze({
  * @returns {string} the rgba colour
  */
 const rgba = (hex, opacity) => `rgba(${rgbOf(hex).join(", ")}, ${String(opacity)})`;
-// The sky's light falls from straight above, degrees; the map steepens the slopes of terrain tiles below zoom 15 by this power of two per zoom level and shades a slope as it is at half its exaggeration's range, up to its greatest exaggeration, so the terrain's true slopes take this exaggeration.
+// The sky's light falls from straight above, degrees; the map steepens the slopes of terrain tiles only below zoom 15, which no ski zoom lies below, and shades a slope as it is at half its exaggeration's range, up to its greatest exaggeration, so the terrain's true slopes take the neutral exaggeration.
 const ZENITH_DEG = 90;
 const HILLSHADE = Object.freeze({
-  trueZoom: 15,
-  steepening: 0.3,
   neutral: 0.5,
   most: 1,
 });
-const TRUE_SLOPE = HILLSHADE.neutral * 2 ** ((SKI_TERRAIN_MAXZOOM - HILLSHADE.trueZoom) * HILLSHADE.steepening);
+const TRUE_SLOPE = HILLSHADE.neutral;
 
 /**
  * A shading of the snow by the terrain's slopes at an exaggeration, from a light at an altitude, in the sun's azimuth.
@@ -1018,32 +1003,18 @@ function planSnow(map, station) {
 }
 
 /**
- * Whether a point lies inside a hall as drawn: between its columns, in front of its back wall, behind its open front and under its roof.
- * @param {MapLibreMap} map - the map
- * @param {Station} station - the hall's station
- * @param {LonLatZ} at - the point
- * @returns {boolean} true inside
- */
-function isInsideHall(map, station, at) {
-  const [east, north] = metresBetween(station.at, at);
-  const heading = station.heading * RAD_PER_DEG;
-  const along = east * Math.sin(heading) + north * Math.cos(heading);
-  const across = east * Math.cos(heading) - north * Math.sin(heading);
-  const { back, front, half } = station.plan;
-  return (
-    Math.abs(across) <= half - HALL_M.inset &&
-    along >= HALL_M.wall - back &&
-    along <= front &&
-    at[2] < planSnow(map, station).floor + hallRoofAt(station.plan)(along)
-  );
-}
-
-/**
  * What a hall's track ropes and saddles are built for: its lift's gauge and its rope's slope into the hall.
  * @param {Station} station - the hall's station
  * @returns {string} the key of its build
  */
 const saddleBuildOf = (station) => `${String(station.gauge)}|${String(station.ropeSlope)}`;
+
+/**
+ * Meshes standing at their true size at fitted points.
+ * @param {{at: LonLatZ, heading: number}[]} fitted - each mesh's point and heading
+ * @returns {Placed[]} the placed meshes
+ */
+const placedOf = (fitted) => fitted.map((f) => standingAt(f.at, f.heading));
 
 /**
  * The open halls of the aerial trams on the terrain as drawn: each standing at the highest snow under its plan, the snow its floor, its back wall and its columns on concrete reaching down into the ground, and its track ropes running on straight from the line at the rope's height until they rest on their saddles, standing at each station's own rope, and down to their anchors; and the halls' glass, drawn last.
@@ -1052,9 +1023,10 @@ const saddleBuildOf = (station) => `${String(station.gauge)}|${String(station.ro
  * @returns {{opaque: Part[], glass: Part[]}} the parts
  */
 function hallParts(map, stations) {
-  const halls = stationsOfKind(stations, "hall");
-  const groups = byPlan(halls).map(({ key, plan, stations: group }) => ({
+  const groups = byPlan(stationsOfKind(stations, "hall")).map(({ key, plan, stations: group }) => ({
     key,
+    plan,
+    group,
     meshes: hallOf(plan),
     fitted: group.map((station) => ({
       at: /** @type {LonLatZ} */ ([station.at[0], station.at[1], planSnow(map, station).floor]),
@@ -1064,20 +1036,10 @@ function hallParts(map, stations) {
   return {
     opaque: [
       ...groups.flatMap(({ key, meshes, fitted }) => [
-        {
-          id: `ski-halls-${key}`,
-          mesh: meshes.hall,
-          placed: fitted.map((f) => standingAt(f.at, f.heading)),
-          casts: true,
-        },
-        {
-          id: `ski-hall-footings-${key}`,
-          mesh: meshes.footing,
-          placed: fitted.map((f) => standingAt(f.at, f.heading)),
-          casts: false,
-        },
+        { id: `ski-halls-${key}`, mesh: meshes.hall, placed: placedOf(fitted), casts: true },
+        { id: `ski-hall-footings-${key}`, mesh: meshes.footing, placed: placedOf(fitted), casts: false },
       ]),
-      ...byPlan(halls).flatMap(({ key, plan, stations: group }) =>
+      ...groups.flatMap(({ key, plan, group }) =>
         [...new Set(group.map((station) => saddleBuildOf(station)))].map((build) => {
           const built = group.filter((station) => saddleBuildOf(station) === build);
           const { gauge, ropeSlope } = itemAt(built, 0);
@@ -1093,7 +1055,7 @@ function hallParts(map, stations) {
     glass: groups.map(({ key, meshes, fitted }) => ({
       id: `ski-hall-glass-${key}`,
       mesh: meshes.glass,
-      placed: fitted.map((f) => standingAt(f.at, f.heading)),
+      placed: placedOf(fitted),
       casts: false,
     })),
   };
@@ -1732,8 +1694,8 @@ const spreadOf = (pointers) => {
 };
 
 /**
- * A group of carriers drawn by one mesh, with its glass, none for an open carrier: one per type and size of carrier.
- * @typedef {{key: string, mesh: Mesh, glass: Mesh | null, carriers: Carrier[]}} CarrierGroup
+ * A group of carriers drawn by one mesh, with its glass, none for an open carrier, and its carriage on the rope drawn apart, none where its grip is part of it: one per type and size of carrier.
+ * @typedef {{key: string, mesh: Mesh, glass: Mesh | null, carriage: Mesh | null, carriers: Carrier[]}} CarrierGroup
  */
 
 /**
@@ -1749,28 +1711,46 @@ function carrierGroups(kinds, carriers) {
       key,
       mesh: body,
       glass,
+      carriage: lookOf(type).carriage,
       carriers: carriers.filter((c) => c.type === type && c.seats === seats && c.hang === hang),
     };
   });
 }
 
 /**
- * The layers of every lift type's carriers: their bodies, and their glass, which is drawn last.
+ * The layers of every lift type's carriers: their bodies hanging plumb, a tram's carriages on the rope turned along its slope over them, and their glass, which is drawn last.
  * @param {readonly CarrierGroup[]} groups - the carriers by their mesh
  * @returns {{bodies: LayersList, glass: LayersList}} the layers
  */
 function carrierLayers(groups) {
   return {
-    bodies: groups.map(({ key, mesh, carriers: group }) =>
-      meshLayer(`ski-carriers-${key}`, mesh, {
-        data: group,
-        at: (c) => c.at,
-        heading: (c) => c.heading,
-        pitch: () => 0,
-        scale: () => TRUE_SIZE,
-        material: MATERIAL.plain,
-      }),
-    ),
+    bodies: [
+      ...groups.map(({ key, mesh, carriers: group }) =>
+        meshLayer(`ski-carriers-${key}`, mesh, {
+          data: group,
+          at: (c) => c.at,
+          heading: (c) => c.heading,
+          pitch: () => 0,
+          scale: () => TRUE_SIZE,
+          material: MATERIAL.plain,
+        }),
+      ),
+      // Regression: a tram's carriage lay level on its sloping track rope; it follows the rope's slope over the cabin.
+      ...groups.flatMap(({ key, carriage, carriers: group }) =>
+        [carriage]
+          .filter((mesh) => mesh !== null)
+          .map((mesh) =>
+            meshLayer(`ski-carriages-${key}`, mesh, {
+              data: group,
+              at: (c) => /** @type {LonLatZ} */ ([c.at[0], c.at[1], c.at[2] + c.hang]),
+              heading: (c) => c.heading,
+              pitch: (c) => c.pitch,
+              scale: () => TRUE_SIZE,
+              material: MATERIAL.plain,
+            }),
+          ),
+      ),
+    ],
     glass: groups.flatMap(({ key, glass, carriers: group }) =>
       [glass].filter((pane) => pane !== null).map((mesh) => glassLayer(`ski-glass-${key}`, { mesh, data: group })),
     ),
@@ -2212,22 +2192,6 @@ const leftAt = (center, lastAt) => {
 };
 
 /**
- * Where a riding guest is seen: in its boarding hall while it waits for its cabin, else on its carrier.
- * @param {LonLatZ} at - the guest on its carrier
- * @param {{dock: LonLatZ, waits: boolean}} waiting - where its cabin docks and whether it still waits
- * @returns {LonLatZ} the place
- */
-const seenAt = (at, { dock, waits }) => {
-  if (waits) {
-    return dock;
-  } else if (!waits) {
-    return at;
-  } else {
-    throw unreachable(waits);
-  }
-};
-
-/**
  * The standing guest's figure now, at least the figure floor tall on the screen: on its skis running straight or carving as it turns, a left turn mirrored, or braking in a wedge, crouched in a tuck, or on its boots holding its skis upright beside it; the skis on its feet, none while it holds them, and the height of its middle, m.
  * @param {MapLibreMap} map - the map
  * @param {{asked: import("./ski.mjs").Asked, pose: import("./ski.mjs").GuestPose}} guest - what the controls ask of the guest, and how it stands
@@ -2391,19 +2355,6 @@ function thinLayer(id, parts) {
 const isStale = (last, at) => last === null || distanceBetween(last, at) >= PISTE.refreshM;
 
 /**
- * The lowest a camera at a point stands: clear above the roof of every station whose room holds the point, so it never looks into a hood or a hall.
- * @param {readonly import("./ski.mjs").Room[]} rooms - the stations' rooms
- * @param {readonly number[]} place - [lon, lat, …]
- * @returns {number} metres, -Infinity where no station's room holds it
- */
-const roofOver = (rooms, place) =>
-  Math.max(
-    ...rooms
-      .filter((room) => distanceBetween(room.at, place) <= room.reach)
-      .map((room) => room.at[2] + room.top + RIDE.clearM),
-  );
-
-/**
  * The halls round a point, each its station and its room.
  * @param {{rooms: ReadonlyArray<import("./ski.mjs").Room>, stations: ReadonlyArray<Station>}} scene - the stations' rooms and the stations, in one order
  * @param {LonLatZ} at - the point
@@ -2415,23 +2366,6 @@ const hallsAround = ({ rooms, stations }, at) =>
     .filter(
       ({ station, room }) => lookOf(station.type).station === "hall" && distanceBetween(room.at, at) <= room.reach,
     );
-
-/**
- * How far the camera turns from the guest's heading at a place: half a turn while it rides from a hall, which it faces from the hall's open front, none elsewhere.
- * @param {{ride: import("./ski.mjs").Ride | null, rooms: ReadonlyArray<import("./ski.mjs").Room>, stations: ReadonlyArray<Station>}} scene - the guest's ride, null while it skis, the stations' rooms and the stations, in one order
- * @param {LonLatZ} at - the guest's place
- * @returns {number} degrees
- */
-const facingOf = (scene, at) => {
-  const inHall = scene.ride !== null && hallsAround(scene, at).length > 0;
-  if (inHall) {
-    return DEGREES_PER_HALF_TURN;
-  } else if (!inHall) {
-    return 0;
-  } else {
-    throw unreachable(inHall);
-  }
-};
 
 /**
  * The drawn lines in the batches their pistes are handed to the map in: each batch the consecutive lines that start within the same run of the batch's quadrilaterals, with the id of its first quadrilateral, so every quadrilateral of the design keeps its own id.
@@ -2484,12 +2418,12 @@ function swapTerrain(map, { grade, ground }) {
 }
 
 /**
- * The ground a design's scene is graded with: the planner's lakes, whose basins come first, and its earthwork.
+ * The ground a design's scene is graded with: the planner's lakes, whose basins come first, and its earthwork, on tiles as deep as the device's memory budget holds.
  * @param {SkiSigns} signs - the design's signs
  * @returns {import("./protocol.mjs").SceneGround} the ground
  */
 function groundOf(signs) {
-  return { earthwork: signs.earthwork, lakes: signs.lakes };
+  return { earthwork: signs.earthwork, lakes: signs.lakes, zoom: skiTerrainZoom(deviceGib(navigator)) };
 }
 
 // What a ride's countdown names, by what it counts down to.
@@ -2509,6 +2443,42 @@ export const countdownLine = (ride, clock) => {
     return `⏳ ${lookup(COUNTDOWN_WORD, to, "countdown")} in ${fmtDuration(seconds)}`;
   } else {
     throw unreachable(ride);
+  }
+};
+
+/**
+ * End the loading screen of a scene that loads, when it is loaded or the guest leaves before.
+ * @param {{isLoading: boolean}} scene - whether the scene loads, which this clears
+ * @param {SceneLoading} loading - the loading screen
+ */
+const endLoading = (scene, loading) => {
+  const { isLoading } = scene;
+  scene.isLoading = false;
+  if (isLoading) {
+    loading.finish();
+  } else if (!isLoading) {
+    // No scene loads.
+  } else {
+    throw unreachable(isLoading);
+  }
+};
+
+/**
+ * Move the loading screen on by the scene's completed parts, and end it once all of them are.
+ * @param {{isLoading: boolean}} scene - whether the scene loads
+ * @param {{loading: SceneLoading, parts: readonly boolean[]}} screen - the loading screen and whether each part of the scene is loaded
+ */
+const showLoaded = (scene, { loading, parts }) => {
+  const done = parts.filter(Boolean).length;
+  loading.update("scene", (PERCENT * done) / parts.length);
+  const isLoaded = done === parts.length;
+  if (isLoaded) {
+    endLoading(scene, loading);
+    loading.loaded();
+  } else if (!isLoaded) {
+    // The scene still loads.
+  } else {
+    throw unreachable(isLoaded);
   }
 };
 
@@ -2603,11 +2573,9 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
     seenPlates: [],
     /** @type {LayersList} */
     nearLayers: [],
-    // Where the camera stood last, which sets how wide the jalons near the guest show, and what it looked at; null before the first view.
+    // Where the camera stood last, which sets how wide the jalons near the guest show; null before the first view.
     /** @type {LonLatZ | null} */
     eye: null,
-    /** @type {LonLatZ | null} */
-    seen: null,
     // Where the guest was last, which leaving shows.
     /** @type {LonLatZ | null} */
     lastAt: null,
@@ -3098,9 +3066,10 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       return sim.castLayers;
     } else if (isStale(sim.castsAt, where.at)) {
       sim.castsAt = where.at;
+      // The turning bull wheels cast the silhouette of their wheel as it stands now.
       sim.castLayers = standingCastLayers(map, {
         at: where.at,
-        parts: sim.groundParts,
+        parts: [...sim.groundParts, bullWheelsAt(sim.stations, sim.clock)],
       });
       return sim.castLayers;
     } else if (!isStale(sim.castsAt, where.at)) {
@@ -3229,6 +3198,8 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       ...guestCasts(map, { where, chair: seatedOn(), figure }),
       ...near,
       ...bodies,
+      // The bull wheels turn with their ropes, so they are laid anew every frame.
+      partLayer(bullWheelsAt(sim.stations, sim.clock)),
       ...plateLayers(where),
       ...signpostsNear(where).flatMap((signpost) => signLayers(map, signpost)),
       ...stationNamesNear(where).map((name) => nameLayer(name)),
@@ -3257,7 +3228,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
   }
 
   /**
-   * Turn the camera behind the guest, smoothly towards its heading turned by the view's look, which a guest in a hall faces from the hall's open front.
+   * Turn the camera behind the guest, smoothly towards its heading turned by the view's look, and follow it there, skiing, waiting or riding alike.
    * @param {Along | null} where - the guest, null for none
    * @param {number} realS - the real seconds since the last frame
    */
@@ -3266,8 +3237,8 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       // No guest to follow, or the camera still flies to it.
     } else if (where !== null) {
       const ease = 1 - Math.exp(-CAMERA.turnPerS * realS);
-      sim.bearing += ease * turn(sim.bearing, where.heading + facingOf(sim, where.at));
-      map.jumpTo({ ...viewOf(where, ease), padding: freePadding() });
+      sim.bearing += ease * turn(sim.bearing, where.heading);
+      map.jumpTo({ ...skiView(where), padding: freePadding() });
     } else {
       throw unreachable(where);
     }
@@ -3327,15 +3298,22 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
   }
 
   /**
+   * Set the guest down at rest where a ride or a tunnel ends, facing on along its way, ready to ski on.
+   * @param {Along} out - the place and the heading
+   */
+  function arrive({ at, heading }) {
+    restAt(sim, { map, at, facing: heading });
+    showBoardings([]);
+    onChange();
+  }
+
+  /**
    * Take what the guest chose: board a lift, where it waits for its carrier and rides it up or down, or pass through a tunnel, arriving at its other portal at rest, facing out of it along the run, as a ride arrives.
    * @param {import("./ski.mjs").Offer} offer - the lift or the tunnel
    */
   function board(offer) {
     if ("tunnel" in offer) {
-      const out = passedThrough(offer);
-      restAt(sim, { map, at: out.at, facing: out.heading });
-      showBoardings([]);
-      onChange();
+      arrive(passedThrough(offer));
     } else if ("way" in offer) {
       const { way } = offer;
       sim.ride = boardAt(known(sim.lifts, way.id), {
@@ -3387,8 +3365,10 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
         const ride = present(sim.ride, "the ride");
         const isThere = hasArrived(ride, sim.clock);
         if (isThere) {
-          const end = carrierAt(ride.lift, ridePlace(ride, sim.clock));
-          skiFrom({ at: end.at, node: phase.way.to, heading: end.heading });
+          // Regression: an alighting guest stepped out up to a hundred metres beyond its station onto steep ground, where it slid off down the mountain; it stands on the station's level platform.
+          const out = alightingOf(ride);
+          const run = waysOf(phase.way.to).filter((way) => way.kind === "slope");
+          arrive({ at: out.at, heading: startHeading(run, out.heading) });
         } else if (!isThere) {
           // The guest rides on.
         } else {
@@ -3424,7 +3404,17 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       sim.kicks = 0;
       sim.held.clear();
       draw(realS, 0);
-      showLoaded();
+      // The scene is loaded once its pistes are draped, its landscape laid out with its first trees, its graded terrain tiles loaded, its camera at the guest and its models drawn.
+      showLoaded(sim, {
+        loading,
+        parts: [
+          sim.drapes.length === 0,
+          landscape.isLaid(),
+          map.areTilesLoaded(),
+          performance.now() >= sim.easeUntil,
+          sim.isRevealed,
+        ],
+      });
     } else if (!isLoading) {
       sim.clock += dt;
       step(dt);
@@ -3433,45 +3423,6 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       throw unreachable(isLoading);
     }
     sim.frame = requestAnimationFrame(tick);
-  }
-
-  /**
-   * Move the loading screen on by the scene's completed parts, its pistes draped, its landscape laid out with its first trees, its graded terrain tiles loaded, its camera at the guest and its models drawn, and end it once all of them are.
-   */
-  function showLoaded() {
-    const parts = [
-      sim.drapes.length === 0,
-      landscape.isLaid(),
-      map.areTilesLoaded(),
-      performance.now() >= sim.easeUntil,
-      sim.isRevealed,
-    ];
-    const done = parts.filter(Boolean).length;
-    loading.update("scene", (PERCENT * done) / parts.length);
-    const isLoaded = done === parts.length;
-    if (isLoaded) {
-      endLoading();
-      loading.loaded();
-    } else if (!isLoaded) {
-      // The scene still loads.
-    } else {
-      throw unreachable(isLoaded);
-    }
-  }
-
-  /**
-   * End the loading screen of a scene that loads, when it is loaded or the guest leaves before.
-   */
-  function endLoading() {
-    const { isLoading } = sim;
-    sim.isLoading = false;
-    if (isLoading) {
-      loading.finish();
-    } else if (!isLoading) {
-      // No scene loads.
-    } else {
-      throw unreachable(isLoading);
-    }
   }
 
   /**
@@ -3744,7 +3695,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
     const where = present(guest(), "the guest");
     sim.easeUntil = performance.now() + CAMERA.easeMs;
     map.easeTo({
-      ...viewOf(where, 1),
+      ...skiView(where),
       padding: freePadding(),
       duration: CAMERA.easeMs,
     });
@@ -3863,27 +3814,8 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
   }
 
   /**
-   * The camera view of the guest now: the ride view on a carrier, the chase view on skis, towed by a T-bar included.
+   * The chase view, the one view of the guest skiing, waiting or riding, which never moves on its own: the camera behind the guest along the camera's bearing turned by the look, swung up or down by the tilt, its distance by the zoom, above the snow under it, holding the horizon high in the view and the guest below its middle; on skis, where a station stands between them, the camera comes nearer the guest along its sight line instead.
    * @param {Along} where - the guest
-   * @param {number} ease - the share of the way to its clear height the ride camera rises or sinks by now, 1 at once
-   * @returns {CameraOptions} the camera
-   */
-  function viewOf(where, ease) {
-    // Regression: a guest waiting under a hood was seen from over the hood's roof, which hid it and filled the view; on foot it is followed as on its skis.
-    const carried = riding().filter((ride) => !isOnFoot(ride));
-    const isCarried = carried.length > 0;
-    if (isCarried) {
-      return rideView(itemAt(carried, -1).lift, ease);
-    } else if (!isCarried) {
-      return skiView(where);
-    } else {
-      throw unreachable(isCarried);
-    }
-  }
-
-  /**
-   * The chase view: the camera behind the guest along the camera's bearing turned by the look, swung up or down by the tilt, its distance by the zoom, above the snow under it, holding the horizon high in the view and the guest below its middle; where a station stands between them, the camera comes nearer the guest along its sight line instead.
-   * @param {Along} where - the guest on its skis
    * @returns {CameraOptions} the camera
    */
   function skiView(where) {
@@ -3901,9 +3833,10 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
     const z = Math.max(Math.max(where.at[2], snow) + up * sim.zoom, snow + LOOK.snowM);
     /** @type {LonLatZ} */
     const subject = [where.at[0], where.at[1], where.at[2] + FIGURE.m / 2];
-    // Regression: a camera inside a station's room climbed over its roof and looked straight down, and one behind a hall looked at its wall.
+    // Regression: a camera inside a station's room climbed over its roof and looked straight down, and one behind a hall looked at its wall. Waiting and riding, no station moves the camera: it keeps the angle and distance the guest set.
+    const hiding = sim.rooms.filter(() => sim.ride === null);
     return lookingAt(
-      clearSight(sim.rooms, { subject, camera: [lon, lat, z], nearest: CHASE.backM * LOOK.nearest }),
+      clearSight(hiding, { subject, camera: [lon, lat, z], nearest: CHASE.backM * LOOK.nearest }),
       subject,
     );
   }
@@ -3916,7 +3849,6 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
    */
   function lookingAt(from, at) {
     sim.eye = from;
-    sim.seen = at;
     const flat = distanceBetween(from, at);
     const lowered = Math.max(-sim.tilt, 0) * RAD_PER_DEG;
     const down = lookDown(map, {
@@ -3930,91 +3862,6 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
       from[1] + share * (at[1] - from[1]),
       from[2] - share * flat * Math.tan(down),
     ]);
-  }
-
-  /**
-   * The ride view: for a guest waiting in a hall the view from behind it out through the open front, elsewhere the chase camera behind the guest's carrier and out beside its rope, which in a hall faces the docked cabin from the open front.
-   * @param {SkiLift} lift - the lift ridden
-   * @param {number} ease - the share of the way to its height it moves by now, 1 at once
-   * @returns {CameraOptions} the camera
-   */
-  function rideView(lift, ease) {
-    const ride = present(sim.ride, "the ride");
-    const [lon, lat, z] = carrierAt(lift, ridePlace(ride, sim.clock)).at;
-    /** @type {LonLatZ} */
-    const at = [lon, lat, z + lookOf(lift.type).frame.middle];
-    // A guest waiting for its cabin is seen in its boarding hall, wherever the arriving cabin is on the line.
-    const { dock, waits } = waitingFor(ride);
-    const halls = hallsAround(sim, seenAt(at, { dock, waits }));
-    // Regression: a camera behind a guest in its docked cabin looked at the cabin's back, which filled the whole view.
-    const inHall = waits && halls.length > 0;
-    if (inHall) {
-      return hallView(itemAt(halls, 0), present(guest(), "the guest").at);
-    } else if (!inHall) {
-      return lineView(lift, { at, ease });
-    } else {
-      throw unreachable(inHall);
-    }
-  }
-
-  /**
-   * The view of a guest waiting in a hall for its cabin, turned round the guest by the look, swung up or down by the tilt and its distance set by the zoom: unturned from behind the guest on the hall's centre line, inside its back wall, at a standing guest's eye height, looking out through the open front along the tracks, so the guest and the cabin arriving from the line are both in view; a camera turned or zoomed out of the hall stands above its roof and the ground.
-   * @param {{station: Station, room: import("./ski.mjs").Room}} hall - the hall
-   * @param {LonLatZ} feet - where the guest stands
-   * @returns {CameraOptions} the camera
-   */
-  function hallView({ station }, feet) {
-    const back = Math.min(station.plan.back - HALL_M.wall - RIDE.wallM, TRAM_WAIT_BEHIND_M + RIDE.backM);
-    /** @type {LonLatZ} */
-    const subject = [feet[0], feet[1], feet[2] + FIGURE.m / 2];
-    const [east, north] = metresBetween(subject, stationPoint(station, { x: 0, y: -back }));
-    const flat = Math.hypot(east, north) * sim.zoom;
-    const { share, up } = orbit({
-      flat,
-      up: (FIGURE.m / 2) * sim.zoom,
-      tilt: sim.tilt,
-    });
-    const heading = Math.atan2(east, north) / RAD_PER_DEG + sim.look;
-    const place = sideways({ at: subject, heading: heading - QUARTER_TURN_DEG }, flat * share, up);
-    const isInside = isInsideHall(map, station, place);
-    if (isInside) {
-      return lookingAt(place, subject);
-    } else if (!isInside) {
-      const over = Math.max(terrainAt(map, place) + RIDE.clearM, roofOver(sim.rooms, place));
-      return lookingAt([place[0], place[1], Math.max(place[2], over)], subject);
-    } else {
-      throw unreachable(isInside);
-    }
-  }
-
-  /**
-   * The ride view on the line: the chase camera behind the guest's carrier and out beside its rope, scaled by the carrier's height over a chair's and by the zoom, swung up or down by the tilt, at the carrier's middle or a little over it, its height over the carrier eased from the last view's but never below the ground or the roof of a station it stands in, and nearer the carrier along its sight line wherever a station would hide it.
-   * @param {SkiLift} lift - the lift ridden
-   * @param {{at: LonLatZ, ease: number}} framed - the middle of the guest's carrier, and the share of the way to its height the camera moves by now, 1 at once
-   * @returns {CameraOptions} the camera
-   */
-  function lineView(lift, { at, ease }) {
-    const scale = (lookOf(lift.type).frame.height / lookOf("chairlift").frame.height) * sim.zoom;
-    const heading = sim.bearing + sim.look;
-    const back = RIDE.backM * scale;
-    const out = lift.gauge / 2 + RIDE.outM * scale;
-    const { share, up } = orbit({
-      flat: Math.hypot(back, out),
-      up: RIDE.upM * sim.zoom,
-      tilt: sim.tilt,
-    });
-    const behind = sideways({ at, heading: heading + QUARTER_TURN_DEG }, back * share, 0);
-    const place = sideways({ at: behind, heading }, out * share, 0);
-    const over = Math.max(terrainAt(map, place) + RIDE.clearM, roofOver(sim.rooms, place));
-    // Regression: the camera's height eased after the carrier's, so at the fastest speed it fell far below a climbing cabin and showed only the snow; now its height over what it looks at eases, and the carrier carries it along.
-    const above = present(sim.eye, "the camera's point")[2] - present(sim.seen, "the camera's subject")[2];
-    const eased = at[2] + above + ease * (Math.max(at[2] + up, over) - at[2] - above);
-    // Regression: a camera following a tram's cabin out of its hall stood over the hall's roof, which hid the cabin and filled the whole view; as the chase camera does, it comes nearer along its sight line wherever a station stands in the way.
-    const nearest = Math.hypot(RIDE.backM, RIDE.outM) * (scale / sim.zoom) * LOOK.nearest;
-    return lookingAt(
-      clearSight(sim.rooms, { subject: at, camera: [place[0], place[1], Math.max(eased, over)], nearest }),
-      at,
-    );
   }
 
   return {
@@ -4112,7 +3959,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
      * Stop the simulation, remove its layers, sources and controls, and tell the panel the guest has left; a scene that still loads ends its loading screen.
      */
     stop() {
-      endLoading();
+      endLoading(sim, loading);
       const { frame } = sim;
       if (frame === null) {
         // Not running.

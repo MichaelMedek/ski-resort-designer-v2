@@ -1,16 +1,7 @@
 // The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
 import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI } from "../planner.mjs";
-import {
-  directionLine,
-  findObject,
-  fmtKm,
-  fmtM,
-  kmByColour,
-  liftTypeName,
-  liftsByType,
-  searchIndex,
-} from "../state.mjs";
-import { itemAt, present, unreachable } from "../strict.mjs";
+import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
+import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { requireElement } from "../crash.mjs";
 
 /**
@@ -493,7 +484,6 @@ function designLines(totals, line) {
       .map(([type, count]) => `${LIFT_EMOJI[type]} ${count} ${liftTypeName(type)}`)
       .join(" · "),
   );
-  line(directionLine(totals));
 }
 
 /**

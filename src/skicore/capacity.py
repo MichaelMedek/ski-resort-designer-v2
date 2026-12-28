@@ -68,10 +68,9 @@ def cycle_capacity(*, n: F64, cycle: F64) -> F64:
 
 @dataclass(frozen=True)
 class LiftCapacity:
-    """A lift's capacity, its aerial-tram cabin and what it rests on."""
+    """A lift's capacity and what it rests on."""
 
     capacity: float  # persons per hour
-    cabin: int | None  # persons per aerial-tram cabin; None for every other type
     basis: CapacityBasis
 
 
@@ -243,11 +242,7 @@ def _tram_capacity(*, ride: float) -> LiftCapacity:
     """
     n = np.asarray([carriers(lift_type=LiftType.AERIAL_TRAM, seats=None)])
     rate = cycle_capacity(n=n, cycle=np.asarray([ride + TRAM_DWELL_S]))
-    return LiftCapacity(
-        capacity=derived_capacity(value=rate.item(0)),
-        cabin=carrier_persons(lift_type=LiftType.AERIAL_TRAM, seats=None),
-        basis=CapacityBasis.CARRIERS,
-    )
+    return LiftCapacity(capacity=derived_capacity(value=rate.item(0)), basis=CapacityBasis.CARRIERS)
 
 
 def _estimate(*, lift_type: LiftType, seats: int | None, rules: Rules) -> LiftCapacity:
@@ -270,7 +265,7 @@ def _estimate(*, lift_type: LiftType, seats: int | None, rules: Rules) -> LiftCa
         persons = np.asarray([carriers(lift_type=lift_type, seats=seats)])
         rate = interval_capacity(n=persons, headway_s=interval.headway_s, per_person_s=interval.per_person_s)
         held = held_to_design_range(lift_type=lift_type, value=derived_capacity(value=rate.item(0)))
-        return LiftCapacity(capacity=held, cabin=None, basis=CapacityBasis.CARRIERS)
+        return LiftCapacity(capacity=held, basis=CapacityBasis.CARRIERS)
     elif model == Carrier.INTERVAL and interval is None:
         msg = f"lift type {lift_type} has no learned carrier interval"
         raise ContractError(msg)
@@ -292,7 +287,7 @@ def _median_capacity(*, lift_type: LiftType, median: float | None) -> LiftCapaci
         raise ContractError(msg)
     elif isinstance(median, float):
         held = held_to_design_range(lift_type=lift_type, value=derived_capacity(value=median))
-        return LiftCapacity(capacity=held, cabin=None, basis=CapacityBasis.TYPE)
+        return LiftCapacity(capacity=held, basis=CapacityBasis.TYPE)
     else:
         assert_never(median)
 
@@ -364,7 +359,7 @@ def lift_capacity(
         msg = f"an aerial tram holds no capacity, as its capacity follows from its length; it holds {capacity}"
         raise ContractError(msg)
     elif capacity is not None:
-        return LiftCapacity(capacity=capacity, cabin=None, basis=CapacityBasis.SET)
+        return LiftCapacity(capacity=capacity, basis=CapacityBasis.SET)
     elif capacity is None:
         return _estimate(lift_type=lift_type, seats=seats, rules=rules)
     else:

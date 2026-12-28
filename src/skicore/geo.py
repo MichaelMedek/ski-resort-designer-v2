@@ -325,24 +325,24 @@ def segment_inside_polygon(*, a: F64, b: F64, polygon_xy: F64) -> bool:
 def polygon_mask(*, polygon_xy: F64, x: F64, y: F64) -> Arr:
     """Inside mask of a regular grid with cell-centre coordinates x (nx,) and y (ny,), by scanlines.
 
-    Per row, the crossing-number test reduces to counting edge crossings left of each x (one searchsorted per row).
+    The crossing-number test counts the edge crossings of a row at or left of each x: every crossing counts from its
+    first cell on, so the crossings of all rows fall into their first cells at once and a running sum counts them.
 
     Args:
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-        x: Cell-centre x coordinates, (nx,).
+        x: Cell-centre x coordinates, (nx,), ascending.
         y: Cell-centre y coordinates, (ny,).
     """
     ax, ay = polygon_xy[:, 0], polygon_xy[:, 1]
     bx, by = np.roll(ax, -1), np.roll(ay, -1)
-    mask = np.zeros((len(y), len(x)), dtype=bool)
     straddles: Arr = (ay[None, :] > y[:, None]) != (by[None, :] > y[:, None])  # per row, the edges it crosses
-    for r in np.flatnonzero(straddles.any(axis=1)):
-        yr = y[r : r + 1]
-        straddle: Arr = straddles[r]
-        xc = np.sort(_edge_x(a=(ax[straddle], ay[straddle]), b=(bx[straddle], by[straddle]), y=yr))
-        parity: NDArray[np.intp] = np.searchsorted(xc, x, side="right") % 2
-        row: Arr = parity == 1
-        mask[r, :] = row
+    row, edge = np.nonzero(straddles)
+    xc = _edge_x(a=(ax[edge], ay[edge]), b=(bx[edge], by[edge]), y=y[row])
+    first = np.searchsorted(x, xc, side="left")  # the first cell at or right of each crossing; nx beyond the last
+    width = len(x) + 1
+    counts = np.bincount(row * width + first, minlength=len(y) * width).reshape(len(y), width)
+    parity: NDArray[np.intp] = np.cumsum(counts, axis=1)[:, :-1] % 2
+    mask: Arr = parity == 1
     return mask
 
 

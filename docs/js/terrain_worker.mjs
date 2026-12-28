@@ -23,7 +23,7 @@ import {
   withinCoverage,
 } from "./eurodem.mjs";
 import {
-  SKI_TERRAIN_MAXZOOM,
+  SKI_TERRAIN_ZOOMS,
   TILE_PX,
   TERRAIN_MAXZOOM,
   boundedHeights,
@@ -56,7 +56,7 @@ import {
   parseCell,
   parseLandscapeIndex,
 } from "./landscape.mjs";
-import { messageOf, unreachable } from "./strict.mjs";
+import { messageOf, present, unreachable } from "./strict.mjs";
 import { CHANNEL_MAX } from "./state.mjs";
 import { lookup } from "./planner.mjs";
 
@@ -99,8 +99,8 @@ const LANE_POINT_LENGTH = 2;
 const LANE_LEAST_POINTS = 2;
 
 /**
- * The DEM file at its pinned revision and the file header, each set once, the rectangles of the planner's current mosaic, none while it holds no terrain, and the planner's earthwork the ski scene's tiles are graded with, null outside the scene, and its lakes, whose basins they sink under first, none outside it; the dataset folder at its pinned revision, set once, the landscape cells the ski scene shows, none outside it, and the number of the scene's entries and exits so far, so a download the scene left before it ended is never shown.
- * @type {{url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: MosaicRect[], grading: import("./drape.mjs").Grading[] | null, lakes: import("./protocol.mjs").SkiLake[], basins: import("./landscape.mjs").LakeIndex, dataset: string | null, cells: LandscapeCell[], clearings: import("./landscape.mjs").Clearings, turns: number}}
+ * The DEM file at its pinned revision and the file header, each set once, the rectangles of the planner's current mosaic, none while it holds no terrain, and the planner's earthwork the ski scene's tiles are graded with, null outside the scene, and its lakes, whose basins they sink under first, none outside it, and the zoom of its deepest tiles; the dataset folder at its pinned revision, set once, the landscape cells the ski scene shows, none outside it, and the number of the scene's entries and exits so far, so a download the scene left before it ended is never shown.
+ * @type {{url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: MosaicRect[], grading: import("./drape.mjs").Grading[] | null, lakes: import("./protocol.mjs").SkiLake[], zoom: number, basins: import("./landscape.mjs").LakeIndex, dataset: string | null, cells: LandscapeCell[], clearings: import("./landscape.mjs").Clearings, turns: number}}
  */
 const session = {
   url: null,
@@ -108,6 +108,7 @@ const session = {
   current: [],
   grading: null,
   lakes: [],
+  zoom: SKI_TERRAIN_ZOOMS.shallow,
   basins: lakeIndexOf([]),
   dataset: null,
   cells: [],
@@ -149,15 +150,7 @@ const ignoreBytes = () => {
 /**
  * The DEM file at the revision init pinned.
  */
-const demUrl = () => {
-  if (session.url === null) {
-    throw new Error("the terrain worker has no DEM file before init");
-  } else if (session.url !== null) {
-    return session.url;
-  } else {
-    throw new Error("unreachable: init pinned the DEM file or not");
-  }
-};
+const demUrl = () => present(session.url, "the terrain worker's DEM file");
 
 /**
  * The DEM header, loaded once.
@@ -359,10 +352,8 @@ const sunkUnder = (tileId) => {
  * @returns {Float64Array} one height per pixel, NaN without data
  */
 const terrainOf = (tileId) => {
-  if (tileId.graded && session.grading !== null) {
-    return gradedHeights(tileId, sunkUnder(tileId), session.grading);
-  } else if (tileId.graded && session.grading === null) {
-    throw new Error("a graded terrain tile was asked for outside the ski scene");
+  if (tileId.graded) {
+    return gradedHeights(tileId, sunkUnder(tileId), present(session.grading, "a graded tile's earthwork"));
   } else if (!tileId.graded) {
     return tileHeights(tileId, elevation);
   } else {
@@ -376,14 +367,12 @@ const terrainOf = (tileId) => {
  * @returns {import("./drape.mjs").TerrainRange} the range
  */
 const rangeOf = (tileId) => {
-  if (tileId.graded && session.grading !== null) {
+  if (tileId.graded) {
     const bounds = gradedBounds(tileId);
     return widerRange(
       widerRange(mosaicRange(session.current, bounds), basinRange(session.basins, bounds)),
-      earthworkRange(session.grading, bounds),
+      earthworkRange(present(session.grading, "a graded tile's earthwork"), bounds),
     );
-  } else if (tileId.graded && session.grading === null) {
-    throw new Error("a graded terrain tile was asked for outside the ski scene");
   } else if (!tileId.graded) {
     return mosaicRange(session.current, tileBounds(tileId));
   } else {
@@ -397,7 +386,7 @@ const rangeOf = (tileId) => {
  * @returns {Float64Array} one height per pixel, NaN without data
  */
 const heightsOf = (tileId) => {
-  const deepest = Number(tileId.graded) * SKI_TERRAIN_MAXZOOM + Number(!tileId.graded) * TERRAIN_MAXZOOM;
+  const deepest = Number(tileId.graded) * session.zoom + Number(!tileId.graded) * TERRAIN_MAXZOOM;
   const isCoarse = tileId.z < deepest;
   // Regression: a ski camera low in a valley saw the ground only in the two tiles round its centre, MapLibre culling the rest by a coarse tile's samples, all above the valley's floor.
   if (isCoarse) {
@@ -450,15 +439,7 @@ const drape = async (tileId) => {
 /**
  * The dataset folder at the revision init pinned.
  */
-const datasetUrl = () => {
-  if (session.dataset === null) {
-    throw new Error("the terrain worker has no dataset folder before init");
-  } else if (session.dataset !== null) {
-    return session.dataset;
-  } else {
-    throw new Error("unreachable: init pinned the dataset folder or not");
-  }
-};
+const datasetUrl = () => present(session.dataset, "the terrain worker's dataset folder");
 
 /**
  * The landscape index, downloaded anew on every entry of the ski scene like its cells, since the browser keeps no copy of dataset files: the only cells the worker downloads.
@@ -891,30 +872,34 @@ const lakeArg = (value) => {
 /**
  * The ski scene's ground of a grade request: the planner's earthwork and its lakes.
  * @param {object} value - the ground
- * @returns {{grading: import("./drape.mjs").Grading[], lakes: import("./protocol.mjs").SkiLake[]}} the earthwork ready for painting and the lakes
+ * @returns {{grading: import("./drape.mjs").Grading[], lakes: import("./protocol.mjs").SkiLake[], zoom: number}} the earthwork ready for painting, the lakes and the zoom of the deepest tiles
  */
 const groundArg = (value) => {
   if (
     !("earthwork" in value) ||
     !Array.isArray(value.earthwork) ||
     !("lakes" in value) ||
-    !Array.isArray(value.lakes)
+    !Array.isArray(value.lakes) ||
+    !("zoom" in value) ||
+    !Number.isInteger(value.zoom) ||
+    typeof value.zoom !== "number"
   ) {
-    throw new TypeError("the ski scene's ground is not {earthwork, lakes} of graded pieces and lakes");
-  } else if (Array.isArray(value.earthwork) && Array.isArray(value.lakes)) {
+    throw new TypeError("the ski scene's ground is not {earthwork, lakes, zoom} of graded pieces, lakes and a zoom");
+  } else if (Array.isArray(value.earthwork) && Array.isArray(value.lakes) && typeof value.zoom === "number") {
     return {
       grading: gradingOf(value.earthwork.map((piece) => gradedPiece(piece))),
       lakes: value.lakes.map((lake) => lakeArg(lake)),
+      zoom: value.zoom,
     };
   } else {
-    throw new Error("unreachable: the ground is {earthwork, lakes} or not");
+    throw new Error("unreachable: the ground is {earthwork, lakes, zoom} or not");
   }
 };
 
 /**
  * The argument of the grade request: the ski scene's ground, the planner's earthwork and its lakes, or null outside the scene.
  * @param {unknown} args - the arguments
- * @returns {{grading: import("./drape.mjs").Grading[], lakes: import("./protocol.mjs").SkiLake[]} | null} the earthwork ready for painting and the lakes
+ * @returns {{grading: import("./drape.mjs").Grading[], lakes: import("./protocol.mjs").SkiLake[], zoom: number} | null} the earthwork ready for painting, the lakes and the zoom of the deepest tiles
  */
 const gradeArgs = (args) => {
   const object = argsObject(args);
@@ -940,6 +925,7 @@ const holdGround = (ground) => {
   } else if (typeof ground === "object") {
     session.grading = ground.grading;
     session.lakes = ground.lakes;
+    session.zoom = ground.zoom;
   } else {
     throw unreachable(ground);
   }

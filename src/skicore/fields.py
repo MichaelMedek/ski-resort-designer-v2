@@ -37,7 +37,6 @@ PLAN_VALUES: Final = PLAN_ARRAY_BYTES // np.dtype(np.float64).itemsize
 class PlanGrid:
     """The planning grid of a lasso: terrain, the cells inside the lasso, and their indices."""
 
-    frame: LocalFrame
     terrain: TerrainGrid
     cy: NDArray[np.intp]  # row of each active cell
     cx: NDArray[np.intp]
@@ -161,7 +160,6 @@ def _plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Ru
     index[cy, cx] = np.arange(cy.size)
     centres = cKDTree(np.column_stack((terrain.x0 + cx * step, terrain.y0 + cy * step)))
     pg = PlanGrid(
-        frame=frame,
         terrain=terrain,
         cy=cy,
         cx=cx,
@@ -186,23 +184,28 @@ class RunField:
     pred: NDArray[np.intp]  # predecessor towards the sources
     source: NDArray[np.intp]  # the source cell each cell's slopeline reaches (-1 if none)
 
-    def trace(self, *, cell: int) -> NDArray[np.intp]:
-        """The slopeline from a cell to its source.
+    def traces(self, *, cells: NDArray[np.intp]) -> list[NDArray[np.intp]]:
+        """The slopelines from cells to their sources, every one walked back at once, a step per row.
 
         Args:
-            cell: The active cell to start from.
+            cells: The active cells to start from.
 
         Returns:
-            The cells of the slopeline in skiing order (downhill).
+            Per cell the cells of its slopeline in skiing order (downhill).
         """
-        path = [cell]
-        while self.pred.item(path[-1]) >= 0:
-            path.append(int(self.pred.item(path[-1])))
-        cells = np.asarray(path, dtype=np.intp)
+        # A source has no predecessor (-1); as its own, a walk that reached it stays there.
+        home = np.where(self.pred >= 0, self.pred, np.arange(self.pred.size, dtype=np.intp))
+        rows = [np.asarray(cells, dtype=np.intp)]
+        while (home[rows[-1]] != rows[-1]).any():
+            rows.append(home[rows[-1]])
+        walks = np.column_stack(rows)
+        # A cell is never its own predecessor, so each walk moves on every step until its source.
+        lengths: list[int] = (np.count_nonzero(walks[:, 1:] != walks[:, :-1], axis=1) + 1).tolist()
+        paths = [walks[k, :n] for k, n in enumerate(lengths)]
         if self.reverse:
-            return cells
+            return paths
         elif not self.reverse:
-            return cells[::-1]
+            return [p[::-1] for p in paths]
         else:
             assert_never(self.reverse)
 

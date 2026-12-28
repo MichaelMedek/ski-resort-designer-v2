@@ -3,8 +3,10 @@ import {
   CORDUROY,
   LIP,
   MOST_BOARDINGS,
+  alightingOf,
   boardAt,
   boardingsNear,
+  carrierAt,
   carrierPlaces,
   carrierPlacesNear,
   clearSight,
@@ -34,6 +36,7 @@ import {
   skiOn,
   stationsOf,
   valueAt,
+  wheelHeadingAt,
 } from "../../../docs/js/ski.mjs";
 import { KEY_CONTROL, SPEEDS, boardLength, countdownLine, signBoards } from "../../../docs/js/skier.mjs";
 import {
@@ -764,6 +767,44 @@ await test("an aerial tram ride counts down to its cabin's departure at the end 
   assert.equal(countdownLine(ride, 380), "⏳ Arrives in 1:40 min");
 });
 
+/**
+ * Check where the guests of both tracks alight at the station a ride arrives at: on its level platform, inside its plan, facing out of it, on opposite sides of the line.
+ * @param {import("../../../docs/js/ski.mjs").SkiLift} lift - the lift
+ * @param {boolean} down - whether the ride goes down, to the bottom station
+ */
+const expectAlightsOnPlatform = (lift, down) => {
+  const station = itemAt(stationsOf(lift), 1 - Number(down));
+  const angle = station.heading * RAD_PER_DEG;
+  // Each alighting point in the station's frame: across to the right of its heading and along it from its line's end, m.
+  const spots = [1, -1].map((strand) => {
+    const out = alightingOf({ lift, down, strand, departs: 0 });
+    assert.equal(out.heading, station.heading);
+    const [east, north] = metresBetween(station.at, out.at);
+    return {
+      across: east * Math.cos(angle) - north * Math.sin(angle),
+      along: east * Math.sin(angle) + north * Math.cos(angle),
+    };
+  });
+  for (const { across, along } of spots) {
+    assert.ok(Math.abs(across) < station.plan.half && along > -station.plan.back && along < station.plan.front);
+  }
+  assert.ok(itemAt(spots, 0).across * itemAt(spots, 1).across < 0);
+};
+
+// Regression (Ischgl, Piz Val Grondabahn): a guest arriving by tram stepped out far beyond its station onto steep ground and slid 400 m down the mountain.
+await test("a guest alights on the level platform of the station it arrives at, beside its exit on its carrier's side, up or down", () => {
+  const tram = {
+    ...straightLift(1000, 0),
+    type: /** @type {const} */ ("aerial_tram"),
+    station_speed: 5,
+    speed_change: /** @type {[number, number]} */ ([0, 0]),
+    carrier_count: null,
+    dwell: 40,
+  };
+  expectAlightsOnPlatform(tram, false);
+  expectAlightsOnPlatform(tram, true);
+});
+
 await test("the carriers near a point are exactly those of all the planner's carriers on the rope within reach", () => {
   const lift = straightLift(2000, 101);
   const clock = 123.4;
@@ -962,6 +1003,7 @@ await test("a hood stands fixed to its rope on its concrete pillar from the snow
     rope: 1505,
     ropeSlope: 0,
     pillar: 8.5,
+    speed: 6,
   };
   const { floor, height, pillar, column } = housingFit(station, snow);
   // The concrete pillar stands on the snow, the round one on its plinth's top, a chairlift's plinth height above it.
@@ -1382,6 +1424,33 @@ await test("a tower's head turns along the rope's slope over it, the planner's c
     ),
   };
   assert.ok(Math.abs(itemAt(pylonsOf(level), 0).pitch) < 1e-6);
+});
+
+await test("a surface lift's bull wheel turns with its rope, its rim moving at the line speed counter-clockwise seen from above, and stands still while the clock does", () => {
+  // A wheel facing 30° whose rope runs at a surface lift's line speed round its rim, m/s and m.
+  const station = { heading: 30, speed: 3 };
+  const rim = 2.5;
+  const at = (/** @type {number} */ clock) => wheelHeadingAt(station, { rim, clock });
+  assert.equal(at(0), station.heading);
+  // In one second its rim travels the rope's line speed, its heading falling, so it turns counter-clockwise.
+  const turned = at(10) - at(11);
+  assert.ok(turned > 0);
+  assert.ok(Math.abs(turned * RAD_PER_DEG * rim - station.speed) < 1e-9);
+  // A paused clock leaves it as it stands.
+  assert.equal(at(10), at(10));
+});
+
+await test("a carrier's grip and a tram's carriage follow the rope's slope: its pitch is the rope's climb along its heading, uphill and downhill, at the line's ends too", () => {
+  // The straight chairlift's cable climbs a quarter metre per metre.
+  const lift = straightLift(200, 4);
+  const climb = Math.atan(1 / 4) / RAD_PER_DEG;
+  assert.ok(Math.abs(carrierAt(lift, { s: 100, strand: 1 }).pitch - climb) < 1e-6);
+  assert.ok(Math.abs(carrierAt(lift, { s: 100, strand: -1 }).pitch + climb) < 1e-6);
+  assert.ok(Math.abs(carrierAt(lift, { s: 0, strand: 1 }).pitch - climb) < 1e-6);
+  assert.ok(Math.abs(carrierAt(lift, { s: 200, strand: -1 }).pitch + climb) < 1e-6);
+  // A tram's carriage is drawn apart, so its cabin hangs plumb while the carriage turns with the rope.
+  assert.ok(LIFT_LOOK.aerial_tram.carriage !== null);
+  assert.ok(LIFT_TYPES.filter((type) => type !== "aerial_tram").every((type) => LIFT_LOOK[type].carriage === null));
 });
 
 /**

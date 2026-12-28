@@ -16,7 +16,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
 from skicore.classify import classify
-from skicore.constants import CHAIKIN_PASSES, PERCENT
+from skicore.constants import CHAIKIN_PASSES, PERCENT, ROUTER_UNIT_WEIGHT
 from skicore.earthwork import buildable, class_excess
 from skicore.errors import Done, Refusal
 from skicore.geo import F64, Arr, LocalFrame
@@ -31,7 +31,7 @@ from skicore.polyline import (
     points_to_polyline,
     resample,
 )
-from skicore.rules import Calibration, Rules, RunRules, count
+from skicore.rules import Calibration, Rules, RunRules
 from skicore.terrain import DemWindow, TerrainGrid, along_cross, elevation, grid
 
 Ints = TypeAliasType("Ints", NDArray[np.intp])
@@ -61,7 +61,6 @@ MOVES: Ints = np.asarray(
     dtype=np.intp,
 )  # (dx, dy) in cells, ordered by angle
 N_HEAD = len(MOVES)
-HEADING_SPACING_DEG = 360.0 / N_HEAD  # the mean spacing of the 16 move directions
 _MOVE_DEG: F64 = np.degrees(np.arctan2(MOVES[:, 1], MOVES[:, 0]))
 _HEADINGS: F64 = np.sort(_MOVE_DEG % 360.0)
 _WRAPPED: F64 = np.append(_HEADINGS, _HEADINGS.item(0) + 360.0)
@@ -242,7 +241,7 @@ def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
     length = cumulative_length(xy=sketch_xy).item(-1)
     x0, y0, x1, y1 = _padded_bbox(xy=sketch_xy, width=corridor_width(length=length, rules=rules), step=step)
     box = (math.floor((x1 - x0) / step) + 1) * (math.floor((y1 - y0) / step) + 1)
-    budget = count(value=rules.calibration.route_edges_max)
+    budget = corridor_edges(length=rules.calibration.sketch_max_m, rules=rules)  # the longest real sketch's bound
     return box <= budget and corridor_edges(length=length, rules=rules) <= budget
 
 
@@ -328,11 +327,12 @@ def _move_base(*, cells: _Cells, moves: _Moves, cal: Calibration) -> F64:
 def _turn_table(*, cal: Calibration) -> tuple[Arr, F64]:
     """Per (incoming, outgoing) heading, whether the turn is allowed and its cost.
 
-    A turn is allowed while the smallest real turn it can stand for is within the learned turn limit.
+    A turn is allowed while the smallest real turn it can stand for is within the learned turn limit; its cost is the
+    turn standardised by that limit with the unit weight, so a turn at the limit costs one routing step (theory).
     """
     delta: F64 = np.abs((_MOVE_DEG[None, :] - _MOVE_DEG[:, None] + 180.0) % 360.0 - 180.0)  # [h_in, h_out]
     allowed = delta - HEADING_SLACK_DEG <= cal.max_turn_deg
-    turn = cal.router_w_turn * cal.grid_route_m * (delta / HEADING_SPACING_DEG) ** 2
+    turn = ROUTER_UNIT_WEIGHT * cal.grid_route_m * (delta / cal.max_turn_deg) ** 2
     return allowed, turn
 
 
@@ -701,7 +701,7 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
     fixed = np.maximum(cor.base + (terms - rate * cor.toward)[cor.move], 0.0)
     known: Ints | None = None  # the escalation's previous path, costed at the new weight, bounds the next search
     weights = fixed + w_g * graded
-    for _ in range(count(value=cal.escalation_count) + 1):
+    for _ in range(cal.escalation_count + 1):
         solved = _solve(cor=cor, weights=weights, known=known, rate=rate, factor=cal.escalation_factor)
         if solved is None or (m := finish_line(window=window, frame=cor.frame, path_xy=solved.xy, rules=rules)) is None:
             return ClassRoute(run=None, path=None, best_steep300=best)

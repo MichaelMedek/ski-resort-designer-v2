@@ -9,7 +9,7 @@ from typing import Final, assert_never
 import numpy as np
 
 from skicore.capacity import CapacityRange, carrier_persons
-from skicore.constants import CHAIR_SEATS, COORD_DECIMALS, M_PER_KM, PERCENT, TRACK_GAUGE_M
+from skicore.constants import CHAIR_SEATS, COORD_DECIMALS, LIFT_PARAMS, M_PER_KM, PERCENT, TRACK_GAUGE_M
 from skicore.cores import CoreGroup
 from skicore.derive import Derived
 from skicore.earthwork import SideCut
@@ -17,7 +17,6 @@ from skicore.errors import ContractError
 from skicore.geo import F64
 from skicore.kinds import RUN_CLASS_ORDER, LiftType, Reach
 from skicore.model import Model
-from skicore.pylons import PylonSolution
 from skicore.terrain import DemWindow
 from skicore.tunnels import Tunnel
 
@@ -26,6 +25,11 @@ DECIMALS_Z: Final = 1
 _COLS_LONLAT: Final = 2
 _COLS_LINE: Final = 3
 _COLS_PYLON: Final = 4
+_HALF: Final = 0.5
+# Far above the relative error of one float product (2**-53), so every product near a half takes the exact round.
+_HALF_GUARD: Final = 2.0**-40
+# From 2**52 on a float holds no fraction, so the scaled product is no longer exact.
+_FLOAT_INTEGERS: Final = 2.0**52
 
 
 @dataclass(frozen=True)
@@ -44,9 +48,27 @@ def r(*, x: float, nd: int) -> float:
     return round(float(x), nd)
 
 
-def _rounded(*, a: F64, nd: int) -> list[float]:
-    xs: list[float] = a.tolist()
-    return [r(x=x, nd=nd) for x in xs]
+def rounded(*, a: F64, nd: int) -> list[float]:
+    """Every value of an array for JSON, rounded exactly as `r` rounds one.
+
+    The scaled rint picks the decimal Python's correctly rounded `round` picks, except where the one product
+    x * 10**nd lies at a half or beyond the integers a float holds exactly; only those few take `round` itself.
+
+    Args:
+        a: The values.
+        nd: The decimals.
+    """
+    x = np.asarray(a, dtype=np.float64)
+    scale = 10.0**nd
+    y = x * scale
+    exact = np.abs(y) < _FLOAT_INTEGERS  # False for a NaN or an infinity too, which `round` takes as they are
+    held = np.where(exact, y, 0.0)
+    out = np.rint(held) / scale
+    at_half = np.abs(held - np.floor(held) - _HALF) <= _HALF_GUARD * (1.0 + np.abs(held))
+    for i in np.flatnonzero(at_half | ~exact).tolist():
+        out[i] = round(float(x[i]), nd)
+    rows: list[float] = out.tolist()
+    return rows
 
 
 def ll(*, a: F64) -> list[list[float]]:
@@ -82,10 +104,10 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
         "class": info.run_class.value,
         "class_set": s.difficulty is not None,  # published or set by the user; else the terrain's
         "coords": ll(a=s.coords),
-        "along": _rounded(a=m.s, nd=1),
-        "heights": _rounded(a=m.z, nd=1),  # as skied: the terrain's, a tunnel's floor inside one
-        "grade": _rounded(a=m.grade, nd=2),
-        "width": _rounded(a=info.width, nd=1),
+        "along": rounded(a=m.s, nd=1),
+        "heights": rounded(a=m.z, nd=1),  # as skied: the terrain's, a tunnel's floor inside one
+        "grade": rounded(a=m.grade, nd=2),
+        "width": rounded(a=info.width, nd=1),
         "sketch": ll(a=s.sketch),
         "stats": {
             "top_z": r(x=m.z.item(0), nd=0),
@@ -168,16 +190,6 @@ def _seat_sizes(*, lift_type: LiftType) -> list[int]:
         assert_never(chair)
 
 
-def _pylon_along(*, solution: PylonSolution | None) -> list[float]:
-    """Where along the line each pylon stands; none for a lift without a cable layout."""
-    if solution is None:
-        return []
-    elif isinstance(solution, PylonSolution):
-        return _rounded(a=solution.s, nd=1)
-    else:
-        assert_never(solution)
-
-
 def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
     """One lift as the main thread draws and inspects it."""
     x = model.lifts[lid]
@@ -195,9 +207,9 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
         "bottom": x.bottom,
         "top": x.top,
         "cable": ll(a=g.cable),
-        "along": _rounded(a=g.along, nd=1),
-        "ground": _rounded(a=g.ground, nd=1),
-        "pylon_along": _pylon_along(solution=g.solution),
+        "along": rounded(a=g.along, nd=1),
+        "ground": rounded(a=g.ground, nd=1),
+        "pylon_along": rounded(a=g.pylon_s, nd=1),
         "pylons": ll(a=g.pylons),  # (0, 4) without a cable layout
         "stats": {
             "bottom_z": r(x=g.bottom.item(2), nd=0),
@@ -248,7 +260,6 @@ def _figures(*, model: Model, d: Derived, slopes: Collection[str], lifts: Collec
         "total_drop": r(x=sum(d.slopes[sid].m.drop for sid in slopes), nd=0),
         "total_slope_length": r(x=sum(d.slopes[sid].m.length for sid in slopes), nd=0),
         "lifts_by_type": {t.value: by_type[t.value] for t in LiftType},
-        "lifts_down": sum(1 for lid in lifts if model.lifts[lid].rides_down),  # ridden up and down, the rest up only
         "total_lift_length": r(x=sum(d.lifts[lid].geo.length for lid in lifts), nd=0),
         "total_rise": r(x=sum(d.lifts[lid].geo.rise for lid in lifts), nd=0),
     }
@@ -358,6 +369,9 @@ def state_json(
         "dem_window": _bounds_json(window=window),
         "undo_depth": meta.undo_depth,
         "area_ids": meta.area_ids,  # every loaded resort area, which the main thread fetches only once
+        # Each type's station height over the terrain, which a proposal's straight lift line keeps, so the main thread
+        # draws the lift a completing click builds as a proposal until the planner has built it.
+        "station_heights": {t.value: LIFT_PARAMS[t].station_height for t in LiftType},
     }
 
 

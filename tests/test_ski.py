@@ -180,6 +180,8 @@ def test_the_pardatschgrat_sign_lists_under_each_run_the_lifts_that_run_leads_to
 
     Run 4 leads to the Velilleckbahn; the Velillbahn and the Idalp's practice lifts were reached by the side's outer
     runs 6, 7 and the Vesulferner run, and the gondolas' rides down by walking back into the junction's own station.
+    The Silvrettabahn I rides up only, as its valley runs lead from its top back to its bottom, so its top boards no
+    guest and its valley station lies beyond the five nearest lifts.
     """
     signs = _junction_signs(s=ischgl)
     m = ischgl.model
@@ -191,8 +193,8 @@ def test_the_pardatschgrat_sign_lists_under_each_run_the_lifts_that_run_leads_to
     assert node == next(x.top for x in m.lifts.values() if x.name == "Pardatschgratbahn")
     listed = {side: [m.lifts[x.text].name for x in signs[node][side]["lifts"].items] for side in ("left", "right")}
     assert listed == {
-        "left": ["Pardoramabahn", "Silvrettabahn I", "Silvrettabahn II", "Fimbabahn I", "Fimbabahn II"],
-        "right": ["Velilleckbahn", "Pardoramabahn", "Silvrettabahn I", "Silvrettabahn II", "Fimbabahn I"],
+        "left": ["Pardoramabahn", "Silvrettabahn II", "Fimbabahn II", "Fimbabahn I", "Pardatschgratbahn"],
+        "right": ["Velilleckbahn", "Pardoramabahn", "Silvrettabahn II", "Fimbabahn II", "Fimbabahn I"],
     }
 
 

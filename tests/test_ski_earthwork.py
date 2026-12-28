@@ -16,7 +16,7 @@ from skicore.geo import F64, frame_for
 from skicore.grading import flush_line
 from skicore.kinds import LiftType
 from skicore.lifts import LiftGeometry
-from skicore.ski import cut_reach, platform_levels, rope_heights, ski_signs
+from skicore.ski import platform_levels, rope_heights, ski_signs
 from skicore.stations import lifts_frame, plan_gap, station_plan
 from skicore.terrain import elevation
 
@@ -123,7 +123,7 @@ def _assert_notches(*, geo: LiftGeometry, notches: list[F64], levels: tuple[floa
     params = LIFT_PARAMS[geo.lift_type]
     for rows, s0, inward, top in zip(notches, (0.0, geo.length), (1.0, -1.0), (False, True), strict=True):
         floor = rows[1:-1, 1, 2]
-        reach = min(cut_reach(geo=geo, top=top), geo.length / 2)
+        reach = min(geo.boxes[int(top)], geo.length / 2)
         s = s0 + inward * np.linspace(0.0, reach, len(floor))
         under = rope_heights(geo=geo, at=s, levels=levels) - params.station_height
         assert np.allclose(floor, under, atol=HEIGHT_TOL_M)
@@ -194,17 +194,27 @@ def test_a_slope_on_terrain_that_is_not_loaded_raises(hochzeiger: Session) -> No
 def test_neighbouring_platforms_at_the_same_end_share_a_level_where_no_bank_fits_between_them(
     hochzeiger: Session,
 ) -> None:
-    """Two tops too close for a norm bank between their levels stand at the higher, two bottoms at the lower."""
+    """Two tops within the merge distance, too close for a norm bank between them, stand at the higher, bottoms lower.
+
+    Neighbours are judged by their terrain heights; platforms farther apart keep their own terrain heights.
+    """
     _two_tops_on_a_fall_line(s=hochzeiger, second=LiftType.CHAIRLIFT)
     derived = hochzeiger.der()
     lift_ids = list(derived.lifts)
     frame = lifts_frame(geos={k: info.geo for k, info in derived.lifts.items()})
+    merge = hochzeiger.rules.hubs.merge_m
+    shared = 0
     for top in (False, True):
         plans = {lift_id: station_plan(geo=info.geo, top=top, frame=frame) for lift_id, info in derived.lifts.items()}
+        terrain = {k: (info.geo.bottom.item(2), info.geo.top.item(2))[int(top)] for k, info in derived.lifts.items()}
         for i, x in enumerate(lift_ids):
             for y in lift_ids[i + 1 :]:
+                gap = plan_gap(a=plans[x], b=plans[y])
+                neighbours = gap < min(abs(terrain[x] - terrain[y]) / BANK_SLOPE, merge)
                 dz = abs(derived.lifts[x].levels[int(top)] - derived.lifts[y].levels[int(top)])
-                assert dz < HEIGHT_TOL_M or plan_gap(a=plans[x], b=plans[y]) >= dz / BANK_SLOPE, (x, y, top)
+                assert dz < HEIGHT_TOL_M or not neighbours, (x, y, top)
+                shared += int(neighbours)
+    assert shared > 0
 
 
 def test_a_slope_belt_meets_every_station_platform_flush(hochzeiger: Session) -> None:

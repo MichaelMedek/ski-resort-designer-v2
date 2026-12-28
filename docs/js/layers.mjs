@@ -3,10 +3,10 @@ deck.gl layers for what hangs above the terrain: lift cables, pylons, proposal c
 Positions carry the absolute heights the workers returned; nothing is snapped to the terrain.
 deck's MapLibreOverlay draws them interleaved in MapLibre's own WebGL2 context, so they share the terrain's depth buffer and the terrain hides what lies behind it.
 */
-import { ACCENT, LIFT_COLOUR } from "./map.mjs";
+import { ACCENT, INK, LIFT_COLOUR, shownHeight } from "./map.mjs";
 import { itemAt, present, unreachable } from "./strict.mjs";
 import { ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "./planner.mjs";
-import { CHANNEL_MAX, XYZ, liftLine, nodeById, rgbOf, routeRgba, standInCables } from "./state.mjs";
+import { CHANNEL_MAX, XYZ, liftLine, nodeById, proposalLines, rgbOf, routeRgba } from "./state.mjs";
 import { TREE_LOOK } from "./landscape.mjs";
 import { MATERIAL } from "./skier.mjs";
 import { distanceBetween } from "./ski.mjs";
@@ -17,7 +17,7 @@ import { distanceBetween } from "./ski.mjs";
  * @typedef {import("./protocol.mjs").Lift} Lift
  * @typedef {import("./protocol.mjs").Pylon} Pylon
  * @typedef {import("./state.mjs").Rgb} Rgb
- * @typedef {{cable: import("./protocol.mjs").LonLatZ[], k: number | null}} ProposalCable - a proposal lift's cable and its proposal's index, null for the stand-in of a lift being built, drawn as the current proposal's
+ * @typedef {import("./state.mjs").ProposalCable} ProposalCable
  * @typedef {{lift: Lift, path: import("./protocol.mjs").LonLatZ[]}} LiftLine
  * @typedef {NonNullable<ReturnType<InstanceType<typeof deck.MapLibreOverlay>["pickObject"]>>} PickingInfo
  * @typedef {import("./landscape.mjs").Placed} Placed
@@ -161,12 +161,13 @@ export const createOverlay = (map, getCursor) => {
       drawn.pylons = state.lifts.flatMap((l) => l.pylons);
       const nodes = nodeById(state);
       drawn.lines = state.lifts.map((lift) => ({ lift, path: liftLine(lift, nodes) }));
-      const heightAt = (/** @type {import("./protocol.mjs").LonLat} */ [lng, lat]) =>
-        map.queryTerrainElevation({ lng, lat });
-      drawn.proposalLifts = [
-        ...state.proposals.flatMap((p, k) => p.lifts.map((l) => ({ cable: l.cable, k }))),
-        ...standInCables(standIn, heightAt).map((cable) => ({ cable, k: null })),
-      ];
+      drawn.proposalLifts = proposalLines({
+        state,
+        currentProposal,
+        standIn,
+        colour: INK,
+        heightAt: shownHeight(map),
+      }).cables;
     } else if (!isNewState && standIn === drawn.standIn) {
       // The other case leaves everything as it is.
     } else {
@@ -604,19 +605,22 @@ const lakeLayers = (sheets) =>
  */
 export const createSceneLandscape = (view, worker) => {
   /**
-   * The scene's entries so far, so what was asked for a scene already left stands nowhere; the download of the entry's landscape, none before it; its trees' and its lakes' layers; whether the worker has laid the landscape out, where the trees were last asked for and whether an ask is under way.
-   * @type {{entry: number, download: Promise<import("./protocol.mjs").WaterCell[]> | null, scatter: LayersList, lakes: LayersList, isHeld: boolean, near: import("./protocol.mjs").LonLatZ | null, isAsking: boolean, isLaid: boolean}}
+   * What an entry starts with: no trees and no lakes yet, nothing laid out or asked for.
+   * @returns {{scatter: LayersList, lakes: LayersList, isHeld: boolean, near: null, isAsking: boolean, isLaid: boolean}} its start
    */
-  const scene = {
-    entry: 0,
-    download: null,
+  const freshEntry = () => ({
     scatter: scatterLayers(NO_SCATTER),
     lakes: [],
     isHeld: false,
     near: null,
     isAsking: false,
     isLaid: false,
-  };
+  });
+  /**
+   * The scene's entries so far, so what was asked for a scene already left stands nowhere; the download of the entry's landscape, none before it; its trees' and its lakes' layers; whether the worker has laid the landscape out, where the trees were last asked for and whether an ask is under way.
+   * @type {{entry: number, download: Promise<import("./protocol.mjs").WaterCell[]> | null, scatter: LayersList, lakes: LayersList, isHeld: boolean, near: import("./protocol.mjs").LonLatZ | null, isAsking: boolean, isLaid: boolean}}
+   */
+  const scene = { entry: 0, download: null, ...freshEntry() };
   /**
    * Tell once per entry that its landscape is laid out.
    */
@@ -678,14 +682,7 @@ export const createSceneLandscape = (view, worker) => {
     enter(before, lanes) {
       scene.entry += 1;
       const entry = scene.entry;
-      Object.assign(scene, {
-        scatter: scatterLayers(NO_SCATTER),
-        lakes: [],
-        isHeld: false,
-        near: null,
-        isAsking: false,
-        isLaid: false,
-      });
+      Object.assign(scene, freshEntry());
       view.showSceneLandscape(before);
       // A rejected answer reaches the crash screen as an unhandled rejection.
       void worker.lay(lanes).then((sheets) => {

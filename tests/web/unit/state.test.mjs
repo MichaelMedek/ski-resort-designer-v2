@@ -3,7 +3,6 @@ import {
   areasToFetch,
   canAccept,
   colourOf,
-  directionLine,
   extremaOf,
   hubLinkFeatures,
   kmByColour,
@@ -29,7 +28,14 @@ import {
   stationDotFeatures,
   union,
 } from "../../../docs/js/state.mjs";
-import { BOOT_STAGES, GROW_STAGES, LASSO_STAGES, LOAD_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
+import {
+  BOOT_STAGES,
+  GROW_STAGES,
+  LASSO_STAGES,
+  LOAD_STAGES,
+  SKI_STAGES,
+  STAGE_LABEL,
+} from "../../../docs/js/loading.mjs";
 import { itemAt } from "../../../docs/js/strict.mjs";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -86,11 +92,9 @@ const pythonEnum = (name) => {
   }
 };
 
-test("a lift's details and the resort summary show whether it rides up only or up and down, read from its riding down", () => {
+await test("a lift's details show whether it rides up only or up and down, read from its riding down", () => {
   assert.equal(liftDirection({ rides_down: false }), "⬆️ Up only");
   assert.equal(liftDirection({ rides_down: true }), "⬆️⬇️ Up and down");
-  assert.equal(directionLine({ n_lifts: 20, lifts_down: 2 }), "⬆️ 18 up only · ⬆️⬇️ 2 up and down");
-  assert.equal(directionLine({ n_lifts: 0, lifts_down: 0 }), "⬆️ 0 up only · ⬆️⬇️ 0 up and down");
 });
 
 /**
@@ -186,7 +190,14 @@ await test("every refusal reason has its sentence, and the extension refusal rea
 await test("every label is a stage of an operation, every progress stage of the planner among them, and booting is the app's own", () => {
   const planner = pythonEnum("Stage");
   /** @type {readonly string[]} */
-  const operations = [BOOT_STAGES, LOAD_STAGES, GROW_STAGES, LASSO_STAGES.connect, LASSO_STAGES.extend].flat();
+  const operations = [
+    BOOT_STAGES,
+    LOAD_STAGES,
+    GROW_STAGES,
+    LASSO_STAGES.connect,
+    LASSO_STAGES.extend,
+    SKI_STAGES,
+  ].flat();
   /** @type {readonly string[]} */
   const boot = BOOT_STAGES;
   assert.deepEqual(Object.keys(STAGE_LABEL).toSorted(byCodeUnits), [...new Set(operations)].toSorted(byCodeUnits));

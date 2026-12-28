@@ -162,6 +162,20 @@ def test_every_run_of_the_jittered_ischgl_scuol_join_starts_and_ends_on_its_own_
         assert np.array_equal(x.coords[[0, -1], :2], ends), k
 
 
+def test_a_jittered_ischgl_scuol_join_spends_no_budget_on_joins_crossed_only_on_black(rules_text: str) -> None:
+    """Regression: on the seed-0 lasso every join the search built skied across one black run, and it fell back.
+
+    Each join was none, crossed only on black, yet the search built chain after chain over the same black run until
+    its budget was spent, and the two-way lifts joined the pair. The black runs of such a join now leave the search at
+    once, and the pair joins on slopes a skier crosses both ways on blue and red.
+    """
+    pair = connect_case(rules_text=rules_text, case=CONNECT_CASES[0], seed=0)
+    assert pair["joined"]
+    assert not pair["ridden_down"]
+    assert pair["crossed"] in {RunClass.BLUE.value, RunClass.RED.value}
+    assert pair["rounds"] <= CONNECT_ROUNDS_MAX
+
+
 @pytest.mark.timeout(900)
 def test_the_arlberg_kappl_join_has_one_run_per_line_and_every_lift_its_own_way_down(rules_text: str) -> None:
     """Regression: runs of the join shared their line or braided, crossing up to every bend, and the way down zigzagged.

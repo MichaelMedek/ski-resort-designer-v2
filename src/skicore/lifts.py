@@ -53,6 +53,17 @@ class LiftGeometry:
         return station_boxes(ground=self.surface, lift_type=self.lift_type)
 
     @property
+    def pylon_s(self) -> F64:
+        """Where along the line each pylon stands, m from the bottom station; none for a short real lift's chord."""
+        sol = self.solution
+        if sol is None:
+            return np.zeros(0)
+        elif isinstance(sol, PylonSolution):
+            return sol.s
+        else:
+            assert_never(sol)
+
+    @property
     def n_pylons(self) -> int:
         """The number of pylons."""
         return len(self.pylons)
@@ -124,7 +135,6 @@ def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, beneath: Beneat
     ground = z[np.searchsorted(knots, t)]
     surface = Ground(
         s=t * length,
-        z=ground,
         knot_s=knots * length,
         knot_z=z[: knots.size],
         mid_z=z[knots.size :],
@@ -316,7 +326,8 @@ def cable_heights(*, geo: LiftGeometry, at: F64) -> F64:
     """
     sol = geo.solution
     if sol is None:
-        return _straight_heights(geo=geo, at=at)
+        # A short real lift's straight cable, exact between its vertices.
+        return np.asarray(np.interp(at, geo.along, geo.cable[:, 2]), dtype=np.float64)
     elif isinstance(sol, PylonSolution):
         # The rope runs level out of each station to its exit, where its first and last span start.
         inner = np.clip(at, sol.attach_s.item(0), sol.attach_s.item(-1))
@@ -324,11 +335,6 @@ def cable_heights(*, geo: LiftGeometry, at: F64) -> F64:
         return _span_heights(sol=sol, sag=LIFT_PARAMS[geo.lift_type].sag, x=inner, k=k)
     else:
         assert_never(sol)
-
-
-def _straight_heights(*, geo: LiftGeometry, at: F64) -> F64:
-    """The straight cable's heights of a short real lift, exact between its vertices."""
-    return np.asarray(np.interp(at, geo.along, geo.cable[:, 2]), dtype=np.float64)
 
 
 def _pylons(*, origin: LiftOrigin, ground: Ground, lift_type: LiftType, laid: bool) -> PylonSolution | None:
@@ -348,7 +354,8 @@ def _layout(*, origin: LiftOrigin, ground: Ground, lift_type: LiftType) -> Pylon
     clearance.
     """
     sol = _placed_over(ground=ground, lift_type=lift_type)
-    straight = origin == LiftOrigin.REAL and _short_real(ground=ground, lift_type=lift_type) and not sol.full
+    short = float(ground.s[-1]) < min_length(lift_type=lift_type)
+    straight = origin == LiftOrigin.REAL and short and not sol.full
     if straight:
         return None
     elif not straight:
@@ -370,11 +377,6 @@ def _placed_over(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
         return place(ground=replace(ground, covers=NO_COVERS[:, :3]), lift_type=lift_type)
     else:
         assert_never(kept)
-
-
-def _short_real(*, ground: Ground, lift_type: LiftType) -> bool:
-    """Whether a real lift is shorter than three minimum spacings, where no pylon stands: its cable stays straight."""
-    return float(ground.s[-1]) < min_length(lift_type=lift_type)
 
 
 def climbs(*, ground: F64, lift_type: LiftType, rules: Rules) -> bool:

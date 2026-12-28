@@ -54,7 +54,7 @@ from skicore.geo import (
     segments_cross_many,
 )
 from skicore.glide import AT_REST, CRUISE_HEAD_M, NO_JOINS, can_glide, entry_heads, glide, node_head, push_head
-from skicore.graph import EdgeKind, SkiGraph, build_graph, core_labels, scc_labels, star_walks, walks_from
+from skicore.graph import EdgeKind, SkiGraph, build_graph, core_labels, reached, scc_labels, star_walks, walks_from
 from skicore.junctions import ranks, slope_arc, starts
 from skicore.kinds import (
     COMPASS_ORDER,
@@ -94,7 +94,6 @@ from skicore.patterns import (
     no_way_back,
     non_black_edges,
     purposes,
-    reached,
     ski_edges,
 )
 from skicore.pistes import (
@@ -122,7 +121,7 @@ from skicore.polyline import (
 from skicore.progress import Progress
 from skicore.router import RoutedRun, class_path, finish_line, generated_admitted, routed_run
 from skicore.rules import Rules, generated_share
-from skicore.sites import Sites, site_feasible, site_log_commonness, site_measures
+from skicore.sites import PLACE_M, Sites, site_feasible, site_log_commonness, site_measures
 from skicore.terrain import DemWindow, elevation
 from skicore.walks import PairEnd, Walks
 from skicore.width import run_widths
@@ -357,7 +356,6 @@ def working_model(*, base: Model, proposals: list[Proposal]) -> Model:
 class Network:
     """The grown networks on the planning grid."""
 
-    sources: NDArray[np.intp]  # active plan cells of the core's runs and lift stations
     dist_core: F64  # per active cell: distance to the core
     stations_xy: F64
     station_nodes: tuple[Node, ...]  # every lift station of the grown design, each lift's bottom then its top
@@ -605,7 +603,6 @@ def network(*, ctx: Ctx, design: "_Grown", report: Report) -> Network | None:
         back = edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=True)
         pistes = design_belts(model=model, window=ctx.window, rules=ctx.rules, cache=ctx.cache, frame=ctx.frame)
         return Network(
-            sources=sources,
             dist_core=_distances_to(pts=core_xy, act=act),
             stations_xy=np.asarray(places.stations, dtype=np.float64).reshape(-1, 2),
             station_nodes=tuple(model.nodes[n] for x in model.lifts.values() for n in (x.bottom, x.top)),
@@ -741,7 +738,7 @@ def run_stops(*, model: Model, graph: SkiGraph) -> RunStops:
     slopes = list(model.slopes.values())
     arcs = [slope_arc(slope=s) for s in slopes]
     run_of = {s.id: k for k, s in enumerate(slopes)}
-    sub = np.flatnonzero(np.asarray([k == EdgeKind.SLOPE for k in graph.edge_kind], dtype=np.bool_))
+    sub = np.flatnonzero(graph.of_kind(kinds=(EdgeKind.SLOPE,)))
     run = np.asarray([run_of[graph.edge_entity[e]] for e in sub.tolist()], dtype=np.intp)
     order = np.lexsort((graph.edge_s0[sub], run))
     sub, run = sub[order], run[order]
@@ -853,31 +850,6 @@ def realism_of(*, drop: F64, cost: F64, run_class: RunClass, rules: Rules) -> F6
         return np.asarray(rho)
 
 
-@dataclass(frozen=True, eq=False)
-class _Slopelines:
-    """The cells of a field whose slopeline reaches a source, with each slopeline's drop and realism."""
-
-    cells: NDArray[np.intp]
-    dz: F64
-    rho: F64
-
-
-def _typicality(*, ctx: Ctx, lines: _Slopelines) -> F64:
-    """Drop * aspect * min(rho, 1) of each slopeline: the vertical it opens, never capped, where real runs face.
-
-    The networks enter through the slopelines' drop and the station commonness alone.
-
-    Args:
-        ctx: The extension state.
-        lines: The slopelines.
-    """
-    pg, rules = ctx.pg, ctx.rules
-    alpha = aspect_weight(bearing=pg.terrain.fall_bearing[pg.cy[lines.cells], pg.cx[lines.cells]], rules=rules)
-    realism: F64 = np.minimum(lines.rho, 1.0)
-    out: F64 = lines.dz * alpha * realism
-    return out
-
-
 def _top_cells(*, fld: RunField, pattern: Pattern, cells: NDArray[np.intp]) -> NDArray[np.intp]:
     """The cell of each slopeline's lift top: the fresh cell of a new top, the network source of a new valley."""
     if pattern == Pattern.NEW_TOP:
@@ -907,22 +879,6 @@ def _station_commonness(*, ctx: Ctx, tops: NDArray[np.intp]) -> F64:
         for t in PREFERRED_TYPES
     ]
     return np.asarray(np.maximum.reduce(per_type), dtype=np.float64)
-
-
-def _admissible(*, ctx: Ctx, net: Network, lines: _Slopelines) -> NDArray[np.bool_]:
-    """The slopelines a new station may stand at: as far from the network as a generated lift reaches, descending.
-
-    A generated lift serves only lines within its type's p1-p99 length, so a station nearer than the shortest of any
-    generatable type has no lift; nearness otherwise ranks through its lift's length, never by a learned median.
-
-    Args:
-        ctx: The extension state.
-        net: The grown networks.
-        lines: The slopelines.
-    """
-    shortest = min(ctx.rules.lifts[t].extreme.length[0] for t in GENERATABLE)
-    ok: NDArray[np.bool_] = (net.dist_core[lines.cells] >= shortest) & (lines.dz > 0) & (lines.rho > 0)
-    return ok
 
 
 def _peaks(*, ctx: Ctx, cells: NDArray[np.intp], typ: F64, ok: NDArray[np.bool_]) -> NDArray[np.intp]:
@@ -972,12 +928,17 @@ def candidates(*, ctx: Ctx, fld: RunField, pattern: Pattern, net: Network) -> li
         else:
             assert_never(pattern)
         rho = realism_of(drop=dz, cost=fld.dist[cells], run_class=fld.run_class, rules=ctx.rules)
-        lines = _Slopelines(cells=cells, dz=dz, rho=rho)
         station = _station_commonness(ctx=ctx, tops=_top_cells(fld=fld, pattern=pattern, cells=cells))
         # A small drop ranks as rare as a real chairlift's vertical that small; it is never cut off.
         drop = log_low(x=dz, q=ctx.rules.commonness.lifts[LiftType.CHAIRLIFT][LiftMeasure.VERTICAL])
-        typ = _typicality(ctx=ctx, lines=lines) * np.exp(station + drop)
-        ok = _admissible(ctx=ctx, net=net, lines=lines)
+        # Typicality: the vertical a slopeline opens, never capped, where real runs face, times min(rho, 1); the
+        # networks enter through the drop and the station commonness alone.
+        alpha = aspect_weight(bearing=pg.terrain.fall_bearing[pg.cy[cells], pg.cx[cells]], rules=ctx.rules)
+        typ = dz * alpha * np.minimum(rho, 1.0) * np.exp(station + drop)
+        # A station stands as far from the network as a generated lift of any generatable type reaches, descending;
+        # nearness otherwise ranks through its lift's length, never by a learned median.
+        shortest = min(ctx.rules.lifts[t].extreme.length[0] for t in GENERATABLE)
+        ok = (net.dist_core[cells] >= shortest) & (dz > 0) & (rho > 0)
         idx = _peaks(ctx=ctx, cells=cells, typ=typ, ok=ok)
         return _sited(ctx=ctx, pattern=pattern, run_class=fld.run_class, cells=cells[idx], typ=typ[idx])
     else:
@@ -1002,7 +963,7 @@ def _sited(*, ctx: Ctx, pattern: Pattern, run_class: RunClass, cells: NDArray[np
     if any_peak:
         role = _fresh_role(pattern=pattern)
         lonlat = ctx.frame.lonlat_of(xy=ctx.pg.xy(cells=cells))
-        sites = _sites_of(ctx=ctx, lonlat=lonlat, z=ctx.pg.z(cells=cells))
+        sites = sites_of(ctx=ctx, lonlat=lonlat, z=ctx.pg.z(cells=cells))
         ok = site_feasible(sites=sites, role=role, rules=ctx.rules)
         ranked = typ * np.exp(np.where(ok, site_log_commonness(sites=sites, role=role, rules=ctx.rules), 0.0))
         order = [k for k in np.argsort(-ranked, kind="stable").tolist() if ok.item(k)]
@@ -1931,25 +1892,6 @@ def further_runs(
     return [g for g in made if isinstance(g, GenRun) and g.run.m.length >= STEEP_SHORT_M]
 
 
-def gen_widths(*, runs: tuple[GenRun, ...] | list[GenRun], rules: Rules) -> list[F64]:
-    """Each generated run's per-vertex width, by the one width rule every slope of the design follows.
-
-    Args:
-        runs: The generated runs.
-        rules: The planner rules, holding each class's median cross-slope.
-
-    Returns:
-        The width per vertex of each run, in order.
-    """
-    keys = [str(k) for k in range(len(runs))]
-    widths = run_widths(
-        cross={key: r.run.m.cross for key, r in zip(keys, runs, strict=True)},
-        classes={key: r.run.label for key, r in zip(keys, runs, strict=True)},
-        runs=rules.runs,
-    )
-    return [widths[key] for key in keys]
-
-
 def generated_capacity(*, geo: LiftGeometry, rules: Rules) -> LiftCapacity:
     """A placed or generated lift's capacity: its type's carrier size in its type's carrier model.
 
@@ -2367,13 +2309,7 @@ def run_joins(
         )
         for node in near
     ]
-    whole = all(isinstance(x, list) for x in parts)
-    if whole:
-        return [r for x in parts if isinstance(x, list) for r in x]
-    elif not whole:
-        return None
-    else:
-        assert_never(whole)
+    return _all_joined(parts=parts)
 
 
 def _passed(
@@ -2474,13 +2410,10 @@ def _placed_at(
     fresh_xy, net_xy = (ctx.frame.xy_of(lonlat=lonlat(ref=ref)[None, :])[0, :] for ref in (fresh, near))
     bottom, top = bottom_top(pattern=pattern, fresh=fresh, near=near)
     line_ok = _line_ok(ctx=ctx, net=net, ends=(fresh_xy, net_xy), new=(fresh in nodes, near in nodes), pattern=pattern)
-    # A station's purposes read the ground within the link distance of it, so its whole disk must be known terrain.
+    # A station's purposes read the ground within one place of it, so its whole disk must be known terrain.
     ready = (
         line_ok
-        and all(
-            ground_known(window=ctx.window, lonlat=lonlat(ref=ref), radius=ctx.rules.hubs.link_m)
-            for ref in (bottom, top)
-        )
+        and all(ground_known(window=ctx.window, lonlat=lonlat(ref=ref), radius=PLACE_M) for ref in (bottom, top))
         and sites_buildable(ctx=ctx, nodes=nodes, lift=(bottom, top))
     )
     if not ready:
@@ -2506,15 +2439,8 @@ def _placed_at(
                 joins = _station_joins(ctx=ctx, grown=(model, net), nodes=nodes, lift=(bottom, top), own=own)
                 if joins is None:
                     return None
-                elif isinstance(joins, tuple):
-                    return Placed(
-                        nodes=nodes,
-                        stations=stations,
-                        fitting=fit,
-                        geo=geo,
-                        own=own,
-                        joins=joins,
-                    )
+                elif isinstance(joins, list):
+                    return Placed(nodes=nodes, stations=stations, fitting=fit, geo=geo, own=own, joins=tuple(joins))
                 else:
                     assert_never(joins)
             else:
@@ -2527,7 +2453,7 @@ def _placed_at(
 
 def _station_joins(
     *, ctx: Ctx, grown: tuple[Model, Network], nodes: dict[str, Node], lift: tuple[str, str], own: GenRun
-) -> tuple[GenRun, ...] | None:
+) -> list[GenRun] | None:
     """The connecting slopes of a system's new stations to the runs beside them, and of its own run to the stations.
 
     Args:
@@ -2555,10 +2481,14 @@ def _station_joins(
     of_own = run_joins(
         ctx=ctx, grown=(model, net), nodes=nodes, stations=stations_beside(net=net, nodes=nodes, lift=lift), run=own
     )
-    parts = [*at_stations, of_own]
+    return _all_joined(parts=[*at_stations, of_own])
+
+
+def _all_joined(*, parts: list[list[GenRun] | None]) -> list[GenRun] | None:
+    """Every part's connecting slopes in order, or None when some part stays unjoined."""
     whole = all(isinstance(x, list) for x in parts)
     if whole:
-        return tuple(r for x in parts if isinstance(x, list) for r in x)
+        return [r for x in parts if isinstance(x, list) for r in x]
     elif not whole:
         return None
     else:
@@ -2583,17 +2513,14 @@ def sites_buildable(*, ctx: Ctx, nodes: dict[str, Node], lift: tuple[str, str]) 
     )
 
 
-def _sites_of(*, ctx: Ctx, lonlat: F64, z: F64) -> Sites:
-    """The sites of stations on the extension's terrain."""
-    hubs = ctx.rules.hubs
-    return site_measures(
-        window=ctx.window, lonlat=lonlat, z=z, radius=hubs.link_m, rock_grade=ctx.rules.sites.rock_grade
-    )
+def sites_of(*, ctx: Ctx, lonlat: F64, z: F64) -> Sites:
+    """The sites of stations on the extension's terrain, each within one place of its station as learned."""
+    return site_measures(window=ctx.window, lonlat=lonlat, z=z, radius=PLACE_M, rock_grade=ctx.rules.sites.rock_grade)
 
 
 def _site_ok(*, ctx: Ctx, lonlat: F64, z: F64, role: StationRole) -> NDArray[np.bool_]:
     """Per station whether its site lies within the learned support of its role."""
-    return site_feasible(sites=_sites_of(ctx=ctx, lonlat=lonlat, z=z), role=role, rules=ctx.rules)
+    return site_feasible(sites=sites_of(ctx=ctx, lonlat=lonlat, z=z), role=role, rules=ctx.rules)
 
 
 def stations_beside(*, net: Network, nodes: dict[str, Node], lift: tuple[str, str]) -> list[Node]:
@@ -3056,8 +2983,8 @@ def purpose_weight(*, ctx: Ctx, net: Network, nodes: dict[str, Node], lift: GenL
     held = purposes(
         back=back,
         connect=connect,
-        summit=is_summit(window=ctx.window, lonlat=top.lonlat, z=top.z, rules=ctx.rules),
-        valley=is_valley(window=ctx.window, lonlat=bottom.lonlat, z=bottom.z, rules=ctx.rules),
+        summit=is_summit(window=ctx.window, lonlat=top.lonlat),
+        valley=is_valley(window=ctx.window, lonlat=bottom.lonlat),
     )
     return ctx.rules.commonness.purpose[profile_key(purposes=held)]
 
@@ -3159,20 +3086,34 @@ def retyped(*, ctx: Ctx, sys: System, extra: dict[LiftType, int], memo: Typings)
         raise ValueError(msg)
 
 
-def _traces(*, fields: dict[tuple[RunClass, Pattern], RunField], cand: Candidate) -> list[Trace]:
-    """The candidate's own slopeline first, then those of the other classes from or to the same station.
+def _traces(*, fields: dict[tuple[RunClass, Pattern], RunField], cands: list[Candidate]) -> list[list[Trace]]:
+    """Per candidate its own slopeline first, then those of the other classes from or to the same station.
+
+    Each field walks back the slopelines of every candidate that takes one of it at once.
 
     Args:
         fields: The run fields per class and pattern.
-        cand: The candidate.
+        cands: The candidates.
     """
-    own = fields[cand.run_class, cand.pattern]
-    others = [(fields[cls, cand.pattern], cls) for cls in RUN_CLASS_ORDER if cls != cand.run_class]
-    return [(own.trace(cell=cand.cell), cand.run_class)] + [
-        (fld.trace(cell=cand.cell), cls)
-        for fld, cls in others
-        if np.isfinite(fld.dist.item(cand.cell)) and fld.source.item(cand.cell) >= 0
+    cells = np.asarray([c.cell for c in cands], dtype=np.intp)
+    reached = {key: (np.isfinite(f.dist[cells]) & (f.source[cells] >= 0)).tolist() for key, f in fields.items()}
+    # Per candidate the classes it takes a slopeline of: its own, then every other one whose field reaches its cell.
+    takes = [
+        [c.run_class, *(cls for cls in RUN_CLASS_ORDER if cls != c.run_class and reached[cls, c.pattern][k])]
+        for k, c in enumerate(cands)
     ]
+    walked = {
+        key: iter(
+            f.traces(
+                cells=np.asarray(
+                    [c.cell for c, t in zip(cands, takes, strict=True) for cls in t if (cls, c.pattern) == key],
+                    dtype=np.intp,
+                )
+            )
+        )
+        for key, f in fields.items()
+    }
+    return [[(next(walked[cls, c.pattern]), cls) for cls in t] for c, t in zip(cands, takes, strict=True)]
 
 
 def _trace_lengths(*, pg: PlanGrid, paths: list[NDArray[np.intp]]) -> list[float]:
@@ -3824,22 +3765,12 @@ def _holds(
         belt = (piece.run.xy, run_half(run=piece, rules=ctx.rules))
         others = [(braid.other, braid.other_half), *partners]
         apart = all(_one_piste_with(ctx=ctx, run=belt, other=o, gauge=gauge) is None for o in others)
-        return apart and _long_enough(piece=piece, branch=not meet or piece.start in merges)
+        # Long enough: a branch, a stretch to the run's end or one above from where the run left another line, between
+        # two pistes, is a piste of its own; a stretch above from a run's own start is long enough at any length.
+        branch = not meet or piece.start in merges
+        return apart and (not branch or not _no_branch(piece=piece))
     else:
         assert_never(piece)
-
-
-def _long_enough(*, piece: GenRun, branch: bool) -> bool:
-    """Whether a stretch is long enough: a branch is a piste of its own, a stretch above from a run's own start any.
-
-    A branch is a stretch to the run's end, or one above from where the run left another line, between two pistes.
-    """
-    if branch:
-        return not _no_branch(piece=piece)
-    elif not branch:
-        return True
-    else:
-        assert_never(branch)
 
 
 def _merge_node(*, ctx: Ctx, state: Merging, on: tuple[F64, float], k: int) -> Node:
@@ -4301,7 +4232,7 @@ def depends(*, ctx: Ctx, prop: Proposal) -> tuple[str, ...]:
     Returns:
         The ids of the proposals it depends on, in admission order.
     """
-    refs = _refs(prop=prop)
+    refs = node_refs(prop=prop)
     used = _closure(ctx=ctx, ids={p.id for p in ctx.proposals if refs & set(p.nodes)})
     alone = reaches_network(ctx=ctx, proposals=[*used, prop])
     if alone:
@@ -4419,15 +4350,6 @@ def _with_passing(*, ctx: Ctx, net: Network, sys: System, kept: tuple[GenRun, ..
 
 
 @dataclass(frozen=True, eq=False)
-class _Pick:
-    """The admission of a round: the proposal, the system it was built from and the type it is built as."""
-
-    prop: Proposal
-    origin: System
-    lift_type: LiftType
-
-
-@dataclass(frozen=True, eq=False)
 class _Admitting:
     """A round's admission: its networks, the cells its systems may newly serve and the typings."""
 
@@ -4436,20 +4358,19 @@ class _Admitting:
     memo: Typings  # the systems already built per type this round, extended in place
 
 
-def room(*, ctx: Ctx, net: Network) -> float:
-    """The number of lifts real domains hold on the lasso's skiable terrain that no run of the design served before.
+def room(*, ctx: Ctx) -> float:
+    """The number of lifts real domains hold on the lasso's terrain that no run of the design served before.
 
-    Real domains hold a learned number of lifts per skiable area, so the extension holds that many on the terrain it
-    is to serve, whatever the design already holds on the terrain its runs serve.
+    Real domains hold a learned number of lifts per area of their hull, every cell skiable or not, so the extension
+    holds that many on the lasso's terrain it is to serve, measured alike, whatever the design already serves.
 
     Args:
         ctx: The extension state.
-        net: The grown networks, whose run fields reach the skiable cells.
 
     Returns:
         The room, lifts.
     """
-    fresh = int(np.count_nonzero(net.skiable & ~ctx.served_before))
+    fresh = int(np.count_nonzero(~ctx.served_before))
     return ctx.rules.commonness.lifts_per_km2 * fresh * cell_km2(pg=ctx.pg)
 
 
@@ -4474,26 +4395,16 @@ def _ranked(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> tuple[list[t
         (system as pending, system as typed and rescored) best first, and every pending system that serves terrain.
     """
     extra = dict.fromkeys(GENERATABLE, 0)  # the round admits one system, so the mix counts the generated lifts alone
-    ranked: list[tuple[float, System, System]] = []
-    serving: list[System] = []
-    for s in pending:
-        opens = int(np.count_nonzero(s.near & adm.unserved))
-        if opens == 0:
-            continue
-        elif opens > 0:
-            serving.append(s)
-            t = retyped(ctx=ctx, sys=s, extra=extra, memo=adm.memo)
-            if t is not None:
-                ranked.append((t.score * opens / t.opens, s, replace(t, score=t.score * opens / t.opens, opens=opens)))
-            elif t is None:
-                pass  # the other case leaves everything as it is
-            else:
-                assert_never(t)
-        else:
-            msg = "unreachable: a system newly serves cells or none"
-            raise ValueError(msg)
+    counted = [(s, int(np.count_nonzero(s.near & adm.unserved))) for s in pending]
+    serving = [(s, opens) for s, opens in counted if opens > 0]
+    typed = [(s, opens, retyped(ctx=ctx, sys=s, extra=extra, memo=adm.memo)) for s, opens in serving]
+    ranked = [
+        (t.score * opens / t.opens, s, replace(t, score=t.score * opens / t.opens, opens=opens))
+        for s, opens, t in typed
+        if t is not None
+    ]
     order = sorted(ranked, key=lambda x: (x[2].lift.geo.lift_type == LAST_RESORT_TYPE, -x[0]))
-    return [(origin, sys) for _, origin, sys in order], serving
+    return [(origin, sys) for _, origin, sys in order], [s for s, _ in serving]
 
 
 def _leading_first(*, ctx: Ctx, ranked: list[tuple[System, System]]) -> Iterator[tuple[System, System]]:
@@ -4518,7 +4429,7 @@ def _leading_first(*, ctx: Ctx, ranked: list[tuple[System, System]]) -> Iterator
         yield from later
 
 
-def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> _Pick | None:
+def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> Proposal | None:
     """The best-scored system of the round that newly serves skiable cells and passes the SCC gate.
 
     A system whose top leads somewhere comes first (prune_dead_ends); one whose own run the SCC gate refuses waits for
@@ -4530,7 +4441,7 @@ def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> _Pick | None:
         adm: The round's admission.
 
     Returns:
-        The pick, or None when no system of the round passes.
+        The proposal of the system picked, or None when no system of the round passes.
     """
     ranked, left = _ranked(ctx=ctx, pending=pending, adm=adm)  # one no type admits waits for later
     for origin, sys in _leading_first(ctx=ctx, ranked=ranked):
@@ -4539,7 +4450,7 @@ def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> _Pick | None:
         if held is None:
             continue
         elif held is sys:
-            return _Pick(prop=_proposal_of(ctx=ctx, sys=sys), origin=sys, lift_type=sys.lift.geo.lift_type)
+            return _proposal_of(ctx=ctx, sys=sys)
         elif isinstance(held, System):
             return _best(ctx=ctx, pending=[*left, held], adm=adm)
         else:
@@ -4565,9 +4476,9 @@ def admit(*, ctx: Ctx, net: Network, systems: list[System]) -> int:
     pick = _best(ctx=ctx, pending=list(systems), adm=adm)
     if pick is None:
         return 0
-    elif isinstance(pick, _Pick):
-        ctx.proposals.append(pick.prop)
-        ctx.n_generated[pick.lift_type] += 1
+    elif isinstance(pick, Proposal):
+        ctx.proposals.append(pick)
+        ctx.n_generated[pick.lifts[0].geo.lift_type] += 1
         return 1
     else:
         assert_never(pick)
@@ -4628,12 +4539,12 @@ def _plan_round(*, ctx: Ctx, progress: Progress, first: bool, later: int) -> _Ro
             assert_never(first)
 
     net = network(ctx=ctx, design=design, report=fields_done)
-    if net is None or not in_room(ctx=ctx, room_lifts=room(ctx=ctx, net=net)):
+    if net is None or not in_room(ctx=ctx, room_lifts=room(ctx=ctx)):
         return None
     elif isinstance(net, Network):
         fields = net.fields
         cands = [c for (cls, pat), fld in fields.items() for c in candidates(ctx=ctx, fld=fld, pattern=pat, net=net)]
-        traces = [_traces(fields=fields, cand=c) for c in cands]
+        traces = _traces(fields=fields, cands=cands)
 
         def report(*, done: int, total: int) -> None:
             if first:
@@ -4763,14 +4674,9 @@ def ways_on(*, ctx: Ctx, model: Model, lift: Lift) -> int:
     return int(at_design) + int(np.count_nonzero(walked))
 
 
-def _refs(*, prop: Proposal) -> set[str]:
+def node_refs(*, prop: Proposal) -> set[str]:
     """Every node a proposal's runs and lifts end at."""
-    return (
-        {r.start for r in prop.runs}
-        | {r.end for r in prop.runs}
-        | {x.bottom for x in prop.lifts}
-        | {x.top for x in prop.lifts}
-    )
+    return {e for r in prop.runs for e in (r.start, r.end)} | {e for x in prop.lifts for e in (x.bottom, x.top)}
 
 
 def _sizes(*, proposals: list[Proposal]) -> dict[str, tuple[int, int]]:
@@ -4794,7 +4700,7 @@ def _survivors(*, ctx: Ctx, before: dict[str, tuple[int, int]]) -> list[Proposal
     whole: set[str] = set()  # the survivors that kept every lift and run
     for i in range(len(candidates)):
         p = candidates[i]  # by index: an earlier proposal that went may have handed it nodes
-        held = _refs(prop=p) <= known | set(p.nodes) and scc_gate(ctx=ctx, proposals=[*ctx.proposals, p])
+        held = node_refs(prop=p) <= known | set(p.nodes) and scc_gate(ctx=ctx, proposals=[*ctx.proposals, p])
         if not held:
             _hand_on(proposals=candidates, i=i)
             continue
@@ -4828,7 +4734,7 @@ def _hand_on(*, proposals: list[Proposal], i: int) -> None:
     """
     left = dict(proposals[i].nodes)
     for j in range(i + 1, len(proposals)):
-        used = {n: v for n, v in left.items() if n in _refs(prop=proposals[j])}
+        used = {n: v for n, v in left.items() if n in node_refs(prop=proposals[j])}
         proposals[j] = replace(proposals[j], nodes={**proposals[j].nodes, **used})
         left = {n: v for n, v in left.items() if n not in used}
 
@@ -5022,13 +4928,13 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
     slopes = []
     for k, gr in enumerate(p.runs):
         m = gr.run.m
-        w = gen_widths(runs=(gr,), rules=rules)[0]
+        w = run_widths(cross={"w": m.cross}, classes={"w": gr.run.label}, runs=rules.runs)["w"]
         slopes.append(
             {
                 "id": slope_id(proposal_id=p.id, k=k),
                 "class": gr.run.label.value,
                 "coords": state.ll(a=np.column_stack((gr.lonlat, m.z))),
-                "width": [state.r(x=w.item(i), nd=1) for i in range(len(w))],
+                "width": state.rounded(a=w, nd=1),
                 "stats": {
                     "length": state.r(x=m.length, nd=0),
                     "drop": state.r(x=m.drop, nd=0),
@@ -5049,7 +4955,6 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
                     "length": state.r(x=g.length, nd=0),
                     "rise": state.r(x=g.rise, nd=0),
                     "capacity": state.r(x=gl.capacity.capacity, nd=0),
-                    "cabin": gl.capacity.cabin,
                 },
                 "notes": notes,
                 # A proposal lays out no pylons before it is accepted, so the missing-layout warning is not its own.

@@ -746,14 +746,13 @@ export const forestTrees = ({ cells, at, heightAt, clearings }) => {
   );
 };
 
-// CHOICE drawing: on the open ground beside the forest, never on water, a rock stands on this share of the mask's pixels and a bush on this share below this height, m, each at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high and as wide, a bush a quarter of a tree's height high and twice as wide, and each reaches this share of its height into the drawn terrain.
+// CHOICE drawing: on the open ground beside the forest, never on water, a rock stands on this share of the mask's pixels and a bush on this share below this height, m, each at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
 export const OPEN_LOOK = Object.freeze({
   rockShare: 0.04,
   bushShare: 0.06,
   bushBelowM: 2300,
   rockLow: 0.33,
   bushHeight: 0.25,
-  bushWidth: 2,
   sinkShare: 0.2,
 });
 // The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, the height of the tree it is sized by, its own share of that and its turn.
@@ -815,20 +814,19 @@ export const openGround = ({ cells, at, heightAt, clearings }) => {
   /**
    * The things of one kind, placed.
    * @param {OpenThing["kind"]} kind - the kind
-   * @param {number} width - their width as a share of their height
    * @returns {Placed} the things
    */
-  const placed = (kind, width) =>
+  const placed = (kind) =>
     placedOf(
       things
         .filter((thing) => thing.kind === kind && (kind === "rock" || thing.ground < OPEN_LOOK.bushBelowM))
         .map(({ lon, lat, height, turn, ground }) => ({
           at: [lon, lat, ground - OPEN_LOOK.sinkShare * height],
-          scale: [height * width, height * width, height * (1 + OPEN_LOOK.sinkShare)],
+          scale: [height, height, height * (1 + OPEN_LOOK.sinkShare)],
           yaw: turn,
         })),
     );
-  return { rocks: placed("rock", 1), bushes: placed("bush", OPEN_LOOK.bushWidth) };
+  return { rocks: placed("rock"), bushes: placed("bush") };
 };
 
 // --- the lakes ----------------------------------------------------------------------------------------------------

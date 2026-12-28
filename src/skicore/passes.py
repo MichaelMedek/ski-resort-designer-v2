@@ -50,7 +50,7 @@ def _ways(*, graph: SkiGraph) -> tuple[I64, I64, I64, I64]:
     Returns:
         The tails and heads of every way, and each walk's two ends in graph nodes, -1 for a slope edge.
     """
-    slope = np.asarray([k == EdgeKind.SLOPE for k in graph.edge_kind], dtype=np.bool_)
+    slope = graph.of_kind(kinds=(EdgeKind.SLOPE,))
     links = np.asarray(graph.hub_links, dtype=np.int64).reshape(-1, 3)
     rule = np.asarray([k == WalkKind.RULE for k in graph.hub_kinds], dtype=np.bool_)
     a, b, both = links[rule, 0], links[rule, 1], links[rule, 2].astype(np.bool_)
@@ -62,7 +62,7 @@ def _ways(*, graph: SkiGraph) -> tuple[I64, I64, I64, I64]:
 
 def _reach(*, graph: SkiGraph, ways: tuple[I64, I64], cut: Arr) -> Arr:
     """Per station riders leave a lift at and station riders board one at, whether the uncut ways lead to it."""
-    ride = np.asarray([k in RIDES for k in graph.edge_kind], dtype=np.bool_)
+    ride = graph.of_kind(kinds=RIDES)
     leave, board = np.unique(graph.edge_v[ride]), np.unique(graph.edge_u[ride])
     tails, heads = ways
     adj = adjacency(n=graph.n_nodes, u=tails[~cut], v=heads[~cut])
@@ -84,7 +84,7 @@ def needed_by_lifts(*, graph: SkiGraph, nodes: list[str]) -> frozenset[str]:
     tails, heads, end_a, end_b = _ways(graph=graph)
     at = np.asarray([graph.index(node_id=n) for n in nodes], dtype=np.int64)
     walked = (np.isin(end_a, at) | np.isin(end_b, at)) & (end_a >= 0)
-    tried = any(k in RIDES for k in graph.edge_kind) and bool(np.any(walked))
+    tried = bool(np.any(graph.of_kind(kinds=RIDES))) and bool(np.any(walked))
     if not tried:
         return frozenset()  # no lift a walk joins, or no walk at the nodes: every node goes
     elif tried:

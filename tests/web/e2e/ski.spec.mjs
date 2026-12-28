@@ -334,9 +334,10 @@ const placesWhileLoading = async (page) =>
       const places = [];
       await new Promise((resolve) => {
         const poll = () => {
-          if (card.hidden) {
+          const isGone = card.hidden === true;
+          if (isGone) {
             resolve(places);
-          } else if (!card.hidden) {
+          } else if (!isGone) {
             places.push([...harnessApp.skier.skier().at]);
             requestAnimationFrame(poll);
           } else {
@@ -404,8 +405,11 @@ test("left and right only turn the skier, forward pushes it on, backward brakes 
   expect(Math.abs(pushed.velocity - PUSH_M_S)).toBeLessThan(PUSH_NEAR_M_S);
   expect(pushed.heading).toBe(left.heading);
   await holdKey(page, "ArrowDown");
-  await holdKey(page, "KeyS");
+  // Regression: read after its release, the stop raced gravity on the slope, which sets the skier off again at once.
+  await page.keyboard.down("KeyS");
+  await pause(page, HOLD_MS);
   expect((await skierNow(page)).velocity).toBe(0);
+  await page.keyboard.up("KeyS");
   await pause(page, HOLD_MS);
   expect((await skierNow(page)).heading).toBe(left.heading);
   await expectHealthy(page, errors);
@@ -521,12 +525,16 @@ const liftOf = (state, id) =>
     `the lift ${id}`,
   );
 
+// A start at a node views the node from this zoom first.
+const START_ZOOM = 15;
+
 /**
- * Start the skier at a node and wait until its scene has loaded behind the loading screen.
+ * Start the skier at a node, with the node in view, and wait until its scene has loaded behind the loading screen.
  * @param {Page} page - the app page
  * @param {PlannerNode} node - the node
  */
 const startAtNode = async (page, node) => {
+  await viewAndSettle(page, { center: [node.lon, node.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
   await enterMode(page, "🏂 Ski");
   const scenes = await sceneCount(page);
   await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
@@ -754,10 +762,18 @@ test("a guest boarding an aerial tram at its bottom or its top rides the next ca
     "the Piz Val Grondabahn",
   );
   expect(tram.type).toBe("aerial_tram");
+  // Owner rule: a blue or red way leads from its top back to its bottom, so it rides up only until ✏️ Edit sets it to
+  // ride down; only then does its top offer it going down.
+  expect(tram.rides_down).toBe(false);
+  const [midLon, midLat] = itemAt(tram.cable, Math.floor(tram.cable.length / 2));
+  await viewAndSettle(page, { center: [midLon, midLat], zoom: 14, pitch: 0, bearing: 0 });
+  await setRidesDown(page, tram, true);
   const bottom = found(
     state.nodes.find((node) => node.id === tram.bottom),
     "the tram's bottom",
   );
+  // The edit framed the tram's line; the start is clicked with its bottom in view.
+  await viewAndSettle(page, { center: [bottom.lon, bottom.lat], zoom: 14, pitch: 0, bearing: 0 });
   await enterMode(page, "🏂 Ski");
   await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
   await waitCameraRest(page);
@@ -794,15 +810,14 @@ test("a guest boarding an aerial tram at its bottom or its top rides the next ca
   await expectHealthy(page, errors);
 });
 
-// The Zugspitze fixture's chairlift and aerial tram the countdowns are read on; each start is viewed from this zoom, a chair is boarded once the next one leaves at least this share of their gap later, so the guest waits several whole seconds, and the ride is shown once its carrier has been under way this long, s.
+// The Zugspitze fixture's chairlift and aerial tram the countdowns are read on; a chair is boarded once the next one leaves at least this share of their gap later, so the guest waits several whole seconds, and the ride is shown once its carrier has been under way this long, s.
 const COUNTDOWN_CHAIR = "Sonnenkar";
 const COUNTDOWN_TRAM = "Zugspitz-Gletscherbahn";
-const START_ZOOM = 15;
 const JUST_LEFT = 0.75;
 const UNDER_WAY_S = 1;
-// A drawn frame is read shrunk to this many pixels a side; the colour values of a frame that shows the scene spread by more than this, out of 255, where a cleared view or one a single roof fills hardly spread at all.
+// A drawn frame is read shrunk to this many pixels a side; the colour values of a frame that shows the scene spread by more than this, out of 255: a correct frame spreads by some 13 at the least, the dim inside of a tram's bottom hall, while a view a roof fills or one of bare snow below a lost cabin spreads by 1 to 5.
 const FRAME_PX = 32;
-const SCENE_SPREAD = 15;
+const SCENE_SPREAD = 8;
 
 /**
  * A reading at one frame the map draws: the simulated clock, when the ride's carrier departs and the panel's countdown text, both none while the guest skis, how high the camera stands above the shown ground, m, and how far the frame's colour values spread, their standard deviation out of 255.
@@ -880,18 +895,6 @@ const expectSceneInView = ({ ride, readings }) => {
     expect(now.clearance, when).toBeGreaterThan(0);
     expect(now.spread, when).toBeGreaterThan(SCENE_SPREAD);
   }
-};
-
-/**
- * Start the guest at a node in 🏂 Ski, with the node in view.
- * @param {Page} page - the app page
- * @param {PlannerNode} node - the node
- */
-const startAtNode = async (page, node) => {
-  await viewAndSettle(page, { center: [node.lon, node.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
-  await enterMode(page, "🏂 Ski");
-  await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
-  await waitCameraRest(page);
 };
 
 /**
@@ -1069,7 +1072,7 @@ test("while a guest waits for a chairlift or an aerial tram and rides it, the pa
   await expectHealthy(page, errors);
 });
 
-// The speed slider's paused stop and its real time; a drag across a quarter of the map turns the ride view, from out beside the rope, by more than this, degrees; a signpost's foot stands this near the snow drawn under it, m.
+// The speed slider's paused stop and its real time; a drag across a quarter of the map turns the view of a riding guest by more than this, degrees; a signpost's foot stands this near the snow drawn under it, m.
 const PAUSED = "×0";
 const REAL_TIME = "×1";
 const RIDE_TURN_DEG = 30;

@@ -555,12 +555,6 @@ def test_no_planning_value_in_rules_is_hand_set(rel: str) -> None:
     assert not bad, f"{rel}: {bad}"
 
 
-def test_the_fit_starts_from_no_hand_set_planning_value() -> None:
-    """The calibration defaults hold only start values of the fit, which the fit replaces."""
-    defaults = json.loads((ROOT / "scripts" / "calibration_defaults.json").read_text(encoding="utf-8"))
-    assert not [k for k, v in defaults.items() if HAND_SET.search(v["objective"])]
-
-
 def test_every_choice_constant_is_architecture_or_protocol() -> None:
     """A CHOICE tag in the constants module names an architecture or protocol value, never a planning value."""
     lines = (SRC / "constants.py").read_text(encoding="utf-8").splitlines()

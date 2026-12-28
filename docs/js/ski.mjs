@@ -641,15 +641,7 @@ const stripIndex = (bands, at) => {
     };
     for (const x of squares(strip.x0, strip.x1)) {
       for (const y of squares(strip.y0, strip.y1)) {
-        const key = squareKey(x, y);
-        const filed = index.get(key);
-        if (filed === undefined) {
-          index.set(key, [strip]);
-        } else if (Array.isArray(filed)) {
-          filed.push(strip);
-        } else {
-          throw unreachable(filed);
-        }
+        memo(index, squareKey(x, y), () => []).push(strip);
       }
     }
   }
@@ -1453,7 +1445,7 @@ export const carrierPlacesNear = (lift, clock, { at, reach }) => {
  * @param {number} s - metres from the bottom station
  * @returns {number} degrees, negative where it falls
  */
-export const ropeClimbAt = (lift, s) => {
+const ropeClimbAt = (lift, s) => {
   const length = itemAt(lift.along, -1);
   const [a, b] = [Math.max(s - HEAD_SLOPE_M, 0), Math.min(s + HEAD_SLOPE_M, length)];
   const rise = pointAt(lift.cable, lift.along, b).at[2] - pointAt(lift.cable, lift.along, a).at[2];
@@ -1680,6 +1672,25 @@ export const countdownOf = ({ lift, departs }, clock) => {
   } else {
     throw unreachable(hasLeft);
   }
+};
+
+// CHOICE controls: a guest alighting stands this far inside its station's level platform, from its side and from its front, m.
+const ALIGHT_INSET_M = 1;
+
+/**
+ * Where a guest alights from its ride: at rest on the level platform of the station it arrives at, beside its exit, the front the line leaves the station by, on its carrier's side, facing out of the station along the line; never on the steep ground beyond the platform, where it would slide off.
+ * @param {Ride} ride - the ride
+ * @returns {Along} the place and the heading out of the station
+ */
+export const alightingOf = ({ lift, down, strand }) => {
+  const station = itemAt(stationsOf(lift), 1 - Number(down));
+  // The carrier comes in on its strand's side of the line, which a top station, facing back down the line, sees mirrored.
+  const side = strand * (2 * Number(down) - 1);
+  const { half, front } = station.plan;
+  return {
+    at: stationPoint(station, { x: side * (half - ALIGHT_INSET_M), y: front - ALIGHT_INSET_M }),
+    heading: station.heading,
+  };
 };
 
 /**

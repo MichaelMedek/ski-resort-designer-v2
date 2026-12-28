@@ -231,15 +231,18 @@ export const advanced = (stages, bar, stage, pct) => {
  */
 export const createProgress = (element) => {
   /**
-   * The operation's stages, the bar's value and the furthest step reached; neither ever goes back.
-   * @type {{stages: ReadonlyArray<Stage>, value: number, reached: number}}
+   * The operation's number on this bar, its stages, the bar's value and the furthest step reached; neither ever goes back within one operation.
+   * @type {{operation: number, stages: ReadonlyArray<Stage>, value: number, reached: number}}
    */
-  const run = { stages: [], value: 0, reached: 0 };
+  const run = { operation: 0, stages: [], value: 0, reached: 0 };
   const bar = requireElement(element, "progress", HTMLProgressElement);
   const steps = requireElement(element, "[data-steps]", HTMLElement);
   const slow = requireElement(element, "[data-slow]", HTMLElement);
   return {
     start(list) {
+      // Each operation is numbered on the card, so the end-to-end tests tell apart two operations that follow each other within one frame, as when leaving 🏂 Ski by a search ends the scene's loading and starts the search's.
+      run.operation += 1;
+      element.dataset["operation"] = String(run.operation);
       run.stages = list;
       run.value = 0;
       run.reached = 0;

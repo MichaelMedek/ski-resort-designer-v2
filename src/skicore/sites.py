@@ -1,12 +1,13 @@
 # Copyright (c) 2026 Michael Medek
 """The ground a lift station stands on, measured alike on real stations and on proposed ones.
 
-A site is the terrain within the link distance, rock the ground steeper than any real run crosses; a site beyond every
-real station of its role, or not loaded, is not buildable, and within that support commonness ranks it.
+A site is the terrain within the site radius, rock the ground steeper than any real run crosses; a site whose steepest
+ground or relief lies beyond every real station of its role, or not loaded, is not buildable, and within that support
+commonness ranks it. Its share of rock has no learned table: it marks a rocky crest at plan time.
 """
 
 from dataclasses import dataclass
-from typing import assert_never
+from typing import Final, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -19,6 +20,10 @@ from skicore.rules import Rules
 from skicore.terrain import ARCSEC_PER_DEG, CELL_NS_M, DemWindow, to_cell
 
 Ints = NDArray[np.intp]
+# ENG, theory: the place radius. The grid resolves no relief between two points closer than one north-south post
+# spacing (W sampling theorem), so they stand on one place: a station's site, and a summit or a valley floor, are read
+# within it, alike by learning and by the planner.
+PLACE_M: Final = CELL_NS_M
 
 
 def disc_cells(*, lonlat: F64, radius: float) -> tuple[Ints, Ints]:
@@ -72,18 +77,16 @@ def cell_grades(*, window: DemWindow, i: Ints, j: Ints, lat: F64 | float) -> F64
 class Sites:
     """The site measures of stations, one value per station each; NaN where a site's ground is not loaded."""
 
-    steepest: F64  # the steepest grade of the ground within the link distance, %
-    relief: F64  # how far the highest ground within the link distance rises above the station, m
-    rock: F64  # the share of that ground steeper than any real run crosses
+    steepest: F64  # the steepest grade of the ground within the site, %
+    relief: F64  # how far the highest ground within the site rises above the station, m
+    rock: F64  # the share of that ground steeper than any real run crosses, read only for a rocky crest
 
     def of(self, *, measure: SiteMeasure) -> F64:
-        """One measure of every station."""
+        """One learned measure of every station."""
         if measure == SiteMeasure.STEEPEST:
             return self.steepest
         elif measure == SiteMeasure.RELIEF:
             return self.relief
-        elif measure == SiteMeasure.ROCK:
-            return self.rock
         else:
             assert_never(measure)
 
@@ -112,7 +115,7 @@ def site_measures(*, window: DemWindow, lonlat: F64, z: F64, radius: float, rock
         window: The loaded DEM window.
         lonlat: (n, 2) stations.
         z: Their heights, m.
-        radius: The site radius, the link distance, m.
+        radius: The site radius, m.
         rock_grade: The steepest grade a real run crosses, %.
     """
     col, row = to_cell(lon=lonlat[:, 0], lat=lonlat[:, 1])

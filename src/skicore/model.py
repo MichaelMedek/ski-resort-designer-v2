@@ -301,15 +301,15 @@ def frozen_map(*, d: dict[K, V]) -> Mapping[K, V]:
     return MappingProxyType(dict(sorted(d.items())))
 
 
-def _referenced(*, nodes: dict[str, Node], used: set[str]) -> dict[str, Node]:
-    """The nodes a slope or lift references: an unreferenced node is no node; most edits leave none behind."""
-    unreferenced = bool(nodes.keys() - used)
-    if unreferenced:
-        return {k: v for k, v in nodes.items() if k in used}
-    elif not unreferenced:
-        return nodes
+def successor(*, ref: str, renames: Mapping[str, str]) -> str:
+    """The node a reference names once nodes are replaced: the node that replaced it, else itself."""
+    replaced = ref in renames
+    if replaced:
+        return renames[ref]
+    elif not replaced:
+        return ref
     else:
-        assert_never(unreferenced)
+        assert_never(replaced)
 
 
 def empty_model(*, alpinfans_version: str) -> Model:
@@ -391,7 +391,7 @@ class Builder:
             return Model(
                 alpinfans_version=self.alpinfans_version,
                 resort_ids=tuple(self.resort_ids),
-                nodes=frozen_map(d=_referenced(nodes=self.nodes, used=used)),
+                nodes=frozen_map(d={k: v for k, v in self.nodes.items() if k in used}),  # an unreferenced node is none
                 slopes=frozen_map(d=self.slopes),
                 lifts=frozen_map(d=self.lifts),
                 deleted=tuple(self.deleted),
