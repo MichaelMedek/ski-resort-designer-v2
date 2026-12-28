@@ -165,6 +165,45 @@ export async function waitLandscapes(page, count) {
 }
 
 /**
+ * The number of ski scenes loaded behind their loading screen, the scene counter on <body>, none before the first.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} the number of scenes loaded
+ */
+export const sceneCount = async (page) =>
+  page.evaluate(() => {
+    const shown = document.body.dataset["scenes"];
+    if (shown === undefined) {
+      return 0;
+    } else if (typeof shown === "string") {
+      return Number(shown);
+    } else {
+      throw new Error("unreachable: the scene counter is shown or not");
+    }
+  });
+
+/**
+ * Wait until the ski scene has loaded `count` scenes behind its loading screen, or the app has crashed: the scene counter on <body>.
+ * @param {Page} page - the app page
+ * @param {number} count - the number of scenes to wait for
+ */
+export async function waitScenes(page, count) {
+  await page.waitForFunction(
+    (wanted) => {
+      const crash = document.querySelector("#crash");
+      if (!(crash instanceof HTMLElement)) {
+        throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        return Number(document.body.dataset["scenes"]) >= wanted || crash.hidden === false;
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
+      }
+    },
+    count,
+    { timeout: ACTION_MS },
+  );
+}
+
+/**
  * Wait until the planner has named the objects of `count` accepts or loads, or the app has crashed: the naming counter on <body>.
  * @param {Page} page - the app page
  * @param {number} count - the number of namings to wait for
@@ -235,8 +274,17 @@ export async function openApp(page, { overrides, hfRoot }) {
   const hf = await installRoutes(page.context(), { hfRoot, overrides });
   await page.addInitScript(instrument);
   await page.goto("./");
-  await waitDone(page, 1);
+  await booted(page);
   await expect(page.locator("#crash")).toBeHidden();
+  return { errors, dialogs, hf };
+}
+
+/**
+ * Wait until a page that started anew has booted, its kept design restored, or has crashed, and hand the tests the app's read-only handle.
+ * @param {Page} page - the app page, which started anew
+ */
+export async function booted(page) {
+  await waitDone(page, 1);
   // Booting parses the map libraries; the 200 ms budget holds from here on, while the planner works. Wait predicates must be synchronous, so the app's read-only handle is kept on the page's global object for them.
   await page.evaluate(async (specifier) => {
     const harness =
@@ -250,7 +298,6 @@ export async function openApp(page, { overrides, hfRoot }) {
       (await loading);
     harness.harnessApp = main.app;
   }, "./js/main.mjs");
-  return { errors, dialogs, hf };
 }
 
 /**

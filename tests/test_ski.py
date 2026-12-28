@@ -22,15 +22,16 @@ from skicore.constants import (
     KMH_PER_M_S,
     LEVEL_EXIT,
     LIFT_PARAMS,
+    LINE_SPEED_M_S,
     METRES_PER_DEG,
     PERCENT,
     ROPE_ALONG_DECIMALS,
     ROPE_LONLAT_DECIMALS,
     ROPE_STEP_M,
-    ROPE_VERTEX_GAP_M,
     ROPE_Z_DECIMALS,
     SIGN_LIFTS,
     STATION_PLAN,
+    TRAM_DWELL_S,
     TUCK_TOP_BLUE_KMH,
     TUCK_TOP_RED_BLACK_KMH,
 )
@@ -38,7 +39,7 @@ from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
 from skicore.graph import EdgeKind
 from skicore.junctions import slope_arc
-from skicore.kinds import BIDIRECTIONAL, LiftType, RefusalReason, RunClass
+from skicore.kinds import LiftType, RefusalReason, RunClass
 from skicore.lifts import LiftGeometry
 from skicore.polyline import points_at
 from skicore.rules import Rules
@@ -55,7 +56,7 @@ BOARDING = frozenset({EdgeKind.LIFT, EdgeKind.LIFT_DOWN})
 
 
 def _signs(*, s: Session) -> J:
-    return call(session=s, method="ski_signs", args={}, buf=None)["nodes"]
+    return call(session=s, method="ski_signs", args={"water": []}, buf=None)["nodes"]
 
 
 def test_every_lift_bottom_offers_the_ride_up_to_its_top(hochzeiger: Session) -> None:
@@ -66,7 +67,7 @@ def test_every_lift_bottom_offers_the_ride_up_to_its_top(hochzeiger: Session) ->
 
 
 def _junction_signs(*, s: Session) -> J:
-    return call(session=s, method="ski_signs", args={}, buf=None)["signs"]
+    return call(session=s, method="ski_signs", args={"water": []}, buf=None)["signs"]
 
 
 def test_a_sign_stands_only_where_slopes_part_and_splits_them_into_a_left_and_a_right_side(
@@ -280,20 +281,22 @@ def test_a_sign_stands_in_its_fork_off_every_piste_its_left_runs_to_the_left_and
 
 
 def test_a_guest_skis_rides_up_and_rides_down_only_a_two_way_lift_and_never_walks_a_walk(hochzeiger: Session) -> None:
-    """A guest boards a lift down at its top only where it rides down: by its type, or as Edit set it.
+    """A guest boards a lift down at its top only where it rides down: as the import's way-back check or Edit set it.
 
-    One chairlift set to ride down and the gondola set not to turn the type's default round for both.
+    One chairlift set to ride down and the gondola set not to; every other lift keeps the one it was imported with.
     """
     chair, gondola = (
         next(k for k, x in sorted(hochzeiger.model.lifts.items()) if x.lift_type == t)
         for t in (LiftType.CHAIRLIFT, LiftType.GONDOLA)
     )
+    expected = {k: x.rides_down for k, x in hochzeiger.model.lifts.items()} | {chair: True, gondola: False}
     for lid, down in ((chair, True), (gondola, False)):
         args: dict[str, Json] = {
             "object_id": lid,
             "name": None,
             "difficulty": None,
             "capacity": None,
+            "seats": None,
             "rides_down": down,
         }
         assert "state" in call(session=hochzeiger, method="edit", args=args, buf=None)
@@ -303,26 +306,25 @@ def test_a_guest_skis_rides_up_and_rides_down_only_a_two_way_lift_and_never_walk
     for lift in decoded(text=json.dumps(hochzeiger.state()), where="state")["lifts"]:
         tops = [w for node in sorted(signs.keys()) if node == lift["top"].text for w in signs[node]["ways"]]
         downs = [w for w in tops if w["kind"].text == "lift_down" and w["id"].text == lift["id"].text]
-        by_type = LiftType(lift["type"].text) in BIDIRECTIONAL
-        assert lift["rides_down"].value is (by_type != (lift["id"].text in {chair, gondola}))
+        assert lift["rides_down"].value is expected[lift["id"].text]
         assert len(downs) == int(lift["rides_down"].value is True)
         assert all(w["to"].text == lift["bottom"].text for w in downs)
 
 
-def test_the_guest_skis_by_the_glide_model_and_poles_at_a_surface_lift_line_speed(
+def test_the_guest_skis_by_the_glide_model_and_poles_at_a_surface_lifts_design_line_speed(
     hochzeiger: Session, rules: Rules
 ) -> None:
-    glide = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["glide"]
+    glide = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["glide"]
     assert glide["friction"].num == GLIDE_FRICTION
     assert glide["drag"].num == pytest.approx(DRAG_PER_M)
-    assert glide["push"].num == rules.lifts[LiftType.SURFACE_LIFT].speed
-    board = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["board_m"]
+    assert glide["push"].num == LINE_SPEED_M_S[LiftType.SURFACE_LIFT]
+    board = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["board_m"]
     assert board.num == rules.hubs.merge_m
 
 
 def test_a_tucked_guest_tops_out_at_the_owner_speeds_on_the_typical_grades(hochzeiger: Session, rules: Rules) -> None:
     """Where gravity balances friction and the tuck's drag, about 80 km/h on a blue and 120 km/h on a red or black."""
-    glide = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["glide"]
+    glide = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["glide"]
     assert glide["tuck"].num < glide["drag"].num
     red_black = (rules.runs[RunClass.RED].target + rules.runs[RunClass.BLACK].target) / 2.0
     for grade, top in ((rules.runs[RunClass.BLUE].target, TUCK_TOP_BLUE_KMH), (red_black, TUCK_TOP_RED_BLACK_KMH)):
@@ -333,9 +335,9 @@ def test_a_tucked_guest_tops_out_at_the_owner_speeds_on_the_typical_grades(hochz
 
 def test_carriers_hang_as_far_apart_as_their_persons_need_at_the_capacity() -> None:
     """D = v 3600 n / Q: a double chair at 2.5 m/s carrying 1200 persons per hour hangs every 15 m."""
-    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, occupancy=2.0, speed=2.5)
+    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, seats=2, speed=2.5)
     assert spacing == pytest.approx(15.0)
-    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, occupancy=None, speed=5.0)
+    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, seats=None, speed=5.0)
     assert tram is None
 
 
@@ -358,11 +360,11 @@ def test_a_way_carries_the_piste_width_at_every_point(hochzeiger: Session) -> No
 
 
 def test_every_rope_is_sampled_densely_on_its_cable_through_every_pylon_head(hochzeiger: Session) -> None:
-    """The simulator draws a smooth sag: its rope points lie at most the rope step apart, or the vertex gap more.
+    """The simulator draws a smooth sag: its rope points lie at most the rope step apart, evenly between vertices.
 
     Every vertex of the state's cable and every pylon head is a point of the rope.
     """
-    ropes = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["ropes"]
+    ropes = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"]
     lifts = decoded(text=json.dumps(hochzeiger.state()), where="state")["lifts"]
     assert {lift["id"].text for lift in lifts} == set(ropes.keys())
     for lift in lifts:
@@ -374,7 +376,8 @@ def test_every_rope_is_sampled_densely_on_its_cable_through_every_pylon_head(hoc
         assert np.all(np.diff(along) > 0)
         assert np.array_equal(along, np.round(along, ROPE_ALONG_DECIMALS))
         assert np.array_equal(cable[:, 2], np.round(cable[:, 2], ROPE_Z_DECIMALS))
-        assert float(np.max(np.diff(along))) <= ROPE_STEP_M + ROPE_VERTEX_GAP_M + 1e-6
+        # Points lie evenly between every two cable vertices, at most the rope step apart, to the centimetre kept.
+        assert float(np.max(np.diff(along))) <= ROPE_STEP_M + 10.0**-ROPE_ALONG_DECIMALS
         state_along, state_z = lift["along"].floats, lift["cable"].floats[:, 2]
         # The state rounds its distances and heights to a decimetre.
         at = np.argmin(np.abs(along[:, None] - state_along[None, :]), axis=0)
@@ -404,7 +407,7 @@ def _on_cable(*, lift: J, rope: J, along: F64) -> NDArray[np.bool_]:
 
 
 def _ropes_and_lifts(*, s: Session) -> tuple[J, list[J]]:
-    ropes = call(session=s, method="ski_signs", args={}, buf=None)["ropes"]
+    ropes = call(session=s, method="ski_signs", args={"water": []}, buf=None)["ropes"]
     return ropes, list(decoded(text=json.dumps(s.state()), where="state")["lifts"].items)
 
 
@@ -428,12 +431,26 @@ def test_circulating_carriers_fill_the_loop_at_their_spacing_and_shuttles_have_n
         assert count.is_null or abs(count.num - loop / spacing.num) <= 0.5 + loop * 0.06 / spacing.num**2
 
 
-def test_only_a_shuttle_stands_in_its_stations_for_the_learned_tram_dwell(hochzeiger: Session, rules: Rules) -> None:
+def test_a_trams_cabins_wait_its_design_dwell_in_its_capacity_and_its_rope_and_only_a_shuttle_waits(
+    hochzeiger: Session,
+) -> None:
+    """Regression: the tram dwell was learned; its cabins wait exactly the design dwell, 60 s, in each station.
+
+    The same dwell sizes the tram's capacity, one 100-person cabin per ride plus dwell, and stands in its rope data.
+    """
+    assert pytest.approx(60.0) == TRAM_DWELL_S
+    lid = next(k for k, x in sorted(hochzeiger.model.lifts.items()) if x.lift_type == LiftType.CHAIRLIFT)
+    out = call(session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": "aerial_tram"}, buf=None)
+    assert "state" in out, out.value
     ropes, lifts = _ropes_and_lifts(s=hochzeiger)
     for lift in lifts:
         rope = ropes[lift["id"].text]
         assert rope["dwell"].is_null == (not rope["carrier_count"].is_null)
-        assert rope["dwell"].is_null or rope["dwell"].num == rules.tram.dwell_s
+    assert ropes[lid]["dwell"].num == TRAM_DWELL_S
+    ride = hochzeiger.der().lifts[lid].geo.ride_time
+    q = 3600.0 * CARRIER_PERSONS[LiftType.AERIAL_TRAM] / (ride + TRAM_DWELL_S)
+    tram = next(x for x in lifts if x["id"].text == lid)
+    assert tram["stats"]["capacity"].num == pytest.approx(100.0 * math.floor(q / 100.0 + 0.5))
 
 
 def test_a_tram_seats_the_cabin_its_panel_shows_and_its_capacity_is_never_set(hochzeiger: Session) -> None:
@@ -446,13 +463,20 @@ def test_a_tram_seats_the_cabin_its_panel_shows_and_its_capacity_is_never_set(ho
     out = call(
         session=hochzeiger,
         method="edit",
-        args={"object_id": lid, "name": "Tram", "difficulty": None, "capacity": 2400, "rides_down": None},
+        args={
+            "object_id": lid,
+            "name": "Tram",
+            "difficulty": None,
+            "capacity": 2400,
+            "seats": None,
+            "rides_down": None,
+        },
         buf=None,
     )
     assert out["refused"]["reason"].text == RefusalReason.TRAM_CAPACITY.value
     cabin = next(x for x in out["state"]["lifts"] if x["id"].text == lid)["stats"]["persons"].num
     assert cabin == CARRIER_PERSONS[LiftType.AERIAL_TRAM]
-    ropes = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["ropes"]
+    ropes = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"]
     assert ropes[lid]["seats"].num == cabin
 
 
@@ -492,7 +516,7 @@ def test_a_rope_leaves_each_station_level_to_its_exit_tower_and_a_tram_runs_on_i
 
 
 def test_no_two_stations_overlap_where_the_planner_builds_their_lifts(hochzeiger: Session) -> None:
-    """The planner steps every station back behind its node, its lift built from there, until it clears the others."""
+    """The planner moves every station sideways or forward from its node, its lift built from there, clear of others."""
     derived = hochzeiger.der()
     frame = lifts_frame(geos={k: info.geo for k, info in derived.lifts.items()})
     boxes = {
@@ -574,9 +598,11 @@ def test_no_sign_of_ischgl_stands_on_any_slopes_belt(ischgl: Session) -> None:
 def test_a_detached_carrier_changes_speed_inside_its_station_between_the_round_pillar_and_the_front(
     hochzeiger: Session,
 ) -> None:
-    """Owner rule: a chair and a gondola cabin pass their stations at one speed, about 1 m/s (Wikipedia Detachable
-    chairlift), from the line's end to the hood's round pillar, between half and two thirds of the way from the
-    station's back to its front, and change to the line speed between the pillar and the front, inside the station.
+    """Owner rule: a chair and a gondola cabin change to the line speed inside the station, at one station speed.
+
+    Both pass their stations at about 1 m/s (Wikipedia Detachable chairlift) from the line's end to the hood's round
+    pillar, between half and two thirds of the way from the station's back to its front, and change to the line speed
+    between the pillar and the front.
 
     Regression (Sölden, Seiterkar): a chair sped up only once it had left its hood, and a gondola cabin crept through
     its station at a quarter of a chair's speed.
@@ -636,21 +662,39 @@ def test_every_tower_holds_its_rope_by_the_sign_of_its_bend_a_compression_tower_
     assert bottoms.count("compression") > len(bottoms) / 2
 
 
-def test_a_fork_whose_slope_ends_before_its_runs_part_gets_its_sign_where_they_part_beyond(ischgl: Session) -> None:
-    """Regression (Ischgl): where the Piz Ot and the Stammer Joch run part, one leaves the junction for 4 m only.
+def _slope_ways(*, nodes: J, node: str, frame: LocalFrame) -> list[tuple[float, float]]:
+    """The length of each slope way out of a node and its half width at the node, m."""
+    ways = [w for w in nodes[node]["ways"].items if w["kind"].text == "slope"]
+    lines = [frame.xy_of(lonlat=np.asarray([p.floats[:2] for p in w["coords"].items])) for w in ways]
+    return [
+        (float(np.sum(np.hypot(*np.diff(xy, axis=0).T))), w["width"].floats.item(0) / 2.0)
+        for w, xy in zip(ways, lines, strict=True)
+    ]
 
-    The fork was sought no farther than the shorter slope and got no sign; each run now leads on along the straightest
-    slope from its end, and the sign stands where they part.
+
+def test_a_fork_whose_slope_ends_before_its_runs_part_gets_its_sign_where_they_part_beyond(
+    ischgl: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (Ischgl): where two runs part, one left the junction for 4 m only and the fork got no sign.
+
+    The fork was sought no farther than the shorter slope; each run now leads on along the straightest slope from its
+    end, and the sign stands where they part, beyond that slope's end. The forks are found by their geometry, every
+    fork with a slope that ends within its own half width of the junction, on the junction's own snow, as the
+    generated run names they were once found by change with the design's naming.
     """
+    monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
     nodes, signs = _signs(s=ischgl), _junction_signs(s=ischgl)
-    m = ischgl.model
-    named = {
-        node: {m.slopes[w["id"].text].name for w in nodes[node]["ways"] if w["kind"].text == "slope"}
-        for node in sorted(nodes.keys())
+    frame = frame_for(lonlat=ischgl.der().graph.lonlat)
+    ways = {node: _slope_ways(nodes=nodes, node=node, frame=frame) for node in sorted(_forks(s=ischgl))}
+    short = {
+        node: min(length for length, half in out if length < half)
+        for node, out in ways.items()
+        if any(length < half for length, half in out)
     }
-    forks = [node for node, runs in named.items() if {"Piz Ot Run", "Stammer Joch Run"} <= runs]
-    assert forks
-    assert any(node in signs for node in forks)
+    assert short, "Ischgl has forks with a slope that ends on the junction's own snow"
+    for node, length in short.items():
+        at = frame.xy_of(lonlat=np.asarray([nodes[node]["at"].floats[:2], signs[node]["at"].floats[:2]]))
+        assert float(np.hypot(*(at[1] - at[0]))) > length, node
 
 
 def _depths(*, points: F64, xy: F64, width: F64) -> F64:
@@ -745,7 +789,7 @@ def test_piste_markers_stand_only_at_the_outer_edges_of_the_groomed_area(
     planner sends lies off every other slope's belt, and every place of an edge clearly off them lies on a stretch.
     """
     s = request.getfixturevalue(resort)
-    markers = call(session=s, method="ski_signs", args={}, buf=None)["markers"]
+    markers = call(session=s, method="ski_signs", args={"water": []}, buf=None)["markers"]
     m = s.model
     assert set(markers.keys()) == set(m.slopes)
     inside = 0

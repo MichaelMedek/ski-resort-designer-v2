@@ -14,7 +14,7 @@ from typing import assert_never
 
 import numpy as np
 
-from skicore.areas import AreaData, importable, validate
+from skicore.areas import AreaData, importable, operating, validate
 from skicore.constants import (
     LEARN_BBOX,
     LEARN_CENTRE_LAT,
@@ -183,15 +183,31 @@ def full_area(area_id: str) -> AreaData:
 
 @cache
 def area(area_id: str) -> AreaData:
-    """The part of an area the planner designs with.
+    """The part of an area learning reads: its operating lifts and operating, confirmed downhill pistes.
+
+    Learning reads raw data only, so a piste mapped again stays in: the learned merge distance that leaves it out of
+    the import decides nothing learning reads.
 
     Args:
         area_id: The alpinfans area id.
 
     Returns:
-        The importable part of the validated area.
+        The operating part of the validated area.
     """
-    return importable(area=full_area(area_id=area_id))
+    return operating(area=full_area(area_id=area_id))
+
+
+def designed_area(*, area_id: str, merge_m: float) -> AreaData:
+    """The part of an area the planner designs with, as the app imports it, by which the validation judges the app.
+
+    Args:
+        area_id: The alpinfans area id.
+        merge_m: The merge distance of the rules under test, m.
+
+    Returns:
+        The importable part of the validated area, each piste mapped once.
+    """
+    return importable(area=full_area(area_id=area_id), merge_m=merge_m)
 
 
 @cache

@@ -1,5 +1,7 @@
 // The ski scene's graded terrain: the planner's graded rows painted into a terrain tile, each belt level across its line, its banks out to the terrain, and overlapping earthwork joined without a step.
-import { TILE_PX, gradedHeights, gradingOf, tileHeights } from "../../../docs/js/drape.mjs";
+import { TILE_PX, gradedHeights, gradingOf, tileHeights, tileX, tileY } from "../../../docs/js/drape.mjs";
+import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
+import { pisteSurfaces, trackLines } from "../../../docs/js/ski.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -229,4 +231,177 @@ await test("where two top platforms overlap the higher prevails, where two botto
   assert.ok(Math.abs(tops(0, 0) - (terrainAt(0, 0) + 2)) < 0.05);
   assert.ok(Math.abs(bottoms(0, 0) - (terrainAt(0, 0) - 2)) < 0.05);
   assert.ok(Math.abs(mixed(0, 0) - (terrainAt(0, 0) - 2)) < 0.05);
+});
+
+/**
+ * The corners of the triangles a piece paints, in a tile's pixels with their heights, two per quad between neighbouring rows.
+ * @param {import("../../../docs/js/drape.mjs").GradedPiece} piece - the piece
+ * @param {{z: number, x: number, y: number}} tile - the tile
+ * @param {{pairs: (k: number) => boolean, quads: readonly number[]}} take - which pairs of rows to take, by the first's index, and which quads across: 0 the left bank, 1 the belt, 2 the right bank
+ * @returns {(readonly [number, number, number])[][]} each triangle's three corners: column, row, height
+ */
+const trianglesOf = (piece, tile, { pairs, quads }) => {
+  const pixels = piece.rows.map((row) =>
+    row.map(
+      ([lon, lat, z]) =>
+        /** @type {const} */ ([
+          (tileX(lon, tile.z) - tile.x) * TILE_PX - 1 / 2,
+          (tileY(lat, tile.z) - tile.y) * TILE_PX - 1 / 2,
+          z,
+        ]),
+    ),
+  );
+  return pixels
+    .slice(0, -1)
+    .filter((_row, k) => pairs(k))
+    .flatMap((row) => {
+      const next = itemAt(pixels, pixels.indexOf(row) + 1);
+      return quads.flatMap((q) => {
+        const corners = [itemAt(row, q), itemAt(row, q + 1), itemAt(next, q + 1), itemAt(next, q)];
+        return [
+          [itemAt(corners, 0), itemAt(corners, 1), itemAt(corners, 2)],
+          [itemAt(corners, 0), itemAt(corners, 2), itemAt(corners, 3)],
+        ];
+      });
+    });
+};
+
+/**
+ * The height of a triangle's plane at a pixel's centre where the triangle holds the pixel, minus infinity elsewhere.
+ * @param {(readonly [number, number, number])[]} corners - column, row and height of its three corners
+ * @param {number} column - the pixel's column
+ * @param {number} row - the pixel's row
+ * @returns {number} the height
+ */
+const planeAt = (corners, column, row) => {
+  const [a, b, c] = [itemAt(corners, 0), itemAt(corners, 1), itemAt(corners, 2)];
+  const area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+  const wb = ((column - a[0]) * (c[1] - a[1]) - (row - a[1]) * (c[0] - a[0])) / area;
+  const wc = ((b[0] - a[0]) * (row - a[1]) - (b[1] - a[1]) * (column - a[0])) / area;
+  const isInside = area !== 0 && wb >= 0 && wc >= 0 && wb + wc <= 1;
+  if (isInside) {
+    return (1 - wb - wc) * a[2] + wb * b[2] + wc * c[2];
+  } else if (!isInside) {
+    return -Infinity;
+  } else {
+    throw new Error("unreachable: a triangle holds a pixel or not");
+  }
+};
+
+await test("off every slope's belt the graded surface never stands above the terrain raised to the highest plane any graded row paints there", () => {
+  // The pylon planner clears exactly this bound beyond the stations' boxes: cuts, notches and carried cut banks only lower the surface, and the final smoothing moves only the belts' pixels.
+  const { tile } = pixelOf(0, 0);
+  const notch = /** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ ({
+    kind: "notch",
+    id: "n",
+    rows: runRows(10, { half: 5, fills: false, level: (y) => terrainAt(10, y) - 4 }),
+  });
+  const raising = [run(0), run(25), platformAt("bottom_platform", 3)];
+  const heights = gradedHeights(tile, sidehill, gradingOf([...raising, notch]));
+  const natural = tileHeights(tile, sidehill);
+  const planes = raising.flatMap((piece) => trianglesOf(piece, tile, { pairs: () => true, quads: [0, 1, 2] }));
+  const belts = raising
+    .filter((piece) => piece.kind === "slope")
+    .flatMap((piece) => trianglesOf(piece, tile, { pairs: (k) => k > 0 && k < piece.rows.length - 2, quads: [1] }));
+  const offBelt = Array.from({ length: TILE_PX * TILE_PX }, (_unused, pixel) => pixel).filter((pixel) =>
+    belts.every((corners) => planeAt(corners, pixel % TILE_PX, Math.floor(pixel / TILE_PX)) === -Infinity),
+  );
+  const above = offBelt.filter((pixel) => {
+    const [column, row] = [pixel % TILE_PX, Math.floor(pixel / TILE_PX)];
+    const bound = Math.max(numberAt(natural, pixel), ...planes.map((corners) => planeAt(corners, column, row)));
+    return numberAt(heights, pixel) > bound + 1e-9;
+  });
+  assert.ok(offBelt.length > 0);
+  assert.deepEqual(above, []);
+});
+
+// A belt falls along its line by the sidehill's fall over half a pixel at most between a point and its pixel's centre, m.
+const PIXEL_FALL_M = 0.35;
+
+/**
+ * A surface lift's track on the sidehill as the planner builds it: a belt level across at the terrain of its centre line.
+ * @param {number} x - its centre line's east coordinate, m
+ * @returns {import("../../../docs/js/drape.mjs").GradedPiece} the piece
+ */
+const track = (x) => ({
+  kind: "track",
+  id: `t${String(x)}`,
+  rows: runRows(x, { half: HALF_M / 4, fills: true, level: (y) => terrainAt(x, y) }),
+});
+
+await test("a surface lift's track is graded first, on the terrain under its line, and a slope over it overrides it", () => {
+  const alone = graded([track(0)]);
+  for (const y of [-40, -20, 0]) {
+    assert.ok(Math.abs(alone(0, y) - terrainAt(0, y)) < PIXEL_FALL_M, "the track lies on the terrain under its line");
+  }
+  // A slope whose belt lies above the track's fills it up to its own level wherever it reaches, in whatever order the planner sends them.
+  const fill = { ...run(0), rows: runRows(0, { half: HALF_M, fills: true, level: (y) => terrainAt(0, y) + 3 }) };
+  for (const pieces of [
+    [track(0), fill],
+    [fill, track(0)],
+  ]) {
+    const surface = graded(pieces);
+    for (const x of [-1, 0, 1]) {
+      assert.ok(Math.abs(surface(x, 0) - (terrainAt(0, 0) + 3)) < PIXEL_FALL_M, "the slope overrides the track");
+    }
+  }
+});
+
+// A surface lift's station plan is this wide either side of its line, so its track is; the probe row lies this far south of the origin, m, on tiles this deep, about 0.4 m per pixel.
+const TRACK_HALF_M = 2.5;
+const PROBE_Y_M = -20;
+const FINE_ZOOM = 18;
+
+/**
+ * Whether a point lies inside a polygon, by the even-odd rule.
+ * @param {number[][]} ring - the polygon's closed ring of lon and lat
+ * @param {[number, number]} point - lon and lat
+ * @returns {boolean} true inside
+ */
+const inRing = (ring, [lon, lat]) =>
+  ring.slice(0, -1).filter((from, k) => {
+    const to = itemAt(ring, k + 1);
+    const [lon0, lat0, lon1, lat1] = [numberAt(from, 0), numberAt(from, 1), numberAt(to, 0), numberAt(to, 1)];
+    return lat0 > lat !== lat1 > lat && lon < lon0 + ((lat - lat0) * (lon1 - lon0)) / (lat1 - lat0);
+  }).length %
+    2 ===
+  1;
+
+await test("a surface lift's track is graded level across its whole width, and painted groomed like a piste", () => {
+  const piece = {
+    kind: /** @type {const} */ ("track"),
+    id: "t",
+    rows: runRows(0, { half: TRACK_HALF_M, fills: true, level: (y) => terrainAt(0, y) }),
+  };
+  // On tiles fine enough to hold several pixels across the track it lies level across while the sidehill rises across it.
+  const [lon, lat] = lonLat(0, PROBE_Y_M);
+  const tile = {
+    z: FINE_ZOOM,
+    x: Math.floor(tileX(lon, FINE_ZOOM)),
+    y: Math.floor(tileY(lat, FINE_ZOOM)),
+  };
+  const heights = gradedHeights(tile, sidehill, gradingOf([piece]));
+  const drawn = (/** @type {number} */ x) => {
+    const [pointLon, pointLat] = lonLat(x, PROBE_Y_M);
+    const column = Math.floor((tileX(pointLon, tile.z) - tile.x) * TILE_PX);
+    const row = Math.floor((tileY(pointLat, tile.z) - tile.y) * TILE_PX);
+    return numberAt(heights, row * TILE_PX + column);
+  };
+  const across = [-1.5, -0.5, 0.5, 1.5].map((x) => drawn(x));
+  assert.ok(Math.max(...across) - Math.min(...across) < 0.05, "level across the track");
+  assert.ok(Math.abs(drawn(4) - drawn(-4)) > EAST * 4, "the sidehill rises across it beyond its banks");
+  // The track is drawn as a piste is: its belt's quads painted groomed, the powder beside it not.
+  const [line] = trackLines([piece]);
+  assert.ok(line !== undefined);
+  assert.ok(line.width.every((width) => Math.abs(width - 2 * TRACK_HALF_M) < 0.01));
+  const rings = pisteSurfaces([line], 0).features.map((quad) => itemAt(quad.geometry.coordinates, 0));
+  const painted = (/** @type {number} */ x) => rings.some((ring) => inRing(ring, lonLat(x, PROBE_Y_M)));
+  assert.ok(
+    [-2, 0, 2].every((x) => painted(x)),
+    "groomed across its width",
+  );
+  assert.ok(
+    [-4, 4].every((x) => !painted(x)),
+    "powder beside it",
+  );
 });

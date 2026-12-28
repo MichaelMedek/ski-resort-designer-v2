@@ -2,7 +2,7 @@
 The route pool's scheduling, free of workers, so node --test drives it with simulated route workers: the memory budget that admits route workers, the hand-out of a batch's route jobs with acknowledged withdrawals, and the gate a route worker passes each job through.
 A job belongs to exactly one worker at a time: it is handed out once, and handed out again only after the route worker holding it confirmed that it withdrew the job before starting it; a job that started first answers with its result, so every job is routed once and answered once.
 */
-import { itemAt, unreachable } from "./strict.mjs";
+import { defined, itemAt, unreachable } from "./strict.mjs";
 
 // Route jobs queued ahead in each route worker (CHOICE architecture): while the planner computes a job of its own it handles no message, so every route worker holds jobs to start on meanwhile; an idle worker claims queued jobs that have not started, so a deep queue never leaves the tail of a batch waiting on one worker.
 export const JOBS_AHEAD = 3;
@@ -101,16 +101,8 @@ export const admittedPool = ({ cores, memoryGib, heaps, windowBytes }) => {
  * @param {Lane} lane - the route worker
  * @returns {QueuedJob[]} its open jobs, in the order it runs them
  */
-const queueOf = (batch, lane) => {
-  const queue = batch.queues.get(lane);
-  if (queue === undefined) {
-    throw new Error("a route worker outside the pool took part in a batch");
-  } else if (queue !== undefined) {
-    return queue;
-  } else {
-    throw unreachable(queue);
-  }
-};
+const queueOf = (batch, lane) =>
+  defined(batch.queues.get(lane), "a route worker outside the pool took part in a batch");
 
 /**
  * The open jobs of a route worker that are still its own: those no other worker claimed.

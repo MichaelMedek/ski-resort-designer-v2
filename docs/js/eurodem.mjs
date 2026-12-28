@@ -2,7 +2,7 @@
 Reader of the published EuroDEM file alps_dem.tif: IFD check, strip tables, TIFF-LZW decoding, window crop, and the terrain mosaic of disjoint rectangles with its clickable edges.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
-import { itemAt, numberAt, unreachable } from "./strict.mjs";
+import { defined, itemAt, numberAt, unreachable } from "./strict.mjs";
 
 const probe = new Uint8Array([1, 0]);
 const isLittleEndian = new Uint16Array(probe.buffer, probe.byteOffset, 1)[0] === 1;
@@ -235,16 +235,8 @@ const TIFF_TYPES = new Map([
  * @param {IfdEntry} entry - the IFD entry
  * @returns {TiffType} its type
  */
-const tiffType = (entry) => {
-  const type = TIFF_TYPES.get(entry.type);
-  if (type === undefined) {
-    throw new Error(`DEM header uses unsupported TIFF type ${String(entry.type)}`);
-  } else if (type !== undefined) {
-    return type;
-  } else {
-    throw unreachable(type);
-  }
-};
+const tiffType = (entry) =>
+  defined(TIFF_TYPES.get(entry.type), `DEM header uses unsupported TIFF type ${String(entry.type)}`);
 
 /**
  * The IFD entries by tag of a little-endian classic TIFF.
@@ -352,16 +344,7 @@ const TIE_Y_AT = 4;
  * @param {number} tag - the tag
  * @returns {IfdEntry} its entry
  */
-const tagEntry = (tags, tag) => {
-  const entry = tags.get(tag);
-  if (entry === undefined) {
-    throw new Error(`DEM header lacks tag ${String(tag)}`);
-  } else if (entry !== undefined) {
-    return entry;
-  } else {
-    throw unreachable(entry);
-  }
-};
+const tagEntry = (tags, tag) => defined(tags.get(tag), `DEM header lacks tag ${String(tag)}`);
 
 /**
  * The header bytes, extended by one more range when a strip table lies beyond them.

@@ -13,9 +13,9 @@ import numpy as np
 
 from skicore.constants import COORD_STEP_M, METRES_PER_DEG
 from skicore.errors import ContractError
-from skicore.geo import F64, content_key, frame_for, project_onto_segments
+from skicore.geo import F64, content_key, frame_for, pair_distance, project_onto_segments
 from skicore.glide import AT_REST, push_head
-from skicore.junctions import crossings, node_stops, runs_of, search_of, starts
+from skicore.junctions import Approaches, approaches, crossings, node_stops, runs_of, search_of, starts
 from skicore.model import Builder, Model, Node, Slope
 from skicore.polyline import cumulative_length, measure, points_at, points_to_polyline, resample
 from skicore.rules import Rules
@@ -76,20 +76,25 @@ def _landing(*, slope: Slope, at: F64) -> tuple[F64, float, F64]:
 
 @dataclass(frozen=True, eq=False)
 class _SlopeBoxes:
-    """A design's slopes in id order with the (west, south, east, north) box of each line, lon and lat."""
+    """A design's slope ids and slopes in id order with the (west, south, east, north) box of each line, lon and lat."""
 
+    ids: tuple[str, ...]
     slopes: tuple[Slope, ...]
     boxes: F64  # (n, 4)
 
 
-# Slopes and designs are immutable and every landing asks which slopes pass near a point, so each slope's box is read
-# once and each design's boxes are stacked once.
-_SLOPE_BOX: "WeakKeyDictionary[Slope, tuple[float, float, float, float]]" = WeakKeyDictionary()
+# Designs are immutable and every landing asks which slopes pass near a point, so each design's boxes are stacked once.
 _DESIGN_BOXES: "WeakKeyDictionary[Model, _SlopeBoxes]" = WeakKeyDictionary()
+_SLOPE_BOX: "WeakKeyDictionary[Slope, tuple[float, float, float, float]]" = WeakKeyDictionary()
+# The designs stacked last, newest first: a landing changes a slope or two of a design at a time, so a design with the
+# same slope ids starts from their boxes and reads only the slopes that changed.
+_RECENT_BOXES: list[_SlopeBoxes] = []
+# CHOICE architecture: the recent designs kept, the design a landing works on and the few it derived last.
+RECENT_DESIGNS: Final = 4
 
 
 def _slope_box(*, slope: Slope) -> tuple[float, float, float, float]:
-    """The (west, south, east, north) box of a slope's line."""
+    """The (west, south, east, north) box of a slope's line, read once per slope: slopes are immutable."""
     known = slope in _SLOPE_BOX
     if not known:
         ll = slope.coords[:, :2]
@@ -106,14 +111,33 @@ def _design_boxes(*, model: Model) -> _SlopeBoxes:
     """The design's slopes in id order and their boxes."""
     known = model in _DESIGN_BOXES
     if not known:
-        slopes = tuple(s for _, s in sorted(model.slopes.items()))
-        boxes = np.asarray([_slope_box(slope=s) for s in slopes], dtype=np.float64).reshape(-1, 4)
-        _DESIGN_BOXES[model] = _SlopeBoxes(slopes=slopes, boxes=boxes)
+        items = sorted(model.slopes.items())
+        ids, slopes = tuple(k for k, _ in items), tuple(s for _, s in items)
+        stacked = _SlopeBoxes(ids=ids, slopes=slopes, boxes=_stacked(ids=ids, slopes=slopes))
+        _DESIGN_BOXES[model] = stacked
+        _RECENT_BOXES.insert(0, stacked)
+        del _RECENT_BOXES[RECENT_DESIGNS:]
     elif known:
         pass  # stacked once per design
     else:
         assert_never(known)
     return _DESIGN_BOXES[model]
+
+
+def _stacked(*, ids: tuple[str, ...], slopes: tuple[Slope, ...]) -> F64:
+    """The boxes of the slopes, from a recent design with the same slope ids where one exists."""
+    like = [b for b in _RECENT_BOXES if b.ids == ids]
+    if not like:
+        return np.asarray([_slope_box(slope=s) for s in slopes], dtype=np.float64).reshape(-1, 4)
+    elif like:
+        base = like[0]
+        changed = [k for k, (s, was) in enumerate(zip(slopes, base.slopes, strict=True)) if s is not was]
+        boxes = base.boxes.copy()
+        boxes[changed] = np.asarray([_slope_box(slope=slopes[k]) for k in changed], dtype=np.float64).reshape(-1, 4)
+        return boxes
+    else:
+        msg = "unreachable: a recent design has the same slopes or none"
+        raise ValueError(msg)
 
 
 def _slopes_near(*, model: Model, lonlat: F64, reach: float) -> list[Slope]:
@@ -185,15 +209,39 @@ def insert_node(*, model: Model, slope_id: str, at: F64, merge_m: float, window:
         merge_m: The learned merge distance: a node closer to another is the same node.
         window: The loaded DEM window the new vertex stands on.
     """
+    landed = landing_vertex(model=model, slope_id=slope_id, at=at, merge_m=merge_m, window=window)
+    if isinstance(landed, str):
+        return EditResult(model=model, new_id=landed, detached=())
+    elif isinstance(landed, tuple):
+        return _split_at(model=model, slope=landed)
+    else:
+        assert_never(landed)
+
+
+def landing_vertex(
+    *, model: Model, slope_id: str, at: F64, merge_m: float, window: DemWindow
+) -> str | tuple[Slope, int]:
+    """Where a point lands on a slope's line: the chain node within the merge distance along it, or the vertex there.
+
+    Args:
+        model: The design.
+        slope_id: The slope.
+        at: The point, lon/lat.
+        merge_m: The learned merge distance: a node closer to another is the same node.
+        window: The loaded DEM window the new vertex stands on.
+
+    Returns:
+        The chain node's id, or the slope with the landing point as a vertex of its line and that vertex's index.
+    """
     s = model.slopes[slope_id]
     foot, s_at, cum = _landing(slope=s, at=at)
     gaps = np.abs(cum[list(s.breaks)] - s_at)
     nearest = int(np.argmin(gaps))
     on_node = gaps.item(nearest) <= merge_m
     if on_node:
-        return EditResult(model=model, new_id=s.nodes[nearest], detached=())
+        return s.nodes[nearest]
     elif not on_node:
-        return _split_at(model=model, slope=_with_vertex(slope=s, foot=foot, s_at=s_at, cum=cum, window=window))
+        return _with_vertex(slope=s, foot=foot, s_at=s_at, cum=cum, window=window)
     else:
         assert_never(on_node)
 
@@ -290,18 +338,19 @@ def _push_at_rest(*, slope: Slope, window: DemWindow, rules: Rules) -> float:
 
 
 def shared_crossings(*, model: Model, window: DemWindow, spacing: float, merge_m: float) -> Model:
-    """Every place where two slopes cross between their chain nodes made one node both slopes share.
+    """Every place where two slopes meet between their chain nodes made one node both slopes share.
 
-    Owner rule: slopes that cross share a node there, as the resort graph joins them; lifts pass above and share none.
+    Owner rule: slopes that meet share a node, where they cross or touch and once on every stretch along which they
+    pass within the merge distance of each other sharing none; lifts pass above and share none.
 
     Args:
         model: The design.
-        window: The loaded DEM window the crossing nodes stand on.
-        spacing: The sample spacing of the crossing search, the routing step, m.
+        window: The loaded DEM window the meeting nodes stand on.
+        spacing: The sample spacing of the meeting search, the routing step, m.
         merge_m: The learned merge distance: a meeting within it of a node is that node.
     """
-    # A node at one crossing sets the other slope's vertex on it, a hair off its line, which can make a new touch next
-    # to it: the crossings are joined again until a pass changes nothing, so joining once more changes nothing.
+    # A node at one meeting sets the other slope's vertex on it, off its line, which can make a new touch next to it:
+    # the meetings are joined again until a pass changes nothing, so joining once more changes nothing.
     out, joined = _crossings_joined(model=model, window=window, search=(spacing, merge_m))
     while joined:
         out, joined = _crossings_joined(model=out, window=window, search=(spacing, merge_m))
@@ -309,9 +358,10 @@ def shared_crossings(*, model: Model, window: DemWindow, spacing: float, merge_m
 
 
 def _crossings_joined(*, model: Model, window: DemWindow, search: tuple[float, float]) -> tuple[Model, bool]:
-    """The design with a shared node at every crossing found in it, and whether that changed it.
+    """The design with a shared node at every crossing found in it, else at every near meeting, and whether it changed.
 
-    A meeting a hair beside a node both slopes share already is that node and changes nothing, so the joins stop.
+    A meeting a hair beside a node both slopes share already is that node and changes nothing, so the joins stop. The
+    near meetings are sought only once no crossing is left, as a crossing's node joins the stretch around it.
     """
     spacing, merge_m = search
     ids = sorted(model.nodes)
@@ -323,7 +373,138 @@ def _crossings_joined(*, model: Model, window: DemWindow, search: tuple[float, f
     for k in range(cross.on_a.run.size):
         pair = (runs.ids[cross.on_a.run.item(k)], runs.ids[cross.on_b.run.item(k)])
         out = _crossed(model=out, slopes=pair, at=cross.on_a.lonlat[k, :], window=window)
-    return out, out is not model
+    settled = out is model
+    if not settled:
+        return out, True
+    elif settled:
+        near = approaches(search=found, spacing=spacing, stops=stops, merge_m=merge_m)
+        out = _approached(model=model, near=near, names=(runs.ids, tuple(ids)), on=(window, merge_m))
+        return out, out is not model
+    else:
+        assert_never(settled)
+
+
+def _approached(
+    *, model: Model, near: Approaches, names: tuple[tuple[str, ...], tuple[str, ...]], on: tuple[DemWindow, float]
+) -> Model:
+    """The design with both slopes of every near meeting led through one node: one either holds there, else a new one.
+
+    The meetings are found once for many joins, so one within the merge distance of a node an earlier join used waits
+    for the next pass, which sees that node: no second node arises beside it.
+
+    Args:
+        model: The design.
+        near: The near meetings.
+        names: The slope id of every run index, and the node id of every node index.
+        on: The loaded DEM window a new node and new vertices stand on, and the learned merge distance, m.
+    """
+    slope_ids, node_ids = names
+    meetings = [
+        (tuple(slope_ids[r] for r in near.node_runs[k].tolist()), node_ids[near.node.item(k)])
+        for k in range(near.node.size)
+    ] + [(tuple(slope_ids[r] for r in near.mid_runs[k].tolist()), near.mid[k, :]) for k in range(near.mid.shape[0])]
+    out, used = model, np.zeros((0, 2))
+    for pair, at in meetings:
+        waits = _waits(model=out, at=at, used=used, merge_m=on[1])
+        if waits:
+            pass  # the next pass meets the two beside the node joined here
+        elif not waits:
+            was, place = out, _place(model=out, at=at)
+            out = _met(model=out, slopes=(pair[0], pair[1]), at=at, window=on[0])
+            joined = out is not was
+            if joined:
+                used = np.vstack((used, place))
+            elif not joined:
+                pass  # the two each hold a node of their own there, which joins nothing new beside it
+            else:
+                assert_never(joined)
+        else:
+            assert_never(waits)
+    return out
+
+
+def _waits(*, model: Model, at: str | F64, used: F64, merge_m: float) -> bool:
+    """Whether a near meeting waits for the next pass: its node merged away, or it lies beside a node used already.
+
+    Args:
+        model: The design so far.
+        at: The node of the meeting, or its place midway.
+        used: (n, 2) the nodes this pass joined slopes at so far, lon/lat.
+        merge_m: The learned merge distance, m.
+    """
+    gone = isinstance(at, str) and at not in model.nodes
+    if gone:
+        return True
+    elif not gone:
+        place = np.broadcast_to(_place(model=model, at=at), used.shape)
+        return bool(np.any(pair_distance(a=place, b=used) <= merge_m))
+    else:
+        assert_never(gone)
+
+
+def _place(*, model: Model, at: str | F64) -> F64:
+    """Where a near meeting joins: its node, or its place midway."""
+    if isinstance(at, str):
+        return model.nodes[at].lonlat
+    elif isinstance(at, np.ndarray):
+        return at
+    else:
+        assert_never(at)
+
+
+def _met(*, model: Model, slopes: tuple[str, str], at: str | F64, window: DemWindow) -> Model:
+    """The design with both slopes led through a node either holds, or through a new node at a place between them."""
+    if isinstance(at, str):
+        return _met_at(model=model, slopes=slopes, node=model.nodes[at], window=window)
+    elif isinstance(at, np.ndarray):
+        return _met_midway(model=model, slopes=slopes, at=at, window=window)
+    else:
+        assert_never(at)
+
+
+def _met_at(*, model: Model, slopes: tuple[str, str], node: Node, window: DemWindow) -> Model:
+    """The design with each of two slopes that does not hold a node yet led through it, its vertex there moved onto it.
+
+    Where a slope's own chain node is its nearest place to the node, the two slopes each hold a node of their own there,
+    and two nodes of the design never merge into one here: the design stays as it is.
+    """
+    led = [
+        _vertex_at(slope=model.slopes[sid], at=node.lonlat, window=window)
+        for sid in slopes
+        if node.id not in model.slopes[sid].nodes
+    ]
+    stays = not led or any(k in line.breaks for line, k in led)
+    if stays:
+        return model
+    elif not stays:
+        b = Builder.of(model=model)
+        for line in led:
+            _onto(b=b, line=line, node=node)
+        return b.done()
+    else:
+        assert_never(stays)
+
+
+def _met_midway(*, model: Model, slopes: tuple[str, str], at: F64, window: DemWindow) -> Model:
+    """The design with two slopes joined by a new node at a place between them, on the terrain, both led through it.
+
+    No chain node of either lies within the merge distance of the place, so its foot on each line is no chain vertex.
+
+    Raises:
+        ContractError: The terrain under the place is missing.
+    """
+    z = point_z(window=window, lonlat=at)
+    if z is None:
+        msg = f"slopes {slopes}: no terrain where they meet at {at.tolist()}"
+        raise ContractError(msg)
+    elif isinstance(z, float):
+        b = Builder.of(model=model)
+        node = b.nodes[b.new_node(lon=at.item(0), lat=at.item(1), z=z)]
+        for sid in slopes:
+            _onto(b=b, line=_vertex_at(slope=model.slopes[sid], at=at, window=window), node=node)
+        return b.done()
+    else:
+        assert_never(z)
 
 
 def _crossed(*, model: Model, slopes: tuple[str, str], at: F64, window: DemWindow) -> Model:
@@ -371,11 +552,25 @@ def line_through(*, model: Model, slope_id: str, node_id: str, window: DemWindow
     if held:
         return _one_node(model=model, old=line.nodes[line.breaks.index(k)], new=node)
     elif not held:
-        coords = line.coords.copy()
-        coords[k, :] = (node.lon, node.lat, node.z)  # the vertex is the shared node itself, not its foot a hair off
-        return _split_by(b=Builder.of(model=model), slope=(replace(line, coords=coords), k), nid=node.id).model
+        return _onto(b=Builder.of(model=model), line=(line, k), node=node)
     else:
         assert_never(held)
+
+
+def _onto(*, b: Builder, line: tuple[Slope, int], node: Node) -> Model:
+    """The builder's design with a slope's vertex at a node's foot moved onto the node, split there by it.
+
+    A vertex that holds a chain node of the slope already is a broken caller, and the split refuses it.
+
+    Args:
+        b: The builder holding the node.
+        line: The slope with the node's foot as a vertex of its line, and that vertex's index.
+        node: The node.
+    """
+    line_k, k = line
+    coords = line_k.coords.copy()
+    coords[k, :] = (node.lon, node.lat, node.z)  # the vertex is the shared node itself, not its foot off it
+    return _split_by(b=b, slope=(replace(line_k, coords=coords), k), nid=node.id).model
 
 
 def _one_node(*, model: Model, old: str, new: Node) -> Model:

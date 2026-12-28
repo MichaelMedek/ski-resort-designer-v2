@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, NamedTuple
 
-from skicore.kinds import Kind, LiftType, PlaceKind, RunClass
+from skicore.kinds import SHUTTLES, Kind, LiftType, PlaceKind, RunClass
 
 # --- terrain: the published EuroDEM file, used exactly as it is (MEAS) -----------------------------------------
 DEM_URL: Final = "https://huggingface.co/datasets/MichaelMedek/alps_eurodem/resolve/main/alps_dem.tif"
@@ -78,22 +78,24 @@ class LiftParams(NamedTuple):
     sag: float  # sag factor
 
 
-# The line speed is no parameter here: each type's mean speed is learned from the published ride times (rules.json).
-# W de.wikipedia Schlepplift: a surface lift's haul rope runs at about 6 to 7 m, so pylons 7 m and stations 6 m; every
-# other value is an owner rule approved on a visual review of the pylons, clearances and sag of real lifts.
+# Owner decision: no surface lift's tower is taller than 8 m and its stations hold the rope 6 m up, fixed design
+# values; every other value is an owner rule approved on a visual review of the pylons, clearances and sag of real
+# lifts.
+# Owner decision: each type's longest span between towers is a fixed design value, never learned: 100 m for a surface
+# lift, 200 m for a chairlift, 300 m for a gondola and none for an aerial tram.
 # Owner rule: the chairlift's, gondola's and tram's clearance and tallest pylon are 1.3 times the values first approved
 # (8, 10 and 30 m; 18, 28 and 60 m), a tallest pylon rounded up to whole metres as every pylon stands in whole metres,
 # as their carriers came too close to the terrain; a chair or cabin hangs its station height below the rope, so the
 # clearance keeps a chair's seat 4.4 m and a cabin's floor 7 m above the snow. Owner rule: a clearance is the drop of
-# the carriers below the rope and the ground margin under them, for a T-bar 3 m under its stowed hanger; and every sag
-# is 30 % below the 0.05 and 0.06 first approved, rounded, as the cables sagged too far.
+# the carriers below the rope and the ground margin under them, by owner decision for a T-bar 2 m under its stowed
+# hanger; and every sag is 30 % below the 0.05 and 0.06 first approved, rounded, as the cables sagged too far.
 # CHOICE architecture, rendering: a stowed T-bar's lowest point hangs this far below the rope as the simulator draws
 # it, rounded up, m.
 TBAR_STOWED_DROP_M: Final = 1.5
-TBAR_GROUND_M: Final = 3.0  # owner rule: the ground margin under a stowed T-bar, m
+TBAR_GROUND_M: Final = 2.0  # owner decision: the ground margin under a stowed T-bar, m
 LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
-    {  # owner rule pylons and cable, but for the W surface-lift heights above
-        LiftType.SURFACE_LIFT: LiftParams(7.0, 6.0, 30.0, 100.0, TBAR_STOWED_DROP_M + TBAR_GROUND_M, 0.035),
+    {  # owner rule and decision pylons and cable
+        LiftType.SURFACE_LIFT: LiftParams(8.0, 6.0, 30.0, 100.0, TBAR_STOWED_DROP_M + TBAR_GROUND_M, 0.035),
         LiftType.CHAIRLIFT: LiftParams(24.0, 6.0, 50.0, 200.0, 10.4, 0.04),
         LiftType.GONDOLA: LiftParams(37.0, 6.0, 75.0, 300.0, 13.0, 0.04),
         LiftType.AERIAL_TRAM: LiftParams(78.0, 10.0, 100.0, float("inf"), 39.0, 0.04),
@@ -107,15 +109,21 @@ LEVEL_EXIT: Final[frozenset[LiftType]] = frozenset({LiftType.SURFACE_LIFT, LiftT
 # line at this angle from the rope's exit; where that line reaches the top of the type's lowest pylon ends the
 # station's protected box, inside which the rope rises over the station's cut and keeps no clearance, deg.
 STATION_ROPE_ANGLE_DEG: Final = 30.0
+# Owner decision: a rope leaving its station first rises to its clearance, which the cable keeps from this many times
+# the distance past the exit at which the station rope angle's line first stands the clearance above the shown
+# ground, room for the cable's sag below that line; before it the rope stays above the snow.
+CLEARANCE_RISE_FACTOR: Final = 2.0
 # CHOICE architecture: the step to which the greatest clearance a line no layout clears fully is found, m.
 CLEARANCE_STEP_M: Final = 0.1
 # CHOICE architecture, rendering: the least distance the simulator draws between a lift's uphill and downhill rope,
-# which it widens until the carriers pass the tower columns clear, m; no planning step reads it.
+# which it widens until its type's widest carrier passes the tower columns clear, m; no planning step reads it. Owner
+# rule: a chairlift and a gondola share one gauge, which the simulator sizes for the widest chair, the 8-seater.
+DETACHABLE_GAUGE_M: Final = 5.0
 TRACK_GAUGE_M: Final[Mapping[LiftType, float]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 2.0,
-        LiftType.CHAIRLIFT: 5.0,
-        LiftType.GONDOLA: 5.5,
+        LiftType.CHAIRLIFT: DETACHABLE_GAUGE_M,
+        LiftType.GONDOLA: DETACHABLE_GAUGE_M,
         LiftType.AERIAL_TRAM: 10.0,
     }
 )
@@ -145,11 +153,14 @@ class StationPlan(NamedTuple):
 # leaves a chairlift, gondola or aerial tram station through a cut and a surface lift's on the snow.
 TRAM_HALL_BACK_M: Final = 14.6
 TRAM_HALL_PLAN: Final = (9.0, 8.0, 9.0)  # behind the line's end, along it and half across, m
+# Owner rule: a chairlift and a gondola share one hood, sized for the widest chair: an 8-seater 4.8 m wide swinging
+# round under it on ropes the shared gauge apart, so its half width holds half the gauge and the chair's width.
+DETACHABLE_PLAN: Final = StationPlan(5.5, 17.6, 5.5, 8.0, notch=True)
 STATION_PLAN: Final[Mapping[LiftType, StationPlan]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: StationPlan(2.5, 2.5, 2.5, 6.25, notch=False),
-        LiftType.CHAIRLIFT: StationPlan(5.0, 16.0, 5.0, 8.0, notch=True),
-        LiftType.GONDOLA: StationPlan(5.5, 17.6, 5.25, 8.0, notch=True),
+        LiftType.CHAIRLIFT: DETACHABLE_PLAN,
+        LiftType.GONDOLA: DETACHABLE_PLAN,
         LiftType.AERIAL_TRAM: StationPlan(
             *TRAM_HALL_PLAN,
             TRAM_HALL_BACK_M + (TRAM_HALL_PLAN[0] + TRAM_HALL_PLAN[1]) * math.tan(math.radians(STATION_ROPE_ANGLE_DEG)),
@@ -177,18 +188,28 @@ assert all(
     1.0 / 2.0 <= (p.back + p.front - HOOD_PILLAR_HALVES * p.half) / (p.back + p.front) <= 2.0 / 3.0
     for p in (STATION_PLAN[t] for t in DETACHABLE)
 )
-# Owner rule: where two stations' plans overlap, the planner steps one back behind its node, its lift's line extended
-# with it, this far at a time, at most this far, until they stand wall to wall.
-STATION_SHIFT_STEP_M: Final = 0.25
-STATION_SHIFT_MAX_M: Final = 60.0
+# CHOICE architecture: the resolution of the station placement, m. Two stations' boxes that overlap by less stand wall
+# to wall; each round of the least motion raises some pair's bound by more, so the rounds end.
+STATION_TOUCH_M: Final = 0.25
 MIN_LIFT_LENGTH_SPANS: Final = 3.0  # owner rule: minimum lift length = 3 s_min for placed and generated lifts
 # Owner rule: every capacity the planner derives is rounded to the nearest 100 persons per hour, and never below one
-# such step; a published or user-set capacity stays exactly as given.
+# such step; a published or user-set capacity stays exactly as given, and an edit sets one in the same steps.
 CAPACITY_STEP_PPH: Final = 100.0
+# ENG, the design capacity range of circulating ropeways per type, its least and greatest, persons per hour: a
+# circulating lift's capacity, set or derived, lies within it; an aerial tram's follows from its length and has none.
+CAPACITY_RANGE_PPH: Final[Mapping[LiftType, tuple[float, float]]] = MappingProxyType(
+    {
+        LiftType.SURFACE_LIFT: (500.0, 2000.0),
+        LiftType.CHAIRLIFT: (1000.0, 4000.0),
+        LiftType.GONDOLA: (1000.0, 4000.0),
+    }
+)
+assert set(CAPACITY_RANGE_PPH) == set(LiftType) - SHUTTLES
 # ENG, the carrier sizes of the lift types' current designs: a T-bar tows two persons per hanger (W de.wikipedia
 # Schlepplift, Doppelbügel), a detachable chairlift seats six per chair (6-CLD) and a gondola ten per cabin (10-MGD),
-# W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway); persons
-# per carrier where a real lift publishes no occupancy.
+# W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway). Owner
+# rule: a gondola, a surface lift and an aerial tram always carry their type's persons, whatever a real lift
+# publishes; a chairlift seats its type's where it publishes no occupancy and on every drawn or proposed chairlift.
 CARRIER_PERSONS: Final[Mapping[LiftType, float]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 2.0,
@@ -198,6 +219,26 @@ CARRIER_PERSONS: Final[Mapping[LiftType, float]] = MappingProxyType(
     }
 )
 assert set(CARRIER_PERSONS) == set(LiftType)
+# ENG, the seats of a chair as chairlifts are built: two, four, six or eight per chair (W de.wikipedia Sesselbahn,
+# Zweier- bis Achtersesselbahn); owner rule: a real chairlift seats its published occupancy rounded to the nearest of
+# these, halves up and beyond the most to the most, and an edit sets one of them.
+CHAIR_SEATS: Final = (2, 4, 6, 8)
+assert int(CARRIER_PERSONS[LiftType.CHAIRLIFT]) in CHAIR_SEATS
+# ENG, the design line speed of each lift type along its rope, m/s, never learned: a detachable chairlift or gondola
+# runs at 6, a surface lift at 3 and an aerial tram at 12; the one speed of a lift's ride time, its carriers and its
+# capacity, a real lift's too, whatever ride time it publishes.
+LINE_SPEED_M_S: Final[Mapping[LiftType, float]] = MappingProxyType(
+    {
+        LiftType.SURFACE_LIFT: 3.0,
+        LiftType.CHAIRLIFT: 6.0,
+        LiftType.GONDOLA: 6.0,
+        LiftType.AERIAL_TRAM: 12.0,
+    }
+)
+assert set(LINE_SPEED_M_S) == set(LiftType)
+# ENG, the design dwell of a reversible aerial tram, never learned: its cabins wait this long in each station before
+# they run again, the one dwell of its capacity and of its cabins in the simulator, s.
+TRAM_DWELL_S: Final = 60.0
 
 # alpinfans lift type -> lift type (ENG). Railways and children's lifts (rope tows, moving carpets) are excluded.
 ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
@@ -251,11 +292,9 @@ COORD_DECIMALS: Final = 6  # the dataset's coordinate precision
 # and heights no finer than the positions they come from.
 COORD_STEP_M: Final = 10.0**-COORD_DECIMALS * METRES_PER_DEG
 # CHOICE architecture, rendering: the simulator's ropes have a point at least this often along their line, m, so each
-# span's sag draws smooth; a point this near a cable vertex gives way to the vertex, so no rope has a segment of no
-# length; the positions are kept to a centimetre, so a rope seen up close never wobbles: in plan, in height and in
-# metres along the line.
+# span's sag draws smooth, evenly between every two cable vertices; the positions are kept to a centimetre, so a
+# rope seen up close never wobbles: in plan, in height and in metres along the line.
 ROPE_STEP_M: Final = 2.0
-ROPE_VERTEX_GAP_M: Final = 0.1
 # CHOICE architecture: a rope's slope on either side of a tower's head is read over two steps this long, m, far
 # shorter than any span, so the sign of its bend there is exact.
 ROPE_SLOPE_STEP_M: Final = 0.1
@@ -337,6 +376,11 @@ SERVE_RADIUS_PCT: Final = 50
 ROUTER_SEARCH_RUNS: Final = 150
 PROTOCOL_SEED: Final = 20260101
 
+# --- lakes: each mapped lake one flat sheet of water at its lowest shore ------------------------------------------
+# CHOICE architecture, rendering: a lake's shore spline carries this many points from one pixel edge's midpoint to the
+# next, both ends included, so a pond of one pixel reads as a round sheet and no shore steps.
+SHORE_SPAN_POINTS: Final = 6
+
 # --- real place names -----------------------------------------------------------------------------------------------
 # Derived from the frame's metres per degree (W equirectangular): the sphere radius whose degree of arc is
 # METRES_PER_DEG, so place distances agree with every frame.
@@ -350,10 +394,12 @@ WALK_UP_COST: Final = 5.0
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
-PROJECT_VERSION: Final = 8  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
+PROJECT_VERSION: Final = 10  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
 # 4: real lifts keep their published occupancy; 5: every object stores whether its name is a placeholder;
 # 6: a set difficulty is named blue, red or black; 7: whether a lift rides down; 8: real objects keep their sources,
-# one per imported feature, so a slope joined at pass-through nodes keeps every part's
+# one per imported feature, so a slope joined at pass-through nodes keeps every part's; 9: an aerial tram stores no
+# capacity, and a chairlift stores its seats; 10: every lift stores whether it rides down, up only unless the import, a
+# lasso tool or Edit set it to ride down
 
 # --- glide: a skier on a run never comes to a stop --------------------------------------------------------------
 GRAVITY_M_S2: Final = 9.81  # ENG standard gravity

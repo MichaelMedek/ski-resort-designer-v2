@@ -37,6 +37,7 @@ from skicore.kinds import LiftType, Outcome, Reach, RefusalReason, RunClass, Sta
 from skicore.landing import insert_node
 from skicore.loading import AreaLoad, Ends, end_clusters, import_areas, landed_on_lines
 from skicore.model import Builder, Lift, Model, Slope, Source, empty_model, frozen_map
+from skicore.patterns import no_way_back
 from skicore.polyline import points_to_polyline, resample
 from skicore.route_plan import Criterion, NoRoute, plan, walk_cost
 from skicore.rules import Rules, load_rules
@@ -160,10 +161,15 @@ def net(
             bottom=ids[a],
             top=ids[c],
             capacity=None,
-            occupancy=None,
-            rides_down=None,
+            seats=None,
+            rides_down=False,
         )
     return b.done(), ids
+
+
+def ridden_down(*, model: Model) -> Model:
+    """The design with every lift set to ride down, as ✏️ Edit or the way-back check sets it."""
+    return replace(model, lifts=frozen_map(d={k: replace(x, rides_down=True) for k, x in model.lifts.items()}))
 
 
 def reach(*, g: SkiGraph, start: str) -> "NDArray[np.bool_]":
@@ -238,10 +244,10 @@ def test_a_feeder_lift_leading_into_a_core_is_one_way_never_disconnected(rules: 
     assert c.reach(u=g.index(node_id=ids["f_bot"]), v=g.index(node_id=ids["f_top"])) == Reach.DEAD_END
 
 
-@pytest.mark.parametrize("kind", [LiftType.GONDOLA, LiftType.AERIAL_TRAM])
-def test_a_bidirectional_lift_is_never_one_way(rules: Rules, kind: LiftType) -> None:
+@pytest.mark.parametrize("kind", list(LiftType))
+def test_a_lift_ridden_down_is_never_one_way(rules: Rules, kind: LiftType) -> None:
     m, ids = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", kind)])
-    g = build_graph(model=m, window=FLAT, rules=rules)
+    g = build_graph(model=ridden_down(model=m), window=FLAT, rules=rules)
     labels = scc_labels(graph=g)
     assert labels[g.index(node_id=ids["bot"])] == labels[g.index(node_id=ids["top"])]
     assert EdgeKind.LIFT_DOWN in g.edge_kind
@@ -249,33 +255,24 @@ def test_a_bidirectional_lift_is_never_one_way(rules: Rules, kind: LiftType) -> 
 
 def test_a_gondola_ridden_down_joins_strongly_but_not_for_a_skier(rules: Rules) -> None:
     m, ids = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", LiftType.GONDOLA)])
-    g = build_graph(model=m, window=FLAT, rules=rules)
+    g = build_graph(model=ridden_down(model=m), window=FLAT, rules=rules)
     bot, top = g.index(node_id=ids["bot"]), g.index(node_id=ids["top"])
     assert scc_labels(graph=g)[bot] == scc_labels(graph=g)[top]
     assert skiable_labels(graph=g)[bot] != skiable_labels(graph=g)[top]
     m, ids = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", LiftType.GONDOLA)])
-    g = build_graph(model=m, window=FLAT, rules=rules)
+    g = build_graph(model=ridden_down(model=m), window=FLAT, rules=rules)
     assert skiable_labels(graph=g)[g.index(node_id=ids["bot"])] == skiable_labels(graph=g)[g.index(node_id=ids["top"])]
 
 
-@pytest.mark.parametrize(
-    ("kind", "rides_down", "down"),
-    [
-        (LiftType.CHAIRLIFT, None, False),
-        (LiftType.CHAIRLIFT, True, True),
-        (LiftType.GONDOLA, None, True),
-        (LiftType.GONDOLA, False, False),
-        (LiftType.AERIAL_TRAM, None, True),
-        (LiftType.SURFACE_LIFT, None, False),
-    ],
-)
-def test_a_lift_is_ridden_down_where_it_is_set_so_else_where_its_type_rides_both_ways(
-    *, rules: Rules, kind: LiftType, rides_down: bool | None, down: bool
+@pytest.mark.parametrize(("kind", "rides_down"), [(kind, down) for kind in LiftType for down in (False, True)])
+def test_a_lift_of_any_type_is_ridden_down_exactly_where_it_is_set_so(
+    *, rules: Rules, kind: LiftType, rides_down: bool
 ) -> None:
-    """Owner rule: a set riding down decides, unset a gondola and an aerial tram ride both ways, other types up only.
+    """Owner rule: every lift of every type rides up only unless it is set to ride down, a surface lift too.
 
     A ride down makes the lift's bottom a station riders leave and its top one they board, so both join strongly.
     """
+    down = rides_down
     m, ids = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", kind)])
     m = replace(m, lifts=frozen_map(d={k: replace(x, rides_down=rides_down) for k, x in m.lifts.items()}))
     g = build_graph(model=m, window=FLAT, rules=rules)
@@ -284,6 +281,42 @@ def test_a_lift_is_ridden_down_where_it_is_set_so_else_where_its_type_rides_both
     ] * down
     labels = scc_labels(graph=g)
     assert (labels[g.index(node_id=ids["bot"])] == labels[g.index(node_id=ids["top"])]) == down
+
+
+def _no_way_back(*, m: Model, black: frozenset[str], rules: Rules) -> frozenset[str]:
+    """The lifts of a design the way-back check sets to ride down, every lift decided."""
+    graph = build_graph(model=m, window=FLAT, rules=rules)
+    return no_way_back(graph=graph, black=black, lifts=list(m.lifts.values()))
+
+
+@pytest.mark.parametrize("kind", list(LiftType))
+def test_a_lift_with_a_blue_or_red_way_back_rides_up_only_and_one_whose_way_back_is_black_or_none_rides_down(
+    rules: Rules, kind: LiftType
+) -> None:
+    """Owner rule: the way-back check; a way that needs a black run counts as none, whatever the lift's type."""
+    m, _ = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", kind)])
+    assert _no_way_back(m=m, black=frozenset(), rules=rules) == frozenset()
+    assert _no_way_back(m=m, black=frozenset(m.slopes), rules=rules) == frozenset(m.lifts)
+    alone, _ = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", kind)])
+    assert _no_way_back(m=alone, black=frozenset(), rules=rules) == frozenset(alone.lifts)
+
+
+def test_a_way_back_may_ride_other_lifts_up_but_never_a_lift_down(rules: Rules) -> None:
+    """Owner rule: the way back skis blue and red runs, walks and rides other lifts up; a ride down is no way back.
+
+    Both lifts of a circuit of two lifts and one run lead back over each other, so both ride up only; a lift beside one
+    that rides down has no way back of its own and rides down too.
+    """
+    circuit, _ = net(
+        nodes={**LOOP, "low": (2000.0, 0.0, 800.0)},
+        slopes=[("top", "low")],
+        lifts=[("bot", "top", LiftType.CHAIRLIFT), ("low", "bot", LiftType.SURFACE_LIFT)],
+    )
+    assert _no_way_back(m=circuit, black=frozenset(), rules=rules) == frozenset()
+    pair, _ = net(nodes=LOOP, slopes=[], lifts=[("bot", "top", LiftType.CHAIRLIFT), ("bot", "top", LiftType.GONDOLA)])
+    gondola = next(k for k, x in pair.lifts.items() if x.lift_type == LiftType.GONDOLA)
+    down = replace(pair, lifts=frozen_map(d={k: replace(x, rides_down=k == gondola) for k, x in pair.lifts.items()}))
+    assert _no_way_back(m=down, black=frozenset(), rules=rules) == frozenset(pair.lifts)
 
 
 def test_one_lift_with_its_own_run_is_a_core_area(rules: Rules) -> None:
@@ -830,6 +863,7 @@ def test_a_run_end_joins_the_station_node_it_lies_within_the_merge_distance_of(r
 def test_the_shortest_slope_route_skis_rather_than_riding_a_gondola_down(rules: Rules) -> None:
     """Regression: the least-skiing route rode the gondola down, 0 m skied, instead of skiing the run beside it."""
     m, ids = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", LiftType.GONDOLA)])
+    m = ridden_down(model=m)
     g = build_graph(model=m, window=FLAT, rules=rules)
     res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.RED), start=ids["top"], end=ids["bot"])
     assert res.kind == Outcome.DONE
@@ -840,6 +874,22 @@ def test_the_shortest_slope_route_skis_rather_than_riding_a_gondola_down(rules: 
     easy = out[RunClass.BLUE][Criterion.SHORTEST_SLOPE]
     assert easy is not None
     assert [g.edge_kind[e] for e in easy.edges] == [EdgeKind.LIFT_DOWN]  # the red run lies above the cap
+
+
+@pytest.mark.parametrize("kind", list(LiftType))
+def test_a_route_rides_a_lift_down_only_where_it_rides_down(rules: Rules, kind: LiftType) -> None:
+    """Owner rule: a slope is skied downhill only and a lift ridden down only where it is set to ride down."""
+    m, ids = net(nodes=LOOP, slopes=[("top", "bot")], lifts=[("bot", "top", kind)])
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    res = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.RED), start=ids["top"], end=ids["bot"])
+    assert res.kind == Outcome.DONE
+    assert res.value[RunClass.BLUE][Criterion.SHORTEST_SLOPE] is None  # up only: no way down below the red run
+    assert EdgeKind.LIFT_DOWN not in g.edge_kind
+    up = plan(graph=g, classes=dict.fromkeys(m.slopes, RunClass.RED), start=ids["bot"], end=ids["top"])
+    assert up.kind == Outcome.DONE
+    climb = up.value[RunClass.BLUE][Criterion.FEWEST_LIFTS]
+    assert climb is not None
+    assert [g.edge_kind[e] for e in climb.edges] == [EdgeKind.LIFT]  # the run is never skied uphill
 
 
 def test_the_shortest_slope_route_takes_the_least_distance_before_the_gentlest(rules: Rules) -> None:
@@ -1087,9 +1137,27 @@ ISCHGL = "af-pin26"
 SOELDEN = "78e5f98d8527df7216b08962f372659abcd4f711"
 # The Samnaun ski-bus returns, valley runs into Laret and Compatsch with no lift or walk back, real incompleteness;
 # and the runs whose mapped end only lies beside another run, without a shared node: walks exist only at lift stations.
-# Ends a hair from another run's node share it (s108, s114 and s190 lay 0.1 to 2 m off and joined by no walk).
-# The Plan Run (s223) starts beside the Musellalift bottom, which a walk joins to it both ways, so it lies in the core.
-ISCHGL_GENUINE = frozenset({"s51", "s94", "s100", "s113", "s209", "s247", "s38", "s177"})
+# Ends a hair from another run's node share it (three runs lay 0.1 to 2 m off and joined by no walk). The run that
+# starts beside the Musellalift bottom, which a walk joins to it both ways, lies in the core. Each run is named by the
+# prefix of its alpinfans id, as slope ids renumber whenever the loaded features change.
+ISCHGL_GENUINE = frozenset(
+    {
+        "35f4f4f1e2",  # Alp Trida-Samnaun Laret
+        "650fd7c310",  # Skiweg Laret-West
+        "6a3cb89d12",  # the Laret run
+        "7b48c8c115",  # Skiweg Compatsch
+        "dc44ce3941",  # 61
+        "156c5dcc32",  # the run named after its place, unnamed in the data
+        "26d4e07a90",  # Mittelstation Silvrettabahn A1 - Ischgl
+        "b642268301",  # Samnaun Dorf - Talstation Ravaisch
+    }
+)
+
+
+def apart_sources(*, s: Session) -> set[str]:
+    """The alpinfans id prefixes, as ISCHGL_GENUINE names them, of every slope outside the core areas."""
+    apart = [sid for sid, info in s.der().slopes.items() if info.in_core is False]
+    return {src.id[:10] for sid in apart for src in s.model.slopes[sid].sources}
 
 
 def _resort(*, area_id: str, rules_text: str) -> Session:
@@ -1191,7 +1259,7 @@ def test_a_route_through_a_web_of_walks_answers_at_once_and_stays_on_its_slopes(
 @pytest.mark.slow
 def test_ischgl_flags_exactly_its_samnaun_bus_returns(rules_text: str) -> None:
     s = _resort(area_id=ISCHGL, rules_text=rules_text)
-    assert {sid for sid, info in s.der().slopes.items() if info.in_core is False} == ISCHGL_GENUINE
+    assert apart_sources(s=s) == ISCHGL_GENUINE
 
 
 @pytest.mark.slow
@@ -1234,6 +1302,31 @@ def test_the_soelden_glacier_valley_stations_walk_both_ways(rules_text: str) -> 
     assert (low, high) in got
 
 
+# 4 Vallées as the search index names it, its Tortin chairlift, and a lift of each of the two sides it joins.
+FOUR_VALLEES = "4 Vallées"
+TORTIN = "Tortin"
+NENDAZ = ("Tracouet",)
+VERBIER = ("Médran 1",)
+
+
+@pytest.mark.slow
+def test_the_tortin_chairlift_rides_down_so_the_nendaz_side_joins_verbier(rules_text: str) -> None:
+    """Regression (owner): 4 Vallées' Tortin chairlift, Siviez up to Tortin, rode up only, so Nendaz stayed apart.
+
+    No blue or red run leads from its top back to Siviez, only freeride routes and a connector mapped uphill, so the
+    import's way-back check sets it to ride down, and its ride down joins the Nendaz side with Verbier.
+    """
+    row = max((r for r in index() if r.name == FOUR_VALLEES), key=lambda r: r.km)
+    s = _resort(area_id=row.id, rules_text=rules_text)
+    tortin = [x for x in s.model.lifts.values() if x.name == TORTIN]
+    assert tortin
+    assert all(x.rides_down for x in tortin)
+    g = s.der().graph
+    labels = scc_labels(graph=g)
+    sides = {name: labels[g.index(node_id=_station(s=s, lift=name, end="bottom"))] for name in (*NENDAZ, *VERBIER)}
+    assert len(set(sides.values())) == 1, sides
+
+
 @pytest.mark.slow
 def test_soeldens_glacier_and_town_are_one_resort_in_which_every_lift_but_the_seiterjoechl_lies_in_the_core(
     rules_text: str,
@@ -1246,8 +1339,8 @@ def test_soeldens_glacier_and_town_are_one_resort_in_which_every_lift_but_the_se
     s = _resort(area_id=SOELDEN, rules_text=rules_text)
     apart = {str(s.model.lifts[k].name) for k, info in s.der().lifts.items() if not info.in_core}
     assert apart == {"Seiterjöchl"}
-    # One run ends only beside another run, with no shared node and no lift station there: it stays apart.
-    assert {k for k, info in s.der().slopes.items() if info.in_core is False} == {"s94"}
+    # Run 21a ends only beside another run, with no shared node and no lift station there: it stays apart.
+    assert apart_sources(s=s) == {"932b7055ac"}
 
 
 def test_a_loose_line_crossing_a_core_line_between_their_vertices_lies_at_no_distance_from_it() -> None:
@@ -1271,7 +1364,7 @@ def as_real(*, model: Model) -> Model:
 
 def _stations_of(*, graph: SkiGraph, lifts: list[Lift]) -> tuple[set[int], set[int]]:
     """Where riders leave the given lifts and where they board them."""
-    down = [x for x in lifts if x.two_way]
+    down = [x for x in lifts if x.rides_down]
     leave = {graph.index(node_id=x.top) for x in lifts} | {graph.index(node_id=x.bottom) for x in down}
     board = {graph.index(node_id=x.bottom) for x in lifts} | {graph.index(node_id=x.top) for x in down}
     return leave, board

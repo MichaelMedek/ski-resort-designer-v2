@@ -32,6 +32,7 @@ from sets import (
     area_json,
     area_window,
     assert_disjoint,
+    designed_area,
     index,
     index_json,
     report,
@@ -63,8 +64,17 @@ from skicore.extension import design_classes
 from skicore.geo import F64, frame_for, line_segments, points_in_polygon, polyline_inside_polygon
 from skicore.graph import build_graph, scc_labels, skiable_labels
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_rows, json_str, load_json
-from skicore.kinds import GENERATABLE, RUN_CLASS_ORDER, CapacityBasis, Kind, LiftOrigin, LiftType, Outcome, RunClass
-from skicore.lifts import LiftLine, bottom_first, build, measure_lines, min_length
+from skicore.kinds import (
+    GENERATABLE,
+    RUN_CLASS_ORDER,
+    SHUTTLES,
+    CapacityBasis,
+    Kind,
+    LiftType,
+    Outcome,
+    RunClass,
+)
+from skicore.lifts import bottom_first, measure_lines, min_length
 from skicore.loading import (
     Identity,
     identity,
@@ -102,12 +112,12 @@ LEARN_BOUNDS_TOL = 1.0
 LEARN_REL_TOL = 0.05
 LEARN_NOT_COMPARED = frozenset({"meta.learn_git_rev"})  # the provenance names the code, not a learned value
 # Capacity with every published capacity hidden: the carrier model against the published value.
-CAPACITY_MEDIAN_MAX = 0.16  # median |ln(pred / Q)| over every lift
+CAPACITY_MEDIAN_MAX = 0.16  # median |ln(pred / Q)| over every circulating lift
 CAPACITY_WITHIN_25_MIN = 0.65  # share with |pred / Q - 1| <= 0.25
 CAPACITY_WITHIN_50_MIN = 0.88  # share with |pred / Q - 1| <= 0.5
 CAPACITY_BIAS_MAX = 0.08  # |exp(median ln(pred / Q)) - 1|
 CAPACITY_WITHIN = (0.25, 0.5)
-# Per type; aerial trams have fewer than 10 validation lifts and are reported, not gated.
+# Per type over the circulating lifts only: an aerial tram's published data is never read, not even here.
 # A surface lift's estimate is its type's learned median, so only the type-median baseline bounds it.
 CAPACITY_TYPE_MEDIAN_MAX = {LiftType.CHAIRLIFT: 0.13, LiftType.GONDOLA: 0.14}
 PROTOCOLS = ("router", "pylons", "half", "connect", "capacity", "naming", "learning")
@@ -405,7 +415,7 @@ def _within_one(*, auto: Done[RoutedRun] | Refusal, label: RunClass) -> bool:
 def _router_tasks(
     *, row: IndexRow, rules_text: str, rules: Rules, rng: np.random.Generator
 ) -> list[tuple[str, str, str, F64, F64]]:
-    a = area(area_id=row.id)
+    a = designed_area(area_id=row.id, merge_m=rules.hubs.merge_m)
     win = area_window(boxes=(a.bbox,))
     frame = area_frame(a=a)
     tasks: list[tuple[str, str, str, F64, F64]] = []
@@ -503,45 +513,27 @@ def router_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> RouterRep
 # --- pylons ----------------------------------------------------------------------------------------------------
 
 
-def pylon_protocol(*, rows: tuple[IndexRow, ...], rules: Rules) -> PylonReport:
-    """Lay out every real lift of the validation resorts.
+def pylon_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> PylonReport:
+    """Lay out every real lift of the validation resorts as the app loads them, over the final shown ground.
+
+    Owner rule: beyond its boxes a cable clears the shown ground, every slope's, track's and platform's graded fill
+    included, so each resort is loaded whole and its lifts judged as the derivation lays them out.
 
     Args:
         rows: The validation resorts.
-        rules: The planner parameters.
-
-    Raises:
-        SystemExit: A real lift was refused.
+        rules_text: The rules.json text.
     """
     strict = total = short = 0
     per_km: dict[str, list[float]] = {t.value: [] for t in GENERATABLE}
     for row in rows:
         a = area(area_id=row.id)
-        win = area_window(boxes=(a.bbox,))
-        for lift in a.lifts:
-            st = lift_stations(lift=lift)
-            built = build(
-                line=LiftLine(a=st[0], b=st[1], lift_type=lift.lift_type, origin=LiftOrigin.REAL),
-                window=win,
-                rules=rules,
-            )
-            if built.kind == Outcome.REFUSED:
-                msg = f"real lift {lift.source_id} refused"
-                raise SystemExit(msg)
-            elif built.kind == Outcome.DONE:
-                geo = built.value
-            else:
-                assert_never(built)
-            total += 1
-            strict += geo.strict
-            short += (not geo.strict) and geo.length < min_length(lift_type=lift.lift_type)
-            if geo.strict and lift.lift_type in GENERATABLE and geo.length > 0:
-                per_km[lift.lift_type.value].append(M_PER_KM * geo.n_pylons / geo.length)
-            elif not (geo.strict and lift.lift_type in GENERATABLE and geo.length > 0):
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+        s = session_for(rules_text=rules_text, areas=[area_json(area_id=row.id)], win=area_window(boxes=(a.bbox,)))
+        geos = [info.geo for info in s.der().lifts.values()]
+        total += len(geos)
+        strict += sum(g.strict for g in geos)
+        short += sum((not g.strict) and g.length < min_length(lift_type=g.lift_type) for g in geos)
+        for g in (g for g in geos if g.strict and g.lift_type in GENERATABLE and g.length > 0):
+            per_km[g.lift_type.value].append(M_PER_KM * g.n_pylons / g.length)
     return {
         "lifts": total,
         "strict": strict,
@@ -962,14 +954,15 @@ def _both_fit(*, s: Session) -> Counter[str]:
 
 def _half_one(task: tuple[str, str]) -> HalfResort:
     rules_text, area_id = task
-    a = area(area_id=area_id)
+    rules = load_rules(text=rules_text)
+    a = designed_area(area_id=area_id, merge_m=rules.hubs.merge_m)  # the halves of the resort as the app imports it
     keep, hide, lasso = half_split(a=a)
     win = area_window(boxes=(a.bbox,))
     kept_file = kept_area_json(keep=keep, hide=hide, full=area_json(area_id=area_id))
     s = session_for(rules_text=rules_text, areas=[kept_file], win=win)
     opportunity = _opportunity(s=s, hide=hide, lasso=lasso)
     refused, props, seconds = _extend_half(s=s, lasso=lasso, name=a.name)
-    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, rules=load_rules(text=rules_text))
+    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, rules=rules)
     types = Counter(lf.type for p in props for lf in p.lifts)
     return {
         "refused": refused,
@@ -1082,7 +1075,9 @@ def real_lifts(*, s: Session, a: AreaData) -> dict[str, int]:
 
 
 def _capacity_one(task: tuple[str, str]) -> list[Estimate]:
-    """Every real lift of one validation resort with a published capacity, estimated with every capacity hidden.
+    """Every real circulating lift of one validation resort with a published capacity, estimated with it hidden.
+
+    An aerial tram takes no part: its published data is never read, so its capacity is never compared with it.
 
     Raises:
         SystemExit: A lift kept a set capacity, so the capacity was not hidden.
@@ -1105,17 +1100,30 @@ def _capacity_one(task: tuple[str, str]) -> list[Estimate]:
             msg = f"unreachable: lift {lid} is real with a hidden capacity or not"
             raise ValueError(msg)
     lifts = s.model.lifts
+    circulating = [lid for lid in real if lid in feature and lifts[lid].lift_type not in SHUTTLES]
     return [
         (
             lift_identity(lift=a.lifts[feature[lid]]),
             lifts[lid].lift_type.value,
             d.lifts[lid].capacity.capacity,
             a.lifts[feature[lid]].capacity,
-            derived_capacity(value=rules.lifts[lifts[lid].lift_type].capacity.p50),
+            _type_median(rules=rules, lift_type=lifts[lid].lift_type),
         )
-        for lid in real
-        if lid in feature and a.lifts[feature[lid]].capacity > 0
+        for lid in circulating
+        if a.lifts[feature[lid]].capacity > 0
     ]
+
+
+def _type_median(*, rules: Rules, lift_type: LiftType) -> float:
+    """The baseline estimate of a circulating lift: its type's median published capacity, rounded as derived."""
+    median = rules.lifts[lift_type].capacity
+    if median is None:
+        msg = f"lift type {lift_type} has no median capacity, so it takes no part in the capacity protocol"
+        raise ValueError(msg)
+    elif isinstance(median, float):
+        return derived_capacity(value=median)
+    else:
+        assert_never(median)
 
 
 def capacity_stats(*, estimates: list[Estimate]) -> CapacityStats:
@@ -1167,7 +1175,11 @@ def capacity_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> Capacit
     unique = list({e[0]: e for es in res for e in es}.values())
     return {
         "overall": capacity_stats(estimates=unique),
-        "per_type": {t.value: capacity_stats(estimates=[e for e in unique if e[1] == t.value]) for t in LiftType},
+        "per_type": {
+            t.value: capacity_stats(estimates=[e for e in unique if e[1] == t.value])
+            for t in LiftType
+            if t not in SHUTTLES
+        },
     }
 
 
@@ -1635,7 +1647,7 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
 def _half_named(task: tuple[str, str]) -> Named:
     """The half rebuild of one validation area, its proposals accepted and named."""
     rules_text, area_id = task
-    a = area(area_id=area_id)
+    a = designed_area(area_id=area_id, merge_m=load_rules(text=rules_text).hubs.merge_m)  # as the app imports it
     keep, hide, lasso = half_split(a=a)
     kept_file = kept_area_json(keep=keep, hide=hide, full=area_json(area_id=area_id))
     s = session_for(rules_text=rules_text, areas=[kept_file], win=area_window(boxes=(a.bbox,)))
@@ -1762,7 +1774,7 @@ def _router_misses(*, i: _Inputs, out: Report) -> list[str]:
 
 
 def _pylon_misses(*, i: _Inputs, out: Report) -> list[str]:
-    p = out["pylons"] = pylon_protocol(rows=i.rows, rules=i.rules)
+    p = out["pylons"] = pylon_protocol(rows=i.rows, rules_text=i.rules_text)
     # Every real lift gets a layout, and at least the owner's share of all of them one that clears fully: a short one
     # keeping its straight cable clears nothing fully, so it counts against the share.
     strict = _ratio(num=p["strict"], den=p["lifts"])

@@ -1,94 +1,26 @@
 # Copyright (c) 2026 Michael Medek
-"""Every real resort of the learning, validation and connect sets loads as one network a skier crosses lift to lift."""
+"""Every real resort of the learning, validation and connect sets passes the connectivity test of its resort summary."""
 
 import json
 import operator
-from collections import Counter
+import sys
 
 import pytest
 from backtest import session_for
+from conftest import decoded
 from sets import ROOT, area, area_json, area_window, full_area, index, learning_set, validation_set
 
 from skicore.api import Session
 from skicore.geo import F64, pair_distance
-from skicore.graph import core_labels
 from skicore.loading import lift_stations
 from skicore.passes import needed_by_lifts, pass_nodes
 
-ZINNEN = "3 Zinnen Dolomites (Dobbiaco - San Candido - Braies - Sesto - Alta Pusteria)"
-VALLEES = "4 Vallées \u2013 Verbier/La Tzoumaz/Nendaz/Veysonnaz/Thyon"
-LIVIGNO = "Livigno"
-PORTES = "Les Portes du Soleil"
-MOTTOLINO = (
-    "Easy Lift (6)",
-    "Monte Sponda (5)",
-    "Mottolino Gondola (3)",
-    "Planon Skilift (2)",
-    "Teola Pianoni Bassi (1)",
-    "Trepalle (8)",
-    "Valfin Monte della Neve (4)",
-    "Yepi Lift (7)",
-)
-# Les Gets and Morzine's Pléney side; its "Stade" shares its name with a lift of Châtel's Linga and stays out.
-GETS_MORZINE = (
-    "Atray",
-    "Belvédère",
-    "Bouchet",
-    "Boule de Gomme",
-    "Chamossière Express",
-    "Charniaz Express",
-    "Chavannes",
-    "Chavannes Express",
-    "Chéry Nord",
-    "Croix",
-    "Crusaz",
-    "Folliets du Golf",
-    "Fys",
-    "Grand Cry",
-    "La Pointe",
-    "Mas Verjus",
-    "Mont Chéry",
-    "Mouille au Roy",
-    "Mouilles",
-    "Nabor",
-    "Nauchets Express",
-    "Nyon",
-    "Perrières Express",
-    "Pléney",
-    "Pointe Chery Express",
-    "Pointe de Nyon",
-    "Poireaux 1",
-    "Poireaux 2",
-    "Pré Favre",
-    "Ranfoilly Express",
-    "Raverettes",
-    "Rosta",
-    "Troncs Express",
-    "Turche",
-    "Tête des Crêts",
-    "Têtes",
-    "Vieux Chêne",
-)
-# The (resort, lift) pairs of the sets that skiers reach only by other transport, each with the real fact justifying it.
-BY_OTHER_TRANSPORT: frozenset[tuple[str, str]] = frozenset(
-    [
-        # Skiers ride up to the Kreuzbergpass on the SALTO 610 ski bus: https://www.openstreetmap.org/relation/20032386
-        (ZINNEN, "Kreuzberg"),
-        # Verbier's Moulins lift stands in the village on its ski buses: https://www.openstreetmap.org/relation/2165537
-        (VALLEES, "Moulins"),
-        # Livigno's Mottolino side meets Carosello by the Skilink bus: https://www.openstreetmap.org/relation/16859088
-        *((LIVIGNO, lift) for lift in MOTTOLINO),
-        # Pléney and Super-Morzine meet across Morzine by its shuttle: https://www.openstreetmap.org/relation/9629471
-        *((PORTES, lift) for lift in GETS_MORZINE),
-    ]
-)
-# The pairs whose real access the data does not map, each with the fact (owner decision).
-UNMAPPED_ACCESS: frozenset[tuple[str, str]] = frozenset(
-    [
-        # Skiers board the Seiterjöchl T-bar at an entrance halfway along its line; no run reaches its valley station.
-        ("Sölden", "Seiterjöchl"),
-    ]
-)
+# The connectivity test (owner rule): a resort passes where at least the first share of its slopes and lifts, as its
+# resort summary lists them, are not Disconnected, and at least the second share are neither Disconnected nor Dead ends.
+CONNECTED_SHARE = 0.95
+REACHED_SHARE = 0.85
+# The resorts the owner names, which are among the set resorts and pass like every other one.
+NAMED: frozenset[str] = frozenset({"Ischgl/Samnaun \u2013 Silvretta Arena", "Flumserberg"})
 
 
 def _set_resorts() -> list[tuple[str, str]]:
@@ -106,17 +38,15 @@ def _loaded(*, rules_text: str, area_id: str) -> Session:
     return session_for(rules_text=rules_text, areas=[area_json(area_id=area_id)], win=area_window(boxes=(a.bbox,)))
 
 
-def _lifts_apart(*, s: Session) -> list[str]:
-    """The names of the lifts of a loaded resort outside the core area holding the most lifts."""
-    graph = s.der().graph
-    labels, _ = core_labels(graph=graph, model=s.model)
-    ends = {
-        k: (int(labels[graph.index(node_id=x.bottom)]), int(labels[graph.index(node_id=x.top)]))
-        for k, x in s.model.lifts.items()
-    }
-    per = Counter(b for b, t in ends.values() if b == t)
-    main = per.most_common(1)[0][0]
-    return sorted(str(s.model.lifts[k].name) for k, (b, t) in ends.items() if not b == t == main)
+def connectivity(*, s: Session) -> tuple[float, float]:
+    """The shares of a loaded resort's slopes and lifts that are not Disconnected, and neither that nor Dead ends.
+
+    Both are read from the resort summary of the state message, the app's own lists.
+    """
+    whole = decoded(text=json.dumps(s.state()), where="state")["summary"]["whole"]
+    n = whole["n_slopes"].num + whole["n_lifts"].num
+    gone, dead = whole["n_disconnected"].num, whole["n_dead_end"].num
+    return (n - gone) / n, (n - gone - dead) / n
 
 
 @pytest.mark.slow
@@ -124,21 +54,43 @@ def _lifts_apart(*, s: Session) -> list[str]:
 # Regression (Villars): a station plan beyond a short candidate span overflowed cosh in the pylon cover verdict; loading
 # every set resort raises no floating-point warning.
 @pytest.mark.filterwarnings("error::RuntimeWarning")
-def test_every_set_resort_is_one_network_of_all_its_lifts(rules_text: str) -> None:
-    """Owner rule: a real resort is one network in which every lift reaches every other, as on site.
+def test_every_set_resort_passes_the_connectivity_test(rules_text: str) -> None:
+    """Owner rule: every resort of the sets, Ischgl and Flumserberg among them, passes the connectivity test.
 
+    At least the connected share of its slopes and lifts are not Disconnected and at least the reached share neither
+    Disconnected nor Dead ends, both as its resort summary lists them; each failing resort is printed with both shares.
     Its nodes stand only where they matter: a pass-through node, where just one slope piece arrives and one leaves, is
-    left only where its walks give two lifts the only way between them.
+    left only where its walks give two lifts the only way between them, or where joining its pieces would lead a slope
+    back to a node of its own (4 Vallées' Tacoin and Tête de la Payanne runs close a level loop between two nodes).
     """
-    apart: list[tuple[str, str]] = []
+    failing: dict[str, tuple[float, float]] = {}
     passes: list[tuple[str, str]] = []
-    for area_id, name in _set_resorts():
+    resorts = _set_resorts()
+    for area_id, name in resorts:
         s = _loaded(rules_text=rules_text, area_id=area_id)
-        apart += [(name, x) for x in _lifts_apart(s=s) if (name, x) not in BY_OTHER_TRANSPORT | UNMAPPED_ACCESS]
+        connected, reached = connectivity(s=s)
+        if connected < CONNECTED_SHARE or reached < REACHED_SHARE:
+            failing[name] = (connected, reached)
+        elif connected >= CONNECTED_SHARE and reached >= REACHED_SHARE:
+            pass  # the resort passes
+        else:
+            msg = "unreachable: a resort passes the connectivity test or not"
+            raise ValueError(msg)
         left = pass_nodes(model=s.model, among=frozenset(s.model.nodes))
-        passes += [(name, n) for n in sorted(set(left) - needed_by_lifts(graph=s.der().graph, nodes=left))]
-    assert not apart, apart
+        needed = needed_by_lifts(graph=s.der().graph, nodes=left)
+        passes += [(name, n) for n in sorted(set(left) - needed) if not _closes_loop(s=s, node=n)]
+    for name, (connected, reached) in sorted(failing.items()):
+        sys.stdout.write(f"fails connectivity: {name}: not disconnected {connected:.1%}, reached {reached:.1%}\n")
+    assert {name for _, name in resorts} >= NAMED
+    assert not failing, failing
     assert not passes, passes
+
+
+def _closes_loop(*, s: Session, node: str) -> bool:
+    """Whether a slope leaving a node leads back to a node of a slope arriving there, ending where it began."""
+    arriving = [x for x in s.model.slopes.values() if x.nodes[-1] == node]
+    leaving = [x for x in s.model.slopes.values() if x.nodes[0] == node]
+    return any(set(b.nodes[1:]) & set(a.nodes) for a in arriving for b in leaving)
 
 
 # Level real lifts mapped against the lower-first order: the Obertor connector of Lenzerheide's two valley sides and

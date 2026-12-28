@@ -9,30 +9,39 @@ per piece like bilinear terrain.
 import math
 import time
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pytest
+from backtest import session_for
 from numpy.typing import NDArray
-from sets import area, area_window, learning_set
+from sets import area, area_json, area_window, learning_set
 
+from skicore.api import Session
 from skicore.catenary import fit, height, params
 from skicore.constants import (
+    BANK_SLOPE,
     DEM_CELL_ARCSEC,
     DEM_TIE_X_ARCSEC,
     DEM_TIE_Y_ARCSEC,
     LIFT_PARAMS,
+    STATION_PLAN,
     STATION_ROPE_ANGLE_DEG,
+    TRACK_GAUGE_M,
 )
 from skicore.errors import Done, Refusal
-from skicore.geo import F64
+from skicore.geo import F64, LocalFrame, frame_for
+from skicore.grading import graded_triangles, track_rows
 from skicore.kinds import LiftOrigin, LiftType, Outcome
 from skicore.lifts import LiftGeometry, LiftLine, build, min_length
-from skicore.loading import lift_stations
 from skicore.pylons import Ground, PylonSolution, lowest_pylon, place, rope_exit, station_boxes
 from skicore.rules import Rules
+from skicore.ski import rope_heights
 from skicore.terrain import DemRect, DemWindow, elevation
 
 ROW0, COL0 = 5000, 10000
+# No graded earthwork lies over a line built on its own.
+NO_FILLS = np.zeros((0, 4))
 BOTTOM_J, TOP_J, RIDGE_J, ROW = 2, 32, 3, 2
 
 
@@ -158,7 +167,7 @@ def _hugged_profile(*, margin: float, bulge: float) -> Ground:
     z[3:5] = _CABLE.z(x=s[3:5]) - margin
     mid = 0.5 * (z[:-1] + z[1:])
     mid[3] += bulge
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=mid, covers=np.zeros((0, 3)))
+    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=mid, covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_a_cable_dipping_below_the_ground_between_profile_points_takes_a_pylon() -> None:
@@ -206,29 +215,24 @@ def test_the_verdict_on_straight_concave_and_convex_pieces_never_warns(bulge: fl
 @pytest.mark.slow
 @pytest.mark.timeout(3600)
 def test_every_real_lift_of_the_learning_set_gets_a_layout_nine_in_ten_a_strict_one_in_a_split_second(
-    rules: Rules,
+    rules_text: str,
 ) -> None:
     """Owner rule: every lift gets a pylon layout and a resort always loads, nine in ten real lifts a strict one.
 
-    Only a real lift shorter than three minimum spacings keeps its straight cable, and at least 90 % of the real lifts
-    clear fully. Owner bar: a layout takes less than a second at the 99th percentile of the lifts.
+    Each resort loads whole, so every cable clears the final shown ground, its slopes', tracks' and platforms' graded
+    fills included. Only a real lift shorter than three minimum spacings keeps its straight cable, and at least 90 % of
+    the real lifts clear fully. Owner bar: a layout takes less than a second at the 99th percentile of the lifts.
     """
     seconds, strict = [], 0
     for row in learning_set():
         a = area(area_id=row.id)
-        win = area_window(boxes=(a.bbox,))
-        for lift in a.lifts:
-            st = lift_stations(lift=lift)
-            t = time.perf_counter()
-            res = build(
-                line=LiftLine(a=st[0], b=st[1], lift_type=lift.lift_type, origin=LiftOrigin.REAL),
-                window=win,
-                rules=rules,
-            )
-            seconds.append(time.perf_counter() - t)
-            geo = _built(res=res)
-            assert isinstance(geo.solution, PylonSolution) or geo.length < min_length(lift_type=lift.lift_type)
+        s = session_for(rules_text=rules_text, areas=[area_json(area_id=row.id)], win=area_window(boxes=(a.bbox,)))
+        for geo in (info.geo for info in s.der().lifts.values()):
+            assert isinstance(geo.solution, PylonSolution) or geo.length < min_length(lift_type=geo.lift_type)
             strict += int(geo.strict)
+            t = time.perf_counter()
+            place(ground=geo.surface, lift_type=geo.lift_type)
+            seconds.append(time.perf_counter() - t)
     assert strict >= 0.9 * len(seconds)
     assert float(np.percentile(seconds, 99)) < 1.0
 
@@ -238,7 +242,7 @@ def _bowl(*, length: float, step: float) -> Ground:
     s = np.arange(0.0, length + step / 2, step)
     z = np.full(s.size, -500.0)
     z[0] = z[-1] = 0.0
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)))
+    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_a_line_of_twice_the_least_spacing_adds_its_two_spacing_knots_once() -> None:
@@ -250,7 +254,9 @@ def test_a_line_of_twice_the_least_spacing_adds_its_two_spacing_knots_once() -> 
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         place(
-            ground=Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3))),
+            ground=Ground(
+                s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS
+            ),
             lift_type=LiftType.CHAIRLIFT,
         )
 
@@ -259,7 +265,7 @@ def _flat(*, length: float, step: float) -> Ground:
     """Level ground at 0 m between two stations."""
     s = np.arange(0.0, length + step / 2, step)
     z = np.zeros(s.size)
-    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)))
+    return Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.zeros((0, 3)), fills=NO_FILLS)
 
 
 def test_over_a_deep_bowl_every_pylon_stands_at_the_least_height_and_no_more_stand_than_needed() -> None:
@@ -323,7 +329,9 @@ def test_a_line_over_a_station_standing_far_above_its_terrain_still_gets_a_layou
     s = np.arange(0.0, 401.0, 10.0)
     z = 0.2 * s
     plan = (195.0, 215.0, float(np.max(z)) + p.pylon_height + 100.0)
-    ground = Ground(s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.asarray([plan]))
+    ground = Ground(
+        s=s, z=z, knot_s=s, knot_z=z, mid_z=0.5 * (z[:-1] + z[1:]), covers=np.asarray([plan]), fills=NO_FILLS
+    )
     sol = place(ground=ground, lift_type=lift_type)
     assert not sol.full
     assert not np.any((sol.s > plan[0]) & (sol.s < plan[1]))
@@ -361,3 +369,220 @@ def test_every_pylon_stands_as_low_as_its_spans_allow_in_whole_metres(ridge: flo
     assert np.allclose(tall, np.round(tall), atol=1e-6)
     assert float(np.min(tall)) < p.pylon_height
     assert _least_clearance_beyond_boxes(geo=geo) >= p.clearance - 1e-6
+
+
+# A fill bank across a level line beyond the boxes: up from the ground to its crest and down again, m along the line.
+_BANK_S = (100.0, 125.0, 150.0)
+_BANK_CREST_M = 4.0
+
+
+def _banked(*, length: float) -> tuple[Ground, F64, F64]:
+    """Level ground at 0 m with a graded fill bank across it, and the shown surface's corners along the line."""
+    a, crest, b = _BANK_S
+    fills = np.asarray([[a, crest, 0.0, _BANK_CREST_M], [crest, b, _BANK_CREST_M, 0.0]])
+    corners_s = np.asarray([0.0, a, crest, b, length])
+    corners_z = np.asarray([0.0, 0.0, _BANK_CREST_M, 0.0, 0.0])
+    ground = _flat(length=length, step=10.0)
+    return replace(ground, fills=fills), corners_s, corners_z
+
+
+def test_beyond_the_boxes_the_cable_clears_the_graded_fill_and_every_pylon_stands_on_it() -> None:
+    """Owner rule: beyond the boxes the cable keeps the clearance above the final shown surface, its graded fills too.
+
+    Regression (owner, Langeggbahn at Soelden): a run's fill bank lifted the shown snow 9 m around a tower the planner
+    laid out over the bare terrain, so the chairs ran under the snow. The layout clears the terrain raised to every
+    graded fill, its pylons stand on it, and the boxes and the 30 degree lines stay on the bare terrain.
+    """
+    lift_type = LiftType.CHAIRLIFT
+    p = LIFT_PARAMS[lift_type]
+    length = 2.0 * p.span_max
+    banked, corners_s, corners_z = _banked(length=length)
+    bare = _flat(length=length, step=10.0)
+    assert station_boxes(ground=banked, lift_type=lift_type) == station_boxes(ground=bare, lift_type=lift_type)
+    lo, hi = station_boxes(ground=banked, lift_type=lift_type)
+    x = np.linspace(lo, length - hi, 8001)
+    surface = np.interp(x, corners_s, corners_z)
+    over_bare = place(ground=bare, lift_type=lift_type)
+    assert float(np.min(_cable_at(sol=over_bare, sag=p.sag, x=x) - surface)) < p.clearance
+    sol = place(ground=banked, lift_type=lift_type)
+    assert sol.full
+    assert float(np.min(_cable_at(sol=sol, sag=p.sag, x=x) - surface)) >= p.clearance - 1e-9
+    feet = sol.attach_z[1:-1] - sol.height
+    assert feet.tolist() == pytest.approx(np.interp(sol.s, corners_s, corners_z).tolist(), abs=1e-9)
+
+
+def test_the_cable_clears_a_fill_where_it_crosses_the_terrain_inside_a_profile_piece() -> None:
+    # Regression: the ground over a fill is the higher of the two, which kinks where a fill crosses the terrain; with
+    # no knot there a piece's quadratic cut the kink and the cable could dip below the fill or the terrain beside it.
+    lift_type = LiftType.CHAIRLIFT
+    p = LIFT_PARAMS[lift_type]
+    length = 2.0 * p.span_max
+    ground = _flat(length=length, step=10.0)
+    rising = replace(ground, z=0.05 * ground.s, knot_z=0.05 * ground.knot_s, mid_z=0.05 * (ground.knot_s[:-1] + 5.0))
+    level = 0.05 * 203.0  # the terrain reaches the fill's level 3 m into the piece from 200 to 210 m
+    banked = replace(rising, fills=np.asarray([[150.0, 260.0, level, level]]))
+    lo, hi = station_boxes(ground=banked, lift_type=lift_type)
+    x = np.linspace(lo, length - hi, 8001)
+    sol = place(ground=banked, lift_type=lift_type)
+    shown = np.where((x >= 150.0) & (x <= 260.0), np.maximum(0.05 * x, level), 0.05 * x)
+    assert sol.full
+    assert float(np.min(_cable_at(sol=sol, sag=p.sag, x=x) - shown)) >= p.clearance - 1e-9
+
+
+SOELDEN = "78e5f98d8527df7216b08962f372659abcd4f711"
+
+
+def _shown_bound(*, geo: LiftGeometry, at: F64, window: DemWindow) -> F64:
+    """The bound of the shown ground under a lift at distances along it: its terrain raised to every graded plane."""
+    lon, lat = (np.interp(at, geo.along, geo.cable[:, k]) for k in (0, 1))
+    f = geo.surface.fills
+    covered = (at[:, None] >= f[None, :, 0]) & (at[:, None] <= f[None, :, 1])
+    planes = f[None, :, 2] + (f[None, :, 3] - f[None, :, 2]) * (at[:, None] - f[None, :, 0]) / (f[:, 1] - f[:, 0])
+    return np.asarray(
+        np.maximum(elevation(window=window, lon=lon, lat=lat), np.max(np.where(covered, planes, -np.inf), axis=1))
+    )
+
+
+def test_the_langeggbahn_chairs_clear_the_shown_snow_where_run_11s_fill_bank_lifts_it(rules_text: str) -> None:
+    """Owner rule: the cable clears the final shown surface; every pylon stands on it, its head as laid out.
+
+    Regression (owner, Soelden): run 11 crosses a steep side slope beside the Langeggbahn's second tower, and its fill
+    bank lifted the shown snow about 9 m there, so the tower drew as a stub and the chairs ran under the snow. The
+    layout now stands on that bank and the chairs pass above it beyond the stations' boxes.
+    """
+    a = area(area_id=SOELDEN)
+    win = area_window(boxes=(a.bbox,))
+    s = session_for(rules_text=rules_text, areas=[area_json(area_id=SOELDEN)], win=win)
+    info = next(x for x in s.der().lifts.values() if x.name == "Langeggbahn")
+    geo, sol = info.geo, info.geo.solution
+    assert isinstance(sol, PylonSolution)
+    bank = np.linspace(230.0, 265.0, 36)
+    lon, lat = (np.interp(bank, geo.along, geo.cable[:, k]) for k in (0, 1))
+    assert float(np.min(_shown_bound(geo=geo, at=bank, window=win) - elevation(window=win, lon=lon, lat=lat))) > 5.0
+    beyond = (sol.s > geo.boxes[0]) & (sol.s < geo.length - geo.boxes[1])
+    feet = (sol.attach_z[1:-1] - sol.height)[beyond]
+    assert feet.tolist() == pytest.approx(_shown_bound(geo=geo, at=sol.s[beyond], window=win).tolist(), abs=0.01)
+    along = np.arange(geo.boxes[0], geo.length - geo.boxes[1], 1.0)
+    chairs = rope_heights(geo=geo, at=along, levels=info.levels) - LIFT_PARAMS[geo.lift_type].station_height
+    assert float(np.min(chairs - _shown_bound(geo=geo, at=along, window=win))) > 0.0
+
+
+def _top_bank(*, lift_type: LiftType, length: float, grade: float) -> tuple[Ground, F64]:
+    """A line climbing at a grade to a top station whose platform's end bank runs down it to the terrain.
+
+    Returns:
+        The ground with the bank as its fill, and the bank's stretch [toe, front, z0, z1] along the line, m.
+    """
+    ground = _flat(length=length, step=10.0)
+    rising = replace(ground, z=grade * ground.s, knot_z=grade * ground.knot_s, mid_z=grade * (ground.knot_s[:-1] + 5.0))
+    front = length - STATION_PLAN[lift_type].front
+    toe = length - (BANK_SLOPE * STATION_PLAN[lift_type].front) / (BANK_SLOPE - grade)
+    bank = np.asarray([[toe, front, grade * toe, grade * length]])
+    return replace(rising, fills=bank), bank[0]
+
+
+def test_a_rope_leaving_its_top_station_over_its_own_platforms_fill_bank_first_rises_to_its_clearance() -> None:
+    """Owner rule: a rope leaving its station first rises to its clearance; before that it only stays above the snow.
+
+    Regression (owner, Soelden and Hochzeiger top stations): a top station's own platform bank is still a fill at the
+    exit, so the level rope stands only its station height and two thirds of the exit's run above the shown snow
+    there, short of the clearance, and no layout was strict. The cable keeps the clearance from twice the distance past
+    the exit at which the station's 30 degree line first stands it above the shown ground.
+    """
+    lift_type = LiftType.CHAIRLIFT
+    p = LIFT_PARAMS[lift_type]
+    length, grade = 2.0 * p.span_max, 0.3
+    banked, bank = _top_bank(lift_type=lift_type, length=length, grade=grade)
+    exit_ = length - rope_exit(lift_type=lift_type)
+    sol = place(ground=banked, lift_type=lift_type)
+    assert sol.full
+    x = np.linspace(station_boxes(ground=banked, lift_type=lift_type)[0], exit_, 20001)
+    on_bank = (x >= bank[0]) & (x <= bank[1])
+    shown = np.maximum(grade * x, np.where(on_bank, bank[3] - BANK_SLOPE * (bank[1] - x), -np.inf))
+    run = exit_ - x
+    line = sol.attach_z[-1] + run * np.tan(np.arctan(-grade) + math.radians(STATION_ROPE_ANGLE_DEG))
+    d30 = float(np.min(run[line - shown >= p.clearance]))
+    assert d30 > 0.0
+    gap = _cable_at(sol=sol, sag=p.sag, x=x) - shown
+    assert float(np.min(gap[run >= 2.0 * d30])) >= p.clearance - 1e-9
+    assert float(np.min(gap)) >= -1e-9
+
+
+def test_where_no_layout_clears_a_stretch_only_that_stretch_runs_close_to_the_ground() -> None:
+    """Owner rule: a real lift on terrain no layout clears runs close to the ground once, at worst.
+
+    Regression (Sonnenbahn, Ischgl): the fallback asked the whole line the greatest clearance any layout keeps, so the
+    least total height lowered the cable to it everywhere and 319 m of chairs ran under the shown snow; now only the
+    pieces no holding span passes over ask less, and every other stretch keeps the full clearance.
+    """
+    lift_type = LiftType.CHAIRLIFT
+    p = LIFT_PARAMS[lift_type]
+    length = 2.0 * p.span_max
+    wall = (203.0, 207.0, 3.0 * p.pylon_height)  # between two profile places, far taller than any pylon
+    ground = replace(_flat(length=length, step=10.0), fills=np.asarray([[wall[0], wall[1], wall[2], wall[2]]]))
+    sol = place(ground=ground, lift_type=lift_type)
+    assert not sol.full
+    lo, hi = station_boxes(ground=ground, lift_type=lift_type)
+    x = np.linspace(lo, length - hi, 8001)
+    away = (x < wall[0] - p.span_min) | (x > wall[1] + p.span_min)
+    assert float(np.min(_cable_at(sol=sol, sag=p.sag, x=x[away]))) >= p.clearance - 1e-9
+
+
+def _planes_on(*, tris: F64, frame: LocalFrame, xy: F64) -> F64:
+    """The highest plane of the triangles (k, 9) over each local point, minus infinity off them all, m."""
+    corners = tris.reshape(-1, 3, 3)
+    q = frame.xy_of(lonlat=corners[:, :, :2].reshape(-1, 2)).reshape(-1, 3, 2)
+    a, b, c = q[:, 0], q[:, 1], q[:, 2]
+    area_ = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    flat = ~((area_ > 0.0) | (area_ < 0.0))
+    span = np.divide(1.0, area_, out=np.zeros_like(area_), where=~flat)
+    dx, dy = xy[:, None, 0] - a[None, :, 0], xy[:, None, 1] - a[None, :, 1]
+    u = (dx * (c[:, 1] - a[:, 1]) - dy * (c[:, 0] - a[:, 0])) * span
+    v = ((b[:, 0] - a[:, 0]) * dy - (b[:, 1] - a[:, 1]) * dx) * span
+    z = corners[:, 0, 2] + u * (corners[:, 1, 2] - corners[:, 0, 2]) + v * (corners[:, 2, 2] - corners[:, 0, 2])
+    held = ~flat & (u >= 0.0) & (v >= 0.0) & (u + v <= 1.0)
+    return np.asarray(np.max(np.where(held, z, -np.inf), axis=1))
+
+
+def _track_excess(*, geo: LiftGeometry, win: DemWindow, step: float) -> float:
+    """How far a surface lift's own track stands above the terrain under its ropes beyond what it may, the most, m.
+
+    It may stand the cross slope over half the gauge above it, and its own chord between its samples on its line.
+    """
+    tris = graded_triangles(rows=[track_rows(geo=geo, on=(win, step))])
+    frame = frame_for(lonlat=geo.cable[:, :2])
+    at = np.arange(geo.boxes[0], geo.length - geo.boxes[1], 1.0)
+    line = frame.xy_of(lonlat=np.column_stack([np.interp(at, geo.along, geo.cable[:, k]) for k in (0, 1)]))
+    d = (line[-1] - line[0]) / np.hypot(*(line[-1] - line[0]))
+    across = np.asarray([-d[1], d[0]]) * TRACK_GAUGE_M[LiftType.SURFACE_LIFT] / 2.0
+    centre = _bare(frame=frame, win=win, xy=line)
+    chord = _planes_on(tris=tris, frame=frame, xy=line) - centre
+    excess = [
+        _planes_on(tris=tris, frame=frame, xy=rope)
+        - _bare(frame=frame, win=win, xy=rope)
+        - np.abs(_bare(frame=frame, win=win, xy=rope) - centre)
+        - chord
+        for rope in (line + across, line - across)
+    ]
+    return float(np.max(excess))
+
+
+def _bare(*, frame: LocalFrame, win: DemWindow, xy: F64) -> F64:
+    """The terrain at local points, m."""
+    lon, lat = frame.to_lonlat(x=xy[:, 0], y=xy[:, 1])
+    return elevation(window=win, lon=lon, lat=lat)
+
+
+def test_a_surface_lifts_own_track_lifts_the_shown_ground_under_its_ropes_only_by_its_cross_slope(
+    hochzeiger: Session,
+) -> None:
+    """A track lies level across at its centre line's terrain, so it lifts the ground under a rope by the cross slope.
+
+    Under a rope half the gauge off the line it stands above the terrain by the cross slope over that half gauge at
+    most, beyond its own chord between its samples; the cable clears it like any other fill.
+    """
+    win, step = hochzeiger.win(), hochzeiger.rules.calibration.learn_gradient_m
+    surface = [x for x in hochzeiger.der().lifts.values() if x.geo.lift_type == LiftType.SURFACE_LIFT]
+    assert surface
+    for info in surface:
+        assert _track_excess(geo=info.geo, win=win, step=step) <= 1e-3, info.name

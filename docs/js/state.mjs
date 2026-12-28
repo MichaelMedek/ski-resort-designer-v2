@@ -16,7 +16,7 @@ import {
   isColour,
   lookup,
 } from "./planner.mjs";
-import { itemAt, unreachable } from "./strict.mjs";
+import { defined, itemAt, unreachable } from "./strict.mjs";
 
 /**
  * A row of the search index: [id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km].
@@ -254,8 +254,7 @@ export const REFUSALS = Object.freeze({
   proposal_depends: () => "This proposal builds on another one; accept that one first.",
   nothing_to_undo: () => "Nothing to undo.",
   invalid_capacity: (detail) =>
-    `The name is saved; this lift's capacity is a whole number of persons per hour from ${String(numberOf(detail, "least"))} to ${String(numberOf(detail, "greatest"))}, the least and greatest of its type.`,
-  never_rides_down: () => "The name is saved; a surface lift tows its riders uphill on the snow and never rides down.",
+    `The name is saved; this lift's capacity is set in steps of ${String(numberOf(detail, "step"))} persons per hour from ${String(numberOf(detail, "least"))} to ${String(numberOf(detail, "greatest"))}, the design range of its type.`,
   tram_capacity: () =>
     "The name is saved; an aerial tram's capacity follows from its length, so it has no capacity to set.",
   design_changed: () => "The design changed while you were asked, so the edit was not applied; repeat it.",
@@ -363,14 +362,12 @@ export const liftWarningSentence = (warning, type) => {
 };
 
 /**
- * Where a lift's capacity comes from, as its panel names it: a set one, published for a real lift or set by you with ✏️ Edit (a real lift's published and edited capacity look alike in the state, while an aerial tram's is only ever published), one estimated from its carriers, or the typical one of its type.
- * @type {Readonly<Record<string, (lift: Readonly<{source_id: string | null, capacity_range: object | null}>) => string>>}
+ * Where a lift's capacity comes from, as its panel names it: a set one, published for a real gondola, chairlift or surface lift or set by you with ✏️ Edit (a real lift's published and edited capacity look alike in the state), one estimated from its carriers, as an aerial tram's always is, or the typical one of its type.
+ * @type {Readonly<Record<string, (lift: Readonly<{source_id: string | null}>) => string>>}
  */
 const CAPACITY_BASIS = Object.freeze({
   set: (lift) => {
-    if (lift.capacity_range === null) {
-      return "as published";
-    } else if (lift.source_id === null) {
+    if (lift.source_id === null) {
       return "set by you";
     } else if (typeof lift.source_id === "string") {
       return "published or set";
@@ -384,9 +381,37 @@ const CAPACITY_BASIS = Object.freeze({
 
 /**
  * The basis of a lift's capacity as its panel names it.
- * @param {Readonly<{source_id: string | null, capacity_basis: string, capacity_range: object | null}>} lift - the lift
+ * @param {Readonly<{source_id: string | null, capacity_basis: string}>} lift - the lift
  */
 export const capacityBasis = (lift) => lookup(CAPACITY_BASIS, lift.capacity_basis, "capacity basis")(lift);
+
+// The marks of a lift ridden up only and of one ridden up and down, in its details and in the resort summary.
+const UP_ONLY = "⬆️";
+const UP_AND_DOWN = "⬆️⬇️";
+
+/**
+ * Which way riders ride a lift, as its details name it, read straight from its riding down.
+ * @param {Readonly<{rides_down: boolean}>} lift - the lift
+ * @returns {string} "⬆️ Up only" or "⬆️⬇️ Up and down"
+ */
+export const liftDirection = (lift) => {
+  const down = lift.rides_down;
+  if (down) {
+    return `${UP_AND_DOWN} Up and down`;
+  } else if (!down) {
+    return `${UP_ONLY} Up only`;
+  } else {
+    throw unreachable(down);
+  }
+};
+
+/**
+ * The resort summary's line of how many of its lifts ride up only and how many up and down.
+ * @param {Readonly<{n_lifts: number, lifts_down: number}>} figures - the summary's figures
+ * @returns {string} e.g. "⬆️ 18 up only · ⬆️⬇️ 2 up and down"
+ */
+export const directionLine = (figures) =>
+  `${UP_ONLY} ${String(figures.n_lifts - figures.lifts_down)} up only · ${UP_AND_DOWN} ${String(figures.lifts_down)} up and down`;
 
 /**
  * The connectivity warning of a slope or lift, exactly as the object panel lists it: a disconnected object is disconnected from the core area, and a dead end a one-way trip.
@@ -582,6 +607,67 @@ export const slopeSegments = (slopes, extra) => {
 };
 
 /**
+ * The lift or slope a completing click builds, drawn as a proposal from that click until the planner's state with it, or its refusal, arrives: a lift's straight line between its two clicked stations, a slope's sketched polyline.
+ * @typedef {{kind: "lift", line: [LonLat, LonLat]} | {kind: "slope", line: LonLat[]}} StandIn
+ */
+
+// The id the stand-in's features carry; no object of the planner has it.
+export const STAND_IN_ID = "stand-in";
+
+/**
+ * The stand-in of a sketched slope as the proposal layer draws a current proposal's segments, in the given colour, as its difficulty follows only from the planner; a lift or none gives no segment.
+ * @param {StandIn | null} standIn - the stand-in, null for none
+ * @param {string} colour - the colour it is drawn in
+ * @returns {SegmentCollection["features"]} its segments
+ */
+export const standInSegments = (standIn, colour) => {
+  if (standIn === null) {
+    return [];
+  } else if (standIn.kind === "lift") {
+    return [];
+  } else if (standIn.kind === "slope") {
+    return standIn.line.slice(0, -1).map((start, index) => ({
+      type: "Feature",
+      properties: { id: STAND_IN_ID, fid: `${STAND_IN_ID}/${String(index)}`, colour, k: 0, current: true },
+      geometry: { type: "LineString", coordinates: [start, itemAt(standIn.line, index + 1)] },
+    }));
+  } else {
+    throw unreachable(standIn);
+  }
+};
+
+/**
+ * The stand-in of a placed lift as the proposal layer draws a proposal's cable: its straight station-to-station line at the heights the map's terrain gives under its stations; a slope, none, or a station where the map holds no terrain gives no cable, as the planner then refuses the lift.
+ * @param {StandIn | null} standIn - the stand-in, null for none
+ * @param {(point: LonLat) => number | null} heightAt - the map's terrain height under a point, null where it holds none
+ * @returns {import("./protocol.mjs").LonLatZ[][]} its cables, none or one
+ */
+export const standInCables = (standIn, heightAt) => {
+  if (standIn === null) {
+    return [];
+  } else if (standIn.kind === "slope") {
+    return [];
+  } else if (standIn.kind === "lift") {
+    const heights = standIn.line.map((point) => heightAt(point));
+    const known = heights.filter((height) => typeof height === "number");
+    const isKnown = known.length === standIn.line.length;
+    if (isKnown) {
+      return [
+        standIn.line.map(
+          ([lon, lat], index) => /** @type {import("./protocol.mjs").LonLatZ} */ ([lon, lat, itemAt(known, index)]),
+        ),
+      ];
+    } else if (!isKnown) {
+      return [];
+    } else {
+      throw new Error("unreachable: the map holds terrain under both stations or not");
+    }
+  } else {
+    throw unreachable(standIn);
+  }
+};
+
+/**
  * A slope's ribbon on the map: one polygon, carrying the slope's id and colour.
  * @typedef {Feature<{id: string, colour: string}, {type: "Polygon", coordinates: number[][][]}>} RibbonFeature
  */
@@ -686,16 +772,7 @@ export const nodeFeatures = (state) => {
  * @param {string} id - the node id
  * @returns {import("./protocol.mjs").PlanNode} the node
  */
-const nodeOf = (nodes, id) => {
-  const node = nodes.get(id);
-  if (node === undefined) {
-    throw new Error(`a lift ends at the unknown node ${id}`);
-  } else if (typeof node === "object") {
-    return node;
-  } else {
-    throw unreachable(node);
-  }
-};
+const nodeOf = (nodes, id) => defined(nodes.get(id), `a lift ends at the unknown node ${id}`);
 
 /**
  * A lift's bottom and top end.
@@ -1048,16 +1125,11 @@ export const routeBestFor = (route, cap) => {
  * @param {string} id - the object id
  * @returns {T} the object
  */
-const legObject = (objects, id) => {
-  const found = objects.find((object) => object.id === id);
-  if (found === undefined) {
-    throw new Error(`a route leg names ${id}, which the state does not hold`);
-  } else if (found !== undefined) {
-    return found;
-  } else {
-    throw new Error("unreachable: the state holds the object or not");
-  }
-};
+const legObject = (objects, id) =>
+  defined(
+    objects.find((object) => object.id === id),
+    `a route leg names ${id}, which the state does not hold`,
+  );
 
 /**
  * The text of one slope of a ski leg, after its difficulty's dot.

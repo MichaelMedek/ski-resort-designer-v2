@@ -6,6 +6,7 @@ is estimated elsewhere.
 """
 
 from dataclasses import dataclass, replace
+from functools import cached_property
 from itertools import pairwise
 from typing import Final, assert_never
 
@@ -13,7 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from skicore import catenary
-from skicore.constants import LIFT_PARAMS, MIN_LIFT_LENGTH_SPANS, PERCENT, PROFILE_MATRIX_BYTES
+from skicore.constants import LIFT_PARAMS, LINE_SPEED_M_S, MIN_LIFT_LENGTH_SPANS, PERCENT, PROFILE_MATRIX_BYTES
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.kinds import LiftMeasure, LiftOrigin, LiftType, RefusalReason
@@ -41,7 +42,15 @@ class LiftGeometry:
     along: F64  # (n,) horizontal distance of each cable vertex from the bottom station, m
     ground: F64  # (n,) exact terrain height under each cable vertex, for the profile
     pylons: F64  # (k, 4) lon, lat, z_ground, z_top
-    boxes: tuple[float, float]  # how far the bottom's and the top's protected box reach along the line, m
+    surface: Ground  # the exact terrain along the straight line between the stations
+
+    @cached_property
+    def boxes(self) -> tuple[float, float]:
+        """How far the bottom's and the top's protected box reach along the line, m.
+
+        Measured when first read: only an accepted lift's stations are placed by their boxes, never a proposal's.
+        """
+        return station_boxes(ground=self.surface, lift_type=self.lift_type)
 
     @property
     def n_pylons(self) -> int:
@@ -66,6 +75,22 @@ def min_length(*, lift_type: LiftType) -> float:
     return MIN_LIFT_LENGTH_SPANS * LIFT_PARAMS[lift_type].span_min
 
 
+# No other station lies under a line built on its own, and no graded earthwork.
+NO_COVERS: Final = np.zeros((0, 9))
+NO_GRADED: Final = np.zeros((0, 9))
+
+
+@dataclass(frozen=True, eq=False)
+class Beneath:
+    """What a lift's cable clears beyond its stations' boxes besides the terrain: other stations and the earthwork."""
+
+    covers: F64  # (k, 9) each other station's four plan corners (lon, lat) in plan order and its top's height
+    graded: F64  # (k, 9) each graded triangle's three corners, lon, lat and height
+
+
+NOTHING_BENEATH: Final = Beneath(covers=NO_COVERS, graded=NO_GRADED)
+
+
 @dataclass(frozen=True, eq=False)
 class _Profile:
     """The straight line between the stations: local frame, positions, their distance and the terrain under them."""
@@ -77,12 +102,12 @@ class _Profile:
     surface: Ground  # the exact bilinear terrain along the whole line
 
 
-def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, covers: F64) -> _Profile:
+def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, beneath: Beneath) -> _Profile:
     """Sample the line at the resample step of real runs (half the coarser DEM cell side, the terrain resolution).
 
     The positions place the pylons; the exact bilinear terrain between them, through every patch-edge crossing and
-    piece middle, is what the cable must clear, and so are the tops of the other stations the covers name. No-data
-    stays NaN and is judged by the lift's origin.
+    piece middle, raised to the graded fills over it, is what the cable must clear, and so are the tops of the other
+    stations the covers name. No-data stays NaN and is judged by the lift's origin.
     """
     # The frame's scale sits at the stations' mean latitude, so the built length is the pair distance every lift
     # measure uses, in learning, in candidate checks and here.
@@ -103,13 +128,30 @@ def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, covers: F64) ->
         knot_s=knots * length,
         knot_z=z[: knots.size],
         mid_z=z[knots.size :],
-        covers=_cover_spans(frame=frame, start=xy[0, :], d=d, covers=covers)[0],
+        covers=_cover_spans(frame=frame, start=xy[0, :], d=d, covers=beneath.covers)[0],
+        fills=_graded_spans(frame=frame, start=xy[0, :], d=d, graded=beneath.graded)[0],
     )
     return _Profile(frame=frame, pts=xy[0, :] + t[:, None] * d, s=t * length, ground=ground, surface=surface)
 
 
-# No other station lies under a line built on its own.
-NO_COVERS: Final = np.zeros((0, 9))
+def graded_under(*, a: F64, b: F64, graded: F64) -> F64:
+    """The graded triangles a straight line from a to b (lon, lat) passes over.
+
+    Args:
+        a: One end (lon, lat).
+        b: The other end (lon, lat).
+        graded: Each graded triangle's three corners, lon, lat and height, (k, 9).
+    """
+    corners = graded.reshape(-1, 3, 3)
+    ends = np.vstack([a, b])
+    near = np.all(
+        (corners[:, :, :2].max(axis=1) >= ends.min(axis=0)) & (corners[:, :, :2].min(axis=1) <= ends.max(axis=0)),
+        axis=1,
+    )
+    frame = frame_for(lonlat=ends)
+    xy = frame.xy_of(lonlat=ends)
+    candidates = graded[near]
+    return candidates[_graded_spans(frame=frame, start=xy[0], d=xy[1] - xy[0], graded=candidates)[1]]
 
 
 def crossed(*, a: F64, b: F64, covers: F64) -> NDArray[np.bool_]:
@@ -137,6 +179,21 @@ def _cover_spans(*, frame: LocalFrame, start: F64, d: F64, covers: F64) -> tuple
         covers: Each station's four corners (lon, lat) in plan order and its top's height, (k, 9).
     """
     q = frame.xy_of(lonlat=covers[:, :8].reshape(-1, 2)).reshape(-1, 4, 2)[:, [0, 1, 3, 2]]
+    lo, hi, keep = _clipped(q=q, start=start, d=d)
+    length = float(np.hypot(d.item(0), d.item(1)))
+    return np.column_stack((lo * length, hi * length, covers[:, 8]))[keep], keep
+
+
+def _clipped(*, q: F64, start: F64, d: F64) -> tuple[F64, F64, NDArray[np.bool_]]:
+    """The share of a straight line inside each convex polygon, from lo to hi, and which polygons it passes through.
+
+    W Cyrus-Beck clipping: the line start + t d, t in [0, 1], against every edge's inward half plane.
+
+    Args:
+        q: Each polygon's corners in order round it, (k, m, 2), m.
+        start: The line's start, m.
+        d: The line from its start to its end, m.
+    """
     edge = np.roll(q, -1, axis=1) - q
     normal = np.stack((-edge[..., 1], edge[..., 0]), axis=-1)
     normal *= np.sign(np.einsum("kec,kec->ke", normal, q.mean(axis=1, keepdims=True) - q))[..., None]
@@ -146,8 +203,36 @@ def _cover_spans(*, frame: LocalFrame, start: F64, d: F64, covers: F64) -> tuple
     lo = np.max(np.where(den > 0.0, bound, 0.0), axis=1, initial=0.0)
     hi = np.min(np.where(den < 0.0, bound, 1.0), axis=1, initial=1.0)
     keep = (lo < hi) & ~np.any(~(den > 0.0) & ~(den < 0.0) & (num < 0.0), axis=1)
+    return np.asarray(lo), np.asarray(hi), np.asarray(keep, dtype=np.bool_)
+
+
+def _graded_spans(*, frame: LocalFrame, start: F64, d: F64, graded: F64) -> tuple[F64, NDArray[np.bool_]]:
+    """The stretches of a straight line over graded triangles, each [s0, s1, z0, z1], m, and which it passes over.
+
+    A triangle's surface is linear, so is its height along the line; a triangle of no area paints nothing.
+
+    Args:
+        frame: The line's frame.
+        start: The line's bottom station in it, m.
+        d: The line from its bottom to its top station, m.
+        graded: Each graded triangle's three corners, lon, lat and height, (k, 9).
+    """
+    corners = graded.reshape(-1, 3, 3)
+    q = frame.xy_of(lonlat=corners[:, :, :2].reshape(-1, 2)).reshape(-1, 3, 2)
+    lo, hi, keep = _clipped(q=q, start=start, d=d)
+    e1, e2 = q[:, 1] - q[:, 0], q[:, 2] - q[:, 0]
+    area = e1[:, 0] * e2[:, 1] - e1[:, 1] * e2[:, 0]
+    keep &= (area > 0.0) | (area < 0.0)
+    span = np.divide(1.0, area, out=np.zeros_like(area), where=keep)
+    z = corners[:, :, 2]
+    heights = []
+    for t in (lo, hi):
+        p = start + t[:, None] * d - q[:, 0]
+        u = (p[:, 0] * e2[:, 1] - p[:, 1] * e2[:, 0]) * span
+        v = (e1[:, 0] * p[:, 1] - e1[:, 1] * p[:, 0]) * span
+        heights.append(z[:, 0] + u * (z[:, 1] - z[:, 0]) + v * (z[:, 2] - z[:, 0]))
     length = float(np.hypot(d.item(0), d.item(1)))
-    return np.column_stack((lo * length, hi * length, covers[:, 8]))[keep], keep
+    return np.column_stack((lo * length, hi * length, *heights))[keep], keep
 
 
 def _chord(*, prof: _Profile, ends_z: F64) -> F64:
@@ -373,10 +458,10 @@ class _Built:
     sol: PylonSolution | None
 
 
-def _geometry(*, built: _Built, lift_type: LiftType, window: DemWindow, rules: Rules) -> LiftGeometry:
+def _geometry(*, built: _Built, lift_type: LiftType, window: DemWindow) -> LiftGeometry:
     """The 3D cable, its profile on the exact terrain under every cable vertex, and the pylons of an accepted layout.
 
-    The ride time is the inclined length at the type's learned mean speed between the stations.
+    The ride time is the inclined length at the type's design line speed along its rope.
     """
     p = LIFT_PARAMS[lift_type]
     prof = built.prof
@@ -395,13 +480,13 @@ def _geometry(*, built: _Built, lift_type: LiftType, window: DemWindow, rules: R
         length=length,
         rise=rise,
         inclined_length=inclined,
-        ride_time=inclined / rules.lifts[lift_type].speed,
+        ride_time=inclined / LINE_SPEED_M_S[lift_type],
         solution=built.sol,
         cable=cable,
         along=np.hypot(offset[:, 0], offset[:, 1]),
         ground=elevation(window=window, lon=cable[:, 0], lat=cable[:, 1]),  # the surface the verdict judged
         pylons=_pylon_rows(prof=prof, sol=built.sol),
-        boxes=station_boxes(ground=prof.surface, lift_type=lift_type),
+        surface=prof.surface,
     )
 
 
@@ -440,22 +525,22 @@ def build(*, line: LiftLine, window: DemWindow, rules: Rules) -> Done[LiftGeomet
     Returns:
         The lift geometry, or the refusal of an unacceptable line.
     """
-    return build_over(line=line, covers=NO_COVERS, window=window, rules=rules)
+    return build_over(line=line, beneath=NOTHING_BENEATH, window=window, rules=rules)
 
 
-def build_over(*, line: LiftLine, covers: F64, window: DemWindow, rules: Rules) -> Done[LiftGeometry] | Refusal:
-    """Build a lift whose cable also clears the other stations under it where a layout does so.
+def build_over(*, line: LiftLine, beneath: Beneath, window: DemWindow, rules: Rules) -> Done[LiftGeometry] | Refusal:
+    """Build a lift whose cable clears the graded earthwork and, where a layout does so, the other stations under it.
 
     Args:
         line: The two stations (lon, lat), the lift type and the origin.
-        covers: The other stations, each its four plan corners (lon, lat) and its top's height, (k, 9).
+        beneath: The other stations and the graded earthwork under its line.
         window: The loaded DEM window.
         rules: The learned rules.
 
     Returns:
         The lift geometry, or the refusal of an unacceptable line.
     """
-    return _on_known_ends(line=line, covers=covers, window=window, rules=rules, laid=True)
+    return _on_known_ends(line=line, beneath=beneath, window=window, rules=rules, laid=True)
 
 
 def straight(*, line: LiftLine, window: DemWindow, rules: Rules) -> Done[LiftGeometry] | Refusal:
@@ -468,11 +553,11 @@ def straight(*, line: LiftLine, window: DemWindow, rules: Rules) -> Done[LiftGeo
         window: The loaded DEM window.
         rules: The learned rules.
     """
-    return _on_known_ends(line=line, covers=NO_COVERS, window=window, rules=rules, laid=False)
+    return _on_known_ends(line=line, beneath=NOTHING_BENEATH, window=window, rules=rules, laid=False)
 
 
 def _on_known_ends(
-    *, line: LiftLine, covers: F64, window: DemWindow, rules: Rules, laid: bool
+    *, line: LiftLine, beneath: Beneath, window: DemWindow, rules: Rules, laid: bool
 ) -> Done[LiftGeometry] | Refusal:
     """A lift whose two stations lie on known terrain, laid out with pylons or straight; refused off the terrain."""
     ends = elevation(
@@ -484,7 +569,7 @@ def _on_known_ends(
     if not known:
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
     elif known:
-        return _build_on(line=line, ends=ends, covers=covers, on=(window, rules), laid=laid)
+        return _build_on(line=line, ends=ends, beneath=beneath, on=(window, rules), laid=laid)
     else:
         assert_never(known)
 
@@ -512,22 +597,22 @@ def _bottom_up(*, line: LiftLine, window: DemWindow, rules: Rules) -> _Profile:
     )
     a_first = bottom_first(z=ends, eps=rules.hubs.level_eps_m)
     if a_first:
-        return _profile(window=window, a=line.a, b=line.b, rules=rules, covers=NO_COVERS)
+        return _profile(window=window, a=line.a, b=line.b, rules=rules, beneath=NOTHING_BENEATH)
     elif not a_first:
-        return _profile(window=window, a=line.b, b=line.a, rules=rules, covers=NO_COVERS)
+        return _profile(window=window, a=line.b, b=line.a, rules=rules, beneath=NOTHING_BENEATH)
     else:
         assert_never(a_first)
 
 
 def _build_on(
-    *, line: LiftLine, ends: F64, covers: F64, on: tuple[DemWindow, Rules], laid: bool
+    *, line: LiftLine, ends: F64, beneath: Beneath, on: tuple[DemWindow, Rules], laid: bool
 ) -> Done[LiftGeometry] | Refusal:
     """Build a lift whose two stations lie on known terrain at the elevations `ends`, oriented by the one lift rule.
 
     Args:
         line: The two stations (lon, lat), the lift type and the origin.
         ends: The two stations' terrain heights, m.
-        covers: The other stations its cable clears.
+        beneath: The other stations and the graded earthwork its cable clears.
         on: The loaded DEM window and the learned rules.
         laid: Whether its pylons are laid out; a proposal's lift stays a straight cable.
     """
@@ -541,12 +626,12 @@ def _build_on(
         pass  # the other case leaves everything as it is
     else:
         assert_never(a_first)
-    prof = _profile(window=window, a=a, b=b, rules=rules, covers=covers)
+    prof = _profile(window=window, a=a, b=b, rules=rules, beneath=beneath)
     refusal = _refusal(prof=prof, lift_type=lift_type, origin=origin, rules=rules)
     if isinstance(refusal, Refusal):
         return refusal
     elif refusal is None:
-        return Done(value=_laid(prof=prof, ends=((a, za), (b, zb)), line=line, on=(window, rules), laid=laid))
+        return Done(value=_laid(prof=prof, ends=((a, za), (b, zb)), line=line, window=window, laid=laid))
     else:
         assert_never(refusal)
 
@@ -556,18 +641,17 @@ def _laid(
     prof: _Profile,
     ends: tuple[tuple[F64, float], tuple[F64, float]],
     line: LiftLine,
-    on: tuple[DemWindow, Rules],
+    window: DemWindow,
     laid: bool,
 ) -> LiftGeometry:
     """The geometry of an acceptable lift line from its bottom to its top station."""
-    window, rules = on
     (a, za), (b, zb) = ends
     lift_type = line.lift_type
     sol = _pylons(origin=line.origin, ground=prof.surface, lift_type=lift_type, laid=laid)
     bottom = np.asarray((a.item(0), a.item(1), za), dtype=np.float64)
     top = np.asarray((b.item(0), b.item(1), zb), dtype=np.float64)
     built = _Built(bottom=bottom, top=top, prof=prof, sol=sol)
-    geo = _geometry(built=built, lift_type=lift_type, window=window, rules=rules)
+    geo = _geometry(built=built, lift_type=lift_type, window=window)
     if laid:
         return geo
     elif not laid:
@@ -694,11 +778,11 @@ def crest_top(*, window: DemWindow, bottom_ll: F64, top_ll: F64, rules: Rules) -
         The top station (lon, lat) on the crest; the top itself when it is the line's highest ground.
     """
     top = top_ll
-    prof = _profile(window=window, a=bottom_ll, b=top, rules=rules, covers=NO_COVERS)
+    prof = _profile(window=window, a=bottom_ll, b=top, rules=rules, beneath=NOTHING_BENEATH)
     k = int(np.argmax(prof.ground))
     while k < prof.ground.size - 1:
         top = prof.frame.lonlat_of(xy=prof.pts[k : k + 1, :])[0, :]
-        prof = _profile(window=window, a=bottom_ll, b=top, rules=rules, covers=NO_COVERS)
+        prof = _profile(window=window, a=bottom_ll, b=top, rules=rules, beneath=NOTHING_BENEATH)
         k = int(np.argmax(prof.ground))
     return top
 

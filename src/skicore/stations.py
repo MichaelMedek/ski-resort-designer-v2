@@ -1,29 +1,22 @@
 # Copyright (c) 2026 Michael Medek
-"""Station placement: every station's plan stepped back behind its node clear of every other, and its platform's level.
+"""Station placement: every station moved from its node clear of every other by the least motion, and its platform.
 
-A station whose plan overlaps one placed before steps back along its own line, its lift's line extended with it, so
-the built lift ends where its station stands; neighbouring platforms too close for a bank share one level.
+Two stations' protected boxes that overlap are parted along the line through their centres by the least displacement
+along it that parts them, shared equally, each station moving only sideways or forward into its own lift's line;
+neighbouring platforms too close for a bank share one level.
 """
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import assert_never
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.optimize import nnls
 
-from skicore.constants import BANK_SLOPE, STATION_PLAN, STATION_SHIFT_MAX_M, STATION_SHIFT_STEP_M, StationPlan
+from skicore.constants import BANK_SLOPE, STATION_PLAN, STATION_TOUCH_M, StationPlan
 from skicore.geo import F64, LocalFrame, frame_for
-from skicore.kinds import SHUTTLES, LiftType
 from skicore.lifts import LiftGeometry, crossed
-
-# Owner rule: the order stations are placed in, halls first, then bull wheels, then housings, so a housing steps back
-# before a hall where a cabin docks.
-_PLACING_ORDER: dict[LiftType, int] = {
-    LiftType.SURFACE_LIFT: 1,
-    LiftType.CHAIRLIFT: 2,
-    LiftType.GONDOLA: 2,
-} | dict.fromkeys(SHUTTLES, 0)
-assert set(_PLACING_ORDER) == set(LiftType), "every lift type has a placing order"
 
 
 def station_end(*, geo: LiftGeometry, top: bool) -> tuple[float, float, float]:
@@ -46,9 +39,14 @@ def station_axis(*, geo: LiftGeometry, top: bool, frame: LocalFrame) -> tuple[F6
     return station, (ahead - station) / np.hypot(*(ahead - station))
 
 
+def _left(*, d: F64) -> F64:
+    """The unit direction square to the left of a unit direction."""
+    return np.asarray([-d[1], d[0]])
+
+
 def station_footprint(*, at: F64, d: F64, plan: StationPlan, shift: tuple[float, float]) -> F64:
     """A station plan's four corners, moved by a shift forward into its line and to its left from the point at, m."""
-    across = np.asarray([-d[1], d[0]])
+    across = _left(d=d)
     return np.asarray(
         [
             at + (along + shift[0]) * d + (side * plan.half + shift[1]) * across
@@ -70,13 +68,20 @@ def station_plan(*, geo: LiftGeometry, top: bool, frame: LocalFrame) -> F64:
     return station_footprint(at=at, d=d, plan=STATION_PLAN[geo.lift_type], shift=(0.0, 0.0))
 
 
+def _deep(*, a: F64, b: F64) -> NDArray[np.bool_]:
+    """Per pair of rectangles (p, 4, 2) whether they overlap beyond touching: no edge normal parts them (W SAT)."""
+    edges = np.concatenate([a[:, 1:3] - a[:, :1], b[:, 1:3] - b[:, :1]], axis=1)
+    unit = edges / np.linalg.norm(edges, axis=2, keepdims=True)
+    on_a = np.einsum("pkd,pcd->pkc", unit, a)
+    on_b = np.einsum("pkd,pcd->pkc", unit, b)
+    into_b = on_a.min(axis=2) < on_b.max(axis=2) - STATION_TOUCH_M
+    into_a = on_b.min(axis=2) < on_a.max(axis=2) - STATION_TOUCH_M
+    return np.asarray(np.all(into_b & into_a, axis=1))
+
+
 def plans_overlap(*, a: F64, b: F64) -> bool:
     """Whether two rectangles overlap by more than touching: no edge direction of either separates them (W SAT)."""
-    axes = [a[1] - a[0], a[2] - a[0], b[1] - b[0], b[2] - b[0]]
-    return all(
-        min(a @ n.T) < max(b @ n.T) - STATION_SHIFT_STEP_M and min(b @ n.T) < max(a @ n.T) - STATION_SHIFT_STEP_M
-        for n in (axis / np.hypot(*axis) for axis in axes)
-    )
+    return bool(_deep(a=a[None], b=b[None]).item(0))
 
 
 def plan_gap(*, a: F64, b: F64) -> float:
@@ -109,51 +114,180 @@ def lifts_frame(*, geos: Mapping[str, LiftGeometry]) -> LocalFrame:
     return frame_for(lonlat=np.vstack([g.cable[:, :2] for g in geos.values()]))
 
 
-def _offsets(*, length: float) -> list[tuple[float, float]]:
-    """A station's candidate shifts in the order tried: forward into its own line, then aside from it, m."""
-    steps = np.arange(STATION_SHIFT_STEP_M, STATION_SHIFT_MAX_M + STATION_SHIFT_STEP_M, STATION_SHIFT_STEP_M)
-    forward = [(0.0, 0.0)] + [(float(k), 0.0) for k in steps[steps < length / 3.0].tolist()]
-    return forward + [(0.0, side * float(k)) for k in steps.tolist() for side in (1.0, -1.0)]
+@dataclass(frozen=True, eq=False)
+class _Boxes:
+    """Every station's protected box in one frame, by lift id and each lift's bottom first."""
+
+    keys: list[tuple[str, bool]]
+    corners: F64  # (n, 4, 2), in the order station_footprint lists them, m
+    axis: F64  # (n, 2), the unit direction from each station into its own lift's line
+    lift: NDArray[np.intp]  # (n,), which lift each station belongs to
+
+    @property
+    def centre(self) -> F64:
+        """Each box's centre, (n, 2), m."""
+        return np.asarray(self.corners.mean(axis=1))
+
+
+def _boxes(*, geos: Mapping[str, LiftGeometry]) -> _Boxes:
+    """Every station's protected box at its node, in key order, so nothing depends on the order lifts are given in."""
+    frame = lifts_frame(geos=geos)
+    keys = [(lift_id, top) for lift_id in sorted(geos) for top in (False, True)]
+    axes = [station_axis(geo=geos[lift_id], top=top, frame=frame) for lift_id, top in keys]
+    corners = [
+        station_footprint(at=at, d=d, plan=protected_box(geo=geos[lift_id], top=top), shift=(0.0, 0.0))
+        for (at, d), (lift_id, top) in zip(axes, keys, strict=True)
+    ]
+    return _Boxes(
+        keys=keys,
+        corners=np.asarray(corners),
+        axis=np.asarray([d for _at, d in axes]),
+        lift=np.repeat(np.arange(len(geos)), 2),
+    )
+
+
+def _overlaps(*, boxes: _Boxes, motion: F64) -> list[tuple[int, int]]:
+    """Every pair of stations of different lifts whose boxes, moved by their motions, overlap, in key order."""
+    corners = boxes.corners + motion[:, None, :]
+    centre = corners.mean(axis=1)
+    radius = np.linalg.norm(corners - centre[:, None, :], axis=2).max(axis=1)
+    # Two boxes whose enclosing circles part overlap nowhere; only the rest are tested edge by edge.
+    reach = np.linalg.norm(centre[:, None, :] - centre[None, :, :], axis=2) < radius[:, None] + radius[None, :]
+    i, j = np.nonzero(np.triu(reach & (boxes.lift[:, None] != boxes.lift[None, :]), k=1))
+    deep = _deep(a=corners[i], b=corners[j])
+    return list(zip(i[deep].tolist(), j[deep].tolist(), strict=True))
+
+
+def _direction(*, boxes: _Boxes, pair: tuple[int, int]) -> F64:
+    """The unit direction the pair's first station parts from its second: the nearest the line through their centres.
+
+    Owner rule: each station moves only sideways or forward into its own lift's line, never back, so the first moves
+    relative to the second within the cone of the directions r with r . d_i >= 0 and r . d_j <= 0. Inside the cone
+    that is the line through the centres itself, else the cone's edge nearest it, square to one station's axis.
+    """
+    i, j = pair
+    di, dj = boxes.axis[i], boxes.axis[j]
+    v = boxes.centre[i] - boxes.centre[j]
+    size = float(np.hypot(*v))
+    inside = bool(size > 0.0 and float(v @ di) >= 0.0 and float(v @ dj) <= 0.0)
+    if inside:
+        return np.asarray(v / size)
+    elif not inside:
+        ni, nj = _left(d=di), _left(d=dj)
+        edges = np.vstack(
+            [e for e in (ni, -ni) if float(e @ dj) <= 0.0] + [e for e in (nj, -nj) if float(e @ di) >= 0.0]
+        )
+        return np.asarray(edges[int(np.argmax(edges @ v))])
+    else:
+        assert_never(inside)
+
+
+def _exit(*, a: F64, b: F64, e: F64) -> float:
+    """The least distance rectangle a moves along the unit direction e, relative to rectangle b, until the two part, m.
+
+    They part once an edge normal k of either separates them (W SAT); e advances along k at the rate e . k, so where
+    that rate is positive k separates them after the overlap of their extents on k divided by the rate.
+    """
+    edges = np.vstack([a[1:3] - a[:1], b[1:3] - b[:1]])
+    unit = edges / np.linalg.norm(edges, axis=1, keepdims=True)
+    normals = np.vstack([unit, -unit])
+    rate = normals @ e
+    ahead = rate > 0.0
+    need = (b @ normals.T).max(axis=0) - (a @ normals.T).min(axis=0)
+    return float(np.min(need[ahead] / rate[ahead]))
+
+
+def _bound(*, boxes: _Boxes, motion: F64, pair: tuple[int, int]) -> float:
+    """How far the pair's first station must have moved from its second along their direction to part them, m.
+
+    Measured from where both stand moved: their motion apart along the direction so far plus the least further motion
+    along it that parts their moved boxes.
+    """
+    i, j = pair
+    e = _direction(boxes=boxes, pair=pair)
+    moved = float((motion[i] - motion[j]) @ e)
+    return moved + _exit(a=boxes.corners[i] + motion[i], b=boxes.corners[j] + motion[j], e=e)
+
+
+def _least_distance(*, rows: F64, need: F64) -> F64:
+    """The least-norm x with rows @ x >= need, by least distance programming through NNLS (W Lawson and Hanson 1974).
+
+    The NNLS fit of the last unit vector by the rows' transpose stacked over the need leaves a residual whose leading
+    part, divided by minus its last entry, is x; an x breaking a row means none holds them all, which the stations'
+    cones never allow.
+    """
+    fit = np.vstack([rows.T, need[None, :]])
+    unit = np.zeros(fit.shape[0])
+    unit[-1] = 1.0
+    weights, _ = nnls(fit, unit)
+    residual = fit @ weights - unit
+    x = -residual[:-1] / residual[-1]
+    holds = bool(np.all(rows @ x >= need - STATION_TOUCH_M))
+    if holds:
+        return np.asarray(x)
+    elif not holds:
+        msg = "unreachable: moving every station far enough forward or sideways parts every pair"
+        raise ValueError(msg)
+    else:
+        assert_never(holds)
+
+
+def _solved(*, boxes: _Boxes, bounds: Mapping[tuple[int, int], float]) -> F64:
+    """Every station's motion of the least total square: each forward or sideways, each pair parted by its bound.
+
+    Args:
+        boxes: Every station's protected box.
+        bounds: Per pair of stations how far its first must move from its second along their direction, m.
+
+    Returns:
+        Each station's motion in the boxes' frame, (n, 2), m; none for a station of no pair.
+    """
+    pairs = sorted(bounds)
+    moving = sorted({k for pair in pairs for k in pair})
+    column = {k: c for c, k in enumerate(moving)}
+    rows = np.zeros((len(pairs) + len(moving), 2 * len(moving)))
+    for r, (i, j) in enumerate(pairs):
+        e = _direction(boxes=boxes, pair=(i, j))
+        rows[r, 2 * column[i] : 2 * column[i] + 2] = e
+        rows[r, 2 * column[j] : 2 * column[j] + 2] = -e
+    for c, k in enumerate(moving):
+        rows[len(pairs) + c, 2 * c : 2 * c + 2] = boxes.axis[k]
+    need = np.concatenate([np.asarray([bounds[p] for p in pairs]), np.zeros(len(moving))])
+    motion = np.zeros_like(boxes.axis)
+    motion[moving] = _least_distance(rows=rows, need=need).reshape(-1, 2)
+    return motion
 
 
 def station_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool], tuple[float, float]]:
     """How far each station moves from its node, forward into its own line or aside, so no two protected boxes overlap.
 
-    A station's protected box is its plan stretched along its line to where its 30 degree line reaches the type's lowest
-    pylon top (owner rule). Halls are placed first, then bull wheels, then hoods; each station moves into its own line
-    or aside as little as clears the box of every station placed before it, so every station stands on its own lift's
-    side of a shared node and two neighbours end wall to wall within one step; twin lifts along one line, which no
-    forward step parts, stand side by side instead.
+    Owner rule: every pair of overlapping boxes of two lifts is parted along the line through their centres by the
+    least displacement along it that parts them, shared equally, each station moving only sideways or forward into its
+    own lift's line, never back; where that line would move one back, along the nearest direction moving neither back.
+
+    Several pairs take the least total square of motion parting each by its displacement; a pair left or made
+    overlapping raises its displacement and all are solved again. Each round raises one by more than the resolution and
+    none passes the pair's overlap along its direction, so the rounds end; the least motion is unique, so no order
+    matters.
 
     Args:
         geos: Every lift built between its nodes, by lift id; at least one.
 
     Returns:
-        Per (lift id, whether the top station) the move forward into its line and to its left, m; none where no move up
-        to the largest clears, a station dragged onto another lift's line.
+        Per (lift id, whether the top station) the move forward into its line and to its left, m.
     """
-    frame = lifts_frame(geos=geos)
-    placed: list[tuple[F64, F64]] = []
-    shifts: dict[tuple[str, bool], tuple[float, float]] = {}
-    for lift_id, geo in sorted(geos.items(), key=lambda item: (_PLACING_ORDER[item[1].lift_type], item[0])):
-        for top in (False, True):
-            at, d = station_axis(geo=geo, top=top, frame=frame)
-            plan = protected_box(geo=geo, top=top)
-            reach = 2.0 * (plan.back + plan.front + plan.half + STATION_SHIFT_MAX_M)
-            near = [box for centre, box in placed if float(np.hypot(*(centre - at))) < reach]
-            clear = next(
-                (
-                    k
-                    for k in _offsets(length=geo.length)
-                    if not any(
-                        plans_overlap(a=station_footprint(at=at, d=d, plan=plan, shift=k), b=box) for box in near
-                    )
-                ),
-                (0.0, 0.0),
-            )
-            shifts[lift_id, top] = clear
-            placed.append((at, station_footprint(at=at, d=d, plan=plan, shift=clear)))
-    return shifts
+    boxes = _boxes(geos=geos)
+    bounds: dict[tuple[int, int], float] = {}
+    motion = np.zeros_like(boxes.axis)
+    over = _overlaps(boxes=boxes, motion=motion)
+    while over:
+        bounds |= {pair: _bound(boxes=boxes, motion=motion, pair=pair) for pair in over}
+        motion = _solved(boxes=boxes, bounds=bounds)
+        over = _overlaps(boxes=boxes, motion=motion)
+    return {
+        key: (float(motion[k] @ boxes.axis[k]), float(motion[k] @ _left(d=boxes.axis[k])))
+        for k, key in enumerate(boxes.keys)
+    }
 
 
 def stepped_ends(*, geo: LiftGeometry, shifts: tuple[tuple[float, float], tuple[float, float]]) -> tuple[F64, F64]:
@@ -162,7 +296,7 @@ def stepped_ends(*, geo: LiftGeometry, shifts: tuple[tuple[float, float], tuple[
     ends: list[F64] = []
     for top, (forward, left) in ((False, shifts[0]), (True, shifts[1])):
         at, d = station_axis(geo=geo, top=top, frame=frame)
-        ends.append(frame.lonlat_of(xy=(at + forward * d + left * np.asarray([-d[1], d[0]]))[None])[0])
+        ends.append(frame.lonlat_of(xy=(at + forward * d + left * _left(d=d))[None])[0])
     return ends[0], ends[1]
 
 

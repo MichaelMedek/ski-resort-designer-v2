@@ -1,12 +1,12 @@
 /*
-deck.gl layers for what hangs above the terrain: lift cables, pylons, proposal cables and the planned route, one wide translucent line floating above the pistes and lifts it traces, and the ski scene's landscape: its trees, with its forests and lakes draped by the map.
+deck.gl layers for what hangs above the terrain: lift cables, pylons, proposal cables and the planned route, one wide translucent line floating above the pistes and lifts it traces, and the ski scene's landscape: its trees and the flat sheets of its lakes, with its forest floor draped by the map.
 Positions carry the absolute heights the workers returned; nothing is snapped to the terrain.
 deck's MapLibreOverlay draws them interleaved in MapLibre's own WebGL2 context, so they share the terrain's depth buffer and the terrain hides what lies behind it.
 */
 import { ACCENT, LIFT_COLOUR } from "./map.mjs";
-import { itemAt, unreachable } from "./strict.mjs";
+import { itemAt, present, unreachable } from "./strict.mjs";
 import { ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "./planner.mjs";
-import { CHANNEL_MAX, XYZ, liftLine, nodeById, rgbOf, routeRgba } from "./state.mjs";
+import { CHANNEL_MAX, XYZ, liftLine, nodeById, rgbOf, routeRgba, standInCables } from "./state.mjs";
 import { TREE_LOOK } from "./landscape.mjs";
 import { MATERIAL } from "./skier.mjs";
 import { distanceBetween } from "./ski.mjs";
@@ -17,7 +17,7 @@ import { distanceBetween } from "./ski.mjs";
  * @typedef {import("./protocol.mjs").Lift} Lift
  * @typedef {import("./protocol.mjs").Pylon} Pylon
  * @typedef {import("./state.mjs").Rgb} Rgb
- * @typedef {{l: import("./protocol.mjs").ProposalLift, k: number}} ProposalCable
+ * @typedef {{cable: import("./protocol.mjs").LonLatZ[], k: number | null}} ProposalCable - a proposal lift's cable and its proposal's index, null for the stand-in of a lift being built, drawn as the current proposal's
  * @typedef {{lift: Lift, path: import("./protocol.mjs").LonLatZ[]}} LiftLine
  * @typedef {NonNullable<ReturnType<InstanceType<typeof deck.MapLibreOverlay>["pickObject"]>>} PickingInfo
  * @typedef {import("./landscape.mjs").Placed} Placed
@@ -29,6 +29,7 @@ import { distanceBetween } from "./ski.mjs";
  * @property {string | null} selectedId - the selected slope or lift
  * @property {number} currentProposal - the index of the current proposal
  * @property {Route | null} route - the planned route, null while none is shown
+ * @property {import("./state.mjs").StandIn | null} standIn - the lift or slope a completing click builds, drawn as a current proposal until the planner answers
  */
 /**
  * The overlay's drawing and picking operations, as createOverlay returns them.
@@ -131,6 +132,8 @@ export const createOverlay = (map, getCursor) => {
     currentProposal: 0,
     /** @type {Route | null} */
     route: null,
+    /** @type {import("./state.mjs").StandIn | null} */
+    standIn: null,
     /** @type {Route[]} */
     routeData: [],
     /** @type {Pylon[]} */
@@ -151,14 +154,20 @@ export const createOverlay = (map, getCursor) => {
    * @param {boolean} isNewState - whether the state differs from the drawn one
    * @param {OverlaySelection} selection - what is highlighted
    */
-  const draw = (state, isNewState, { selectedId, currentProposal, route }) => {
-    if (isNewState) {
+  const draw = (state, isNewState, { selectedId, currentProposal, route, standIn }) => {
+    if (isNewState || standIn !== drawn.standIn) {
       drawn.state = state;
+      drawn.standIn = standIn;
       drawn.pylons = state.lifts.flatMap((l) => l.pylons);
       const nodes = nodeById(state);
       drawn.lines = state.lifts.map((lift) => ({ lift, path: liftLine(lift, nodes) }));
-      drawn.proposalLifts = state.proposals.flatMap((p, k) => p.lifts.map((l) => ({ l, k })));
-    } else if (!isNewState) {
+      const heightAt = (/** @type {import("./protocol.mjs").LonLat} */ [lng, lat]) =>
+        map.queryTerrainElevation({ lng, lat });
+      drawn.proposalLifts = [
+        ...state.proposals.flatMap((p, k) => p.lifts.map((l) => ({ cable: l.cable, k }))),
+        ...standInCables(standIn, heightAt).map((cable) => ({ cable, k: null })),
+      ];
+    } else if (!isNewState && standIn === drawn.standIn) {
       // The other case leaves everything as it is.
     } else {
       throw new Error("unreachable: the condition holds or not");
@@ -219,9 +228,9 @@ export const createOverlay = (map, getCursor) => {
       new PathLayer({
         id: "proposal-cables",
         data: drawn.proposalLifts,
-        getPath: (/** @type {ProposalCable} */ d) => d.l.cable,
+        getPath: (/** @type {ProposalCable} */ d) => d.cable,
         getColor: (/** @type {ProposalCable} */ d) => {
-          const isCurrent = d.k === currentProposal;
+          const isCurrent = d.k === currentProposal || d.k === null;
           const isOther = !isCurrent;
           if (isCurrent) {
             return [...LIFT, CHANNEL_MAX];
@@ -268,8 +277,8 @@ export const createOverlay = (map, getCursor) => {
       overlay.setProps({ effects });
       if (isLeaving && drawn.state !== null) {
         // Deck layers that were removed cannot be drawn again, so the overlay's own are built anew.
-        const { state, selectedId, currentProposal, route } = drawn;
-        draw(state, true, { selectedId, currentProposal, route });
+        const { state, selectedId, currentProposal, route, standIn } = drawn;
+        draw(state, true, { selectedId, currentProposal, route, standIn });
       } else if (!isLeaving || drawn.state === null) {
         overlay.setProps({ layers: shown(drawn) });
       } else {
@@ -281,17 +290,18 @@ export const createOverlay = (map, getCursor) => {
      * @param {State} state - the planner state
      * @param {OverlaySelection} selection - what is highlighted
      */
-    render(state, { selectedId, currentProposal, route }) {
+    render(state, { selectedId, currentProposal, route, standIn }) {
       const isNewState = state !== drawn.state;
       const isUnchanged =
         !isNewState &&
         selectedId === drawn.selectedId &&
         currentProposal === drawn.currentProposal &&
-        route === drawn.route;
+        route === drawn.route &&
+        standIn === drawn.standIn;
       if (isUnchanged) {
         // An unchanged selection draws nothing.
       } else if (!isUnchanged) {
-        draw(state, isNewState, { selectedId, currentProposal, route });
+        draw(state, isNewState, { selectedId, currentProposal, route, standIn });
       } else {
         throw new Error("unreachable: the drawn selection changed or not");
       }
@@ -488,19 +498,120 @@ const NO_TREES = Object.freeze({
   matrix: new Float32Array(0),
 });
 
+// CHOICE rendering: a rock of the ski scene, one unit across its foot and one high, a grey boulder of this many facets narrowing to this share of its foot at its flat, paler top; a bush, one unit across and one high, a low dome of two green cones, the upper from this height and this share across.
+const ROCK = Object.freeze({ sides: 6, topShare: 0.55, hex: Object.freeze({ side: "#8b8f94", top: "#a9adb2" }) });
+const BUSH = Object.freeze({
+  upperFrom: 0.35,
+  upperShare: 0.7,
+  hex: Object.freeze({ lower: "#3f6b34", upper: "#4f7f40" }),
+});
+
 /**
- * The ski scene's landscape, which only the scene draws: on every entry the terrain worker downloads the landscape under the loaded terrain and holds it with its clearings, the map lays its forests and lakes on the snow under a layer the scene names and its conifers stand on the mapped forest near the guest, beyond the planner's earthwork and every lift's lane, as one deck layer there from the scene's first frame on, empty until the worker holds the landscape. Leaving the scene removes all of it and the worker forgets it; every entry builds its layer anew, since deck layers that were drawn and removed cannot be drawn again.
- * @param {Pick<import("./map.mjs").MapView, "showSceneLandscape" | "redrawLandscape" | "hideSceneLandscape">} view - the map, which draws the landscape's tiles anew once the worker holds it
- * @param {{enter: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<unknown>, leave: () => Promise<unknown>, trees: (lon: number, lat: number) => Promise<Placed>, laid: () => void}} worker - the terrain worker's landscape: its download on entry, held with every lift's lane, its exit, and the trees near a point; and what is told once an entry's landscape is laid out, its first trees round the guest
+ * The faces of a frustum round the upright axis from its foot to its flat top: its sloping sides and its top.
+ * @param {{sides: number, top: number, hex: {side: string, top: string}}} frustum - its sides, its top's share of its foot and its colours
+ * @returns {Face[]} the faces
+ */
+const frustumFaces = ({ sides, top, hex }) => {
+  const corner = (/** @type {number} */ k, /** @type {number} */ radius, /** @type {number} */ z) => [
+    radius * Math.cos((2 * Math.PI * k) / sides),
+    radius * Math.sin((2 * Math.PI * k) / sides),
+    z,
+  ];
+  // The flanks lean in by the foot's radius less the top's over the one unit of height.
+  const rise = HALF * (1 - top);
+  const flanks = Array.from({ length: sides }, (_unused, k) => {
+    const middle = (2 * Math.PI * (k + HALF)) / sides;
+    return {
+      points: [corner(k, HALF, 0), corner(k + 1, HALF, 0), corner(k + 1, HALF * top, 1), corner(k, HALF * top, 1)],
+      normal: unitOf([Math.cos(middle), Math.sin(middle), rise]),
+      hex: hex.side,
+    };
+  });
+  return [
+    ...flanks,
+    {
+      points: Array.from({ length: sides }, (_unused, k) => corner(k, HALF * top, 1)),
+      normal: [0, 0, 1],
+      hex: hex.top,
+    },
+  ];
+};
+
+const ROCK_MESH = facesMesh(frustumFaces({ sides: ROCK.sides, top: ROCK.topShare, hex: ROCK.hex }));
+const BUSH_MESH = facesMesh([
+  ...coneFaces({ from: 0, to: 1, radius: HALF, hex: BUSH.hex.lower }),
+  ...coneFaces({ from: BUSH.upperFrom, to: 1, radius: HALF * BUSH.upperShare, hex: BUSH.hex.upper }),
+]);
+
+/**
+ * The deck layers of what the scene stands on the landscape: its trees, rocks and bushes.
+ * @param {import("./landscape.mjs").Scatter} scatter - the trees, rocks and bushes
+ * @returns {LayersList} the layers
+ */
+const scatterLayers = ({ trees, rocks, bushes }) => [
+  placedLayer("ski-trees", TREE_MESH, trees),
+  placedLayer("ski-rocks", ROCK_MESH, rocks),
+  placedLayer("ski-bushes", BUSH_MESH, bushes),
+];
+/** @type {import("./landscape.mjs").Scatter} */
+const NO_SCATTER = Object.freeze({ trees: NO_TREES, rocks: NO_TREES, bushes: NO_TREES });
+
+// CHOICE rendering: the ski scene's lakes are open mountain water of this deep turquoise, as stylised games paint alpine lakes, taking the sky's light and the sun's like the scene's other meshes and a broad bright highlight where the sun's rays reflect off the water towards the camera, the glitter deck's per-pixel lighting draws natively; the GPU's depth bias keeps the sheet in front of its basin's floor just below it at every distance.
+const LAKE = Object.freeze({
+  hex: "#1d7fa8",
+  ambient: 1,
+  diffuse: 1,
+  shininess: 24,
+  specular: "#ffffff",
+  depthBias: -1,
+});
+/** @type {import("./skier.mjs").Material} */
+const LAKE_MATERIAL = Object.freeze({
+  unlit: false,
+  ambient: LAKE.ambient,
+  diffuse: LAKE.diffuse,
+  shininess: LAKE.shininess,
+  specularColor: rgbOf(LAKE.specular),
+});
+
+/**
+ * The layers of the scene's lakes: one mesh of every lake's sheet in lon, lat and height, none where no lake is drawn.
+ * @param {Mesh} sheets - the sheets of the lakes' water
+ * @returns {LayersList} the layers
+ */
+const lakeLayers = (sheets) =>
+  [sheets]
+    .filter(({ positions }) => positions.value.length > 0)
+    .map(
+      (mesh) =>
+        new SimpleMeshLayer({
+          id: "ski-lakes",
+          mesh,
+          data: [{}],
+          // The mesh's positions are lon, lat and height themselves, as deck's terrain layer draws its own.
+          _instanced: false,
+          getPosition: () => [0, 0, 0],
+          getColor: rgbOf(LAKE.hex),
+          material: LAKE_MATERIAL,
+          parameters: { depthBias: LAKE.depthBias, depthBiasSlopeScale: LAKE.depthBias },
+        }),
+    );
+
+/**
+ * The ski scene's landscape, which only the scene draws: on every entry the terrain worker downloads the landscape under the loaded terrain, whose water the planner shapes into lakes, then lays it out on the ground the terrain is graded with, the map lays the forest floor on the snow under a layer the scene names, the conifers stand on the mapped forest near the guest, beyond the planner's earthwork, every lift's lane and every lake, and each lake lies as one flat sheet of water at its level, as deck layers there from the scene's first frame on, empty until the worker has laid the landscape out. Leaving the scene removes all of it and the worker forgets it; every entry builds its layers anew, since deck layers that were drawn and removed cannot be drawn again.
+ * @param {Pick<import("./map.mjs").MapView, "showSceneLandscape" | "hideSceneLandscape">} view - the map, which draws the forest floor's tiles from the landscape the worker holds
+ * @param {{enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<Mesh>, leave: () => Promise<unknown>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>, laid: () => void}} worker - the terrain worker's landscape: its download on entry with the water of its cells, its layout with every lift's lane and the sheets of the lakes' water, its exit and the trees, rocks and bushes near a point; and what is told once an entry's landscape is laid out, its first trees round the guest
  */
 export const createSceneLandscape = (view, worker) => {
   /**
-   * The scene's entries so far, so what was asked for a scene already left stands nowhere; its trees' layer; whether the worker holds the landscape, where the trees were last asked for and whether an ask is under way.
-   * @type {{entry: number, trees: LayersList[number], isHeld: boolean, near: import("./protocol.mjs").LonLatZ | null, isAsking: boolean, isLaid: boolean}}
+   * The scene's entries so far, so what was asked for a scene already left stands nowhere; the download of the entry's landscape, none before it; its trees' and its lakes' layers; whether the worker has laid the landscape out, where the trees were last asked for and whether an ask is under way.
+   * @type {{entry: number, download: Promise<import("./protocol.mjs").WaterCell[]> | null, scatter: LayersList, lakes: LayersList, isHeld: boolean, near: import("./protocol.mjs").LonLatZ | null, isAsking: boolean, isLaid: boolean}}
    */
   const scene = {
     entry: 0,
-    trees: placedLayer("ski-trees", TREE_MESH, NO_TREES),
+    download: null,
+    scatter: scatterLayers(NO_SCATTER),
+    lakes: [],
     isHeld: false,
     near: null,
     isAsking: false,
@@ -532,9 +643,9 @@ export const createSceneLandscape = (view, worker) => {
     void worker.trees(at[0], at[1]).then((trees) => {
       const isCurrent = entry === scene.entry;
       if (isCurrent) {
-        scene.trees = placedLayer("ski-trees", TREE_MESH, trees);
+        scene.scatter = scatterLayers(trees);
         scene.isAsking = false;
-        // The trees are asked for only once the worker holds the landscape, so the first trees complete the entry's landscape.
+        // The trees are asked for only once the worker has laid the landscape out, so the first trees complete the entry's landscape.
         tellLaid();
       } else if (!isCurrent) {
         // The guest left the scene meanwhile, so these trees stand nowhere.
@@ -545,15 +656,31 @@ export const createSceneLandscape = (view, worker) => {
   };
   return {
     /**
-     * Enter the scene: download the landscape, held with every lift's lane, and lay its forests and lakes on the snow.
-     * @param {string} before - the scene's layer the forests and lakes lie under
+     * The water of the landscape under the loaded terrain, which the planner shapes into lakes: the scene's landscape downloads once per entry, before the scene's ground is graded.
+     * @returns {Promise<import("./protocol.mjs").WaterCell[]>} the water of every cell
+     */
+    async water() {
+      const isFresh = scene.download === null;
+      if (isFresh) {
+        scene.download = worker.enter();
+      } else if (!isFresh) {
+        // The entry's landscape downloads already.
+      } else {
+        throw unreachable(isFresh);
+      }
+      return present(scene.download, "the landscape's download");
+    },
+    /**
+     * Enter the scene on its graded ground: lay the forest floor on the snow and lay the landscape out with every lift's lane, its trees and the sheets of its lakes.
+     * @param {string} before - the scene's layer the forest floor lies under
      * @param {readonly import("./landscape.mjs").Lane[]} lanes - every lift's lane, where no tree stands
      */
     enter(before, lanes) {
       scene.entry += 1;
       const entry = scene.entry;
       Object.assign(scene, {
-        trees: placedLayer("ski-trees", TREE_MESH, NO_TREES),
+        scatter: scatterLayers(NO_SCATTER),
+        lakes: [],
         isHeld: false,
         near: null,
         isAsking: false,
@@ -561,11 +688,11 @@ export const createSceneLandscape = (view, worker) => {
       });
       view.showSceneLandscape(before);
       // A rejected answer reaches the crash screen as an unhandled rejection.
-      void worker.enter(lanes).then(() => {
+      void worker.lay(lanes).then((sheets) => {
         const isCurrent = entry === scene.entry;
         if (isCurrent) {
+          scene.lakes = lakeLayers(sheets);
           scene.isHeld = true;
-          view.redrawLandscape();
         } else if (!isCurrent) {
           // The guest left the scene meanwhile, and the worker forgot the landscape on leaving.
         } else {
@@ -574,15 +701,21 @@ export const createSceneLandscape = (view, worker) => {
       });
     },
     /**
-     * Leave the scene: remove its forests, lakes and trees, and let the worker forget them.
+     * Leave the scene: remove its forest floor, trees and lakes, and let the worker forget them; the next entry downloads its landscape anew.
      */
     leave() {
       scene.entry += 1;
+      scene.download = null;
       view.hideSceneLandscape();
       void worker.leave();
     },
     /**
-     * The deck layer of the scene's trees, the same one from frame to frame until new trees stand; the trees are asked for anew once the guest moved far enough.
+     * Whether the worker has laid the entry's landscape out and its first trees stand.
+     * @returns {boolean} true once they stand
+     */
+    isLaid: () => scene.isLaid,
+    /**
+     * The deck layers of the scene's trees and lakes, the same ones from frame to frame until new trees stand; the trees are asked for anew once the guest moved far enough.
      * @param {import("./ski.mjs").Along | null} where - the guest, null for none
      * @returns {LayersList} the layers
      */
@@ -600,7 +733,7 @@ export const createSceneLandscape = (view, worker) => {
       } else {
         throw unreachable(isDue);
       }
-      return [scene.trees];
+      return [...scene.scatter, ...scene.lakes];
     },
   };
 };

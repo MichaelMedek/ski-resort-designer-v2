@@ -5,7 +5,7 @@ Each operation lists its stages in order; the bar moves through them and never g
 import { itemAt } from "./strict.mjs";
 import { requireElement } from "./crash.mjs";
 
-const PERCENT = 100;
+export const PERCENT = 100;
 
 export const STAGE_LABEL = Object.freeze({
   runtime: "Runtime",
@@ -21,6 +21,9 @@ export const STAGE_LABEL = Object.freeze({
   candidates: "Evaluating candidates",
   rounds: "Building systems",
   connect: "Connecting resorts",
+  landscape: "Forests and lakes",
+  signs: "Signposts and lakes",
+  scene: "Building the scene",
 });
 
 /**
@@ -56,6 +59,11 @@ export const LASSO_STAGES = Object.freeze({
  * @type {readonly Stage[]}
  */
 export const GROW_STAGES = ["terrain", ...DERIVE_STAGES];
+/**
+ * The stages of entering the ski scene: its landscape's download, the planner's signs, and the scene's graded terrain tiles, pistes and models.
+ * @type {readonly Stage[]}
+ */
+export const SKI_STAGES = ["landscape", "signs", "scene"];
 
 /**
  * Whether a reported stage name is a known stage.

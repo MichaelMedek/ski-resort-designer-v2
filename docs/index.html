@@ -50,6 +50,7 @@
         <div class="row">
           <button class="pill" id="save">💾 Save</button>
           <button class="pill" id="load">📂 Load</button>
+          <button class="pill" id="clear">🗑️ Clear</button>
           <input type="file" id="load-file" accept=".json,application/json" hidden />
         </div>
       </section>
@@ -90,7 +91,10 @@
         <h2>The app stopped</h2>
         <p data-crash-what></p>
         <pre data-crash-message></pre>
-        <button class="pill primary">Reload</button>
+        <div class="row">
+          <button class="pill primary" data-crash-reload>Reload</button>
+          <button class="pill" data-crash-empty>🗑️ Start empty</button>
+        </div>
       </div>
     </div>
 

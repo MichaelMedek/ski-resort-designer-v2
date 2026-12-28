@@ -436,9 +436,29 @@ def gradient_at(*, window: DemWindow, frame: LocalFrame, xy: F64, h: float) -> t
     Returns:
         (dz/dx, dz/dy) per point.
     """
+    pts = gradient_ring(xy=xy, h=h)
+    lon, lat = frame.to_lonlat(x=pts[:, 0], y=pts[:, 1])
+    return gradient_of(z=elevation(window=window, lon=lon, lat=lat), h=h)
+
+
+def gradient_ring(*, xy: F64, h: float) -> F64:
+    """The points a central-difference gradient reads: h east, west, north and south of each point, (4n, 2).
+
+    Args:
+        xy: (n, 2) local points.
+        h: The difference spacing in metres.
+    """
     steps: list[list[float]] = [[h, 0.0], [-h, 0.0], [0.0, h], [0.0, -h]]
     offsets = np.asarray(steps, dtype=np.float64)
-    pts = (xy[:, None, :] + offsets[None, :, :]).reshape(-1, 2)
-    lon, lat = frame.to_lonlat(x=pts[:, 0], y=pts[:, 1])
-    z = elevation(window=window, lon=lon, lat=lat).reshape(-1, 4)
-    return np.asarray((z[:, 0] - z[:, 1]) / (2 * h)), np.asarray((z[:, 2] - z[:, 3]) / (2 * h))
+    return np.asarray((xy[:, None, :] + offsets[None, :, :]).reshape(-1, 2))
+
+
+def gradient_of(*, z: F64, h: float) -> tuple[F64, F64]:
+    """The central-difference gradient (dz/dx, dz/dy) per point from the heights of its `gradient_ring` points.
+
+    Args:
+        z: (4n,) heights at the ring points, in ring order.
+        h: The difference spacing in metres.
+    """
+    ring = z.reshape(-1, 4)
+    return np.asarray((ring[:, 0] - ring[:, 1]) / (2 * h)), np.asarray((ring[:, 2] - ring[:, 3]) / (2 * h))

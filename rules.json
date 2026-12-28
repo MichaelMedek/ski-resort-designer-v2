@@ -323,14 +323,7 @@
             },
             "overshoot_max": 1.2599,
             "counter_max": 1.9413,
-            "capacity": {
-                "p1": 300.0,
-                "p10": 575.0,
-                "p50": 780.0,
-                "p90": 1000.0,
-                "p99": 1540.8
-            },
-            "speed": 2.6911,
+            "capacity": 780.0,
             "n": 819,
             "share": null,
             "interval": null
@@ -364,14 +357,7 @@
             },
             "overshoot_max": 0.0,
             "counter_max": 5.8156,
-            "capacity": {
-                "p1": 700.0,
-                "p10": 1399.0,
-                "p50": 2400.0,
-                "p90": 3000.0,
-                "p99": 4200.0
-            },
-            "speed": 4.4885,
+            "capacity": 2400.0,
             "n": 1094,
             "share": 0.6432,
             "interval": {
@@ -410,14 +396,7 @@
             },
             "overshoot_max": 2.1485,
             "counter_max": 42.3411,
-            "capacity": {
-                "p1": 583.25,
-                "p10": 1500.0,
-                "p50": 2400.0,
-                "p90": 3200.0,
-                "p99": 3900.0
-            },
-            "speed": 4.9575,
+            "capacity": 2400.0,
             "n": 493,
             "share": 0.2898,
             "interval": {
@@ -456,21 +435,11 @@
             },
             "overshoot_max": 0.0,
             "counter_max": 147.29,
-            "capacity": {
-                "p1": 105.0,
-                "p10": 460.0,
-                "p50": 970.0,
-                "p90": 1660.0,
-                "p99": 2589.9
-            },
-            "speed": 6.8201,
+            "capacity": null,
             "n": 114,
             "share": 0.067,
             "interval": null
         }
-    },
-    "tram": {
-        "dwell_s": 62.0
     },
     "hubs": {
         "merge_m": 43.6214,

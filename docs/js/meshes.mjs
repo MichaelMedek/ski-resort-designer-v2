@@ -1190,13 +1190,12 @@ const armAndPole = (side, { shoulder: chest, shift, spread }) => {
  * @param {{shift: number, spread: number}} body - how far the pelvis is shifted into a turn and how far the boots stand further apart, m
  * @returns {Partial<Parts>} the parts
  */
-const leg = (side, { shift, spread }) => {
-  return legParts({
+const leg = (side, { shift, spread }) =>
+  legParts({
     ankle: [side * (SKI_SIDE_M + spread), POSE.ankleY, POSE.ankleZ],
     knee: [side * (itemAt(KNEE, 0) + spread / 2) + shift / 2, itemAt(KNEE, 1), itemAt(KNEE, 2)],
     hip: [side * POSE.hipX + shift, HIP_Y, HIP_Z],
   });
-};
 
 /**
  * The guest on its skis in the athletic stance, facing forward along y, its pelvis and the body above it shifted to the right by a distance and its boots set further apart by another; the skis are their own mesh.
@@ -1354,7 +1353,7 @@ export const SKIER_CARRY_MESH = joinedMesh([
 export const HANG_M = 3;
 // A skier on a chair sits on its seat, this far above the chair's point, m.
 export const SEAT_M = 0.5;
-// CHOICE rendering: a chair 0.6 m wide per seat, its point 3 m below the grip: one seat box 0.45 m deep and 8 cm thick, one back box 0.45 m tall behind it, an armrest bar of 6 cm tube on each side this high above the seat, a straight hanger post of 10 cm tube rising from behind the back to the grip, and a safety bar that is one tube loop on pivots at the back's top, m.
+// CHOICE rendering: a chair 0.6 m wide per seat, its point 3 m below the grip: one seat box 0.45 m deep and 8 cm thick, one back box 0.45 m tall behind it, an armrest bar of 6 cm tube on each side this high above the seat, its frame of 8 cm tube, a horizontal bar this high above its point and as wide as its seat behind its back, from whose two ends the frame comes down on both sides to the seat's back corners, one middle hanger bar of 10 cm tube from that bar's middle up to the grip, and a safety bar that is one tube loop on pivots at the back's top, m.
 const CHAIR_M = Object.freeze({
   seat: 0.6,
   tube: 0.03,
@@ -1367,6 +1366,8 @@ const CHAIR_M = Object.freeze({
   backTall: 0.45,
   arm: 0.25,
   barAbove: 0.3,
+  frame: 0.04,
+  yoke: 2.15,
   hanger: 0.05,
   grip: 3,
 });
@@ -1407,6 +1408,7 @@ const chairMesh = (seats, { barY, barZ }, hang) => {
   const half = (seats * CHAIR_M.seat) / 2;
   const tube = (/** @type {number[][]} */ points) => bentTube(points, { r: CHAIR_M.tube, colour: COLOUR.frame });
   const armZ = CHAIR_M.padZ1 + CHAIR_M.arm;
+  const frameY = CHAIR_M.backY0 - CHAIR_M.hanger;
   return meshOf(
     parts([
       {
@@ -1415,12 +1417,19 @@ const chairMesh = (seats, { barY, barZ }, hang) => {
           box([-half, CHAIR_M.backY0, CHAIR_M.padZ1], [half, CHAIR_M.backY1, CHAIR_BACK_Z1], COLOUR.chair),
         ],
       },
-      hangerParts({
-        y: CHAIR_M.backY0 - CHAIR_M.hanger,
-        z: CHAIR_M.padZ1,
-        rope: hang,
-        r: CHAIR_M.hanger,
-      }),
+      // One middle bar from the grip down to the horizontal bar above the seat, whose ends come down to the seat.
+      hangerParts({ y: frameY, z: CHAIR_M.yoke, rope: hang, r: CHAIR_M.hanger }),
+      bentTube(
+        [
+          [-half, CHAIR_M.padBack, CHAIR_M.padZ0],
+          [-half, frameY, CHAIR_M.padZ1],
+          [-half, frameY, CHAIR_M.yoke],
+          [half, frameY, CHAIR_M.yoke],
+          [half, frameY, CHAIR_M.padZ1],
+          [half, CHAIR_M.padBack, CHAIR_M.padZ0],
+        ],
+        { r: CHAIR_M.frame, colour: COLOUR.frame },
+      ),
       ...[-1, 1].map((side) =>
         tube([
           [side * half, CHAIR_M.backY1, armZ],
@@ -1443,7 +1452,7 @@ const chairMesh = (seats, { barY, barZ }, hang) => {
 const CHAIRS = new Map();
 
 /**
- * The chair of a chairlift of some seats, its bar raised, or the guest's own chair with its bar lowered, hanging from its grip on the rope a height above it.
+ * The chair of a chairlift of some seats, its bar raised, or the guest's own chair with its bar lowered, hanging from its grip on the rope a height above it; the seats are one of the chair sizes the state names, checked as the lift is ridden.
  * @param {number} seats - its seats
  * @param {keyof typeof SAFETY_BAR} bar - its safety bar, raised or lowered
  * @param {number} hang - how far below the rope it hangs, m
@@ -1566,16 +1575,12 @@ const TRAM_M = Object.freeze({
   deckIn: 0.5,
   floor: 0.3,
 });
-// CHOICE rendering: the half plan of a tram's cabin, longer along its line than across, before it is sized to its persons, m.
-const TRAM_PLAN = Object.freeze({ x: 1.8, y: 2.9 });
-// W en.wikipedia Crush load: six standing passengers per square metre is often considered the practical limit; CHOICE rendering, owner request: a tram's cabin is drawn about twice as large, with twice the floor its persons fill at that crush load.
-const STANDING_PER_M2 = 6;
-const TRAM_FLOOR_SHARE = 2;
-// CHOICE rendering: a tram cabin hangs from its carriage on its track rope by two steel struts this thick, from its roof deck this far either side of its middle up to this far either side under the carriage, braced across this share of the way up; its carriage is a dark beam this long, deep below the rope and wide, the rope running through it, with this many wheels this large and thick on the rope either side of it, m.
+// CHOICE rendering, owner request: the one cabin of every aerial tram, drawn for its hundred persons about twice as large as they would fill it, longer along its line than across: its half plan and its corners' radius, m.
+const TRAM_PLAN = Object.freeze({ x: 2.8, y: 4.5, r: 1.1 });
+// CHOICE rendering: a tram cabin hangs plumb from its carriage on its track rope by two steel struts this thick, from its roof deck this far either side of its middle up to their one joint in the carriage on the rope, braced across this share of the way up; its carriage is a dark beam this long, deep below the rope and high above it, and wide, the rope running through it, with this many wheels this large and thick on the rope either side of it, which its layer turns along the rope's slope about the joint, m.
 const TRAM_HANGER_M = Object.freeze({
   strut: 0.12,
   foot: 1.4,
-  head: 0.7,
   brace: 0.4,
   length: 5,
   deep: 0.7,
@@ -1588,31 +1593,17 @@ const TRAM_HANGER_M = Object.freeze({
 // CHOICE rendering: a guest waits for its tram's cabin this far behind the back of the cabin docking on its track, m.
 const TRAM_WAIT_M = 0.6;
 
-/**
- * The half plan of a tram's cabin holding its persons, its corners rounded as much as its size.
- * @param {number} seats - the persons it holds
- * @returns {{x: number, y: number, r: number}} its half sizes across and along and its corners' radius, m
- */
-const tramPlanOf = (seats) => {
-  // A rectangle of half sizes x and y holds four times their product.
-  const k = Math.sqrt((TRAM_FLOOR_SHARE * seats) / STANDING_PER_M2 / (2 * TRAM_PLAN.x * 2 * TRAM_PLAN.y));
-  return { x: k * TRAM_PLAN.x, y: k * TRAM_PLAN.y, r: k * TRAM_M.r };
-};
+// How far behind the point its cabin docks at a guest waits for a tram's cabin, just behind the cabin's back, m.
+export const TRAM_WAIT_BEHIND_M = TRAM_PLAN.y + TRAM_WAIT_M;
+// The tram cabin's outline.
+const TRAM_OUTLINE = roundedRect({ ...TRAM_PLAN, sides: TRAM_M.cornerSides });
 
 /**
- * How far behind the point its cabin docks at a guest waits for a tram's cabin, just behind the cabin's back, m.
- * @param {number} seats - the persons a cabin holds
- * @returns {number} metres
- */
-export const tramWaitM = (seats) => tramPlanOf(seats).y + TRAM_WAIT_M;
-
-/**
- * The body and glass band of a tram's cabin from its bottom, its plan sized to its persons.
- * @param {number} seats - the persons it holds
+ * The body and glass band of the tram's cabin from its bottom.
  * @returns {{body: Partial<Parts>, glass: Partial<Parts>}} its parts
  */
-const tramParts = (seats) => {
-  const outline = roundedRect({ ...tramPlanOf(seats), sides: TRAM_M.cornerSides });
+const tramParts = () => {
+  const outline = TRAM_OUTLINE;
   const deck = grown(outline, -TRAM_M.roofIn - TRAM_M.deckIn);
   return {
     body: parts([
@@ -1632,56 +1623,74 @@ const tramParts = (seats) => {
 };
 
 /**
- * A tram cabin's hanger from its roof deck up to its carriage on the track rope a height above the cabin's bottom: two struts braced across, and the carriage's beam with its wheels either side of the rope.
+ * A tram cabin's hanger from its roof deck up to its joint in the carriage on the track rope a height above the cabin's bottom: two struts meeting there, braced across.
  * @param {number} hang - how far above the cabin's bottom its track rope runs, m
  * @returns {Partial<Parts>} the parts
  */
 const tramHangerParts = (hang) => {
-  const { strut, foot, head, brace, length, deep, above, wide, wheels, wheelR, wheelThick } = TRAM_HANGER_M;
-  const [low, high] = [TRAM_M.roof + TRAM_M.deck, hang - deep];
+  const { strut, foot, brace } = TRAM_HANGER_M;
+  const low = TRAM_M.roof + TRAM_M.deck;
   const look = { r: strut, colour: COLOUR.frame };
   const at = (/** @type {number} */ side, /** @type {number} */ share) => [
     0,
-    side * (foot + share * (head - foot)),
-    low + share * (high - low),
+    side * foot * (1 - share),
+    low + share * (hang - low),
   ];
   return {
     limbs: [...[-1, 1].map((side) => rod(at(side, 0), at(side, 1), look)), rod(at(-1, brace), at(1, brace), look)],
-    boxes: [centredBox({ x: wide / 2, y: length / 2, z0: high, z1: hang + above }, COLOUR.carriage)],
-    prisms: Array.from({ length: wheels }, (_unused, k) => -length / 2 + ((k + HALF) * length) / wheels).flatMap((y) =>
+  };
+};
+// A tram cabin's carriage from its joint on the track rope: the dark beam the rope runs through and its wheels either side of the rope, which its layer turns along the rope's slope there, so it follows the rope as a gondola's grip does while the cabin hangs plumb below.
+export const TRAM_CARRIAGE_MESH = meshOf(
+  {
+    boxes: [
+      centredBox(
+        {
+          x: TRAM_HANGER_M.wide / 2,
+          y: TRAM_HANGER_M.length / 2,
+          z0: -TRAM_HANGER_M.deep,
+          z1: TRAM_HANGER_M.above,
+        },
+        COLOUR.carriage,
+      ),
+    ],
+    prisms: Array.from(
+      { length: TRAM_HANGER_M.wheels },
+      (_unused, k) => -TRAM_HANGER_M.length / 2 + ((k + HALF) * TRAM_HANGER_M.length) / TRAM_HANGER_M.wheels,
+    ).flatMap((y) =>
       [-1, 1].map((side) =>
         wheel({
-          x: side * (wide + wheelThick) * HALF,
+          x: side * (TRAM_HANGER_M.wide + TRAM_HANGER_M.wheelThick) * HALF,
           y,
-          z: hang,
-          r: wheelR,
-          thick: wheelThick,
+          z: 0,
+          r: TRAM_HANGER_M.wheelR,
+          thick: TRAM_HANGER_M.wheelThick,
           colour: COLOUR.sheave,
         }),
       ),
     ),
-  };
-};
-// The tram cabins built so far by their persons and their hang, as each lift's cabins are first drawn.
-/** @type {Map<string, {body: Mesh, glass: Mesh}>} */
+  },
+  0,
+);
+// The tram cabins built so far by their hang, as each lift's cabins are first drawn.
+/** @type {Map<number, {body: Mesh, glass: Mesh}>} */
 const TRAM_CABINS = new Map();
 
 /**
- * A tram's cabin sized to hold its persons, hanging from its carriage on its track rope.
- * @param {number} seats - the persons it holds
+ * The tram's cabin hanging from its carriage on its track rope.
  * @param {number} hang - how far below the rope its bottom hangs, m
  * @returns {{body: Mesh, glass: Mesh}} its body and glass
  */
-const tramCabinOf = (seats, hang) =>
-  memo(TRAM_CABINS, `${String(seats)}|${String(hang)}`, () => {
-    const { body, glass } = tramParts(seats);
+const tramCabinOf = (hang) =>
+  memo(TRAM_CABINS, hang, () => {
+    const { body, glass } = tramParts();
     return {
       body: meshOf(parts([body, tramHangerParts(hang)]), 0),
       glass: meshOf(glass, 0),
     };
   });
-// A tram cabin's body alone, which the ride camera frames, its hanger reaching up to the rope however far it hangs.
-const TRAM_FRAMED = meshOf(tramParts(1).body, 0);
+// The tram cabin's body alone, which the ride camera frames, its hanger reaching up to the rope however far it hangs.
+const TRAM_FRAMED = meshOf(tramParts().body, 0);
 
 // CHOICE rendering: a T-bar hangs from its grip on the rope 3 m above its carrier point: a recoil box this wide and tall under the grip, its cord drawn in this far, and the bar this wide and thick across the top of a stem this long, the bar this high above the snow when it tows a skier, m.
 const TBAR_M = Object.freeze({
@@ -1765,90 +1774,117 @@ export const COLUMN_MESH = meshOf(
   columnParts({ x: 0, r0: COLUMN_M.foot, r1: COLUMN_M.top, z0: 0, z1: 1, capped: true }, COLOUR.column),
   0,
 );
-// CHOICE rendering: a tower's concrete plinth 1.2 m square and 0.4 m high, and the red wrap pad 2 m tall round a tower's column on a piste, m; owner rule: the plinth reaches 50 m into the ground, its top at the snow drawn under the tower's middle, so a tower on a slope or one drawn before the graded terrain under it never floats.
-const PLINTH_M = Object.freeze({ half: 0.6, top: 0.4, sink: 50 });
-const PAD_M = Object.freeze({ r: 0.55, top: 2.4 });
+// CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower on a piste, from the snow up, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
+const PLINTH_M = Object.freeze({ half: 0.6, sink: 50 });
+const PAD_M = Object.freeze({ r: 0.95, tall: 2.4 });
 
+// A tower's plinth from its level top, where its layer places it, down into the ground.
 export const PLINTH_MESH = meshOf(
   {
-    boxes: [
-      centredBox(
-        {
-          x: PLINTH_M.half,
-          y: PLINTH_M.half,
-          z0: -PLINTH_M.sink,
-          z1: PLINTH_M.top,
-        },
-        COLOUR.plinth,
-      ),
-    ],
+    boxes: [centredBox({ x: PLINTH_M.half, y: PLINTH_M.half, z0: -PLINTH_M.sink, z1: 0 }, COLOUR.plinth)],
   },
   0,
 );
+// A tower's pad round its plinth from the snow up, placed at the snow under the tower.
 export const PAD_MESH = meshOf(
   columnParts(
     {
       x: 0,
       r0: PAD_M.r,
       r1: PAD_M.r,
-      z0: PLINTH_M.top,
-      z1: PAD_M.top,
+      z0: 0,
+      z1: PAD_M.tall,
       capped: true,
     },
     COLOUR.pad,
   ),
   0,
 );
-// A tower's head is built for this gauge, m, and stretched across to each lift's own.
-export const HEAD_GAUGE_M = 5;
-// CHOICE rendering: the head of a tower, the T over its one column between the two ropes, the rope at its height: a box-beam crossarm on a collar, and at each end one dark sheave in the line's plane, its top at the rope, so it lies along the rope seen from anywhere; a compression tower's head is the same mirrored over the rope, its sheaves' bottoms at the rope and its column rising past the rope to its crossarm, and a combined head carries both, m.
+// CHOICE rendering: the head of a tower, the rope at its height, one simple style on every lift, its layer turning it along the rope's slope there: a box-beam crossarm between the two ropes, reaching this far beyond each, on a collar on its column, and under each rope a short dark rocker along the rope carrying two sheaves, their tops at the rope, so the rope rests on them; a compression head is the same mirrored over the rope, the sheaves' bottoms at the rope and its column rising past the rope to its crossarm, and a combined head carries both; the column ends inside the crossarm, m.
 const HEAD_M = Object.freeze({
-  armHalf: 3,
+  armOut: 0.14,
   armY: 0.22,
   armZ0: -1.15,
   armZ1: -0.75,
   collar: 0.35,
   collarZ0: -1.35,
-  sheaveR: 0.4,
+  rocker: 0.9,
+  rockerThick: 0.1,
+  rockerZ0: -0.8,
+  rockerZ1: -0.45,
+  sheaveR: 0.3,
   sheaveThick: 0.14,
 });
+// The middle of a head's crossarm below the rope, where its column ends, m.
+const ARM_MIDDLE_M = (HEAD_M.armZ0 + HEAD_M.armZ1) / 2;
+
 /**
- * A tower head's crossarm, collar and two sheaves on one side of the rope: below it, the sheaves' tops at the rope, or mirrored above it, their bottoms at the rope.
+ * A tower head's crossarm, collar and, under each rope, its rocker with two sheaves, on one side of the rope: below it, the sheaves' tops at the rope, or mirrored above it, their bottoms at the rope.
  * @param {1 | -1} side - 1 above the rope, -1 below it
+ * @param {number} gauge - the lift's gauge, its ropes this far apart, m
  * @returns {Partial<Parts>} the parts
  */
-const towerHeadParts = (side) => {
+const towerHeadParts = (side, gauge) => {
   const span = (/** @type {number} */ a, /** @type {number} */ b) => ({
     z0: Math.min(-side * a, -side * b),
     z1: Math.max(-side * a, -side * b),
   });
+  const ends = [-1, 1].map((end) => (end * gauge) / 2);
   return {
     boxes: [
-      centredBox({ x: HEAD_M.armHalf, y: HEAD_M.armY, ...span(HEAD_M.armZ0, HEAD_M.armZ1) }, COLOUR.crossarm),
+      centredBox(
+        { x: gauge / 2 + HEAD_M.armOut, y: HEAD_M.armY, ...span(HEAD_M.armZ0, HEAD_M.armZ1) },
+        COLOUR.crossarm,
+      ),
       centredBox({ x: HEAD_M.collar, y: HEAD_M.collar, ...span(HEAD_M.collarZ0, HEAD_M.armZ0) }, COLOUR.column),
-    ],
-    prisms: [-1, 1].map((end) =>
-      wheel({
-        x: end * HEAD_GAUGE_M * HALF,
-        y: 0,
-        z: side * HEAD_M.sheaveR,
-        r: HEAD_M.sheaveR,
-        thick: HEAD_M.sheaveThick,
-        colour: COLOUR.sheave,
+      ...ends.map((x) => {
+        const { z0, z1 } = span(HEAD_M.rockerZ0, HEAD_M.rockerZ1);
+        return box(
+          [x - HEAD_M.rockerThick / 2, -HEAD_M.rocker, z0],
+          [x + HEAD_M.rockerThick / 2, HEAD_M.rocker, z1],
+          COLOUR.sheave,
+        );
       }),
+    ],
+    prisms: ends.flatMap((x) =>
+      [-1, 1].map((along) =>
+        wheel({
+          x,
+          y: (along * HEAD_M.rocker) / 2,
+          z: side * HEAD_M.sheaveR,
+          r: HEAD_M.sheaveR,
+          thick: HEAD_M.sheaveThick,
+          colour: COLOUR.sheave,
+        }),
+      ),
     ),
   };
 };
+
 /**
- * The head of a tower by how it holds the rope, and how far below the rope its column ends, m, negative above it: a support head under the rope, a compression head over it, a combined head both ways.
- * @type {Readonly<Record<import("./protocol.mjs").TowerHold, {mesh: Mesh, drop: number}>>}
+ * Which sides of the rope a tower's head holds it from: a support head from below, a compression head from above, a combined head both ways.
+ * @type {Readonly<Record<import("./protocol.mjs").TowerHold, ReadonlyArray<1 | -1>>>}
  */
-export const TOWER_HEADS = Object.freeze({
-  support: { mesh: meshOf(towerHeadParts(-1), 0), drop: -HEAD_M.armZ1 },
-  compression: { mesh: meshOf(towerHeadParts(1), 0), drop: HEAD_M.armZ0 },
-  combined: { mesh: meshOf(parts([towerHeadParts(-1), towerHeadParts(1)]), 0), drop: HEAD_M.armZ0 },
-});
-// CHOICE rendering: an aerial tram's tower is a steel lattice tower (Fachwerkstütze, as the towers of the Zermatt Matterhorn trams) of four round legs 24 cm thick: from a square 1.5 m wide under its head they taper out gently by this much per metre down to its knee this far below its head, where the carriers pass beside them, and below the knee they splay out ever wider to a foot this share of the tower's height wide; each leg stands on a concrete footing 0.8 m square as high and as deep in the ground as a column's plinth, and in each of its bays about 5 m tall a strut across each face at its top and two diagonals crossing in each face, 10 cm thick, m.
+const HOLD_SIDES = Object.freeze({ support: [-1], compression: [1], combined: [-1, 1] });
+// The heads built so far by how they hold the rope and their lift's gauge.
+/** @type {Map<string, {mesh: Mesh, drop: number}>} */
+const HEADS = new Map();
+
+/**
+ * The head of a column tower by how it holds the rope and its lift's gauge, and how far below the rope its column ends, m, negative above it.
+ * @param {import("./protocol.mjs").TowerHold} hold - how it holds the rope
+ * @param {number} gauge - the lift's gauge, m
+ * @returns {{mesh: Mesh, drop: number}} the head
+ */
+export const towerHeadOf = (hold, gauge) =>
+  memo(HEADS, `${hold}|${String(gauge)}`, () => {
+    const sides = lookup(HOLD_SIDES, hold, "tower hold");
+    return {
+      mesh: meshOf(parts(sides.map((side) => towerHeadParts(side, gauge))), 0),
+      drop: -Math.max(...sides) * Math.abs(ARM_MIDDLE_M),
+    };
+  });
+// CHOICE rendering: an aerial tram's tower is a steel lattice tower (Fachwerkstütze, as the towers of the Zermatt Matterhorn trams) of four round legs 24 cm thick: from a square 1.5 m wide under its head they taper out gently by this much per metre down to its knee this far below its head, where the carriers pass beside them, and below the knee they splay out ever wider to a foot this share of the tower's height wide; each leg stands on a concrete footing 0.8 m square as deep in the ground as a column's plinth, all four with one level top a plinth's height above the highest snow under the feet, so every leg stands clear of the snow, and in each of its bays about 5 m tall a strut across each face at its top and two diagonals crossing in each face, 10 cm thick, m.
 const LATTICE_M = Object.freeze({
   top: 0.75,
   taper: 0.02,
@@ -1859,20 +1895,18 @@ const LATTICE_M = Object.freeze({
   bay: 5,
   footing: 0.4,
 });
-// CHOICE rendering: a lattice tower's head, the rope at its height: a box girder across the whole gauge as deep along as the tower's top, this far below the rope, a walkway grating on it this far out either side along the rope and this thick, and at each end the track rope's dark saddle, a shoe curving down this far from its top at the rope to its ends this far along either side, this thick, m; it is built for a tower's head gauge and stretched across to each lift's own, so the girder reaches just beyond each rope.
+// CHOICE rendering: a lattice tower's head, the rope at its height, its layer turning it along the rope's slope there: a box girder across between the two ropes, reaching this far beyond each, as deep along as the tower's top, this far below the rope, and under each rope the track rope's dark saddle, a shoe this long either side along the rope and this thick whose top curves down this far from the rope to its ends, standing in the girder, m.
 const LATTICE_HEAD_M = Object.freeze({
-  armHalf: 2.65,
+  armOut: 0.3,
   armZ0: -1.5,
   armZ1: -0.7,
-  walk: 1.3,
-  walkThick: 0.08,
   saddleSag: 0.3,
   saddleHalf: 1.5,
   saddleThick: 0.16,
   saddleSteps: 6,
 });
-// A lattice tower's legs reach up to its girder this far below the rope, m.
-export const LATTICE_DROP_M = -LATTICE_HEAD_M.armZ0;
+// A lattice tower's legs reach up into the middle of its girder, this far below the rope, m.
+export const LATTICE_DROP_M = -(LATTICE_HEAD_M.armZ0 + LATTICE_HEAD_M.armZ1) / 2;
 
 /**
  * How far a lattice tower's legs stand out from its axis at a depth below its top: tapering gently down to its knee, then splaying out ever wider to its foot, m.
@@ -1944,7 +1978,7 @@ const latticeMesh = (bays) =>
           boxes: foot.map(([x = 0, y = 0]) =>
             box(
               [x - LATTICE_M.footing, y - LATTICE_M.footing, -PLINTH_M.sink],
-              [x + LATTICE_M.footing, y + LATTICE_M.footing, PLINTH_M.top],
+              [x + LATTICE_M.footing, y + LATTICE_M.footing, 0],
               COLOUR.plinth,
             ),
           ),
@@ -1955,61 +1989,65 @@ const latticeMesh = (bays) =>
   });
 
 /**
- * The lattice body of a tower this tall from its foot up to its girder: its mesh of whole bays about a bay tall each, at least one, the footings under its legs, and how much its layer stretches it up to the height, so every bay keeps nearly its own proportions.
+ * The lattice body of a tower this tall from its foot up to its girder: its mesh of whole bays about a bay tall each, at least one, the footings under its legs from their level top down, how far its legs' feet stand out from its axis, m, and how much its layer stretches it up to the height, so every bay keeps nearly its own proportions.
  * @param {number} height - metres
- * @returns {{bays: number, mesh: Mesh, footings: Mesh, stretch: number}} the body
+ * @returns {{bays: number, mesh: Mesh, footings: Mesh, feet: number, stretch: number}} the body
  */
 export const latticeBodyOf = (height) => {
   const bays = Math.max(1, Math.round(height / LATTICE_M.bay));
   return {
     bays,
     ...latticeMesh(bays),
+    feet: latticeHalf(bays * LATTICE_M.bay, bays * LATTICE_M.bay),
     stretch: height / (bays * LATTICE_M.bay),
   };
 };
-// The saddle's shoe in the plane along the rope and up: its top curving down from the rope to its ends, closed by its chord.
-const SADDLE_SHOE = Array.from({ length: LATTICE_HEAD_M.saddleSteps + 1 }, (_unused, k) => {
-  const y = LATTICE_HEAD_M.saddleHalf * (1 - (2 * k) / LATTICE_HEAD_M.saddleSteps);
-  return /** @type {[number, number]} */ ([y, -LATTICE_HEAD_M.saddleSag * (y / LATTICE_HEAD_M.saddleHalf) ** 2]);
-});
-export const LATTICE_HEAD_MESH = meshOf(
-  {
-    boxes: [
-      centredBox(
-        {
-          x: LATTICE_HEAD_M.armHalf,
-          y: LATTICE_M.top + LATTICE_M.leg,
-          z0: LATTICE_HEAD_M.armZ0,
-          z1: LATTICE_HEAD_M.armZ1,
-        },
-        COLOUR.crossarm,
-      ),
-      centredBox(
-        {
-          x: LATTICE_HEAD_M.armHalf,
-          y: LATTICE_HEAD_M.walk,
-          z0: LATTICE_HEAD_M.armZ1,
-          z1: LATTICE_HEAD_M.armZ1 + LATTICE_HEAD_M.walkThick,
-        },
-        COLOUR.steel,
-      ),
-    ],
-    prisms: [-1, 1].map((side) => ({
-      points: [
-        ...SADDLE_SHOE,
-        /** @type {[number, number]} */ ([-LATTICE_HEAD_M.saddleHalf, LATTICE_HEAD_M.armZ1]),
-        /** @type {[number, number]} */ ([LATTICE_HEAD_M.saddleHalf, LATTICE_HEAD_M.armZ1]),
-      ],
-      u: /** @type {const} */ (1),
-      v: /** @type {const} */ (2),
-      w: /** @type {const} */ (0),
-      w0: side * HEAD_GAUGE_M * HALF - LATTICE_HEAD_M.saddleThick / 2,
-      w1: side * HEAD_GAUGE_M * HALF + LATTICE_HEAD_M.saddleThick / 2,
-      colour: COLOUR.sheave,
-    })),
-  },
-  0,
-);
+// The saddle's shoe in the plane along the rope and up: its top curving down from the rope to its ends, closed by its chord in the girder.
+const SADDLE_SHOE = [
+  ...Array.from({ length: LATTICE_HEAD_M.saddleSteps + 1 }, (_unused, k) => {
+    const y = LATTICE_HEAD_M.saddleHalf * (1 - (2 * k) / LATTICE_HEAD_M.saddleSteps);
+    return /** @type {[number, number]} */ ([y, -LATTICE_HEAD_M.saddleSag * (y / LATTICE_HEAD_M.saddleHalf) ** 2]);
+  }),
+  /** @type {[number, number]} */ ([-LATTICE_HEAD_M.saddleHalf, -LATTICE_DROP_M]),
+  /** @type {[number, number]} */ ([LATTICE_HEAD_M.saddleHalf, -LATTICE_DROP_M]),
+];
+// The lattice heads built so far by their lift's gauge.
+/** @type {Map<number, Mesh>} */
+const LATTICE_HEADS = new Map();
+
+/**
+ * A lattice tower's head for its lift's gauge: its girder and the track ropes' saddles on it.
+ * @param {number} gauge - the lift's gauge, its ropes this far apart, m
+ * @returns {Mesh} the head
+ */
+export const latticeHeadOf = (gauge) =>
+  memo(LATTICE_HEADS, gauge, () =>
+    meshOf(
+      {
+        boxes: [
+          centredBox(
+            {
+              x: gauge / 2 + LATTICE_HEAD_M.armOut,
+              y: LATTICE_M.top + LATTICE_M.leg,
+              z0: LATTICE_HEAD_M.armZ0,
+              z1: LATTICE_HEAD_M.armZ1,
+            },
+            COLOUR.crossarm,
+          ),
+        ],
+        prisms: [-1, 1].map((side) => ({
+          points: SADDLE_SHOE,
+          u: /** @type {const} */ (1),
+          v: /** @type {const} */ (2),
+          w: /** @type {const} */ (0),
+          w0: (side * gauge) / 2 - LATTICE_HEAD_M.saddleThick / 2,
+          w1: (side * gauge) / 2 + LATTICE_HEAD_M.saddleThick / 2,
+          colour: COLOUR.sheave,
+        })),
+      },
+      0,
+    ),
+  );
 
 // --- stations -------------------------------------------------------------------------------------------------------
 
@@ -2020,7 +2058,7 @@ export const TERMINAL_GAUGE_M = 5;
  * @typedef {import("./protocol.mjs").StationPlan} StationPlan
  */
 
-// CHOICE rendering: the one raised hood of every chairlift and gondola station, after the Leitner hood on its single column: a slim capsule over the planner's plan, its ends rounded by this share of its half width and its line-side end narrowed by this share into a nose over its last this many half widths; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it and at least this far above the highest snow under its plan, clear of a seated rider's helmet, so the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, this many half widths in from the hood's line-side end.
+// CHOICE rendering: the one raised hood of every chairlift and gondola station, after the Leitner hood on its single column: a slim capsule over the planner's plan, its ends rounded by this share of its half width and its line-side end narrowed by this share into a nose over its last this many half widths; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it, fixed to the rope, so the rope enters it at its nose and runs inside its body to the line's end and the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, where the planner's carriers start to change speed.
 export const HOOD = Object.freeze({
   round: 0.9,
   nose: 0.35,
@@ -2034,9 +2072,7 @@ export const HOOD = Object.freeze({
   roofIn: 1.2,
   tall: 2.8,
   belowRope: 0.8,
-  aboveSnow: 2.2,
   column: 0.7,
-  exitIn: 1,
   pillar: Object.freeze({ ahead: 2.5, across: 0.7, along: 1.1 }),
 });
 // The hood's concrete pillar, its foot at the snow, which its layer stretches up to the hood's underside.
@@ -2176,18 +2212,64 @@ export const BULL_WHEEL_MESH = meshOf(
   },
   0,
 );
+// CHOICE rendering: a ski tunnel's portal, drawn comic style as an arch in the rock: a rounded boulder this far across either side, this tall and this deep into the hill, a dark opening this far across either side whose round arch springs at this height, framed by a ring of stones of this radius, and its curves of this many sides, m; its opening faces along its heading, out of the tunnel.
+const PORTAL_M = Object.freeze({ rockHalf: 7, rockTall: 9, rockDeep: 6, half: 3, spring: 2, stone: 0.6, sides: 12 });
+const PORTAL_COLOUR = Object.freeze({ rock: "#8a8176", hole: "#111417", stone: "#bdb5a8" });
+
+/**
+ * An arch's outline across and up: its two feet on the ground and a half ellipse over them springing at a height.
+ * @param {{half: number, spring: number, rise: number}} arch - its half width, where its curve springs and how far the curve rises, m
+ * @returns {[number, number][]} the outline, counterclockwise from its right foot
+ */
+const archOutline = ({ half, spring, rise }) => [
+  [half, 0],
+  ...Array.from({ length: PORTAL_M.sides + 1 }, (_unused, k) => {
+    const angle = (Math.PI * k) / PORTAL_M.sides;
+    return /** @type {[number, number]} */ ([half * Math.cos(angle), spring + rise * Math.sin(angle)]);
+  }),
+  [-half, 0],
+];
+const PORTAL_OPENING = archOutline({ half: PORTAL_M.half, spring: PORTAL_M.spring, rise: PORTAL_M.half });
+export const PORTAL_MESH = meshOf(
+  {
+    prisms: [
+      {
+        points: archOutline({ half: PORTAL_M.rockHalf, spring: 0, rise: PORTAL_M.rockTall }),
+        u: 0,
+        v: 2,
+        w: 1,
+        w0: -PORTAL_M.rockDeep,
+        w1: -PORTAL_M.stone,
+        colour: PORTAL_COLOUR.rock,
+      },
+      {
+        points: PORTAL_OPENING,
+        u: 0,
+        v: 2,
+        w: 1,
+        w0: -PORTAL_M.rockDeep,
+        w1: -PORTAL_M.stone / 2,
+        colour: PORTAL_COLOUR.hole,
+      },
+    ],
+    ...bentTube(
+      PORTAL_OPENING.map(([x, z]) => [x, 0, z]),
+      { r: PORTAL_M.stone, colour: PORTAL_COLOUR.stone },
+    ),
+  },
+  0,
+);
 // CHOICE rendering: a station's name in black capitals on its walls, 2 cm proud of them, in one band as tall on every station, a hood's pale band between its stripe and its windows: on both sides of a hood along half its length in the middle of its straight sides; on a hall's pale bands along both its sides along half its length in the middle, and across its back wall between its columns, the band's middle this high up, above its carriages, m.
 export const STATION_NAME_M = Object.freeze({
   proud: 0.02,
   band: HOOD.windowFrom - HOOD.stripeTo,
   hallMiddle: 12.4,
 });
-// CHOICE rendering: the station of an aerial tram, an open hall over the planner's plan, its origin at the line's end on the snow, which is its floor, its front towards the line open: a roof this thick, pale metal over a warm wooden soffit this thick, overhanging the front by this much and rising from this height over its back towards its exit; it rests on its back wall this thick, concrete up to this height and glass above it between steel mullions this wide about this far apart, and on this many steel V columns along each side this far in from it, each a pair of legs tapering from this thick at the roof to this thick at their one foot on its concrete plinth this wide, out this far along either way up to the roof; along each side and across the back a pale metal band this thick and this far taller than its name band, glass this thick above it up to the roof, and the sides open below it, m.
+// CHOICE rendering: the station of an aerial tram, an open hall over the planner's plan, its origin at the line's end on the snow, which is its floor, its front towards the line open, drawn with few parts and no two faces in one plane, so nothing flickers: a roof this thick, pale metal over a warm wooden soffit this thick, overhanging the front by this much and rising from this height over its back towards its exit; under it a back wall this thick of glass on a concrete base this deep, deeper than the wall so the ropes' anchors sit in it, and this high, and this many steel V columns along each side this far in from it, each a pair of legs tapering from this thick at the roof to this thick at their one foot on a concrete plinth as high as the base and this wide; along each side and across the back a pale metal band this thick and this far taller than its name band, glass this thick above the side bands up to the roof, and the sides open below them; glass and legs reach into the roof, the bands and the plinths, m.
 export const HALL_M = Object.freeze({
   wall: 0.5,
+  baseDeep: 0.8,
   base: 3,
-  mullion: 0.2,
-  mullionStep: 4.5,
   top: 14,
   roof: 0.6,
   soffit: 0.12,
@@ -2267,7 +2349,7 @@ const hallColumnsAlong = ({ back, front }) => {
 };
 
 /**
- * The open hall over a station's plan, its glass, and the concrete under its back wall and its columns' feet, 1 m deep, which their layer stretches down into the snow.
+ * The open hall over a station's plan, its glass, and its concrete from its back wall's base and its columns' plinths down into the ground, which casts no shadow.
  * @param {StationPlan} plan - the planner's plan
  * @returns {{hall: Mesh, glass: Mesh, footing: Mesh}} the meshes
  */
@@ -2281,6 +2363,8 @@ export const hallOf = (plan) =>
       STATION_NAME_M.hallMiddle - STATION_NAME_M.band / 2 - HALL_M.bandPad,
       STATION_NAME_M.hallMiddle + STATION_NAME_M.band / 2 + HALL_M.bandPad,
     ];
+    const [low, high] = [itemAt(band, 0), itemAt(band, 1)];
+    const inner = back + HALL_M.wall;
     const column = half - HALL_M.inset;
     const sides = [-1, 1];
     const roof = (/** @type {number} */ z0, /** @type {number} */ z1, /** @type {string} */ colour) =>
@@ -2295,26 +2379,15 @@ export const hallOf = (plan) =>
         },
         colour,
       );
-    // The back wall's mullions stand evenly across it, one at each side.
-    const mullions = Math.ceil((2 * half) / HALL_M.mullionStep);
-    const wallMiddle = back + HALL_M.wall / 2;
+    // The side bands run on from the back band's inner face, so the bands meet but share no face.
     const hall = meshOf(
       {
         boxes: [
-          box([-half, back, 0], [half, back + HALL_M.wall, HALL_M.base], COLOUR.concrete),
-          box([-half, back, itemAt(band, 0)], [half, back + HALL_M.wall, itemAt(band, 1)], COLOUR.shell),
-          ...Array.from({ length: mullions + 1 }, (_unused, k) => {
-            const x = -half + HALL_M.mullion / 2 + (k * (2 * half - HALL_M.mullion)) / mullions;
-            return box(
-              [x - HALL_M.mullion / 2, back, HALL_M.base],
-              [x + HALL_M.mullion / 2, back + HALL_M.wall, under(back)],
-              COLOUR.steel,
-            );
-          }),
+          box([-half, back, low], [half, inner, high], COLOUR.shell),
           ...sides.map((side) =>
             box(
-              [Math.min(side * half, side * (half - HALL_M.bandThick)), back, itemAt(band, 0)],
-              [Math.max(side * half, side * (half - HALL_M.bandThick)), front, itemAt(band, 1)],
+              [Math.min(side * half, side * (half - HALL_M.bandThick)), inner, low],
+              [Math.max(side * half, side * (half - HALL_M.bandThick)), front, high],
               COLOUR.shell,
             ),
           ),
@@ -2324,11 +2397,15 @@ export const hallOf = (plan) =>
           hallColumnsAlong(plan).flatMap((y) =>
             [-1, 1].map((way) => {
               const top = y + way * HALL_M.spread;
-              return limbOf([side * column, y, 0], [side * column, top, under(top)], {
-                r0: HALL_M.column,
-                r1: HALL_M.columnTop,
-                colour: COLOUR.steel,
-              });
+              return limbOf(
+                [side * column, y, HALL_M.base - HALL_M.soffit],
+                [side * column, top, under(top) + HALL_M.soffit / 2],
+                {
+                  r0: HALL_M.column,
+                  r1: HALL_M.columnTop,
+                  colour: COLOUR.steel,
+                },
+              );
             }),
           ),
         ),
@@ -2336,6 +2413,7 @@ export const hallOf = (plan) =>
       0,
     );
     const pane = half - HALL_M.bandThick / 2;
+    const into = HALL_M.roof / 2;
     return {
       hall,
       glass: meshOf(
@@ -2343,10 +2421,10 @@ export const hallOf = (plan) =>
           prisms: sides.map((side) =>
             alongPrism(
               {
-                y0: back,
-                y1: front,
-                z0: [itemAt(band, 1), itemAt(band, 1)],
-                z1: [under(back), under(front)],
+                y0: inner,
+                y1: front - HALL_M.glass,
+                z0: [high - HALL_M.bandPad / 2, high - HALL_M.bandPad / 2],
+                z1: [under(inner) + into, under(front) + into],
                 w0: side * pane - HALL_M.glass / 2,
                 w1: side * pane + HALL_M.glass / 2,
               },
@@ -2354,23 +2432,24 @@ export const hallOf = (plan) =>
             ),
           ),
           boxes: [
-            [HALL_M.base, itemAt(band, 0)],
-            [itemAt(band, 1), under(back)],
-          ].map(([z0 = 0, z1 = 0]) =>
-            box([-half, wallMiddle - HALL_M.glass / 2, z0], [half, wallMiddle + HALL_M.glass / 2, z1], COLOUR.glassTop),
-          ),
+            box(
+              [HALL_M.glass - half, back + (HALL_M.wall - HALL_M.glass) / 2, HALL_M.base - HALL_M.bandPad],
+              [half - HALL_M.glass, back + (HALL_M.wall + HALL_M.glass) / 2, under(back) + into],
+              COLOUR.glassTop,
+            ),
+          ],
         },
         0,
       ),
       footing: meshOf(
         {
           boxes: [
-            box([-half, back, -1], [half, back + HALL_M.wall, 0], COLOUR.concrete),
+            box([-half, back, -PLINTH_M.sink], [half, back + HALL_M.baseDeep, HALL_M.base], COLOUR.concrete),
             ...sides.flatMap((side) =>
               hallColumnsAlong(plan).map((y) =>
                 box(
-                  [side * column - HALL_M.plinth / 2, y - HALL_M.plinth / 2, -1],
-                  [side * column + HALL_M.plinth / 2, y + HALL_M.plinth / 2, 0],
+                  [side * column - HALL_M.plinth / 2, y - HALL_M.plinth / 2, -PLINTH_M.sink],
+                  [side * column + HALL_M.plinth / 2, y + HALL_M.plinth / 2, HALL_M.base],
                   COLOUR.concrete,
                 ),
               ),
@@ -2383,28 +2462,49 @@ export const hallOf = (plan) =>
   });
 
 /**
- * A hall's two track ropes from the line's end at the rope's height, its origin: each runs level into the hall to its saddle, over the saddle's shoe on its bracket from the back wall, and down to its anchor drum on its console on the back wall.
+ * A hall's track rope in the plane along the line and up from the line's end at the rope's height: it runs on straight from the line into the hall, at the line's slope there, until it rests on its saddle's shoe where the shoe's arc runs at that slope, so it bends nowhere before the shoe, then over the shoe and down to its anchor drum on the back wall; with the shoe's arc, a little ahead of where the rope touches it too, and the drum's middle.
+ * @param {StationPlan} plan - the planner's plan
+ * @param {number} slope - the rope's rise per metre along the line out of the hall at the line's end
+ * @returns {{line: [number, number][], arc: [number, number][], drum: {y: number, z: number}}} the rope's points, the shoe's arc and the drum's middle, each along and up, m
+ */
+export const hallTrackOf = (plan, slope) => {
+  const { saddleAhead, saddleR, saddleDeg, saddleLeadDeg, saddleSteps, drumR, drumDown } = HALL_ROPE_M;
+  const front = HALL_M.wall - plan.back + saddleAhead;
+  // The straight rope z = slope y touches the arc where the arc runs at its slope, so the shoe's top stands that much
+  // below the straight rope over the shoe's front.
+  const touchDeg = Math.atan(slope) / RAD_PER_DEG;
+  const top = slope * front + saddleR * (1 - Math.hypot(1, slope));
+  const arcAt = (/** @type {number} */ deg) => {
+    const angle = deg * RAD_PER_DEG;
+    return /** @type {[number, number]} */ ([front - saddleR * Math.sin(angle), top - saddleR * (1 - Math.cos(angle))]);
+  };
+  const firstDeg = touchDeg - saddleLeadDeg;
+  const arc = Array.from({ length: saddleSteps + 1 }, (_unused, k) =>
+    arcAt(firstDeg + (k * (saddleDeg - firstDeg)) / saddleSteps),
+  );
+  const touch = arcAt(touchDeg);
+  const drum = { y: HALL_M.wall - plan.back + drumR, z: -drumDown };
+  return {
+    line: [[0, 0], touch, ...arc.filter(([y]) => y < touch[0]), [drum.y + drumR, drum.z]],
+    arc,
+    drum,
+  };
+};
+
+/**
+ * A hall's two track ropes from the line's end at the rope's height, its origin, each on its track's line, over its saddle's shoe on its bracket from the back wall, and down to its anchor drum on its console on the back wall.
  * @param {StationPlan} plan - the planner's plan
  * @param {number} gauge - the lift's gauge, its ropes this far apart, m
+ * @param {number} slope - the rope's rise per metre along the line out of the hall at the line's end
  * @returns {Mesh} the ropes, saddles and anchors
  */
-export const hallSaddlesOf = (plan, gauge) =>
-  memo(SADDLES, `${String(plan.back)}|${String(gauge)}`, () => {
-    const { r, saddleAhead, saddleR, saddleDeg, saddleLeadDeg, saddleSteps, shoeThick, shoeDeep, bracket } =
-      HALL_ROPE_M;
+export const hallSaddlesOf = (plan, gauge, slope) =>
+  memo(SADDLES, `${String(plan.back)}|${String(gauge)}|${String(slope)}`, () => {
+    const { r, shoeThick, shoeDeep, bracket } = HALL_ROPE_M;
     const inside = HALL_M.wall - plan.back;
-    const front = inside + saddleAhead;
-    // The shoe's top runs on an arc curving down behind its front, a little ahead of it too.
-    const arcAt = (/** @type {number} */ deg) => {
-      const angle = deg * RAD_PER_DEG;
-      return /** @type {[number, number]} */ ([front - saddleR * Math.sin(angle), -saddleR * (1 - Math.cos(angle))]);
-    };
-    const arc = Array.from({ length: saddleSteps + 1 }, (_unused, k) =>
-      arcAt(-saddleLeadDeg + (k * (saddleDeg + saddleLeadDeg)) / saddleSteps),
-    );
+    const { line, arc, drum } = hallTrackOf(plan, slope);
     const [lead, end] = [itemAt(arc, 0), itemAt(arc, -1)];
     const bottom = end[1] - shoeDeep;
-    const drum = { y: inside + HALL_ROPE_M.drumR, z: -HALL_ROPE_M.drumDown };
     const rope = { r, colour: COLOUR.rope };
     return meshOf(
       parts(
@@ -2412,12 +2512,7 @@ export const hallSaddlesOf = (plan, gauge) =>
           const x = (side * gauge) / 2;
           return {
             ...bentTube(
-              [
-                [x, 0, 0],
-                [x, front, 0],
-                ...arc.filter(([y]) => y < front).map(([y, z]) => [x, y, z]),
-                [x, drum.y + HALL_ROPE_M.drumR, drum.z],
-              ],
+              line.map(([y, z]) => [x, y, z]),
               rope,
             ),
             prisms: [
@@ -2762,9 +2857,6 @@ export const planCorners = (mesh) => {
   ];
 };
 
-// CHOICE rendering: a station standing on sloping snow sits on a concrete footing under its whole plan, which its layer stretches from the station's floor down into the snow, reaching this far below the lowest snow under it, m.
-export const FOOTING_SINK_M = 0.3;
-
 /**
  * The height of a mesh, from its lowest to its highest point, and the height of its middle, m: the size a camera frames it by.
  * @param {Mesh} mesh - the mesh
@@ -2818,6 +2910,8 @@ export const meshRoom = (mesh) =>
  * @property {"worn" | "carried"} skis - whether its guest keeps its skis on or takes them off and holds them upright beside it in the station and the carrier
  * @property {"wheel" | "housing" | "hall"} station - its stations: an open bull wheel on a column, the closed housing of a detachable lift or a hall its cabin drives into
  * @property {"column" | "lattice"} tower - its towers: a round steel column under a T head, or a steel lattice tower under a girder
+ * @property {number} plinth - how high its towers' concrete plinths stand above the snow under them, where their steel starts, none for a lift whose towers show none, m
+ * @property {Mesh | null} carriage - its carrier's carriage on the rope, drawn apart and turned along the rope's slope over it while the carrier hangs plumb, none where the carrier's grip is part of it
  * @property {number} ropeM - its rope's diameter, m
  */
 
@@ -2834,7 +2928,7 @@ const carrierLook = (carrier, floor, framed) => ({
   frame: meshHeight(framed),
 });
 
-// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's track ropes, m.
+// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's track ropes, m; owner rule: the fixed design height of its towers' plinths above the snow, none for a surface lift, whose column starts at the snow, m.
 /** @type {Readonly<Record<import("./planner.mjs").LiftType, LiftLook>>} */
 export const LIFT_LOOK = Object.freeze({
   surface_lift: {
@@ -2843,6 +2937,8 @@ export const LIFT_LOOK = Object.freeze({
     skis: "worn",
     station: "wheel",
     tower: "column",
+    plinth: 0,
+    carriage: null,
     ropeM: 0.04,
   },
   chairlift: {
@@ -2855,6 +2951,8 @@ export const LIFT_LOOK = Object.freeze({
     skis: "worn",
     station: "housing",
     tower: "column",
+    plinth: 2,
+    carriage: null,
     ropeM: 0.045,
   },
   gondola: {
@@ -2863,14 +2961,18 @@ export const LIFT_LOOK = Object.freeze({
     skis: "carried",
     station: "housing",
     tower: "column",
+    plinth: 2,
+    carriage: null,
     ropeM: 0.04,
   },
   aerial_tram: {
-    ...carrierLook(tramCabinOf, TRAM_M.floor, TRAM_FRAMED),
+    ...carrierLook((_seats, hang) => tramCabinOf(hang), TRAM_M.floor, TRAM_FRAMED),
     towed: false,
     skis: "carried",
     station: "hall",
     tower: "lattice",
+    plinth: 5,
+    carriage: TRAM_CARRIAGE_MESH,
     ropeM: 0.05,
   },
 });
@@ -2945,12 +3047,38 @@ export const carrierMeshes = (type, seats) => {
  */
 export const carrierHalf = (type, seats) => Math.max(...carrierMeshes(type, seats).map((mesh) => halfAcross(mesh)));
 
+// The widest chair a chairlift seats, the planner's largest chair size, which with a gondola's cabin sets the one gauge of every chairlift and gondola.
+const WIDEST_CHAIR_SEATS = 8;
+
 /**
- * The gauge a lift with towers is drawn with: its type's, widened where its carriers would pass a tower closer than the clearance.
+ * How far a lift type's widest carrier reaches across from its rope: for a chairlift and a gondola, which share one gauge, the wider of the widest chair and the cabin; for every other type its one carrier.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
- * @param {number} seats - the persons each carrier seats
+ * @returns {number} metres
+ */
+const widestHalf = (type) => {
+  const { station } = lookup(LIFT_LOOK, type, "lift type");
+  switch (station) {
+    case "housing": {
+      return Math.max(carrierHalf("chairlift", WIDEST_CHAIR_SEATS), carrierHalf("gondola", 1));
+    }
+    case "wheel":
+    case "hall": {
+      return carrierHalf(type, 1);
+    }
+    default: {
+      throw unreachable(station);
+    }
+  }
+};
+// The least gauge each lift type with towers is drawn with, so its widest carrier passes a tower's column clear, m.
+const CLEAR_GAUGE_M = Object.freeze(
+  Object.fromEntries(LIFT_TYPES.map((type) => [type, 2 * (widestHalf(type) + towerHalf(type) + COLUMN_M.clear)])),
+);
+
+/**
+ * The gauge a lift with towers is drawn with: its type's, widened where its type's widest carrier would pass a tower closer than the clearance, so every lift of a type has one gauge whatever its carriers seat.
+ * @param {import("./planner.mjs").LiftType} type - the lift's type
  * @param {number} gauge - its type's gauge, m
  * @returns {number} metres between its two ropes
  */
-export const clearGauge = (type, seats, gauge) =>
-  Math.max(gauge, 2 * (carrierHalf(type, seats) + towerHalf(type) + COLUMN_M.clear));
+export const towerGauge = (type, gauge) => Math.max(gauge, lookup(CLEAR_GAUGE_M, type, "lift type"));

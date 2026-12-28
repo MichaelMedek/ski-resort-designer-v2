@@ -13,7 +13,8 @@ The mathematics behind every tool is in [ALGORITHM.md](ALGORITHM.md), and the qu
 
 *The loading card with its steps under one progress bar.*
 
-Each visit downloads the planner once, and each resort you choose then loads its data and its terrain; the app stores nothing on your device, and the Save file holds only your design.
+Each visit downloads the planner once, and each resort you choose loads its data and terrain; the app keeps only your current design on your device, exactly as its Save file holds it, in the browser's local storage, never terrain, data or code.
+Every start restores that design the way 📂 Load opens a file, downloading its resorts and terrain once each; with no design kept, the app starts empty.
 The progress bar follows real progress (downloaded bytes, then the planner's steps) and only ever moves forward.
 A failed download is retried automatically, the card says so when a download stops making progress, and a download that still fails shows the [crash screen](#when-something-goes-wrong).
 A session reads the data published when it started, so a release reaches you with the next reload.
@@ -37,7 +38,7 @@ While the design is empty, a welcome card on the map names the first steps; it g
 | **Slopes** | Ribbons: 🔵 blue, 🔴 red, ⚫ black | The ribbon is as wide as the slope's computed width |
 | **Lifts** | Purple 3D cable with pylons and station markers | The cable hangs as a true catenary between pylons |
 | **Nodes** | White circles; purple for lift stations | Lift stations, ends of runs and junctions where at least three slope pieces meet |
-| **Walk connections** | Thin dashed lines: dark green both ways, blue one way only | Walking or skating links between a lift station and another lift's station or a slope node around it, never between two slopes and never beside slopes that already lead there, and beyond a short distance only over gentle ground; a walk leads both ways, downhill only where its ends lie farther apart in height than the height noise or a ridge or hollow lies between them, apart from a short walk up between two real lifts' stations where nothing else joins them; the planner builds every walk itself, anew after every edit, so moving a node or building a lift updates them at once |
+| **Walk connections** | Thin dashed lines: dark green both ways, blue one way only | Walking or skating links from a lift station to another lift's station or a nearby slope node, never between two slopes or where slopes already lead, and beyond a short distance only over gentle ground; a walk leads both ways, downhill only where its ends differ in height by more than the height noise or a ridge or hollow lies between them, apart from a short walk up between two real lifts' stations that nothing else joins; the planner rebuilds every walk after every edit, so moving a node or building a lift updates them at once |
 | **Proposals** | Dashed lines | Suggestions of 🤝 Connect and 🪄 Extend you can accept |
 | **Selected object** | Highlighted outline | The object shown in the right panel |
 
@@ -50,11 +51,11 @@ While the design is empty, a welcome card on the map names the first steps; it g
 Type a resort name into 🔍 and choose a match: **click** it, or press **Enter** for the highlighted one.
 The search lists every named ski area in the Alps that has an operating lift or a confirmed downhill piste.
 
-- The app loads exactly the chosen resort, and the map then flies to it, framed in the part of the screen the menu and the tool card leave free, on a phone as on a desktop. It loads its operating lifts (never children's lifts, material ropeways or railways) and its operating, confirmed downhill pistes, a novice piste shown blue and an expert piste black. A lift or slope that belongs to no ski area comes along only where it continues the resort's own network. A neighbouring resort loads only when you choose it too, and an object two chosen resorts share loads once.
+- The app loads exactly the chosen resort and flies the map to it, framed in the screen area the menu and tool card leave free. It loads the operating lifts (never children's lifts, material ropeways or railways) and the operating, confirmed downhill pistes, a novice piste shown blue and an expert piste black. A piste mapped twice, as a copy or as short pieces lying along a longer piste within the merge distance over their whole length, loads once, as the longer piste, so no extra slope or node appears. A lift or slope of no ski area comes along only where it continues the resort's network. A neighbouring resort loads only when you choose it too, and an object two chosen resorts share loads once.
 - Search again to add more resorts, and connect them yourself or with 🤝 Connect.
 - The terrain loads around the resorts, as separate patches where resorts lie far apart. The map shows only loaded terrain, with OpenTopoMap tiles draped over it, and nothing outside it.
 - **More terrain:** an edge of the loaded terrain lights up green under the mouse; click it to load the next stretch beyond it, while the design is worked out again on the larger terrain. An edge at the end of the data does not light up. This is the only way to add terrain: a sketch, lift or lasso beyond the loaded terrain is refused.
-- Real objects are as editable as the ones you draw; real slopes keep their mapped difficulty and real lifts their published capacity, as ✏️ Edit describes.
+- Real objects are as editable as the ones you draw; real slopes keep their mapped difficulty and real gondolas, chairlifts and surface lifts their published capacity, as ✏️ Edit describes.
 
 ![The lit south edge of Ischgl's terrain](images/terrain-edge.jpg)
 
@@ -70,8 +71,8 @@ Two loaded resorts are two entries until slopes and lifts join them into one.
 *Two loaded resorts, not yet joined, in the open picker above the figures of the larger one.*
 
 - **Resort picker:** the pill at the top names the shown resort; click it for the list of every connected resort, largest first, each with its unconnected share, and click one to show it. A resort that joins several loaded resorts is named after all of them ("Serfaus Fiss Ladis + See"). The largest is shown until you choose another.
-- **Figures:** counts of slopes and lifts, the elevation range, slope length and drop with the km per difficulty, and lift length and rise with the count per type.
-- **Unconnected:** the slopes and lifts nearest this resort that lie outside every connected resort, as **Disconnected** (no way from a resort reaches them) and **Dead ends** (reached, but they lead back into none), each list shown only while it holds an object and collapsed until you click its title; clicking a name in it selects that slope or lift exactly as clicking it on the map does. The figures of all resorts add up to the whole design.
+- **Figures:** counts of slopes and lifts, the elevation range, slope length and drop with the km per difficulty, and lift length and rise with the count per type and how many lifts ride ⬆️ up only and how many ⬆️⬇️ up and down.
+- **Unconnected:** the slopes and lifts nearest this resort that lie outside every connected resort, as **Disconnected** (no way from a resort reaches them) and **Dead ends** (reached, but leading back into none), each list shown only while it holds an object and collapsed until you click its title; clicking a name selects that slope or lift as a click on the map does. The figures of all resorts add up to the whole design.
 
 While the design holds no lift circuit, the summary shows the whole design without a picker.
 
@@ -99,10 +100,10 @@ Nothing steeper than the black limit is ever built: an edit that makes a slope s
 
 **Width follows the terrain:** a slope is as wide as small earthworks allow, between the narrowest and the widest piste of its difficulty.
 
-**Snapping:** a sketch end, a lift station or a dropped node close to an existing node becomes that node, and one close to a slope's line lands on that slope at a new node; real slope ends and lift stations that close are one node when a resort loads. Lifts that start or end at one node share it for routes and the network, while their stations stand apart, each a few metres into its own lift's line, so no two overlap; the map draws such a node larger, with a dot per station at its rim on its own lift's side.
+**Snapping:** a sketch end, a lift station or a dropped node close to an existing node becomes that node, and one close to a slope's line lands on that slope at a new node; real slope ends and lift stations that close are one node when a resort loads. Lifts that start or end at one node share it for routes and the network, while their stations stand wall to wall, each moved only sideways or a few metres forward into its own lift's line: side by side where the lines arrive side by side, each a little short of the node where they meet head on, and smoothly in between, so no two overlap; the map draws such a node larger, with a dot per station at its rim on its lift's side.
 A sketch whose two ends snap to the same node is refused, and so is one whose final line no longer descends within its difficulty.
 
-**One run, one slope:** where a loaded resort's mapped run simply passes on into the next one, with no other slope and no lift station meeting there, the two are one slope with no node between them, however they are named; an unbroken chain of such runs is one slope that takes the name, difficulty and identity of its longest run and keeps every run it was loaded from, so a saved design finds each of them again in the data and a deleted one stays deleted. Such a node stays only where a walk from it gives two lifts the only way between them.
+**One run, one slope:** where a loaded resort's mapped run passes on into the next with no other slope or lift station meeting there, the two are one slope with no node between them, whatever their names; an unbroken chain of such runs is one slope with the name, difficulty and identity of its longest run, keeping every run it was loaded from, so a saved design finds each again in the data and a deleted one stays deleted. Such a node stays only where a walk from it is the only way between two lifts.
 
 ## Slope details
 
@@ -119,10 +120,15 @@ A sketch whose two ends snap to the same node is refused, and so is one whose fi
 | **Difficulty** | As mapped or edited, or from the terrain |
 | **Cross-slope** | Typical sideways tilt the piste is graded against |
 | **Width** | Computed width |
+| **Tunnel** | Shown when a ski tunnel is part of the run: its length in metres through the rock |
 
 A **profile** shows elevation coloured by steepness, and **📋 Segment details** lists each segment between the slope's nodes with its own measures, colour and warnings.
 
-Crossing slopes connect both ways where they cross; lifts cross above everything without a connection.
+A mapped run that would have to climb over a ridge further than a gliding skier carries it runs through a **ski tunnel**, such as Sölden's between the Rettenbach and Tiefenbach glaciers: the planner finds it from the mapped line and the terrain alone, and rather misses a tunnel than takes a surface run for one.
+The tunnel keeps the straight mapped line between its two portals at the grade between them, so its difficulty, glide and routes follow that grade and never the ridge over it; it takes no earthwork and never warns of heavy earthwork, and the profile shows its floor.
+Once an edit moves the run off the tunnel's line, that stretch runs over the terrain again.
+
+Slopes that meet connect both ways at a shared node: where they cross or touch, and once along each stretch where their lines pass within the snap distance, at a node already there or else at a new node midway where they come closest, both lines led through it; this holds for loaded, drawn and accepted slopes after every load, edit and accept, and lifts cross above everything without a connection.
 **⚠️ Warnings** appear on the object itself, once the design has a lift you can ski back to:
 
 - **Disconnected from the core area:** no resort network reaches it.
@@ -137,7 +143,7 @@ Crossing slopes connect both ways where they cross; lifts cross above everything
 
 ### Actions
 
-- **✏️ Edit:** set the name, and a slope's difficulty, or a gondola's, chairlift's or surface lift's capacity in persons per hour and with **Rides down** whether skiers also ride a lift down; **✔️ Apply** or Enter keeps the changes. A value you set stays set; a field you leave untouched always shows the object as it is now and stays worked out by the planner, and the panel shows which is which. A set or mapped difficulty holds through a node drag while the slope stays within that difficulty's steepness limit or gets no steeper; a set or published capacity holds until a station moves or the type changes, and a set riding down until the type changes. Where nothing is set, a gondola and an aerial tram ride both ways and a chairlift and a surface lift up only; a surface lift never rides down, so its **Rides down** box is shown but cannot be ticked. A capacity is a whole number from the least to the greatest capacity of the lift's type, learned from the capacities real lifts of the type publish: the field takes no number above the greatest, and one below the least is refused with its reason while the name is saved. An aerial tram's capacity follows from its length, its line speed and the time its cabins stand in the stations, or is the one a real tram publishes, so its edit has no capacity field.
+- **✏️ Edit:** set the name, and a slope's difficulty, or a gondola's, chairlift's or surface lift's capacity in persons per hour, a chairlift's **Seats per chair**, one of the chair sizes chairlifts are built with, and with **Rides down** whether skiers also ride a lift down; **✔️ Apply** or Enter keeps the changes. A value you set stays set; a field you leave untouched always shows the object as it is now and stays worked out by the planner, and the panel shows which is which. A set or mapped difficulty holds through a node drag while the slope stays within that difficulty's steepness limit or gets no steeper; a set or published capacity holds until a station moves or the type changes, and a chairlift's set or published seats and a lift's riding down until the type changes. **Rides down** can be ticked or cleared on every lift of every type, a surface lift too. A lift you place, and a lift whose type changes, rides up only until you tick it; a loaded real lift, and a lift 🤝 Connect or 🪄 Extend builds, rides down only where the route planner finds no way from its top back to its bottom without it, over blue and red slopes, walks and other lifts ridden up, a way that needs a black slope counting as none, so skiers take that way rather than ride a lift down. A slope is always skied downhill only. A capacity is set in whole steps of the planner's capacity step within the design range of the lift's type, one range for gondolas and chairlifts and a lower one for surface lifts: the field steps through that range and takes no number above its greatest, and one below its least or between two steps is refused with its reason while the name is saved. An aerial tram's capacity, a real tram's too, always follows from its length, its line speed and the time its cabins wait in the stations, never from a published one, so its edit has no capacity field.
 - **🗑️ Delete:** remove it after you confirm.
 - **🎯 Centre:** flies the map to the object so it fills the free part of the screen.
 - **✖️ Close:** back to the map.
@@ -160,17 +166,19 @@ Where every place is taken, the placeholder stays until a place becomes free.
 |---|---|---|
 | 🎿 | **Surface lift** | Short beginner areas |
 | 💺 | **Chairlift** | The standard mountain lift |
-| 🚡 | **Gondola** | Long or exposed lines; rides both ways unless ✏️ Edit sets otherwise |
-| 🚠 | **Aerial tram** | Very long spans over rough terrain with few, tall pylons; rides both ways unless ✏️ Edit sets otherwise |
+| 🚡 | **Gondola** | Long or exposed lines |
+| 🚠 | **Aerial tram** | Very long spans over rough terrain with few, tall pylons |
+
+Every lift rides up only until ✏️ Edit sets it to ride down.
 
 ![Placing a lift](images/lift-place.jpg)
 
 *A chairlift being placed, its first station clicked at the bottom of a slope.*
 
-Choose a type and click both stations in any order; between the clicks a straight line runs from the first station to the mouse, and nothing is planned before the second click; the tool's card, with its **✖️ Close**, names the station to click next in bold, the lower one becomes the bottom station unless the two are level for the terrain, where the first clicked is the bottom, and the snap rule of building slopes applies.
+Choose a type and click both stations in any order; between the clicks a straight line runs from the first station to the mouse, and nothing is planned before the second click. The tool's card, with its **✖️ Close**, names the next station in bold; the lower station becomes the bottom unless the two are level for the terrain, where the first clicked is, and the snap rule of building slopes applies.
 A lift shorter than its type's minimum length, a fixed multiple of its minimum pylon spacing, is not built, and the panel says why; every other lift always gets its pylons.
-The planner places the **pylons** where the terrain needs them and never farther apart than real lifts of the type space their towers, the layout of the least total pylon height, so two low pylons beat one tall one; the rope runs level out of each station to its exit and never climbs from there steeper than a fixed angle above the ground, rising over the cut the station's grading makes under it until it keeps the type's clearance below its carriers, which it then keeps everywhere. The planner hangs the **cable** as a catenary and estimates the **capacity** from its carriers, each carrying the persons of its type's carrier, or as many as a real lift publishes, rounded to a whole multiple of the planner's capacity step in persons per hour. A gondola's, chairlift's or surface lift's capacity, published, set or estimated, spaces its carriers along the line, so they carry exactly that capacity at its line speed; an aerial tram shuttles two cabins.
-While a lift is selected, another type button changes its type and rebuilds pylons, cable and capacity, keeping the name, and the lift rides down as its new type does; the lift's panel says so.
+The planner places the **pylons** where the terrain needs them, never farther apart than the type's longest span, in the layout of least total pylon height, so two low pylons beat one tall one; the rope runs level out of each station to its exit, never climbs from there steeper than a fixed angle above the ground, and rises over the cut of the station's grading until it keeps the type's clearance below its carriers, which it then keeps everywhere above the ground 🏂 Ski shows, pistes, banks and station platforms included, every pylon standing on that ground. The planner hangs the **cable** as a catenary and estimates the **capacity** from the carriers, each carrying its type's carrier size or what a real lift publishes, rounded to a whole multiple of the capacity step. An estimated capacity of a gondola, chairlift or surface lift is held to its type's design range, while a published one stays as published; that capacity, published, set or estimated, spaces the carriers along the line, so they carry exactly it at the line speed; an aerial tram shuttles two cabins.
+While a lift is selected, another type button changes its type and rebuilds pylons, cable and capacity, keeping the name, and the lift then rides up only until ✏️ Edit sets it to ride down; the lift's panel says so.
 
 ## Lift details
 
@@ -184,9 +192,10 @@ While a lift is selected, another type button changes its type and rebuilds pylo
 | **Horizontal / inclined length** | Ground distance and cable distance |
 | **Vertical rise** / **Inclination** | Elevation gain and average steepness |
 | **Pylons** | Number of towers |
-| **Ride time** | At the typical speed of its type |
-| **Capacity** | Persons per hour, as published or edited, or estimated |
-| **Carriers** | The persons each chair, cabin or hanger carries and how far apart they hang along the line, which carries exactly the capacity; an aerial tram's two cabins and the persons each holds |
+| **Ride time** | Its rope's length at the line speed of its type, the speed its carriers run at in 🏂 Ski and its capacity is worked out with |
+| **Capacity** | Persons per hour, as published or edited, or estimated, and for an aerial tram always estimated from its cabins |
+| **Carriers** | The persons each chair, cabin or hanger carries and their spacing along the line, which carries exactly the capacity; an aerial tram's two cabins and the persons each holds. A chairlift seats its published seats rounded to the nearest chair size, or as edited, and its type's carrier size where none are published or the lift is drawn or proposed; a gondola, surface lift and aerial tram always carry their type's carrier size |
+| **Direction** | ⬆️ **Up only**, or ⬆️⬇️ **Up and down** where it rides down, as ✏️ Edit's **Rides down** shows it |
 
 A **profile** shows terrain, cable and pylons.
 **ℹ️ Notes** compare the lift with real lifts of its type and are information only.
@@ -210,13 +219,14 @@ Every resort with a station or slope end inside the lasso is joined, one proposa
 - **opens varied slopes:** a blue or red slope down every other side of each new top where the terrain allows one.
 
 Only where no chain of lifts with their own slopes fits inside the lasso, as where rock walls leave no slope, does the planner join the resorts by gondolas or aerial trams you also ride down, marked ⚠️ in the right panel.
+Every lift a connection or an extension builds rides down only where no way leads from its top back to its bottom without it over blue and red slopes, walks and other lifts ridden up, as for a loaded real lift; a lift with its own blue or red slope rides up only.
 The panel says so when the lasso holds fewer than two resorts or needs to be drawn wider.
 In 🤝 Connect and 🪄 Extend alike, a lasso too large to plan, or with a point where the terrain holds no height, is refused.
 
 ### Examples
 
 Each lasso is a box around a top station of each resort; the first picture shows the proposal, the second the design after ✅ Accept all.
-Every connection here but the Zugspitze and Ehrwald joins by blue and red slopes that skiers cross both ways; only the Zugspitze and Ehrwald, where rock walls leave no slope, joins by lifts skiers also ride down.
+Every connection here joins by blue and red slopes that skiers cross both ways, except the Zugspitze and Ehrwald, where rock walls leave no slope and skiers also ride its lifts down.
 
 ![Ischgl and Scuol: the proposal](images/connect-ischgl-scuol-proposals.jpg)
 
@@ -319,6 +329,7 @@ Click **🔗 Node editor** to show every node; click or tap a node to select or 
 A metre walked weighs more than a metre skied, uphill more than downhill, so a route walks only where skiing round is longer by that weight.
 
 "Max red" uses only blue and red slopes, and a route never leaves a slope to rejoin it farther down.
+A route skis every slope downhill only and rides a lift down only where that lift rides down, as ✏️ Edit shows it.
 The panel lists the route leg by leg: lifts by type and name, a ride down as **(down)**, and slopes by name and colour; walks are the planner's own links between them and are never listed.
 When no route exists, the panel says why.
 
@@ -326,17 +337,18 @@ When no route exists, the panel says why.
 
 1. Click **🏂 Ski**.
 2. Click a **node** to start skiing there, standing still and facing down the first slope that leaves it.
+   A loading card covers the start while the scene's terrain, forests and lakes, signposts and models load, its progress bar following their real loading; the simulation starts only once all of it is loaded and graded, the skier and every lift standing still and the controls steering nothing until then.
 3. Ski anywhere on the loaded terrain, on and off the slopes, and board a lift by choice near one of its stations.
 
 | Control | Keyboard | Touch screen |
 |---|---|---|
 | Turn left or right | **A** and **D**, or **←** and **→** | **◀** and **▶** |
-| Push off with one stroke per press, or hold to tuck for speed downhill | **W** or **↑** | **▲** |
+| Push off to a surface lift's speed with one press, or hold to tuck for speed downhill | **W** or **↑** | **▲** |
 | Brake to a stop in a wedge | **S** or **↓** | **▼** |
 | Look around the skier | Drag the map with the mouse | Drag the map with a finger |
 | Zoom the view in and out | The mouse wheel or a trackpad scroll | Pinch with two fingers |
-| Board a lift | Its number key **1** to **9** | Its button |
-| Simulation speed | The speed slider on the map, at **×1** for real time when the run starts: its stops are its only speeds, evenly spaced with nothing between them, its label shows the one set, and the slowest is **×0**, which pauses the skier and every lift while you still look around; the keys steer the skier while the slider has the focus | The same slider |
+| Board a lift or pass through a tunnel | Its number key **1** to **9** | Its button |
+| Simulation speed | The speed slider on the map, at **×1** (real time) on every entry into 🏂 Ski: its stops are its only speeds, evenly spaced with nothing between them, its label shows the one set, and the slowest, **×0**, pauses the skier and every lift while you still look around; the keys steer the skier while the slider has the focus | The same slider |
 
 The touch buttons sit like a keyboard's arrow keys: **▲** on top, and **◀**, **▼** and **▶** in a row below it.
 
@@ -344,27 +356,31 @@ The touch buttons sit like a keyboard's arrow keys: **▲** on top, and **◀**,
 
 - The skier keeps the heading you give it; left and right turn it on the spot when standing and in a wider carve the faster it runs.
 - It speeds up downhill and slows uphill, where it stops rather than climbs.
-- Each press of forward is one skating stroke that pushes it along level ground or out of a hollow; holding forward tucks for speed downhill, up to the tucked top speed of a typical slope of its difficulty, lower on a blue slope than on a red or black one.
+- A press of forward is one skating push that brings a slower skier straight to a surface lift's line speed and does nothing to a faster one, so one press pushes it along level ground and out of a hollow; holding forward tucks for speed downhill, up to the tucked top speed of a typical slope of its difficulty, lower on a blue slope than on a red or black one.
 - Backward brakes to a stop in a wedge, even on the steepest slope.
 - Dragging the map looks around the skier without turning it, and the wheel zooms, also while waiting in a station and while riding a lift.
 
 **Riding lifts**
 
 - Near a station, numbered buttons list up to nine lifts to board there, closest first, each with its name, its direction (↑ or ↓) and its distance to that lift's own station, which may stand a little along its line from a node it shares with other lifts.
-- Every lift goes up from its bottom station, and a lift that rides down, as ✏️ Edit sets it or else as its type does, also goes down from its top station.
-- A button or its number key boards the lift: the skier waits for its chair, cabin or T-bar, rides to the other station and stands there ready to ski on; for a gondola or an aerial tram it takes off its skis and holds them upright beside it while it waits in the station and rides in the cabin, and puts them on again at the other station, and on a chairlift or a surface lift it keeps them on.
+- Every lift goes up from its bottom station, and only a lift that rides down, as ✏️ Edit shows it, also goes down from its top station.
+- Near a tunnel's portal, the same list offers **Tunnel to the other portal** with the tunnel's length; its button or number key takes the skier through, and it stands at rest at the other portal, facing out of it along the run, ready to ski on. A portal stands at each end of every tunnel, an arch in the rock.
+- A button or its number key boards the lift: the skier waits for its chair, cabin or T-bar, rides to the other station and stands there ready to ski on; for a gondola or an aerial tram it takes off its skis and holds them upright beside it while waiting and riding in the cabin, putting them on again at the other station, and on a chairlift or a surface lift it keeps them on.
+- While the skier waits and rides, the panel counts down in whole seconds of simulation time, at the slider's speed and held at **×0**: **Departs in** to the pick-up by the next chair, cabin or T-bar, or on an aerial tram to its cabin's departure at the end of its stop, and once under way **Arrives in** to the arrival at the other station, from the carriers' motion at the line speed over the distance left.
 
 **The scene**
 
-- The map becomes a snow scene: pistes at their real width with coloured edge poles and name plates, and every lift with its towers, stations and moving carriers; an aerial tram stands on steel lattice towers whose legs splay wide towards their foot, under a girder carrying its track ropes on their saddles, and every other lift on round steel columns; an aerial tram's station is an open hall whose roof overhangs its open front and rises towards its exit, carried on steel columns that stand on the snow, its floor as at every other station, its track ropes running in level over their saddles to their anchors on its back wall, and its large cabin docks there on the snow, where the skier waits just behind it.
-- Only the scene draws the landscape OpenStreetMap maps on the loaded terrain, its forests and lakes, which it downloads each time you enter it, as the map's base map already shows forests, lakes and roads; the scene draws no buildings and no roads: conifers stand on the mapped forest around the skier, a few on each patch of it at the same places every time and never on a piste, a station platform or a lake, nor in a lift's lane, the strip along its line as wide as its carriers plus its type's clearance either side, so no chair, cabin or rope ever passes through a crown, and farther out the forest shows as a dark tint on the snow; lakes lie as flat sheets of winter ice; leaving the mode removes all of it.
+- The map becomes a snow scene: pistes at their real width with coloured edge poles and name plates, and every lift with its towers, stations and moving carriers; an aerial tram stands on steel lattice towers whose legs splay wide towards their foot, under a girder carrying its track ropes on their saddles, every other lift on round steel columns. An aerial tram's station is an open hall whose roof overhangs its open front and rises towards its exit, on steel columns with concrete plinths standing on the snow, its floor as at every station, behind a glazed back wall; its track ropes run on straight from the line to their saddles, over which they bend down to their anchors on the back wall, and its large cabin docks there on the snow, the skier waiting just behind it.
+- Only the scene draws the forests and lakes OpenStreetMap maps on the loaded terrain, downloaded each time you enter it, since the map's base map already shows forests, lakes and roads; it draws no buildings or roads. Conifers stand on the mapped forest around the skier, a few per patch at the same places every time, never on a piste, station platform or lake or in a lift's lane, the strip along its line as wide as its carriers plus its type's clearance either side, so no chair, cabin or rope passes through a crown; farther out the forest shows as a dark tint on the snow. On open ground outside the forest sparse grey rocks a third to a whole tree high and, below the height where bushes grow, small green bushes a quarter of a tree high stand at random but always at the same places, far sparser than a forest and never on a track, piste, bank, platform, lake or lift lane. Each mapped lake whose shore lies on the loaded terrain is one flat sheet of deep turquoise water at the height of its lowest shore, set into the ground with a naturally rounded shore along the mapped water and glittering as you look towards the sun; every piste, surface lift track and station platform that crosses a lake runs over it, so no water covers their snow. Leaving the mode removes all of it.
 - Each chairlift and gondola station carries its lift's name in black letters on both sides of its hood, and each aerial tram station on both sides and its back, in letters as tall on a hall as on a hood and of one size on all of a station's walls; a surface lift's bull wheel carries none.
-- Where slopes part, a signpost stands in the fork between them where their pistes have parted, however far below the junction that is, at the pistes' edges and never on any run; every fork has one, and where its pistes never part or the snow between them is another piste's, it stands at the nearest place beside the pistes next to the junction that lies on no piste and in no station: its left boards point left and its right boards right, both sides from the same top row down; each side's top board names the run it branches onto, in that run's colour, and the boards below it list the nearest lifts that run leads to, never back through the junction, up to as many as a side's boards hold, or the side's other runs where it leads to no lift.
+- Where slopes part, a signpost stands in the fork where their pistes have parted, however far below the junction, at the pistes' edges and never on a run; every fork has one, and where its pistes never part or the snow between them is another piste's, it stands at the nearest place beside the pistes next to the junction on no piste and in no station. Its left boards point left and its right boards right, both sides from the same top row down; each side's top board names the run it branches onto, in that run's colour, and the boards below list the nearest lifts that run leads to, never back through the junction, as many as a side's boards hold, or the side's other runs where it leads to no lift.
 - Pistes and stations sit on ground graded as built; the grading is only drawn and never changes the design.
-- A final smoothing pass over all groomed pistes together removes the bumps and holes where many slopes meet, and signposts and piste markers stand on that smoothed snow; the markers stand at the outer edges of the groomed area only, so where pistes merge or run side by side no marker stands inside the merged piste; a signpost shows once the terrain under it is drawn and always stands on the snow as drawn, its boards clear of it.
-- The panel names the slope you are on, off-piste, or the lift you ride and its direction.
+- Every surface lift has a groomed track, a strip as wide as its station straight up its line from station to station, so its riders are towed up on groomed snow and never through deep snow; a piste that crosses the track keeps its own grade, and the track has no difficulty, route, marker or warning of its own.
+- A final smoothing pass over all groomed pistes together removes the bumps and holes where slopes meet, and signposts and piste markers stand on that smoothed snow; markers stand only at the outer edges of the groomed area, so none stands inside pistes that merge or run side by side; a signpost shows once the terrain under it is drawn, on the snow as drawn, its boards clear of it.
+- The panel names the slope you are on, off-piste, or the lift you ride, its direction and its countdown to departure or arrival.
 - The camera follows behind the skier, and behind its carrier on a lift; where a station stands between it and the skier, it comes nearer the skier rather than rising over the station, so the first view after a start at a station shows the skier and the horizon.
-- Every tower stands on the snow as drawn, and holds its rope as the rope bends over it: from below where the rope bends down over it, from above, as a compression tower, where it bends up over a hollow, and both ways where it runs straight on.
+- Every rope reaches straight into its station and never through its body: a chairlift's or gondola's runs level into its hood to the turn of its bull wheel, an aerial tram's track ropes run on into the hall to their saddles. Chairs and cabins pass their stations at one slow station speed from the back to the hood's round pillar and speed up steadily from there to the line speed by the station's front, so they leave and arrive at line speed.
+- Every tower stands on a concrete plinth whose level top stands its lift type's plinth height above the snow as drawn, a fixed design value, highest under an aerial tram's lattice towers and none under a surface lift's, whose column starts at the snow, its steel rising from there to its head at the planner's height, and holds its rope as the rope bends over it: from below where the rope bends down over it, from above, as a compression tower, where it bends up over a hollow, and both ways where it runs straight on; its head carries its sheaves along the rope's slope, no wider than its ropes need.
 
 **Starting again and leaving**
 
@@ -388,19 +404,22 @@ The touch buttons sit like a keyboard's arrow keys: **▲** on top, and **◀**,
 | ↩️ **Undo** | Reverse the last change |
 | 💾 **Save** | Download your design as a JSON file |
 | 📂 **Load** | Open a saved design, replacing the current one after you confirm |
+| 🗑️ **Clear** | Empty the app to its start with nothing loaded, after you confirm |
 
 The active mode is highlighted, and clicking it again leaves it.
 A loaded design reloads its resorts and terrain and re-matches every real object by the line it was loaded with, so edits keep their identity across data releases.
-There is no autosave and no shareable link: save before you close the page.
+The browser keeps your current design after every change and restores it whenever the page starts again, so a reload or a crash loses nothing; 💾 Save keeps a copy as a file for another browser or device, and there is no shareable link.
+Where the browser's storage has no room left for a very large design, the right panel says so after each change and a reload restores the last design that fitted, so save such a design as a file.
+🗑️ Clear forgets the kept design too, so the next start is empty as well.
 
 ## When something goes wrong
 
 ![Crash screen](images/crash.png)
 
-*The crash screen naming what failed, with its Reload button.*
+*The crash screen naming what failed, with its Reload and Start empty buttons.*
 
 When the planner cannot do what you asked, nothing changes and the right panel says why.
-Only inconsistent data, a download that fails for good, a design file that does not match the format, a page framed by another page or an internal error stops the app with a **full-screen message** and a **Reload** button; your saved file is untouched.
+Only inconsistent data, a download that fails for good, a design file that does not match the format, a page framed by another page or an internal error stops the app with a **full-screen message**, a **Reload** button, which starts the app again with the design the browser keeps, and **🗑️ Start empty**, which clears that design first, after you confirm, so a kept design that cannot load never locks the app; your saved file is untouched.
 Gaps in the real map data are no errors and show as object warnings.
 
 ## Mouse and keyboard

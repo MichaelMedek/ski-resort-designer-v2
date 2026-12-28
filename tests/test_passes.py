@@ -7,13 +7,13 @@ import json
 import numpy as np
 import pytest
 from backtest import session_for
-from conftest import Json, call, load_area, load_window, loaded_session, meta_of, no_progress, spare_resort_ids
+from conftest import call, load_area, load_window, loaded_session, meta_of, no_progress, spare_resort_ids
 from sets import area, area_json, area_window
 
 from skicore.api import Session, new_session
 from skicore.errors import ContractError
 from skicore.geo import F64, frame_for, pair_distance
-from skicore.jsonvalue import json_arr, json_obj, json_str, load_json
+from skicore.jsonvalue import Json, json_arr, json_line, json_obj, json_str, load_json
 from skicore.kinds import RunClass
 from skicore.model import Slope
 from skicore.passes import pass_nodes
@@ -58,16 +58,18 @@ def _save(*, s: Session) -> str:
 def test_two_pieces_of_different_names_join_under_the_longer_ones_name_and_keep_both_sources(
     hochzeiger: Session,
 ) -> None:
-    """Owner rule: Hochzeiger's short Sechszeiger-Abfahrt stub runs on as the Familienabfahrt, nothing else meeting.
+    """Owner rule: Hochzeiger's zur Stalderhütte runs on as the slightly longer zur Talabfahrt, nothing else meeting.
 
     The joined slope takes the longer piece's name and difficulty and keeps the shorter piece's source before its own,
-    in skiing order, each with the line it was imported with; no pass-through node is left.
+    in skiing order, each with the line it was imported with; no pass-through node is left. (The short stub of the
+    Sechszeiger-Abfahrt that ran on as the Familienabfahrt lies on its own long line, a piste mapped again that never
+    loads, so that pass-through is gone.)
     """
     names = _name_of(a=load_area(name="hochzeiger"))
     (slope,) = _joined(s=hochzeiger)
     short, long = slope.sources
-    assert [names[short.id], names[long.id]] == ["Sechszeiger-Abfahrt", "Familienabfahrt"]
-    assert (slope.name, slope.difficulty) == ("Familienabfahrt", RunClass.BLUE)
+    assert [names[short.id], names[long.id]] == ["zur Stalderhütte", "zur Talabfahrt"]
+    assert (slope.name, slope.difficulty) == ("zur Talabfahrt", RunClass.RED)
     assert _arc(line=short.line)[-1] < _arc(line=long.line)[-1]
     assert pair_distance(a=short.line[-1:], b=long.line[:1]).item(0) <= hochzeiger.rules.hubs.merge_m
     assert _no_pass_through(s=hochzeiger)
@@ -105,9 +107,14 @@ def test_a_chain_of_three_pieces_takes_its_single_longest_piece_and_a_drawn_pass
     The two upper pieces together are longer than the lowest, which still sets the name, the difficulty and the id. A
     slope the user draws on from the joined slope's foot keeps its node there: only the import joins pass-throughs.
     """
-    (family,) = _joined(s=hochzeiger)
-    pieces, rest = _pieces_area(line=family.sources[1].line)  # the Familienabfahrt as mapped, in its skiing direction
-    lengths = [float(_arc(line=np.asarray(f["geometry"]["coordinates"]))[-1]) for f in _runs(a=pieces)]
+    names = _name_of(a=load_area(name="hochzeiger"))
+    mapped = [
+        src.line for x in hochzeiger.model.slopes.values() for src in x.sources if names[src.id] == "Familienabfahrt"
+    ]
+    family = max(mapped, key=lambda line: float(_arc(line=line)[-1]))
+    pieces, rest = _pieces_area(line=family)  # the longest Familienabfahrt as mapped, in its skiing direction
+    lines = [json_obj(value=f["geometry"], where="geometry")["coordinates"] for f in _runs(a=pieces)]
+    lengths = [float(_arc(line=json_line(value=x, cols=2, where="run"))[-1]) for x in lines]
     assert lengths[2] == max(lengths) < lengths[0] + lengths[1]
     s = loaded_session(rules_text=rules_text, areas=[pieces], win=load_window(name="hochzeiger"))
     (slope,) = s.model.slopes.values()

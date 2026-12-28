@@ -8,9 +8,10 @@ from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
+from skicore.constants import CHAIR_SEATS
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for
-from skicore.kinds import BIDIRECTIONAL, Kind, LiftOrigin, LiftType, RunClass
+from skicore.geo import F64, Arr, frame_for
+from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass
 from skicore.polyline import points_to_polyline
 
 K = TypeVar("K")
@@ -59,15 +60,16 @@ def source_id_of(*, sources: tuple[Source, ...]) -> str | None:
         assert_never(real)
 
 
-def _along(*, at: F64, mapped: F64, tol: tuple[float, float]) -> bool:
+def _along(*, at: F64, mapped: F64, tol: tuple[float, float, float], chain: Arr) -> bool:
     """Whether a line runs along a mapped line in order, its carried stretches beyond the mapped ends, both in metres.
 
     Args:
         at: The line's vertices.
         mapped: The mapped line.
-        tol: The same-object tolerance and the tolerance of an end, m.
+        tol: The same-object tolerance, the tolerance of an end and that of a chain vertex between them, m.
+        chain: Per vertex between the ends whether it holds a chain node.
     """
-    same, end_tol = tol
+    same, end_tol, node_tol = tol
     on_gap, on_arc = points_to_polyline(points_xy=at[1:-1], line_xy=mapped)
     carried_gap, _ = points_to_polyline(points_xy=at[1:-1], line_xy=np.vstack((at[0], mapped, at[-1])))
     end_gap, _ = points_to_polyline(points_xy=at[[0, -1]], line_xy=mapped)
@@ -79,7 +81,9 @@ def _along(*, at: F64, mapped: F64, tol: tuple[float, float]) -> bool:
     # A carried stretch lies beyond a mapped end: before the first vertex on the mapped line or after the last.
     seen = np.cumsum(on)
     beyond = (seen == 0) | ((seen == int(np.sum(on))) & ~on)
-    inner = bool(np.all(on | (beyond & (carried_gap <= end_tol)))) and ordered
+    # A meeting leads a line through a node beside it, which moves that chain vertex alone off the mapped line.
+    met = chain & (on_gap <= node_tol)
+    inner = bool(np.all(on | met | (beyond & (carried_gap <= end_tol)))) and ordered
     return inner and bool(np.all(end_gap <= end_tol))
 
 
@@ -128,18 +132,20 @@ class Slope:
         """The alpinfans id of a real slope's first part; None for a drawn or proposed one."""
         return source_id_of(sources=self.sources)
 
-    def on_mapped_line(self, *, tol: float, end_tol: float) -> bool:
+    def on_mapped_line(self, *, tol: float, end_tol: float, node_tol: float) -> bool:
         """Whether the slope is real and runs along the mapped line it was imported with, in order.
 
         The mapped line of a slope joined at pass-through nodes is its parts' mapped lines in skiing order. Each end
         lies within the end tolerance of the mapped line; every inner vertex on the mapped line lies within the
-        same-object tolerance of it, in order along it, and the rest, the stretches the import carries on to a station
-        beyond the first and the last of those, within the end tolerance of the mapped line carried straight on to the
-        two ends; an edit that re-routes a real slope keeps its sources but not this.
+        same-object tolerance of it, in order along it, a chain vertex a meeting led off it within the node tolerance,
+        and the rest, the stretches the import carries on to a station beyond the first and the last of those, within
+        the end tolerance of the mapped line carried straight on to the two ends; an edit that re-routes a real slope
+        keeps its sources but not this.
 
         Args:
             tol: The same-object tolerance, m.
             end_tol: The tolerance of an end, m: the link distance it is carried within plus the same-object one.
+            node_tol: The tolerance of a chain vertex between the ends, m.
         """
         real = bool(self.sources)
         if not real:
@@ -147,8 +153,13 @@ class Slope:
         elif real:
             line = np.vstack([s.line for s in self.sources])
             frame = frame_for(lonlat=line)
+            chain = np.zeros(len(self.coords), dtype=np.bool_)
+            chain[list(self.breaks)] = True
             return _along(
-                at=frame.xy_of(lonlat=self.coords[:, :2]), mapped=frame.xy_of(lonlat=line), tol=(tol, end_tol)
+                at=frame.xy_of(lonlat=self.coords[:, :2]),
+                mapped=frame.xy_of(lonlat=line),
+                tol=(tol, end_tol, node_tol),
+                chain=chain[1:-1],
             )
         else:
             assert_never(real)
@@ -169,10 +180,10 @@ class Slope:
 
 @dataclass(frozen=True)
 class Lift:
-    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and occupancy.
+    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and seats.
 
-    A published capacity or occupancy, or a set capacity, holds until an edit changes the lift's geometry or type, and a
-    set riding down until an edit changes its type.
+    A published or set capacity holds until an edit changes the lift's geometry or type, and a chairlift's published or
+    set seats and a set riding down until an edit changes its type.
     """
 
     id: str
@@ -183,29 +194,27 @@ class Lift:
     bottom: str
     top: str
     capacity: float | None  # published or set by the user, pph; None: estimated from its carriers
-    occupancy: float | None  # published persons per carrier; None: its type's carrier size
-    rides_down: bool | None  # set by the user; None: its type's default; every reader asks two_way
+    seats: int | None  # a chairlift's published or set seats per chair; None: its type's carrier size
+    rides_down: (
+        bool  # whether riders also ride it down: as the import's or a lasso tool's way-back check or Edit set it
+    )
 
     def __post_init__(self) -> None:
-        """Check the identity: a real lift is imported from exactly one feature, so it has at most one source."""
+        """Check the identity and the seats: a real lift is imported from one feature, and only a chairlift seats."""
         single = len(self.sources) <= 1
+        seated = self.seats is None or (self.lift_type == LiftType.CHAIRLIFT and self.seats in CHAIR_SEATS)
         if not single:
             msg = f"lift {self.id}: {len(self.sources)} sources, a lift is imported from one feature"
             raise ContractError(msg)
-        elif single:
+        elif not seated:
+            msg = (
+                f"lift {self.id}: a {self.lift_type} seats no {self.seats}; only a chairlift seats one of {CHAIR_SEATS}"
+            )
+            raise ContractError(msg)
+        elif seated:
             return
         else:
-            assert_never(single)
-
-    @property
-    def two_way(self) -> bool:
-        """Whether riders also ride the lift down: as the user set it, else as its type does."""
-        if self.rides_down is None:
-            return self.lift_type in BIDIRECTIONAL
-        elif isinstance(self.rides_down, bool):
-            return self.rides_down
-        else:
-            assert_never(self.rides_down)
+            assert_never(seated)
 
     @property
     def origin(self) -> LiftOrigin:
@@ -292,6 +301,17 @@ def frozen_map(*, d: dict[K, V]) -> Mapping[K, V]:
     return MappingProxyType(dict(sorted(d.items())))
 
 
+def _referenced(*, nodes: dict[str, Node], used: set[str]) -> dict[str, Node]:
+    """The nodes a slope or lift references: an unreferenced node is no node; most edits leave none behind."""
+    unreferenced = bool(nodes.keys() - used)
+    if unreferenced:
+        return {k: v for k, v in nodes.items() if k in used}
+    elif not unreferenced:
+        return nodes
+    else:
+        assert_never(unreferenced)
+
+
 def empty_model(*, alpinfans_version: str) -> Model:
     """A design with nothing in it yet."""
     return Model(
@@ -363,16 +383,15 @@ class Builder:
         used = {n for s in self.slopes.values() for n in s.nodes} | {
             n for x in self.lifts.values() for n in (x.bottom, x.top)
         }
-        missing = used - set(self.nodes)
+        missing = used - self.nodes.keys()
         if missing:
             msg = f"model references unknown nodes {sorted(missing)[:5]}"
             raise ContractError(msg)
         elif not missing:
-            nodes = {k: v for k, v in self.nodes.items() if k in used}  # an unreferenced node is no node
             return Model(
                 alpinfans_version=self.alpinfans_version,
                 resort_ids=tuple(self.resort_ids),
-                nodes=frozen_map(d=nodes),
+                nodes=frozen_map(d=_referenced(nodes=self.nodes, used=used)),
                 slopes=frozen_map(d=self.slopes),
                 lifts=frozen_map(d=self.lifts),
                 deleted=tuple(self.deleted),

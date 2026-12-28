@@ -11,13 +11,12 @@ from typing import Final, TypeVar, assert_never
 import numpy as np
 
 from skicore.capacity import CapacityRange, capacity_range
-from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
+from skicore.constants import CHAIR_SEATS, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
 from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.junctions import slope_arc
 from skicore.kinds import (
-    NEVER_DOWN,
     RUN_CLASS_ORDER,
     LiftOrigin,
     LiftType,
@@ -27,7 +26,7 @@ from skicore.kinds import (
 )
 from skicore.landing import EditResult, point_z, points_z
 from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build
-from skicore.model import Builder, Lift, Model, Node, Slope, stretch_of
+from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of
 from skicore.polyline import (
     LineMeasure,
     cumulative_length,
@@ -52,7 +51,7 @@ from skicore.terrain import DemWindow, elevation, gradient_at
 SKETCH_MIN_POINTS: Final = 2  # a sketch needs two distinct points
 SOLE_SEGMENT_NODES: Final = 2  # a slope of one segment has its two end nodes only
 Named = TypeVar("Named", Slope, Lift)  # an object that carries a name
-Kept = TypeVar("Kept")  # a lift's value an edit sets or keeps: its capacity or its riding down
+Kept = TypeVar("Kept")  # a lift's value an edit sets or keeps: its capacity, its seats or its riding down
 
 
 @dataclass(frozen=True, eq=False)
@@ -248,13 +247,13 @@ def assemble(*, b: Builder, base: Slope, chain: tuple[list[str], list[F64]], kee
         breaks=tuple(int(x) for x in breaks),
         coords=coords,
         sketch=base.sketch,
-        difficulty=_kept_difficulty(coords=coords, base=base, ctx=ctx),
+        difficulty=_kept_difficulty(coords=coords, sources=sources, base=base, ctx=ctx),
     )
     return sid
 
 
-def _kept_difficulty(*, coords: F64, base: Slope, ctx: EditContext) -> RunClass | None:
-    """A set or published difficulty while the edited line stays within it; else None, the terrain's class."""
+def _kept_difficulty(*, coords: F64, sources: tuple[Source, ...], base: Slope, ctx: EditContext) -> RunClass | None:
+    """A set or published difficulty while the edited line, with its slope's sources, stays within it; else None."""
     if base.difficulty is None:
         return None
     elif isinstance(base.difficulty, RunClass):
@@ -262,27 +261,30 @@ def _kept_difficulty(*, coords: F64, base: Slope, ctx: EditContext) -> RunClass 
         if stretch:
             return base.difficulty
         elif not stretch:
-            return _within_class(coords=coords, base=base, run_class=base.difficulty, ctx=ctx)
+            return _within_class(coords=(coords, sources), base=base, run_class=base.difficulty, ctx=ctx)
         else:
             assert_never(stretch)
     else:
         assert_never(base.difficulty)
 
 
-def _within_class(*, coords: F64, base: Slope, run_class: RunClass, ctx: EditContext) -> RunClass | None:
+def _within_class(
+    *, coords: tuple[F64, tuple[Source, ...]], base: Slope, run_class: RunClass, ctx: EditContext
+) -> RunClass | None:
     """The class while the edited line keeps within the class's cap over 300 m or is no steeper than its line was.
 
     So an edit changes the class only where the new line's terrain demands it: a mapped grade that its real line
     already exceeds holds while the edit makes the line no steeper.
 
     Args:
-        coords: The edited line.
+        coords: The edited line and the sources of its slope, whose tunnels it may pass through.
         base: The slope before the edit, with the line the class held on.
         run_class: The set or published class.
         ctx: The terrain window, rules and derive cache the lines are measured with.
     """
     rules = ctx.rules
-    now = measure_line(coords=coords, window=ctx.window, rules=rules, cache=ctx.cache).steep300
+    line, sources = coords
+    now = measure_line(coords=line, sources=sources, window=ctx.window, rules=rules, cache=ctx.cache).steep300
     was = measure_slope(slope=base, window=ctx.window, rules=rules, cache=ctx.cache).steep300
     within = now <= rules.runs[run_class].cap300 or not steeper(now=now, was=was, rules=rules)
     if within:
@@ -343,16 +345,17 @@ def _join_chain(*, b: Builder, chain: list[Slope], nodes: frozenset[str], ctx: E
         longest = max(chain, key=lambda s: float(slope_arc(slope=s)[-1]))  # the first of equals, the highest
         for s in chain:
             del b.slopes[s.id]  # joined, not deleted: every source lives on in the joined slope
+        sources = tuple(x for s in chain for x in s.sources)
         b.slopes[longest.id] = Slope(
             id=longest.id,
             name=longest.name,
             placeholder=longest.placeholder,
-            sources=tuple(x for s in chain for x in s.sources),
+            sources=sources,
             nodes=tuple(chain_nodes[k] for k in kept),
             breaks=tuple(breaks[k] for k in kept),
             coords=coords,
             sketch=sketch,
-            difficulty=_kept_difficulty(coords=coords, base=longest, ctx=ctx),
+            difficulty=_kept_difficulty(coords=coords, sources=sources, base=longest, ctx=ctx),
         )
     elif not joins:
         pass  # no pass-through node inside the chain: it is one slope as it stands
@@ -629,8 +632,8 @@ def _new_lift(
         bottom=bottom,
         top=top,
         capacity=None,
-        occupancy=None,
-        rides_down=None,
+        seats=None,
+        rides_down=False,  # a placed lift rides up only until Edit sets it to ride down (owner rule)
     )
     return Done(value=EditResult(model=bld.done(), new_id=lid, detached=()))
 
@@ -657,7 +660,7 @@ def _upright(*, nodes: Mapping[str, Node], a: str, b: str, eps: float) -> tuple[
 
 
 def _reestimated(*, old: Lift, new: Lift, before: Mapping[str, Node], after: Mapping[str, Node]) -> Lift:
-    """A lift after an edit: its published or set capacity and occupancy hold until its type or a station moves.
+    """A lift after an edit: its published or set capacity holds until its type changes or a station moves.
 
     Args:
         old: The lift before the edit.
@@ -670,22 +673,24 @@ def _reestimated(*, old: Lift, new: Lift, before: Mapping[str, Node], after: Map
         and _same_place(a=before[old.bottom], b=after[new.bottom])
         and _same_place(a=before[old.top], b=after[new.top])
     )
-    kept = _down_held(old=old, new=new)
     if unchanged:
-        return kept
+        return new
     elif not unchanged:
-        return replace(kept, capacity=None, occupancy=None)
+        return replace(new, capacity=None)
     else:
         assert_never(unchanged)
 
 
-def _down_held(*, old: Lift, new: Lift) -> Lift:
-    """A lift after an edit: a set riding down holds until its type changes, then the new type's default applies."""
-    retyped = new.lift_type != old.lift_type
+def _retyped(*, lift: Lift, lift_type: LiftType) -> Lift:
+    """A lift as another type: its published or set seats and its riding down hold until its type changes.
+
+    Then the new type's carrier size applies and it rides up only; retyped to its own type, it keeps them.
+    """
+    retyped = lift_type != lift.lift_type
     if retyped:
-        return replace(new, rides_down=None)
+        return replace(lift, lift_type=lift_type, seats=None, rides_down=False)
     elif not retyped:
-        return new
+        return lift
     else:
         assert_never(retyped)
 
@@ -748,7 +753,7 @@ def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: Ed
     window, rules, cache = ctx.window, ctx.rules, ctx.cache
     old = model.lifts[lift_id]
     had = lift_geometry(lift=old, model=model, window=window, rules=rules, cache=cache).solution is not None
-    new = _reestimated(old=old, new=replace(old, lift_type=lift_type), before=model.nodes, after=model.nodes)
+    new = _reestimated(old=old, new=_retyped(lift=old, lift_type=lift_type), before=model.nodes, after=model.nodes)
     refused = _rebuild_ok(lift=new, model=model, window=window, rules=rules, had_solution=had)
     if isinstance(refused, Refusal):
         return refused
@@ -777,22 +782,23 @@ class PropertyEdit:
     name: str | None
     difficulty: RunClass | None  # a slope's
     capacity: float | None  # a lift's, persons per hour
+    seats: int | None  # a chairlift's, persons per chair
     rides_down: bool | None  # a lift's
 
 
-def edit(*, model: Model, object_id: str, props: PropertyEdit, rules: Rules) -> Done[Model] | Refusal:
-    """Set an object's name, and a slope's difficulty or a lift's capacity and whether it rides down.
+def edit(*, model: Model, object_id: str, props: PropertyEdit) -> Done[Model] | Refusal:
+    """Set an object's name, and a slope's difficulty or a lift's capacity, seats and whether it rides down.
 
-    A circulating lift's capacity is a whole number of persons per hour within its type's range, an aerial tram has
-    none to set and a surface lift never rides down; anything else is refused, the only refusals. A set value holds
-    as the model states.
+    A circulating lift's capacity is a whole number of capacity steps within its type's range and an aerial tram has
+    none to set; anything else is refused, the only refusals. Any lift of any type may be set to ride down or not. A chairlift's seats
+    are one of the chair sizes, as Edit offers them. A set value holds as the model states.
     """
     b = Builder.of(model=model)
     _known_object(model=model, object_id=object_id)
     if object_id in b.slopes:
         b.slopes[object_id] = _edited_slope(slope=_with_name(obj=b.slopes[object_id], name=props.name), props=props)
     elif object_id in b.lifts:
-        lift = _edited_lift(lift=_with_name(obj=b.lifts[object_id], name=props.name), props=props, rules=rules)
+        lift = _edited_lift(lift=_with_name(obj=b.lifts[object_id], name=props.name), props=props)
         if isinstance(lift, Refusal):
             return lift
         elif isinstance(lift, Lift):
@@ -806,9 +812,9 @@ def edit(*, model: Model, object_id: str, props: PropertyEdit, rules: Rules) -> 
 
 
 def _edited_slope(*, slope: Slope, props: PropertyEdit) -> Slope:
-    """A slope with the difficulty an edit sets; a capacity or a riding down is no slope's, a broken contract."""
-    if props.capacity is not None or props.rides_down is not None:
-        msg = "a slope has no capacity or riding down to set"
+    """A slope with the difficulty an edit sets; a capacity, seats or riding down are no slope's, a broken contract."""
+    if props.capacity is not None or props.seats is not None or props.rides_down is not None:
+        msg = "a slope has no capacity, seats or riding down to set"
         raise ContractError(msg)
     elif props.difficulty is None:
         return slope
@@ -818,35 +824,40 @@ def _edited_slope(*, slope: Slope, props: PropertyEdit) -> Slope:
         assert_never(props.difficulty)
 
 
-def _edited_lift(*, lift: Lift, props: PropertyEdit, rules: Rules) -> Lift | Refusal:
-    """A lift with the capacity and riding down an edit sets, or the refusal of one no lift of its type can hold."""
-    capacity, down = props.capacity, props.rides_down
-    fixed = down is not None and lift.lift_type in NEVER_DOWN
-    refused = _capacity_refusal(lift_type=lift.lift_type, capacity=capacity, rules=rules)
+def _edited_lift(*, lift: Lift, props: PropertyEdit) -> Lift | Refusal:
+    """A lift with the capacity, seats and riding down an edit sets, or the refusal of one no lift of its type can hold.
+
+    Seats on another type than a chairlift, or of no chair size, are a broken contract: Edit offers none.
+    """
+    capacity, seats, down = props.capacity, props.seats, props.rides_down
+    refused = _capacity_refusal(lift_type=lift.lift_type, capacity=capacity)
+    seated = seats is None or (lift.lift_type == LiftType.CHAIRLIFT and seats in CHAIR_SEATS)
     if props.difficulty is not None:
         msg = "a lift has no difficulty to set"
         raise ContractError(msg)
+    elif not seated:
+        msg = f"a {lift.lift_type} takes no {seats} seats; only a chairlift seats one of {CHAIR_SEATS}"
+        raise ContractError(msg)
     elif isinstance(refused, Refusal):
         return refused
-    elif fixed:
-        return Refusal(reason=RefusalReason.NEVER_RIDES_DOWN, detail={})
-    elif not fixed:
+    elif refused is None:
         return replace(
             lift,
             capacity=_set_or_kept(value=capacity, current=lift.capacity),
-            rides_down=_set_or_kept(value=down, current=lift.rides_down),
+            seats=_set_or_kept(value=seats, current=lift.seats),
+            rides_down=_kept_flag(value=down, current=lift.rides_down),
         )
     else:
-        assert_never(fixed)
+        assert_never(refused)
 
 
-def _capacity_refusal(*, lift_type: LiftType, capacity: float | None, rules: Rules) -> Refusal | None:
+def _capacity_refusal(*, lift_type: LiftType, capacity: float | None) -> Refusal | None:
     """The refusal of a capacity no edit sets; None where the edit sets none or one it may.
 
-    An aerial tram's capacity follows from its length, so any is refused; a circulating lift's is a whole number within
-    its type's range.
+    An aerial tram's capacity follows from its length, so any is refused; a circulating lift's is a whole number of
+    capacity steps within its type's range.
     """
-    span = capacity_range(lift_type=lift_type, rules=rules)
+    span = capacity_range(lift_type=lift_type)
     if capacity is None:
         return None
     elif span is None:
@@ -858,17 +869,27 @@ def _capacity_refusal(*, lift_type: LiftType, capacity: float | None, rules: Rul
 
 
 def _off_range(*, capacity: float, span: CapacityRange) -> Refusal | None:
-    """The refusal of a capacity that is no whole number of persons per hour within the range; else None."""
-    within = capacity.is_integer() and span.least <= capacity <= span.greatest
+    """The refusal of a capacity that is no whole number of steps within the range; else None."""
+    within = capacity % span.step == 0 and span.least <= capacity <= span.greatest
     if within:
         return None
     elif not within:
         return Refusal(
             reason=RefusalReason.INVALID_CAPACITY,
-            detail={"capacity": capacity, "least": span.least, "greatest": span.greatest},
+            detail={"capacity": capacity, "least": span.least, "greatest": span.greatest, "step": span.step},
         )
     else:
         assert_never(within)
+
+
+def _kept_flag(*, value: bool | None, current: bool) -> bool:
+    """The flag an edit sets, or the current one where it sets none."""
+    if value is None:
+        return current
+    elif isinstance(value, bool):
+        return value
+    else:
+        assert_never(value)
 
 
 def _set_or_kept(*, value: Kept | None, current: Kept | None) -> Kept | None:

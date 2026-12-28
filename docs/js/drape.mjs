@@ -245,12 +245,12 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {readonly [number, number, number]} GradePoint
  */
 /**
- * A piece of the planner's earthwork as ski_signs sends it: a slope, a bottom or top station's platform or the notch under a rope leaving a station, and its graded rows, the first and last its end banks.
- * @typedef {{kind: "slope" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
+ * A piece of the planner's earthwork as ski_signs sends it: a surface lift's track, a slope, a bottom or top station's platform or the notch under a rope leaving a station, and its graded rows, the first and last its end banks.
+ * @typedef {{kind: "track" | "slope" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
  */
 /**
- * A piece ready for painting: its layer (the slopes and notches first, then the bottom and the top platforms over them), whether its belt fills up to itself where the terrain lies below (a notch only digs), its rows and the box of all its points.
- * @typedef {{layer: "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
+ * A piece ready for painting: its layer (the surface lifts' tracks first, then the slopes and notches over them, then the bottom and the top platforms over those), whether its belt fills up to itself where the terrain lies below (a notch only digs), its rows and the box of all its points.
+ * @typedef {{layer: "track" | "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
  */
 /**
  * Per pixel of a tile: the surface a layer of earthwork lies on, the natural terrain its banks were graded against, and the highest fill and the lowest cut over it.
@@ -262,12 +262,15 @@ const SIDE_BANKS = Object.freeze([
  */
 
 /**
- * A piece's layer and whether its belt fills: a slope's and a platform's do, the notch under a rope only digs; the platforms lie over the slopes and notches.
+ * A piece's layer and whether its belt fills: a track's, a slope's and a platform's do, the notch under a rope only digs; the slopes and notches lie over the tracks, the platforms over them.
  * @param {GradedPiece["kind"]} kind - the piece's kind
  * @returns {{layer: Grading["layer"], fills: boolean}} its layer and fill
  */
 const layerOf = (kind) => {
   switch (kind) {
+    case "track": {
+      return { layer: "track", fills: true };
+    }
     case "slope": {
       return { layer: "earth", fills: true };
     }
@@ -587,8 +590,9 @@ const platformPainter = (platforms, layer) => (pixel, height) => {
       platforms.bottom[pixel] = Math.min(numberAt(platforms.bottom, pixel), height);
       break;
     }
-    case "earth": {
-      throw new Error("unreachable: the platform pass holds no slope or notch");
+    case "earth":
+    case "track": {
+      throw new Error("unreachable: the platform pass holds no track, slope or notch");
     }
     default: {
       throw unreachable(layer);
@@ -740,8 +744,9 @@ export const tileBounds = (tile) => boundsOf(tile, 0);
 export const gradedBounds = (tile) => boundsOf(tile, SMOOTH_PASSES);
 
 /**
- * The graded terrain of a tile: the natural terrain where no earthwork lies, else the planner's graded rows painted on it in two passes, then smoothed over the groomed area as a whole.
- * First the slopes and notches carve the terrain: where they overlap the surface is min(lowest cut, max(terrain, highest fill)), a cut bank carrying on beyond its toe over other earthwork's fill, so the surface is continuous and the lower belt of two prevails.
+ * The graded terrain of a tile: the natural terrain where no earthwork lies, else the planner's graded rows painted on it in three passes, then smoothed over the groomed area as a whole.
+ * First every surface lift's track lies on the terrain as a belt of its own, its banks running out to the terrain, so its riders are towed up on groomed snow.
+ * Then the slopes and notches carve that surface, overriding every track they reach: where they overlap the surface is min(lowest cut, max(terrain, highest fill)), a cut bank carrying on beyond its toe over other earthwork's fill, so the surface is continuous and the lower belt of two prevails.
  * Then the station platforms lie over that surface and take priority: each belt stands at its own level whatever a slope made of it, its banks run out to the carved surface, each a cut or a fill as against the natural terrain, so a cut bank never fills the notch its station's rope leaves through, a top platform prevails over a bottom one, two top platforms at the highest of their levels and two bottom platforms at the lowest.
  * Last the final smoothing pass relaxes every slope's belt together, the platforms holding it, and only the surface it leaves carries the skier, the signs and the piste markers.
  * @param {Tile} tile - the tile
@@ -760,7 +765,13 @@ export const gradedHeights = (tile, heightAt, pieces) => {
     low: new Float64Array(GRADE_SAMPLES).fill(Infinity),
     high: new Float64Array(GRADE_SAMPLES).fill(-Infinity),
   };
-  const natural = sampledHeights(tile, heightAt, SMOOTH_PASSES);
+  const terrain = sampledHeights(tile, heightAt, SMOOTH_PASSES);
+  // Each step grades on the surface the one before it left: the tracks on the terrain, the slopes over the tracks.
+  const natural = layerSurface(
+    { terrain, natural: terrain },
+    near.filter((piece) => piece.layer === "track"),
+    { toPixel, belt: (field, { fills }) => beltPainter(field, fills) },
+  );
   const carved = layerSurface(
     { terrain: natural, natural },
     near.filter((piece) => piece.layer === "earth"),
@@ -772,7 +783,7 @@ export const gradedHeights = (tile, heightAt, pieces) => {
   };
   const banked = layerSurface(
     { terrain: carved, natural },
-    near.filter((piece) => piece.layer !== "earth"),
+    near.filter((piece) => piece.layer === "bottom" || piece.layer === "top"),
     { toPixel, belt: (_field, { layer }) => platformPainter(platforms, layer) },
   );
   const surface = Float64Array.from(banked, (height, pixel) => {

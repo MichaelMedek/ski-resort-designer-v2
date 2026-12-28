@@ -22,7 +22,6 @@ from typing import BinaryIO, Final, Literal, TypedDict, assert_never, cast
 import mapbox_vector_tile
 import numpy as np
 import requests
-from build_landscape import cell_key as grid_key
 from build_landscape import (
     cell_of,
     collect,
@@ -53,7 +52,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from sets import HF_DIR, ROOT, inside, report
 
-from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, importable, validate
+from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, operating, validate
 from skicore.constants import (
     BUILD_FRAGMENTED_MAX,
     BUILD_LIFT_LENGTH_MIN,
@@ -67,6 +66,7 @@ from skicore.constants import (
 )
 from skicore.geo import F64, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_nums, json_obj, json_rows, json_str, load_json
+from skicore.landscape import cell_key as grid_key
 from skicore.loading import lift_stations
 from skicore.places import sphere_xyz
 from skicore.polyline import points_to_polyline
@@ -763,7 +763,7 @@ def _network_part(*, feature: GeoFeature) -> tuple[F64, F64, bool] | None:
     """A feature's ends, reach and whether it is a run, where the planner designs with it; None for any other."""
     doc = {"type": "FeatureCollection", "id": "f", "name": "", "bbox": list(extent(features=[feature])), "places": []}
     doc["features"] = [feature]
-    a = importable(area=validate(geojson=load_json(text=json.dumps(doc))))
+    a = operating(area=validate(geojson=load_json(text=json.dumps(doc))))
     if a.runs:
         line = a.runs[0].lonlat
         return line[[0, -1]], line, True
@@ -952,7 +952,7 @@ def searchable(*, area: AreaData) -> bool:
     Returns:
         Whether the index lists it.
     """
-    used = importable(area=area)
+    used = operating(area=area)
     return bool(area.name.strip()) and bool(used.lifts or used.runs)
 
 

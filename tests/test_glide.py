@@ -36,6 +36,7 @@ from skicore.kinds import LiftType
 from skicore.loading import same_object_tol
 from skicore.model import Builder, Lift, Model, Node, Slope, Source, frozen_map
 from skicore.polyline import LineMeasure
+from skicore.rules import Rules
 
 TINY = 1e-12
 
@@ -200,7 +201,7 @@ def _valley() -> tuple[Model, dict[str, LineMeasure]]:
                 bottom="C",
                 top="A",
                 capacity=None,
-                occupancy=None,
+                seats=None,
                 rides_down=None,
             )
         },
@@ -614,10 +615,10 @@ def test_a_real_slope_without_a_vertex_between_its_ends_is_mapped_only_while_its
         sketch=mapped,
         difficulty=None,
     )
-    assert base.on_mapped_line(tol=tol, end_tol=end_tol)
+    assert base.on_mapped_line(tol=tol, end_tol=end_tol, node_tol=tol)
     far = mapped + np.asarray([[0.0, 0.0], [0.0, 2.0 * end_tol / METRES_PER_DEG]])
     moved = replace(base, coords=np.column_stack((far, np.zeros(2))))
-    assert not moved.on_mapped_line(tol=tol, end_tol=end_tol)
+    assert not moved.on_mapped_line(tol=tol, end_tol=end_tol, node_tol=tol)
 
 
 def test_only_a_stretch_beyond_a_mapped_end_counts_as_carried_on_to_a_station() -> None:
@@ -643,7 +644,33 @@ def test_only_a_stretch_beyond_a_mapped_end_counts_as_carried_on_to_a_station() 
         sketch=carried,
         difficulty=None,
     )
-    assert base.on_mapped_line(tol=tol, end_tol=end_tol)
+    assert base.on_mapped_line(tol=tol, end_tol=end_tol, node_tol=tol)
     beside = carried + np.asarray([0.0, 2.0 * tol / METRES_PER_DEG]) * (np.arange(len(carried)) == 2)[:, None]
     edited = replace(base, coords=np.column_stack((beside, np.zeros(len(carried)))))
-    assert not edited.on_mapped_line(tol=tol, end_tol=end_tol)
+    assert not edited.on_mapped_line(tol=tol, end_tol=end_tol, node_tol=tol)
+
+
+def test_a_real_slope_a_meeting_leads_through_a_node_beside_it_stays_on_its_mapped_line(rules: Rules) -> None:
+    """Owner rule: slopes that meet share a node, and a real slope led through one is no edit and stays skied as mapped.
+
+    A meeting moves the one chain vertex at the node off the mapped line, by up to the merge distance; the same offset
+    at a vertex holding no chain node is an edit.
+    """
+    lat = 47.0
+    east = 1.0 / (METRES_PER_DEG * math.cos(math.radians(lat)))  # one metre east, in degrees
+    mapped = np.column_stack((10.0 + np.linspace(0.0, 300.0, 11) * east, np.full(11, lat)))
+    off = mapped + np.asarray([0.0, rules.hubs.merge_m / METRES_PER_DEG]) * (np.arange(11) == 5)[:, None]
+    led = Slope(
+        id="s1",
+        name="Real",
+        placeholder=False,
+        sources=(Source(id="r1", line=mapped),),
+        nodes=("A", "M", "B"),
+        breaks=(0, 5, 10),
+        coords=np.column_stack((off, np.zeros(11))),
+        sketch=mapped[[0, -1]],
+        difficulty=None,
+    )
+    assert rules.hubs.merge_m > same_object_tol(rules=rules)
+    assert skied_as_mapped(slope=led, rules=rules)
+    assert not skied_as_mapped(slope=replace(led, nodes=("A", "B"), breaks=(0, 10)), rules=rules)

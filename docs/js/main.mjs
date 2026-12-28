@@ -1,6 +1,14 @@
 // Boot, wiring and every user action. Each action is exactly one planner request (a load or an edge click loads its terrain first); the main thread keeps only a read-only copy of the last state for rendering.
 import "./trusted.mjs";
-import { BOOT_STAGES, GROW_STAGES, LASSO_STAGES, LOAD_STAGES, createProgress, stageBytes } from "./loading.mjs";
+import {
+  BOOT_STAGES,
+  GROW_STAGES,
+  LASSO_STAGES,
+  LOAD_STAGES,
+  SKI_STAGES,
+  createProgress,
+  stageBytes,
+} from "./loading.mjs";
 import { ContractError, areaUrl, downloadJson, fetchVersion, parseArea, parseIndex, pinRevisions } from "./hf.mjs";
 import { LASSO_MODES, connectMode, extendMode } from "./modes/extend.mjs";
 import { ROUTE_CAPS, newDraft, panelContent, shownRoute } from "./ui/panel.mjs";
@@ -28,6 +36,7 @@ import { liftMode } from "./modes/lift.mjs";
 import { nodesMode } from "./modes/nodes.mjs";
 import { routeMode } from "./modes/route.mjs";
 import { createSkier } from "./skier.mjs";
+import { createStore } from "./store.mjs";
 import { skiMode } from "./modes/ski.mjs";
 import { slopeAt } from "./modes/common.mjs";
 import { slopeMode } from "./modes/slope.mjs";
@@ -71,6 +80,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string | null} name - its new name, null when the user left the name field untouched
  * @property {string | null} difficulty - a slope's new difficulty
  * @property {number | null} capacity - a lift's new capacity
+ * @property {number | null} seats - a chairlift's new seats per chair, null when the user left its choice untouched
  * @property {boolean | null} rides_down - whether a lift rides down, null when the user left its checkbox untouched
  */
 /**
@@ -79,7 +89,8 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string} id - the edited object
  * @property {string | null} name - the typed name, null while untouched, so the name the background naming gives meanwhile stays
  * @property {string | null} value - the chosen difficulty or the typed capacity, null while untouched; once changed it sets the value even to the derived one shown
- * @property {boolean | null} ridesDown - whether the lift's rides-down checkbox is ticked, null while untouched; once changed it sets the riding down even to the one the lift's type gives; a slope shows none
+ * @property {number | null} seats - the chairlift's chosen seats per chair, null while untouched; once changed it sets the seats even to those shown
+ * @property {boolean | null} ridesDown - whether the lift's rides-down checkbox is ticked, null while untouched; once changed it sets the riding down even to the one shown; a slope shows none
  */
 /**
  * Every user action of the sidebar and the panel.
@@ -90,6 +101,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(file: File) => void} loadProject - load a design file
  * @property {() => void} undo - undo the last change
  * @property {() => void} save - download the design file
+ * @property {() => void} clear - empty the app to its start after confirmation
  * @property {() => void} close - close the object panel
  * @property {(id: string) => void} select - select a slope or lift, as a click on it on the map does
  * @property {(id: string) => void} centre - fly the map to a slope or lift so it fills the free part of the screen
@@ -135,6 +147,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string | null} message - the refusal sentence of the last action
  * @property {string[]} detached - the names of the slopes the last node move detached
  * @property {LonLat[]} sketch - the clicked sketch or lasso points
+ * @property {import("./state.mjs").StandIn | null} standIn - the lift or slope a completing click builds, drawn as a proposal until the planner's reply arrives, null otherwise
  * @property {string[]} routeEnds - the start and end node of the route planner
  * @property {Routes | null} routes - the planned routes
  * @property {LassoTool} proposalTool - the lasso tool whose proposals are open
@@ -163,13 +176,14 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {{args: {boxes: Box[], keep: boolean}, result: LoadedMosaic}} mosaic - load the mosaic that samples every box, and holds the loaded terrain too when keep is true
  * @property {{args: {rect: WindowMeta, side: Side}, result: LoadedMosaic}} edge - load the next natural range beyond an edge of the loaded terrain
  * @property {{args: {z: number, x: number, y: number, graded: boolean}, result: ImageBitmap}} tile - render a terrain tile, graded with the planner's earthwork in the ski scene
- * @property {{args: {earthwork: import("./drape.mjs").GradedPiece[] | null}, result: Record<string, never>}} grade - hold the planner's earthwork the ski scene's tiles are graded with, null to drop it
+ * @property {{args: {ground: import("./protocol.mjs").SceneGround | null}, result: Record<string, never>}} grade - hold the ground the ski scene's tiles are graded with, the planner's lakes and earthwork, null to drop it
  * @property {{args: {z: number, x: number, y: number}, result: import("./map.mjs").Drape}} drape - the drape of a topo tile on the current window
  * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the terrain, as the planner does for a design without terrain
- * @property {{args: {z: number, x: number, y: number}, result: import("./landscape.mjs").LandscapeImage}} landscape - the ski scene's tile of the forests and lakes of the landscape the worker holds
- * @property {{args: {lanes: readonly import("./landscape.mjs").Lane[]}, result: Record<string, never>}} enter - the ski scene's entry: download the landscape under the loaded terrain and hold it for the scene's tiles and trees, which give way to the planner's earthwork and to every lift's lane
+ * @property {{args: {z: number, x: number, y: number}, result: import("./landscape.mjs").LandscapeImage}} landscape - the ski scene's tile of the forest floor of the landscape the worker holds
+ * @property {{args: Record<string, never>, result: import("./protocol.mjs").WaterCell[]}} enter - the ski scene's entry: download the landscape under the loaded terrain, hold it for the scene's tiles and trees and answer the water of its cells, which the planner shapes into lakes
+ * @property {{args: {lanes: readonly import("./landscape.mjs").Lane[]}, result: import("./meshes.mjs").Mesh}} lay - lay the landscape out on the graded ground: no tree stands on the planner's earthwork, in a lift's lane or in a lake, and the answer is the sheets of the lakes' water
  * @property {{args: Record<string, never>, result: Record<string, never>}} leave - the ski scene's exit: forget the landscape
- * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Placed}} trees - the ski scene's trees near a point
+ * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Scatter}} trees - the ski scene's trees, rocks and bushes near a point
  */
 
 const MOUSE_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);
@@ -204,15 +218,17 @@ const MODES = {
  */
 const isMode = (name) => Object.hasOwn(MODES, name);
 
-installCrashHandlers();
+installCrashHandlers(clearApp);
+// The current design the browser keeps; it is read once the crash screen is ready, so storage the browser denies stops the app with it.
+const store = createStore(localStorage);
 
 const loadCard = createProgress(requireElement(document, "#loading", HTMLElement));
 const workCard = createProgress(requireElement(document, "#work", HTMLElement));
 /**
- * The bar that shows the running operation's progress, the number of completed actions, of namings after an accept and of the ski scene's landscapes laid out.
- * @type {{active: ReturnType<typeof createProgress> | null, done: number, named: number, landscapes: number}}
+ * The bar that shows the running operation's progress, the number of completed actions, of namings after an accept, of the ski scene's landscapes laid out and of its scenes loaded.
+ * @type {{active: ReturnType<typeof createProgress> | null, done: number, named: number, landscapes: number, scenes: number}}
  */
-const progress = { active: loadCard, done: 0, named: 0, landscapes: 0 };
+const progress = { active: loadCard, done: 0, named: 0, landscapes: 0, scenes: 0 };
 
 /**
  * @type {App}
@@ -231,6 +247,7 @@ const app = {
   message: null,
   detached: [],
   sketch: [],
+  standIn: null,
   routeEnds: [],
   routes: null,
   proposalTool: "extend",
@@ -299,7 +316,7 @@ const onSlow = () => {
 
 /**
  * The client of the terrain worker.
- * @returns {{init: (dem: string, dataset: string) => Promise<Record<string, never>>, mosaic: (boxes: Box[], keep: boolean) => Promise<LoadedMosaic>, edge: (edge: TerrainEdge) => Promise<LoadedMosaic>, tile: (z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>, grade: (earthwork: import("./drape.mjs").GradedPiece[] | null) => Promise<Record<string, never>>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>, landscape: (z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>, enter: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<Record<string, never>>, leave: () => Promise<Record<string, never>>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Placed>}} its operations
+ * @returns {{init: (dem: string, dataset: string) => Promise<Record<string, never>>, mosaic: (boxes: Box[], keep: boolean) => Promise<LoadedMosaic>, edge: (edge: TerrainEdge) => Promise<LoadedMosaic>, tile: (z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>, grade: (ground: import("./protocol.mjs").SceneGround | null) => Promise<Record<string, never>>, drape: (z: number, x: number, y: number) => Promise<import("./map.mjs").Drape>, drop: () => Promise<Record<string, never>>, landscape: (z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>, enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<import("./meshes.mjs").Mesh>, leave: () => Promise<Record<string, never>>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>}} its operations
  */
 const createTerrainClient = () => {
   const send = createClient({
@@ -326,11 +343,12 @@ const createTerrainClient = () => {
     mosaic: async (boxes, keep) => call("mosaic", { boxes, keep }),
     edge: async ({ rect, side }) => call("edge", { rect, side }),
     tile: async (z, x, y, graded) => call("tile", { z, x, y, graded }),
-    grade: async (earthwork) => call("grade", { earthwork }),
+    grade: async (ground) => call("grade", { ground }),
     drape: async (z, x, y) => call("drape", { z, x, y }),
     drop: async () => call("drop", {}),
     landscape: async (z, x, y) => call("landscape", { z, x, y }),
-    enter: async (lanes) => call("enter", { lanes }),
+    enter: async () => call("enter", {}),
+    lay: async (lanes) => call("lay", { lanes }),
     leave: async () => call("leave", {}),
     trees: async (lon, lat) => call("trees", { lon, lat }),
   };
@@ -405,12 +423,13 @@ const dropGone = (state) => {
 };
 
 /**
- * Take a new planner state and drop every selection it no longer holds; a new design version drops the planned routes, which a state that only renames objects keeps, as a route holds ids and no names.
+ * Take a new planner state and drop every selection it no longer holds; a new design version drops the planned routes, which a state that only renames objects keeps, as a route holds ids and no names. Every new version, a renaming too, is kept in the browser's storage.
  * @param {State} state - the new state
  * @param {boolean} isRenameOnly - whether the state differs from the shown one only in names
  */
 const setState = (state, isRenameOnly) => {
-  const isNewDesign = !isRenameOnly && app.state !== null && state.version !== app.state.version;
+  const isChanged = app.state !== null && state.version !== app.state.version;
+  const isNewDesign = !isRenameOnly && isChanged;
   if (isNewDesign) {
     app.routes = null;
     app.routeEnds = [];
@@ -428,6 +447,13 @@ const setState = (state, isRenameOnly) => {
   dropGone(state);
   // The planner's loaded areas are the only record of what is loaded: an undone load forgets its areas, so loading them again fetches and imports them.
   loaded.ids = new Set(state.area_ids);
+  if (isChanged) {
+    void keepDesign();
+  } else if (!isChanged) {
+    // The browser keeps this design already, or it is the empty start of the boot, which needs no keeping.
+  } else {
+    throw new Error("unreachable: the state changed or not");
+  }
 };
 
 /**
@@ -510,7 +536,12 @@ const render = () => {
   });
   requireElement(document, "#panel", HTMLElement).hidden =
     content.length === 0 && requireElement(document, "#work", HTMLElement).hidden;
-  const view = { selectedId: app.selectedId, selectedNodes: app.selectedNodes, currentProposal: app.proposal };
+  const view = {
+    selectedId: app.selectedId,
+    selectedNodes: app.selectedNodes,
+    currentProposal: app.proposal,
+    standIn: app.standIn,
+  };
   const state = present(app.state, "the state");
   const map = present(app.view, "the map");
   map.render(state, view);
@@ -759,6 +790,28 @@ const countLandscape = () => {
 };
 
 /**
+ * The ski scene's loading screen: the loading card over the scene with its stages, which the running operation's progress moves on, and the number of scenes loaded on <body> for the end-to-end tests.
+ * @type {import("./skier.mjs").SceneLoading}
+ */
+const sceneLoading = {
+  start: () => {
+    loadCard.start(SKI_STAGES);
+    progress.active = loadCard;
+  },
+  update: (stage, pct) => {
+    loadCard.update(stage, pct);
+  },
+  finish: () => {
+    loadCard.finish();
+    progress.active = null;
+  },
+  loaded: () => {
+    progress.scenes += 1;
+    document.body.dataset["scenes"] = String(progress.scenes);
+  },
+};
+
+/**
  * Count one naming after an accept on <body> for the end-to-end tests.
  */
 const countNamed = () => {
@@ -788,6 +841,48 @@ const applyNamed = (reply) => {
 async function nameInBackground() {
   try {
     applyNamed(await rpc.call("name_objects", {}, null));
+  } catch (error) {
+    crashFor(error);
+  }
+}
+
+/**
+ * The design file of the current design, exactly what 💾 Save downloads.
+ * @returns {Promise<string>} the design file
+ */
+async function savedDesign() {
+  const result = await app.request("save", {}, null);
+  if (result === null || typeof result.project_json !== "string") {
+    throw new TypeError("save returned no project_json string");
+  } else if (typeof result.project_json === "string") {
+    return result.project_json;
+  } else {
+    throw new Error("unreachable: a save returns its project_json string or not");
+  }
+}
+
+/**
+ * Show what became of a design handed to the browser's storage: a design larger than the storage has room for is not kept, a limit of the browser and no fault of the design, which the right panel names.
+ * @param {import("./store.mjs").KeepOutcome} outcome - kept, full or cleared
+ */
+const showKept = (outcome) => {
+  if (outcome === "full") {
+    app.message =
+      "The browser's storage has no room for this design, so a reload restores the last one that fitted; 💾 Save keeps all of it.";
+    render();
+  } else if (outcome === "kept" || outcome === "cleared") {
+    // Kept, or the app clears itself and starts anew.
+  } else {
+    throw unreachable(outcome);
+  }
+};
+
+/**
+ * Keep the current design in the browser's storage, so a reload or a crash loses nothing. Its save queues in the planner behind the request that changed the design, beside the actions, which never wait for it.
+ */
+async function keepDesign() {
+  try {
+    showKept(store.keep(await savedDesign()));
   } catch (error) {
     crashFor(error);
   }
@@ -1018,6 +1113,20 @@ const loadDesign = async (text) => {
 };
 
 /**
+ * Restore the design the browser keeps by the one path a design file loads by, so it downloads only that design's resorts and terrain; with none kept the app starts empty.
+ */
+const restoreKept = async () => {
+  const text = store.stored();
+  if (text === null) {
+    // Nothing is kept: the app starts empty.
+  } else if (typeof text === "string") {
+    await loadDesign(text);
+  } else {
+    throw unreachable(text);
+  }
+};
+
+/**
  * Load the next natural range beyond a clicked edge of the loaded terrain, while the work card shows its download, and derive the design on the grown terrain.
  * @param {TerrainEdge} edge - the clicked edge
  */
@@ -1140,7 +1249,7 @@ const pressLiftButton = (type) => {
 };
 
 /**
- * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, discarding all proposals); declining changes nothing. ↩️ Undo still reverts a confirmed one.
+ * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, discarding all proposals, clearing the app); declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
  * @param {string} question - the question
  * @param {() => void} action - the action
  */
@@ -1154,6 +1263,16 @@ const whenConfirmed = (question, action) => {
     throw new Error("unreachable: the user confirms or declines");
   }
 };
+
+/**
+ * Empty the app to its start once the user confirms: the browser forgets the kept design and the page starts anew with nothing loaded. 🗑️ Clear and the crash screen's 🗑️ Start empty both do it, so a kept design that cannot load never locks the app.
+ */
+function clearApp() {
+  whenConfirmed("Clear the design and start the app empty, with nothing loaded?", () => {
+    store.forget();
+    location.reload();
+  });
+}
 
 /**
  * Select one slope or lift and close any open edit: what a click on it on the map does, and a click on its name in the summary.
@@ -1229,15 +1348,11 @@ function createActions() {
     save: () => {
       run(async () => {
         leaveSki();
-        const result = await app.request("save", {}, null);
-        if (result === null || typeof result.project_json !== "string") {
-          throw new TypeError("save returned no project_json string");
-        } else if (typeof result.project_json === "string") {
-          download(result.project_json);
-        } else {
-          throw new Error("unreachable: a save returns its project_json string or not");
-        }
+        download(await savedDesign());
       });
+    },
+    clear: () => {
+      clearApp();
     },
     select: (id) => {
       run(() => {
@@ -1518,7 +1633,7 @@ const pinVersion = async () => {
 };
 
 /**
- * Boot the planner, the map and the search data, then wire the input.
+ * Boot the planner, the map and the search data, wire the input, then restore the design the browser keeps.
  */
 const boot = async () => {
   requireOwnPage();
@@ -1545,16 +1660,18 @@ const boot = async () => {
       render();
     },
     freePadding: () => view.freePadding(),
-    grade: (earthwork) => {
-      void crashing(terrain.grade(earthwork));
-      view.gradeTerrain(earthwork !== null);
+    grade: (ground) => {
+      void crashing(terrain.grade(ground));
+      view.gradeTerrain(ground !== null);
     },
     landscape: createSceneLandscape(view, {
-      enter: async (lanes) => crashing(terrain.enter(lanes)),
+      enter: async () => crashing(terrain.enter()),
+      lay: async (lanes) => crashing(terrain.lay(lanes)),
       leave: async () => crashing(terrain.leave()),
       trees: async (lon, lat) => crashing(terrain.trees(lon, lat)),
       laid: countLandscape,
     }),
+    loading: sceneLoading,
   });
   await terrain.init(pinned.dem, pinned.areas);
   app.index = parseIndex(await downloadJson({ url: `${pinned.areas}index.json`, onBytes: ignoreBytes, onSlow }));
@@ -1567,11 +1684,9 @@ const boot = async () => {
     ui.sidebar = createSidebar(app);
     loadCard.finish();
     progress.active = null;
-    render();
-    await view.settled();
-    // Map input starts once the first state is drawn, so it never picks against features not drawn yet.
+    // The boot ends in its first action, the restore of the kept design: map input is ignored while it runs and held until its result is drawn, so it never picks against features not drawn yet.
     routeMapEvents(view.map);
-    countDone();
+    await runAction(restoreKept);
   } else {
     throw new Error("unreachable: boot answers with a state or without");
   }

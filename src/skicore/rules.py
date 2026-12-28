@@ -23,7 +23,7 @@ from skicore.constants import (
 )
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.jsonvalue import Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
+from skicore.jsonvalue import JSON_VALUE, Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
 from skicore.kinds import (
     CARRIER,
     COMPASS_ORDER,
@@ -31,6 +31,7 @@ from skicore.kinds import (
     PROFILES,
     RANGE_MEASURES,
     RUN_CLASS_ORDER,
+    SHUTTLES,
     SITE_RANKED,
     SITE_TWO_SIDED,
     Carrier,
@@ -82,17 +83,6 @@ class Ranges:
 
 
 @dataclass(frozen=True)
-class Pct5:
-    """Five percentiles of a learned distribution."""
-
-    p1: float
-    p10: float
-    p50: float
-    p90: float
-    p99: float
-
-
-@dataclass(frozen=True)
 class Interval:
     """The learned interval between a circulating lift's carriers: a headway plus a boarding time per person."""
 
@@ -112,8 +102,7 @@ class LiftRules:
     extreme: Ranges
     overshoot_max: float  # how far the ground under the line may rise above the top station, m
     counter_max: float  # the ground's largest cumulative descent along the line from bottom to top, m
-    capacity: Pct5  # of the published capacities; p1 to p99 is the range an edit may set on a circulating lift
-    speed: float  # mean travel speed between the stations: inclined length over the published ride time, m/s
+    capacity: float | None  # the median published capacity, pph; None for a shuttle, whose data is never read
     n: int
     share: float | None  # among serious lifts (chairlift, gondola, aerial tram); None for the surface lift
     interval: Interval | None  # exactly the interval carrier types have one
@@ -171,13 +160,6 @@ class Commonness:
     lifts_per_km2: float  # median over the same domains of their lift count per skiable area, per km2
     purpose: Mapping[str, float]  # per purpose profile: its smoothed share of real lifts, relative to the commonest
     top_classes: float  # median number of run classes a real lift's top serves
-
-
-@dataclass(frozen=True)
-class TramRules:
-    """Aerial-tram dwell time at the stations."""
-
-    dwell_s: float
 
 
 @dataclass(frozen=True)
@@ -306,7 +288,6 @@ class Rules:
     lifts: Mapping[LiftType, LiftRules]
     commonness: Commonness
     sites: SiteRules
-    tram: TramRules
     hubs: HubRules
     calibration: Calibration
 
@@ -350,12 +331,6 @@ def _pair(*, v: Json, where: str) -> tuple[float, float]:
     return lo, hi
 
 
-def _ordered(*, values: tuple[float, ...], where: str) -> None:
-    """Percentiles of one distribution of positive quantities: positive and non-decreasing."""
-    _need(ok=values[0] > 0, where=where, rule="percentiles must be positive")
-    _need(ok=list(values) == sorted(values), where=where, rule="percentiles must not decrease")
-
-
 def _run_rules(*, r: dict[str, Json], where: str) -> RunRules:
     out = RunRules(
         target=_f(v=r["target"], where=f"{where}.target"),
@@ -395,8 +370,21 @@ def _ranges(*, r: dict[str, Json], where: str) -> tuple[Ranges, Ranges]:
     return typical, extreme
 
 
+def _opt_capacity(*, v: Json, t: LiftType, where: str) -> float | None:
+    """A type's median published capacity, positive; none for a shuttle, whose published capacity is never read."""
+    shuttles = t in SHUTTLES
+    _need(ok=(v is None) == shuttles, where=where, rule="exactly a circulating type has one")
+    if v is None:
+        return None
+    elif isinstance(v, JSON_VALUE):
+        value = _f(v=v, where=where)
+        _need(ok=value > 0, where=where, rule="a capacity is positive")
+        return value
+    else:
+        assert_never(v)
+
+
 def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
-    cap = _obj(v=r["capacity"], keys=frozenset({"p1", "p10", "p50", "p90", "p99"}), where=f"{where}.capacity")
     share = r["share"]
     _need(ok=(share is None) == (t not in GENERATABLE), where=f"{where}.share", rule="exactly generated types have one")
     interval = r["interval"]
@@ -427,16 +415,12 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
         extreme=extreme,
         overshoot_max=_f(v=r["overshoot_max"], where=f"{where}.overshoot_max"),
         counter_max=_f(v=r["counter_max"], where=f"{where}.counter_max"),
-        capacity=Pct5(**{k: _f(v=cap[k], where=f"{where}.capacity.{k}") for k in ("p1", "p10", "p50", "p90", "p99")}),
-        speed=_f(v=r["speed"], where=f"{where}.speed"),
+        capacity=_opt_capacity(v=r["capacity"], t=t, where=f"{where}.capacity"),
         n=_i(v=r["n"], where=f"{where}.n"),
         share=share_v,
         interval=interval_v,
     )
-    c = out.capacity
-    _ordered(values=(c.p1, c.p10, c.p50, c.p90, c.p99), where=f"{where}.capacity")
     _need(ok=out.counter_max >= 0, where=f"{where}.counter_max", rule="a cumulative descent is non-negative")
-    _need(ok=out.speed > 0, where=f"{where}.speed", rule="a speed is positive")
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")
     _need(ok=out.share is None or 0 <= out.share <= 1, where=f"{where}.share", rule="a share lies in [0, 1]")
     return out
@@ -450,7 +434,11 @@ def _interval(*, v: Json, where: str) -> Interval:
         n=_i(v=d["n"], where=f"{where}.n"),
         objective=_s(v=d["objective"], where=f"{where}.objective"),
     )
-    _need(ok=out.headway_s > 0 and out.per_person_s > 0, where=where, rule="headway and boarding time are positive")
+    _need(
+        ok=out.headway_s > 0 and out.per_person_s >= 0,
+        where=where,
+        rule="the headway is positive and the boarding time per person not negative, none for one carrier size",
+    )
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")
     return out
 
@@ -655,13 +643,6 @@ def _purpose(*, v: Json) -> Mapping[str, float]:
     return MappingProxyType(out)
 
 
-def _tram(*, v: Json) -> TramRules:
-    tram = _obj(v=v, keys=frozenset({"dwell_s"}), where="tram")
-    out = TramRules(dwell_s=_f(v=tram["dwell_s"], where="tram.dwell_s"))
-    _need(ok=out.dwell_s >= 0, where="tram.dwell_s", rule="must not be negative")
-    return out
-
-
 def _hubs(*, v: Json) -> HubRules:
     hubs = _obj(v=v, keys=frozenset(f.name for f in fields(HubRules)), where="hubs")
     h = HubRules(**{k: _f(v=hubs[k], where=f"hubs.{k}") for k in hubs})
@@ -712,7 +693,6 @@ def load_rules(*, text: str) -> Rules:
         lifts=lifts,
         commonness=commonness,
         sites=_sites(v=d["sites"]),
-        tram=_tram(v=d["tram"]),
         hubs=hubs,
         calibration=_calibration(v=d["calibration"], runs=runs),
     )

@@ -15,17 +15,28 @@ import {
   localRow,
   openApp,
   project,
+  sceneCount,
   searchAndLoad,
   viewAndSettle,
   waitCameraRest,
   waitNamed,
+  waitScenes,
 } from "./helpers.mjs";
 import { expect, test } from "@playwright/test";
 import { itemAt, present } from "../../../docs/js/strict.mjs";
 import { LIFT_NAME } from "../../../docs/js/planner.mjs";
-import { carrierAt, carrierPlaces, distanceBetween, metresBetween, pointAt, turn } from "../../../docs/js/ski.mjs";
-import { HALL_M, hallRoofAt, tramWaitM } from "../../../docs/js/meshes.mjs";
-import { SPEEDS } from "../../../docs/js/skier.mjs";
+import {
+  boardAt,
+  carrierAt,
+  carrierPlaces,
+  countdownOf,
+  distanceBetween,
+  metresBetween,
+  pointAt,
+  turn,
+} from "../../../docs/js/ski.mjs";
+import { HALL_M, TRAM_WAIT_BEHIND_M, hallRoofAt } from "../../../docs/js/meshes.mjs";
+import { SPEEDS, countdownLine } from "../../../docs/js/skier.mjs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
@@ -37,6 +48,10 @@ const SKIING_MS = 4000;
 const LEFT_NEAR_M = 1;
 // A key is held this long, ms.
 const HOLD_MS = 1000;
+// One press of forward pushes a slower skier straight to a surface lift's line speed, the planner's push speed, m/s, read this near it, and the view is read this soon after a press, ms.
+const PUSH_M_S = 3;
+const PUSH_NEAR_M_S = 0.5;
+const PUSH_READ_MS = 100;
 // A frame of the simulator never takes longer, ms, and the frames are timed over this long, ms.
 const FRAME_MS = 200;
 const TIMED_MS = 5000;
@@ -179,14 +194,16 @@ const skierNow = async (page) =>
   );
 
 /**
- * Start the skier at the first lift's bottom station.
+ * Start the skier at the first lift's bottom station and wait until its scene has loaded behind the loading screen.
  * @param {Page} page - the app page
  * @returns {Promise<{name: string, lon: number, lat: number}>} the lift's name and its bottom's position
  */
 const startAtLiftBottom = async (page) => {
   await enterMode(page, "🏂 Ski");
   const bottom = await liftBottom(page);
+  const scenes = await sceneCount(page);
   await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
+  await waitScenes(page, scenes + 1);
   await waitCameraRest(page);
   return bottom;
 };
@@ -301,6 +318,66 @@ test("the ski simulator draws only in its mode, and leaving it shows the map whe
   await expectHealthy(page, errors);
 });
 
+/**
+ * Every place of the guest, one per frame, while the loading screen shows, until it is gone.
+ * @param {Page} page - the app page
+ * @returns {Promise<number[][]>} the guest's places, lon, lat and height
+ */
+const placesWhileLoading = async (page) =>
+  page.evaluate(async () => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    const card = document.querySelector("#loading");
+    if (!(card instanceof HTMLElement)) {
+      throw new TypeError("the page has a loading card");
+    } else if (card instanceof HTMLElement) {
+      /** @type {number[][]} */
+      const places = [];
+      await new Promise((resolve) => {
+        const poll = () => {
+          if (card.hidden) {
+            resolve(places);
+          } else if (!card.hidden) {
+            places.push([...harnessApp.skier.skier().at]);
+            requestAnimationFrame(poll);
+          } else {
+            throw new Error("unreachable: the loading card shows or not");
+          }
+        };
+        poll();
+      });
+      return places;
+    } else {
+      throw new Error("unreachable: the page has a loading card or not");
+    }
+  });
+
+test("a loading screen covers the start of the scene, the guest stands still behind it with forward held, and moves once it is gone", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🏂 Ski");
+  const bottom = await liftBottom(page);
+  const scenes = await sceneCount(page);
+  await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
+  await expect(page.locator("#loading")).toBeVisible();
+  await page.keyboard.down("KeyW");
+  const places = await placesWhileLoading(page);
+  await page.keyboard.up("KeyW");
+  expect(places.length).toBeGreaterThan(0);
+  for (const place of places) {
+    expect(place).toEqual(itemAt(places, 0));
+  }
+  await waitScenes(page, scenes + 1);
+  await expect(page.locator("#loading")).toBeHidden();
+  await waitCameraRest(page);
+  const before = await skierNow(page);
+  await holdKey(page, "KeyW");
+  const after = await skierNow(page);
+  expect(distanceBetween(before.at, after.at)).toBeGreaterThan(0);
+  await expectHealthy(page, errors);
+});
+
 test("left and right only turn the skier, forward pushes it on, backward brakes it to a stop, and it never turns on its own", async ({
   page,
 }) => {
@@ -320,9 +397,11 @@ test("left and right only turn the skier, forward pushes it on, backward brakes 
   expect(left.heading).toBeLessThan(right.heading);
   expect(left.at).toEqual(start.at);
   await page.keyboard.up("KeyS");
-  await holdKey(page, "KeyW");
+  // One press from rest pushes the skier straight to a surface lift's line speed.
+  await page.keyboard.press("KeyW");
+  await pause(page, PUSH_READ_MS);
   const pushed = await skierNow(page);
-  expect(pushed.velocity).toBeGreaterThan(0);
+  expect(Math.abs(pushed.velocity - PUSH_M_S)).toBeLessThan(PUSH_NEAR_M_S);
   expect(pushed.heading).toBe(left.heading);
   await holdKey(page, "ArrowDown");
   await holdKey(page, "KeyS");
@@ -395,6 +474,24 @@ test("leaving the ski simulator while riding clears its card and every layer it 
   await expectHealthy(page, errors);
 });
 
+test("a search while skiing leaves the ski simulator first and loads the resort it finds", async ({ page }) => {
+  // Regression: a search while skiing loaded new terrain under the running scene and crashed with "Source dem already exists".
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const before = (await appState(page)).resort_ids;
+  await startAtLiftBottom(page);
+  await expect(page.locator("#panel-body")).toContainText("Ski as a guest");
+  await searchAndLoad(page, ZUGSPITZE);
+  await expect(page.locator("#panel-body")).not.toContainText("Ski as a guest");
+  await expect(page.locator("#ski-controls")).toBeHidden();
+  expect(await skiLayerIds(page)).toEqual([]);
+  expect(await sceneStyleIds(page)).toEqual([]);
+  const after = (await appState(page)).resort_ids;
+  expect(after).toEqual(expect.arrayContaining(before));
+  expect(after).toHaveLength(before.length + 1);
+  await expectHealthy(page, errors);
+});
+
 /**
  * An element an array search found.
  * @template T
@@ -423,6 +520,90 @@ const liftOf = (state, id) =>
     state.lifts.find((lift) => lift.id === id),
     `the lift ${id}`,
   );
+
+/**
+ * Start the skier at a node and wait until its scene has loaded behind the loading screen.
+ * @param {Page} page - the app page
+ * @param {PlannerNode} node - the node
+ */
+const startAtNode = async (page, node) => {
+  await enterMode(page, "🏂 Ski");
+  const scenes = await sceneCount(page);
+  await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
+  await waitScenes(page, scenes + 1);
+  await waitCameraRest(page);
+};
+
+/**
+ * How many boarding buttons near the guest offer a lift in one direction, once the scene has settled.
+ * @param {Page} page - the app page
+ * @param {string} name - the lift's name
+ * @param {string} arrow - its direction, ↑ or ↓
+ * @returns {Promise<number>} the buttons
+ */
+const offered = async (page, name, arrow) => {
+  await pause(page, HOLD_MS);
+  const texts = await page.locator("#ski-boards button").allTextContents();
+  return texts.filter((text) => text.includes(name) && text.includes(arrow)).length;
+};
+
+/**
+ * Set a lift to ride down or not with its rides-down checkbox in ✏️ Edit, the map outside every mode.
+ * @param {Page} page - the app page
+ * @param {PlannerLift} lift - the lift
+ * @param {boolean} down - whether it rides down
+ */
+const setRidesDown = async (page, lift, down) => {
+  const [lon, lat] = itemAt(lift.cable, Math.max(1, Math.round(lift.cable.length * 0.1)));
+  await act(page, async () => clickAt(page, await project(page, lon, lat)));
+  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+  await page.locator(".edit-rides-down").setChecked(down);
+  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
+  expect(liftOf(await appState(page), lift.id).rides_down).toBe(down);
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+};
+
+test("a lift boards going down at its top exactly while ✏️ Edit sets it to ride down, and always going up at its bottom", async ({
+  page,
+}) => {
+  // Regression (owner): a chairlift set to ride down offered no boarding down at its top in 🏂 Ski.
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const run = itemAt(
+    [...(await appState(page)).slopes].toSorted((a, b) => b.stats.length - a.stats.length),
+    0,
+  );
+  const [topLon, topLat] = itemAt(run.coords, 0);
+  const [endLon, endLat] = itemAt(run.coords, -1);
+  const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
+  await act(page, async () => clickAt(page, await project(page, topLon, topLat)));
+  await act(page, async () => clickAt(page, await project(page, endLon, endLat)));
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
+  const state = await appState(page);
+  const chair = found(
+    state.lifts.find((lift) => !before.has(lift.id)),
+    "the placed chairlift",
+  );
+  const nodes = new Map(state.nodes.map((node) => [node.id, node]));
+  const top = found(nodes.get(chair.top), "its top");
+  const bottom = found(nodes.get(chair.bottom), "its bottom");
+  // Placed, it rides up only until ✏️ Edit sets it to ride down.
+  expect(chair.rides_down).toBe(false);
+  for (const down of [true, false]) {
+    await setRidesDown(page, chair, down);
+    await startAtNode(page, top);
+    expect(await offered(page, chair.name, "↓")).toBe(Number(down));
+    await enterMode(page, "🏂 Ski");
+    await waitCameraRest(page);
+    await startAtNode(page, bottom);
+    expect(await offered(page, chair.name, "↑")).toBeGreaterThan(0);
+    await enterMode(page, "🏂 Ski");
+    await waitCameraRest(page);
+  }
+  await expectHealthy(page, errors);
+});
 
 // The Ischgl aerial tram the shuttle boarding is tested on, from the local data build; the simulator runs at its fastest while the guest waits and rides, the ride is read this often, ms, and a guest in its cabin or waiting behind it stands this near the cabin's floor or its waiting place in plan, m.
 const ISCHGL = "Ischgl/Samnaun – Silvretta Arena";
@@ -532,7 +713,7 @@ const expectNextCabin = ({ ride, boarded, samples, off }) => {
     } else if (!hasDocked) {
       // The guest waits on the hall's snow just behind where its cabin docks, and no cabin stands at the station meanwhile.
       const dock = distanceBetween(where.at, carrierAt(lift, { s: station, strand: ride.strand }).at);
-      expect(Math.abs(dock - tramWaitM(lift.seats))).toBeLessThan(IN_CABIN_M);
+      expect(Math.abs(dock - TRAM_WAIT_BEHIND_M)).toBeLessThan(IN_CABIN_M);
       expect(cabins.some((place) => Math.abs(place.s - station) < IN_CABIN_M)).toBe(false);
     } else {
       throw new Error("unreachable: the guest's cabin has docked or not");
@@ -610,6 +791,281 @@ test("a guest boarding an aerial tram at its bottom or its top rides the next ca
   await page.keyboard.up("KeyS");
   expectNextCabin(other);
   expect(other.ride.strand).toBe(-upward.ride.strand);
+  await expectHealthy(page, errors);
+});
+
+// The Zugspitze fixture's chairlift and aerial tram the countdowns are read on; each start is viewed from this zoom, a chair is boarded once the next one leaves at least this share of their gap later, so the guest waits several whole seconds, and the ride is shown once its carrier has been under way this long, s.
+const COUNTDOWN_CHAIR = "Sonnenkar";
+const COUNTDOWN_TRAM = "Zugspitz-Gletscherbahn";
+const START_ZOOM = 15;
+const JUST_LEFT = 0.75;
+const UNDER_WAY_S = 1;
+// A drawn frame is read shrunk to this many pixels a side; the colour values of a frame that shows the scene spread by more than this, out of 255, where a cleared view or one a single roof fills hardly spread at all.
+const FRAME_PX = 32;
+const SCENE_SPREAD = 15;
+
+/**
+ * A reading at one frame the map draws: the simulated clock, when the ride's carrier departs and the panel's countdown text, both none while the guest skis, how high the camera stands above the shown ground, m, and how far the frame's colour values spread, their standard deviation out of 255.
+ * @typedef {{clock: number, departs: number | null, text: string | null, clearance: number, spread: number}} CountdownNow
+ */
+
+/**
+ * The panel's ride countdown, the simulated clock it shows it at and the view, read at once as the map draws its next frame, while that frame's pixels are still there to read.
+ * @param {Page} page - the app page
+ * @returns {Promise<CountdownNow>} the reading
+ */
+const countdownNow = async (page) =>
+  page.evaluate(
+    async (px) =>
+      /** @type {Promise<CountdownNow>} */ (
+        new Promise((resolve) => {
+          const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+          const { map } = harnessApp.view;
+          // How far the colour values of the frame, shrunk to a few pixels, spread.
+          const spreadOf = () => {
+            const small = Object.assign(document.createElement("canvas"), { width: px, height: px });
+            const context = small.getContext("2d");
+            if (context === null) {
+              throw new Error("a canvas has its 2D context");
+            } else if (typeof context === "object") {
+              context.drawImage(map.getCanvas(), 0, 0, px, px);
+              const { data } = context.getImageData(0, 0, px, px);
+              // Every pixel's red, green and blue, without its alpha.
+              const light = [...data].filter((_value, k) => k % 4 !== 3);
+              const mean = light.reduce((sum, value) => sum + value / light.length, 0);
+              return Math.sqrt(light.reduce((sum, value) => sum + (value - mean) ** 2 / light.length, 0));
+            } else {
+              throw new Error("unreachable: a canvas has its 2D context or not");
+            }
+          };
+          // How high the camera stands above the ground the map draws under it.
+          const clearanceOf = (/** @type {[number, number, number] | null} */ eye) => {
+            if (eye === null) {
+              throw new Error("the camera has a point");
+            } else if (Array.isArray(eye)) {
+              const [lng, lat, z] = eye;
+              return z - Number(map.queryTerrainElevation({ lng, lat }));
+            } else {
+              throw new Error("unreachable: the camera has a point or not");
+            }
+          };
+          map.once("render", () => {
+            const { clock, ride, eye } = harnessApp.skier.riding();
+            const line = document.querySelector("#panel-body .ski-countdown");
+            const view = { clearance: clearanceOf(eye), spread: spreadOf() };
+            if (ride === null) {
+              resolve({ clock, departs: null, text: null, ...view });
+            } else if (line === null) {
+              resolve({ clock, departs: ride.departs, text: null, ...view });
+            } else if (typeof line === "object") {
+              resolve({ clock, departs: ride.departs, text: line.textContent, ...view });
+            } else {
+              throw new Error("unreachable: the guest rides or not, and the panel shows a countdown or not");
+            }
+          });
+          map.triggerRepaint();
+        })
+      ),
+    FRAME_PX,
+  );
+
+/**
+ * Check that every frame of a ride shows the scene from above the shown ground: the camera stands over the snow, and the frame is no cleared view and none a station's roof fills, whose colours hardly spread.
+ * @param {{ride: Ride, readings: CountdownNow[]}} trip - the ride and the readings on it
+ */
+const expectSceneInView = ({ ride, readings }) => {
+  expect(readings.length).toBeGreaterThan(0);
+  for (const now of readings) {
+    const when = `${(now.clock - ride.departs).toFixed(1)} s from the departure`;
+    expect(now.clearance, when).toBeGreaterThan(0);
+    expect(now.spread, when).toBeGreaterThan(SCENE_SPREAD);
+  }
+};
+
+/**
+ * Start the guest at a node in 🏂 Ski, with the node in view.
+ * @param {Page} page - the app page
+ * @param {PlannerNode} node - the node
+ */
+const startAtNode = async (page, node) => {
+  await viewAndSettle(page, { center: [node.lon, node.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
+  await enterMode(page, "🏂 Ski");
+  await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
+  await waitCameraRest(page);
+};
+
+/**
+ * The node of the state with an id.
+ * @param {PlannerState} state - the state
+ * @param {string} id - the node id
+ * @returns {PlannerNode} the node
+ */
+const nodeOf = (state, id) =>
+  found(
+    state.nodes.find((node) => node.id === id),
+    `the node ${id}`,
+  );
+
+/**
+ * Board a lift by its button, and read the panel's countdown every poll until the guest has stepped off or a reading meets a condition; the page is shot once just after boarding and once the carrier is under way.
+ * @param {Page} page - the app page
+ * @param {{name: string, arrow: string, until: (ride: Ride, now: CountdownNow) => boolean, shot: string}} how - the lift's name, the button's arrow, when to stop reading, and the path prefix of the screenshots
+ * @returns {Promise<{ride: Ride, boarded: number, readings: CountdownNow[]}>} the ride, the clock it boarded at and every reading on it
+ */
+const rideCounting = async (page, { name, arrow, until, shot }) => {
+  await page.locator("#ski-boards button", { hasText: name }).filter({ hasText: arrow }).first().click();
+  const first = await rideNow(page);
+  const ride = present(first.ride, "the ride");
+  await page.screenshot({ path: `${shot}-waiting.png` });
+  /** @type {CountdownNow[]} */
+  const readings = [];
+  const shots = new Set();
+  await expect
+    .poll(
+      async () => {
+        const now = await countdownNow(page);
+        readings.push(now);
+        const isUnderWay = now.departs !== null && now.clock > now.departs + UNDER_WAY_S && !shots.has("riding");
+        if (isUnderWay) {
+          shots.add("riding");
+          await page.screenshot({ path: `${shot}-riding.png` });
+        } else if (!isUnderWay) {
+          // Shot already, or still waiting.
+        } else {
+          throw new Error("unreachable: the carrier is under way or not");
+        }
+        return now.departs === null || until(ride, now);
+      },
+      { intervals: [RIDE_POLL_MS], timeout: 300_000 },
+    )
+    .toBe(true);
+  return { ride, boarded: first.clock, readings: readings.filter((now) => now.departs === ride.departs) };
+};
+
+/**
+ * Whether numbers never rise from one to the next.
+ * @param {number[]} values - the numbers in order
+ * @returns {boolean} true where none is greater than the one before it
+ */
+const neverRises = (values) => values.slice(1).every((value, k) => value <= itemAt(values, k));
+
+/**
+ * A ride read to its end.
+ * @returns {boolean} false: no reading ends it early
+ */
+const toTheEnd = () => false;
+
+/**
+ * Check what the panel showed on a ride: at every reading the countdown of the ride at that reading's clock, first to the departure and then to the arrival, each in whole seconds that never rise.
+ * @param {Ride} ride - the ride
+ * @param {CountdownNow[]} readings - the readings on it
+ * @returns {{departure: number[], arrival: number[]}} the whole seconds shown to each, in order
+ */
+const expectCountdowns = (ride, readings) => {
+  for (const now of readings) {
+    expect(now.text).toBe(countdownLine(ride, now.clock));
+  }
+  const counted = readings.map((now) => countdownOf(ride, now.clock));
+  const shown = (/** @type {"departure" | "arrival"} */ to) =>
+    counted.filter((countdown) => countdown.to === to).map((countdown) => Math.round(countdown.seconds));
+  const [departure, arrival] = [shown("departure"), shown("arrival")];
+  expect(neverRises(departure)).toBe(true);
+  expect(neverRises(arrival)).toBe(true);
+  expect(counted.findIndex((countdown) => countdown.to === "arrival")).toBe(departure.length);
+  return { departure, arrival };
+};
+
+/**
+ * Wait until the next chair leaves a chairlift's bottom at least a while later, just after one has left.
+ * @param {Page} page - the app page
+ * @param {import("../../../docs/js/ski.mjs").SkiLift} lift - the chairlift
+ * @param {number} wait - the least wait, s
+ */
+const waitJustAfterAChair = async (page, lift, wait) => {
+  await expect
+    .poll(
+      async () => {
+        const { clock } = await rideNow(page);
+        return boardAt(lift, { down: false, clock }).departs - clock;
+      },
+      { intervals: [RIDE_POLL_MS / 10], timeout: 60_000 },
+    )
+    .toBeGreaterThan(wait);
+};
+
+/**
+ * Ride a chairlift up from its bottom, boarding by its button just after a chair has left, braking throughout so the guest stays at the station, and check the countdowns at real time: to the departure over several whole seconds, then to the arrival.
+ * @param {Page} page - the app page
+ * @param {{state: PlannerState, chair: PlannerLift, shot: string}} where - the state, the chairlift and the screenshots' path prefix
+ */
+const expectChairCountdowns = async (page, { state, chair, shot }) => {
+  // A first boarding tells the chairlift's carriers; the guest leaves at once and starts at its bottom again.
+  await startAtNode(page, nodeOf(state, chair.bottom));
+  await page.locator("#ski-boards button", { hasText: chair.name }).first().click();
+  const { lift } = present((await rideNow(page)).ride, "the first chair ride");
+  await enterMode(page, "🏂 Ski");
+  await startAtNode(page, nodeOf(state, chair.bottom));
+  await page.keyboard.down("KeyS");
+  const up = countdownOf({ lift, down: false, strand: 1, departs: 0 }, 0).seconds;
+  const wait = (JUST_LEFT * 2 * up) / present(lift.carrier_count, "the chairlift's carrier count");
+  expect(wait).toBeGreaterThan(2);
+  await waitJustAfterAChair(page, lift, wait);
+  const seated = await rideCounting(page, {
+    name: chair.name,
+    arrow: "↑",
+    until: (ride, now) => now.clock > ride.departs + 2 * UNDER_WAY_S,
+    shot,
+  });
+  await page.keyboard.up("KeyS");
+  const shown = expectCountdowns(seated.ride, seated.readings);
+  expect(new Set(shown.departure).size).toBeGreaterThan(1);
+  expect(new Set(shown.arrival).size).toBeGreaterThan(1);
+  await enterMode(page, "🏂 Ski");
+};
+
+test("while a guest waits for a chairlift or an aerial tram and rides it, the panel counts down in whole seconds to its departure and then to its arrival, and riding the tram both ways shows the scene from above the snow", async ({
+  page,
+}, info) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, ZUGSPITZE);
+  const state = await appState(page);
+  const chair = found(
+    state.lifts.find((lift) => lift.name === COUNTDOWN_CHAIR),
+    "the chairlift",
+  );
+  const tram = found(
+    state.lifts.find((lift) => lift.name === COUNTDOWN_TRAM),
+    "the aerial tram",
+  );
+  expect([chair.type, tram.type]).toEqual(["chairlift", "aerial_tram"]);
+  await expectChairCountdowns(page, { state, chair, shot: info.outputPath("countdown-chair") });
+  // Up the tram whenever its cabin comes, then at once down in the cabin it came in, which stands at the top for its dwell, braking throughout at the fastest speed.
+  await startAtNode(page, nodeOf(state, tram.bottom));
+  await speedTo(page, FASTEST);
+  await page.keyboard.down("KeyS");
+  const upward = await rideCounting(page, {
+    name: tram.name,
+    arrow: "↑",
+    until: toTheEnd,
+    shot: info.outputPath("countdown-tram-up"),
+  });
+  const downward = await rideCounting(page, {
+    name: tram.name,
+    arrow: "↓",
+    until: toTheEnd,
+    shot: info.outputPath("countdown-tram-down"),
+  });
+  await page.keyboard.up("KeyS");
+  // Regression: a camera following the cabin out of the top hall stood over the hall's roof, which filled the whole view.
+  expectSceneInView(upward);
+  expectSceneInView(downward);
+  expect(new Set(expectCountdowns(upward.ride, upward.readings).arrival).size).toBeGreaterThan(1);
+  const shown = expectCountdowns(downward.ride, downward.readings);
+  expect(downward.ride.departs - downward.boarded).toBeLessThanOrEqual(
+    present(downward.ride.lift.dwell, "the tram's dwell"),
+  );
+  expect(new Set(shown.departure).size).toBeGreaterThan(1);
+  expect(new Set(shown.arrival).size).toBeGreaterThan(1);
   await expectHealthy(page, errors);
 });
 
@@ -728,6 +1184,41 @@ const forkNodes = (state) =>
         slope.coords.slice(0, -1).some((point) => distanceBetween([node.lon, node.lat, node.z], point) < LEAVES_M),
       ).length > 1,
   );
+
+// The simulated clock runs at real time within this share either way, frames capped at their longest included.
+const REAL_TIME_NEAR = 0.5;
+
+/**
+ * How fast the simulated clock runs against the real one over a while.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} simulated seconds per real second
+ */
+const clockRate = async (page) =>
+  page.evaluate(async (ms) => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    const [clock, real] = [harnessApp.skier.riding().clock, performance.now()];
+    await new Promise((resolve) => {
+      setTimeout(resolve, ms);
+    });
+    return (harnessApp.skier.riding().clock - clock) / ((performance.now() - real) / 1000);
+  }, HOLD_MS);
+
+// Regression: a guest entering the simulator again kept the speed its last visit was left at, so at ×10 it fell down the mountain before the camera had even reached it.
+test("every entry into the ski simulator runs at real time, whatever speed the last one was left at", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await startAtLiftBottom(page);
+  await speedTo(page, FASTEST);
+  expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
+  await enterMode(page, "🏂 Ski");
+  await waitCameraRest(page);
+  await startAtLiftBottom(page);
+  await expect(page.locator(".ski-speed-value")).toHaveText(REAL_TIME);
+  expect(Math.abs((await clockRate(page)) - 1)).toBeLessThan(REAL_TIME_NEAR);
+  await expectHealthy(page, errors);
+});
 
 // Regression: a signpost stood on the terrain first drawn under it, coarser and not yet graded, so the final terrain buried its boards.
 test("every signpost near the guest stands on the snow drawn under it", async ({ page }) => {
@@ -980,7 +1471,7 @@ test("a 2 km chairlift at the greatest capacity of its type rides with every fra
   );
   const longest = itemAt(frames, -1);
   console.log(
-    `${String(frames.length)} frames riding the 100,000 pph chairlift: median ${itemAt(frames, Math.floor(frames.length / 2)).toFixed(1)} ms, longest ${longest.toFixed(1)} ms`,
+    `${String(frames.length)} frames riding the chairlift at its greatest capacity: median ${itemAt(frames, Math.floor(frames.length / 2)).toFixed(1)} ms, longest ${longest.toFixed(1)} ms`,
   );
   expect(longest).toBeLessThan(FRAME_MS);
   await expectHealthy(page, errors);
@@ -1300,4 +1791,47 @@ test.describe("on a touch screen", () => {
     expect(itemAt(await cameraView(page), 2)).toBeGreaterThan(before);
     await expectHealthy(page, errors);
   });
+});
+
+// Sölden's ski tunnel between the Rettenbach and Tiefenbach glaciers, which the guest passes through as it boards a lift; after passing it stands this near the tunnel's length from where it started, m, and, set off at rest a moment ago, glides on down the run slower than this, m/s.
+const SOELDEN = "Sölden";
+const TUNNEL_OFFER = "Tunnel to the other portal";
+const PASSED_NEAR_M = 80;
+const JUST_OFF_M_S = 2;
+
+test("a guest at a tunnel's portal passes through by its button or number key, as a lift is boarded, to the other portal", async ({
+  page,
+}) => {
+  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
+  test.setTimeout(900_000);
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
+  await loadRow(page, localRow(SOELDEN));
+  const state = await appState(page);
+  const slope = found(
+    state.slopes.find((candidate) => candidate.stats.tunnel !== null),
+    "Sölden's slope through its ski tunnel",
+  );
+  expect(slope.class).toBe("blue");
+  expect(slope.earthwork).toBeNull();
+  const [lon, lat] = itemAt(slope.coords, 0);
+  await enterMode(page, "🏂 Ski");
+  await act(page, async () => clickAt(page, await project(page, lon, lat)));
+  await waitCameraRest(page);
+  const buttons = page.locator("#ski-boards button");
+  await expect(buttons.filter({ hasText: TUNNEL_OFFER })).toHaveCount(1);
+  const before = await skierNow(page);
+  const index = (await buttons.allTextContents()).findIndex((text) => text.includes(TUNNEL_OFFER));
+  await page.keyboard.press(`Digit${String(index + 1)}`);
+  await expect(buttons.filter({ hasText: TUNNEL_OFFER })).toHaveCount(1);
+  const after = await skierNow(page);
+  const passed = distanceBetween(before.at, after.at);
+  expect(Math.abs(passed - present(slope.stats.tunnel, "the tunnel's length"))).toBeLessThan(PASSED_NEAR_M);
+  expect(after.velocity).toBeLessThan(JUST_OFF_M_S);
+  // Regression: the guest came out facing along the tunnel's axis and skied straight on off the run where it turns at the portal; it arrives on the run's own snow past the portal, facing down the run, and skis on along it.
+  const panel = page.locator("#panel-body");
+  await expect(panel).toContainText(`Skiing ${slope.name}`);
+  await pause(page, HOLD_MS);
+  await expect(panel).toContainText(`Skiing ${slope.name}`);
+  await expect(panel).not.toContainText("Off-piste");
+  await expectHealthy(page, errors);
 });

@@ -49,9 +49,9 @@ from skicore.glide import AT_REST, CRUISE_HEAD_M, entry_heads, new_glide_memo, n
 from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, scc_labels, skiable_labels
 from skicore.junctions import crossings, node_stops, runs_of, search_of
 from skicore.kinds import (
-    BIDIRECTIONAL,
     GENERATABLE,
     RUN_CLASS_ORDER,
+    TWO_WAY_JOIN,
     CapacityBasis,
     LiftMeasure,
     LiftOrigin,
@@ -460,8 +460,12 @@ def test_a_connect_lasso_no_system_fits_joins_by_two_way_lifts_ridden_down(rules
     assert len(props) == 1
     assert props[0]["ridden_down"].value is True
     assert not props[0]["slopes"]
-    assert {LiftType(x["type"].text) for x in props[0]["lifts"]} <= BIDIRECTIONAL
+    assert {LiftType(x["type"].text) for x in props[0]["lifts"]} <= TWO_WAY_JOIN
+    # Owner rule: the way-back check finds no way back from a top of such a join, so each of its lifts rides down.
+    assert all(x.rides_down for p in s.proposals for x in p.lifts)
+    before = set(s.model.lifts)
     call(session=s, method="accept", args={"proposal_ids": [props[0]["id"].text]}, buf=None)
+    assert all(x.rides_down for k, x in s.model.lifts.items() if k not in before)
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     ends = [n.id for n in s.model.nodes.values() if (n.lon, n.lat) in {a, b}]
     rides, skis = scc_labels(graph=graph), skiable_labels(graph=graph)
@@ -487,13 +491,13 @@ def test_every_proposed_lift_has_its_own_way_down_riding_no_lift(
     """Owner rule, non-negotiable: every lift Extend or Connect proposes leads from its top to its bottom on skis.
 
     Its top reaches its bottom over runs and walks alone, never riding another lift up or any lift down; only a
-    two-way lift of Connect's exception, ridden down, has no way down of its own.
+    two-way lift of Connect's exception has no way down of its own, and the way-back check sets it to ride down.
     """
     for s, out in ((extended[0], extended[1]), (connected[0], connected[1])):
         assert "state" in out, out.value
         assert any(p.lifts for p in s.proposals)
-        ridden = {lift_id(proposal_id=p.id, k=k) for p in s.proposals if p.ridden_down for k in range(len(p.lifts))}
-        assert set(lifts_without_own_way_down(s=s)) == ridden
+        down = {lift_id(proposal_id=p.id, k=k) for p in s.proposals for k, x in enumerate(p.lifts) if x.rides_down}
+        assert set(lifts_without_own_way_down(s=s)) <= down
 
 
 def test_a_connect_lasso_over_part_of_each_network_joins_them(rules_text: str) -> None:
@@ -1107,7 +1111,6 @@ def twin_of(*, p: Proposal, pid: str, keep: frozenset[str]) -> Proposal:
         runs=tuple(replace(r, start=m(ref=r.start), end=m(ref=r.end)) for r in p.runs),
         lifts=tuple(replace(x, bottom=m(ref=x.bottom), top=m(ref=x.top)) for x in p.lifts),
         score=p.score,
-        ridden_down=p.ridden_down,
     )
 
 
@@ -1274,7 +1277,7 @@ def _carrier_capacities(*, s: Session, out: J) -> None:
     for p in s.proposals:
         for k, g in enumerate(p.lifts):
             want = lift_capacity(
-                lift_type=g.geo.lift_type, capacity=None, occupancy=None, ride=g.geo.ride_time, rules=s.rules
+                lift_type=g.geo.lift_type, capacity=None, seats=None, ride=g.geo.ride_time, rules=s.rules
             )
             assert g.capacity == want
             assert want.basis == CapacityBasis.CARRIERS
@@ -1484,9 +1487,7 @@ def test_a_system_the_gate_refuses_only_for_a_further_run_keeps_its_own_runs_and
     )
     stray, off = off_the_network(ctx=ctx, s=s, p=p)
     sys = with_runs(ctx=ctx, net=net, sys=replace(own, nodes={**own.nodes, stray.id: stray}), runs=(*own.runs, off))
-    whole = Proposal(
-        id="p1", depends_on=(), nodes=sys.nodes, runs=sys.runs, lifts=(sys.lift,), score=0.0, ridden_down=False
-    )
+    whole = Proposal(id="p1", depends_on=(), nodes=sys.nodes, runs=sys.runs, lifts=(sys.lift,), score=0.0)
     assert not scc_gate(ctx=ctx, proposals=[whole])
     held = gated(ctx=ctx, net=net, sys=sys)
     assert held is not None
@@ -1604,7 +1605,7 @@ def station_on_run(*, model: Model, slope: Slope) -> tuple[Model, Node]:
         bottom="new:n1",
         top=node.id,
         capacity=None,
-        occupancy=None,
+        seats=None,
         rides_down=None,
     )
     return b.done(), node

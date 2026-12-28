@@ -397,6 +397,76 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
     return d, t, np.sqrt(len2)
 
 
+# The float64 values one row of reach_intervals holds at once, its four segments and every intermediate, rounded up.
+REACH_ROW_VALUES: Final = 64
+
+
+def _empty_where(*, lo: F64, hi: F64, empty: Arr) -> tuple[F64, F64]:
+    """The intervals with every empty one as (inf, -inf), which no minimum of lower or maximum of upper ends sees."""
+    return np.where(empty, np.inf, lo), np.where(empty, -np.inf, hi)
+
+
+def _disc_interval(*, p0: F64, d: F64, c: F64, r: float) -> tuple[F64, F64]:
+    """The parameters t of the points p0 + t d within r of the point c: between the roots of |p0 + t d - c| = r."""
+    w = p0 - c
+    dd = np.sum(d * d, axis=-1)
+    half = np.sum(d * w, axis=-1)
+    disc = half * half - dd * (np.sum(w * w, axis=-1) - r * r)
+    root = np.sqrt(np.maximum(disc, 0.0))
+    return _empty_where(lo=(-half - root) / dd, hi=(-half + root) / dd, empty=disc < 0)
+
+
+def _linear_interval(*, f0: F64, df: F64, lo: F64, hi: F64) -> tuple[F64, F64]:
+    """The parameters t with lo <= f0 + t df <= hi; where f stays constant it holds everywhere or nowhere."""
+    flat = np.abs(df) < TINY
+    safe = np.where(flat, 1.0, df)
+    ta, tb = (lo - f0) / safe, (hi - f0) / safe
+    held = (f0 >= lo) & (f0 <= hi)
+    t_lo = np.where(flat, np.where(held, -np.inf, np.inf), np.minimum(ta, tb))
+    t_hi = np.where(flat, np.where(held, np.inf, -np.inf), np.maximum(ta, tb))
+    return np.asarray(t_lo, dtype=np.float64), np.asarray(t_hi, dtype=np.float64)
+
+
+def _band_interval(*, p0: F64, d: F64, q0: F64, q1: F64, r: float) -> tuple[F64, F64]:
+    """The parameters t of the points p0 + t d within r of the segment q square to it: along q and at most r aside."""
+    e = q1 - q0
+    length = np.hypot(e[:, 0], e[:, 1])
+    u, off = e / length[:, None], p0 - q0
+    a_lo, a_hi = _linear_interval(
+        f0=np.sum(off * u, axis=-1), df=np.sum(d * u, axis=-1), lo=np.zeros(len(d)), hi=length
+    )
+    c_lo, c_hi = _linear_interval(
+        f0=cross2(u=u, v=off), df=cross2(u=u, v=d), lo=np.full(len(d), -r), hi=np.full(len(d), r)
+    )
+    lo, hi = np.maximum(a_lo, c_lo), np.minimum(a_hi, c_hi)
+    return _empty_where(lo=lo, hi=hi, empty=lo > hi)
+
+
+def reach_intervals(*, p0: F64, p1: F64, q0: F64, q1: F64, r: float) -> tuple[F64, F64]:
+    """The part of each segment p within r of its segment q, as the interval of the share t along p, exact.
+
+    The points within r of a segment form a capsule, which is convex, so a line meets it in one interval: the union of
+    its meetings with the discs round q's ends and with the band along q.
+
+    Args:
+        p0: Starts of the segments p, (n, 2), m.
+        p1: Ends of the segments p, (n, 2), each apart from its start.
+        q0: Starts of the segments q, (n, 2).
+        q1: Ends of the segments q, (n, 2), each apart from its start.
+        r: The reach, m.
+
+    Returns:
+        The (n,) lower and upper shares, within [0, 1]; lower above upper where no part of p lies within reach.
+    """
+    d = p1 - p0
+    band_lo, band_hi = _band_interval(p0=p0, d=d, q0=q0, q1=q1, r=r)
+    s_lo, s_hi = _disc_interval(p0=p0, d=d, c=q0, r=r)
+    e_lo, e_hi = _disc_interval(p0=p0, d=d, c=q1, r=r)
+    lo = np.maximum(np.minimum(np.minimum(band_lo, s_lo), e_lo), 0.0)
+    hi = np.minimum(np.maximum(np.maximum(band_hi, s_hi), e_hi), 1.0)
+    return np.asarray(lo, dtype=np.float64), np.asarray(hi, dtype=np.float64)
+
+
 def _foot_interval(*, u0: F64, du: F64) -> tuple[F64, F64]:
     """The parameters along p, in [0, 1], whose foot u0 + t du on q lies inside q."""
     flat = np.abs(du) < TINY  # p is perpendicular to q: its foot never moves

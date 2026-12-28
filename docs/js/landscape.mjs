@@ -1,5 +1,6 @@
 /*
-The dataset's landscape cells: their contract, the masks they hold, the raster tiles of forests and lakes the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform and lift lane.
+The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake.
+The planner's lakes: their basins sunk into the scene's drawn terrain and the flat sheets of their water.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
 import { CHANNEL_MAX, DEGREES_PER_HALF_TURN, METRES_PER_DEGREE, RAD_PER_DEG, XYZ, rgbOf } from "./state.mjs";
@@ -24,26 +25,20 @@ const MASK_BYTES = (MASK_SIDE * MASK_SIDE) / BITS_PER_BYTE;
 const PIXEL_CENTRE = 0.5;
 // The bilinear share of a mask layer on its outline, halfway between a marked and an unmarked pixel centre.
 const OUTLINE_SHARE = 0.5;
-// The mask layers a cell holds, each a deflated, base64 bit mask under its own key: one table entry per layer; OpenStreetMap's forest and wood, and its standing water (lakes, reservoirs and ponds). The tiles paint them in this order, bottom up.
+// The mask layers a cell holds, each a deflated, base64 bit mask under its own key: one table entry per layer; OpenStreetMap's forest and wood, and its standing water (lakes, reservoirs and ponds), which the planner shapes into lakes.
 const MASK_LAYERS = Object.freeze(/** @type {const} */ (["forest", "water"]));
 // The dataset holds no buildings and no roads: a cell is its name, its bounds and its masks, nothing else.
 const CELL_KEYS = Object.freeze(["cell", "bbox", ...MASK_LAYERS]);
 // A row of landscape.json is [cell, box]; a box is [w, s, e, n].
 const INDEX_FIELDS = 2;
 const BOX_SIZE = 4;
-// CHOICE rendering: the ski scene draws the forest floor dark under its trees and lakes as a flat sheet of blue-grey winter ice; each paint is a colour and the opacity of a pixel it covers whole. The scene's sky light and sun lay a white veil over everything on the snow, so ice is painted darker than it shows, and an opaque paint keeps it apart from the groomed snow's own blue-grey.
-const PAINT = Object.freeze({
-  forest: { hex: "#2b4232", alpha: 0.85 },
-  water: { hex: "#557fa3", alpha: 1 },
-});
-// CHOICE rendering: the scene's landscape tiles are drawn this deep, about 0.4 m per pixel in the Alps, so a shore or a forest's edge stays crisp at the guest's feet.
+// CHOICE rendering: the ski scene draws the forest floor dark under its trees, this colour at this opacity where the forest covers a pixel whole.
+const FOREST_FLOOR = Object.freeze({ hex: "#2b4232", alpha: 0.85 });
+// CHOICE rendering: the scene's landscape tiles are drawn this deep, about 0.4 m per pixel in the Alps, so a forest's edge stays crisp at the guest's feet.
 export const LANDSCAPE_MAXZOOM = 18;
 // deck's model matrix of a mesh: three columns of three, then an offset of three.
 const MATRIX_SIZE = 12;
 const RGBA = 4;
-const GREEN = 1;
-const BLUE = 2;
-const ALPHA = 3;
 
 /**
  * A mask layer of the landscape cells.
@@ -57,6 +52,7 @@ const ALPHA = 3;
  * @property {number} row - its row, floor(lat / size)
  * @property {Box} box - its bounds
  * @property {Readonly<Record<MaskLayer, Uint8Array>>} masks - its masks
+ * @property {import("./protocol.mjs").WaterCell} water - its water mask exactly as its file holds it, which the planner shapes into lakes
  */
 /**
  * A landscape tile as the terrain worker answers it: none where it shows nothing, else its image.
@@ -65,6 +61,10 @@ const ALPHA = 3;
 /**
  * Placed meshes in deck's binary form: their number and, per item, its base (lon, lat, z) and its model matrix as deck's mesh layer takes it, the three columns of its turn and stretch and its offset, none.
  * @typedef {{count: number, at: Float64Array, matrix: Float32Array}} Placed
+ */
+/**
+ * What the ski scene stands on the landscape near the guest: the trees on the forest, and the rocks and bushes on the open ground beside it.
+ * @typedef {{trees: Placed, rocks: Placed, bushes: Placed}} Scatter
  */
 
 // A cell's name: its column and row of the grid.
@@ -263,7 +263,8 @@ export const parseCell = async (data, key) => {
     const masks = /** @type {Record<MaskLayer, Uint8Array>} */ (
       Object.fromEntries(MASK_LAYERS.map((layer, k) => [layer, itemAt(decoded, k)]))
     );
-    return { key, column, row, box, masks };
+    const water = { cell: key, bbox: [box.west, box.south, box.east, box.north], water: textOf(file["water"], where) };
+    return { key, column, row, box, masks, water };
   } else {
     throw new Error("unreachable: a cell file names its own cell or not");
   }
@@ -346,74 +347,18 @@ const maskShare = (cells, layer, lon, lat) => {
 };
 
 /**
- * The share of a mask layer in every pixel of a tile, row by row, sampled at the pixel centres the tile's heights are: the layer's outline runs where the bilinear share is one half, halfway between a marked and an unmarked mask pixel, and the share rises across it within one tile pixel, so a shore or a forest's edge is drawn crisp at every zoom rather than smeared over a whole mask pixel; a tile pixel wider than a mask pixel keeps the bilinear share.
+ * The forest's share of every pixel of a tile, row by row, sampled at the pixel centres the tile's heights are: the forest's outline runs where the bilinear share is one half, halfway between a marked and an unmarked mask pixel, and the share rises across it within one tile pixel, so a forest's edge is drawn crisp at every zoom rather than smeared over a whole mask pixel; a tile pixel wider than a mask pixel keeps the bilinear share.
  * @param {Tile} tile - the tile
  * @param {readonly LandscapeCell[]} cells - the cells under it
- * @param {MaskLayer} layer - the mask layer
  * @returns {Float32Array} one share per pixel
  */
-const maskShares = (tile, cells, layer) => {
+const forestShares = (tile, cells) => {
   // The arc seconds a tile pixel spans east to west, over which the bilinear share changes by as much at the outline.
   const soft = Math.min((2 * DEGREES_PER_HALF_TURN * ARCSEC_PER_DEGREE) / (TILE_PX * 2 ** tile.z), 1);
   return Float32Array.from(
-    tileHeights(tile, (lon, lat) => maskShare(cells, layer, lon, lat)),
+    tileHeights(tile, (lon, lat) => maskShare(cells, "forest", lon, lat)),
     (share) => Math.min(Math.max((share - OUTLINE_SHARE) / soft + OUTLINE_SHARE, 0), 1),
   );
-};
-
-/**
- * One paint of a tile, bottom up: its colour, 0 to 1 per channel, the opacity of a pixel it covers whole and its share of every pixel.
- * @typedef {{red: number, green: number, blue: number, alpha: number, shares: Float32Array}} PaintLayer
- */
-
-/**
- * A paint of a tile from its hex colour and opacity.
- * @param {{hex: string, alpha: number}} paint - the colour and the opacity
- * @param {Float32Array} shares - its share of every pixel
- * @returns {PaintLayer} the paint
- */
-const paintLayer = ({ hex, alpha }, shares) => {
-  const [red, green, blue] = rgbOf(hex).map((channel) => channel / CHANNEL_MAX);
-  return {
-    red: Number(red),
-    green: Number(green),
-    blue: Number(blue),
-    alpha,
-    shares,
-  };
-};
-
-/**
- * Lay the paints over one pixel, each over those below it, and write it with its opacity only where the loaded terrain holds data.
- * @param {Uint8ClampedArray} rgba - the tile's pixels, which this writes
- * @param {readonly PaintLayer[]} paints - the paints, bottom up
- * @param {number} pixel - the pixel
- * @param {number} kept - 1 where the drape keeps the pixel, 0 where it clears it
- * @returns {boolean} whether the pixel shows anything
- */
-const paintPixel = (rgba, paints, pixel, kept) => {
-  // The colour premultiplied by the opacity, laid over from the bottom paint up.
-  const over = { red: 0, green: 0, blue: 0, alpha: 0 };
-  for (const { red, green, blue, alpha, shares } of paints) {
-    const share = alpha * numberAt(shares, pixel);
-    over.red = red * share + over.red * (1 - share);
-    over.green = green * share + over.green * (1 - share);
-    over.blue = blue * share + over.blue * (1 - share);
-    over.alpha = share + over.alpha * (1 - share);
-  }
-  const isShown = over.alpha * kept > 0;
-  if (isShown) {
-    const at = RGBA * pixel;
-    rgba[at] = (CHANNEL_MAX * over.red) / over.alpha;
-    rgba[at + GREEN] = (CHANNEL_MAX * over.green) / over.alpha;
-    rgba[at + BLUE] = (CHANNEL_MAX * over.blue) / over.alpha;
-    rgba[at + ALPHA] = CHANNEL_MAX * over.alpha;
-  } else if (!isShown) {
-    // The pixel stays transparent.
-  } else {
-    throw unreachable(isShown);
-  }
-  return isShown;
 };
 
 /**
@@ -439,7 +384,7 @@ const keptPixels = (drape) => {
 };
 
 /**
- * The raster of one tile of the ski scene: every mask layer's share of each pixel, bilinear between the mask's pixel centres, shown only where the drape keeps the pixel, on the loaded terrain.
+ * The raster of one tile of the ski scene: the forest floor's tint, its share of each pixel bilinear between the mask's pixel centres, shown only where the drape keeps the pixel, on the loaded terrain. The lakes are sheets of their own, never painted.
  * @param {object} args - the tile and what it shows
  * @param {Tile} args.tile - the tile
  * @param {readonly LandscapeCell[]} args.cells - the cells under it
@@ -447,11 +392,15 @@ const keptPixels = (drape) => {
  * @returns {Uint8ClampedArray<ArrayBuffer> | null} its RGBA pixels, null where it shows nothing
  */
 export const landscapePixels = ({ tile, cells, drape }) => {
-  /** @type {PaintLayer[]} */
-  const paints = MASK_LAYERS.map((layer) => paintLayer(PAINT[layer], maskShares(tile, cells, layer)));
+  const tint = rgbOf(FOREST_FLOOR.hex);
   const kept = keptPixels(drape);
+  const shares = forestShares(tile, cells);
   const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
-  const shown = Array.from(kept, (flag, pixel) => paintPixel(rgba, paints, pixel, flag)).filter(Boolean).length;
+  const shown = Array.from(kept, (flag, pixel) => {
+    const alpha = CHANNEL_MAX * FOREST_FLOOR.alpha * numberAt(shares, pixel) * flag;
+    rgba.set([...tint, alpha], RGBA * pixel);
+    return alpha > 0;
+  }).filter(Boolean).length;
   if (shown > 0) {
     return rgba;
   } else if (shown === 0) {
@@ -545,19 +494,51 @@ const shareOf = (column, row, draw) => {
  */
 const binKey = (column, row) => column * BIN_STRIDE + row;
 
+// A flat list of lon and lat holds two numbers per point.
+const LONLAT = 2;
+
 /**
- * File a polygon under every bin its box reaches.
- * @param {Clearings} clearings - the clearings, which this extends
- * @param {Clearing} polygon - the polygon
+ * The points of a flat list of lon and lat.
+ * @param {readonly number[]} flat - lon, lat, lon, lat, …
+ * @returns {[number, number][]} the points
  */
-const fileClearing = (clearings, polygon) => {
+const pairsOf = (flat) =>
+  Array.from({ length: flat.length / LONLAT }, (_unused, k) => [
+    numberAt(flat, LONLAT * k),
+    numberAt(flat, LONLAT * k + 1),
+  ]);
+
+/**
+ * The key of the bin holding a point.
+ * @param {number} lon - longitude
+ * @param {number} lat - latitude
+ * @returns {number} its key
+ */
+const binAt = (lon, lat) => binKey(Math.floor(lon / BIN_DEG), Math.floor(lat / BIN_DEG));
+
+/**
+ * The bounds of a polygon's points.
+ * @param {Clearing} polygon - the polygon
+ * @returns {Box} its bounds
+ */
+const boundsOf = (polygon) => {
   const lons = polygon.map(([lon]) => lon);
   const lats = polygon.map(([, lat]) => lat);
-  const [west, east] = [Math.floor(Math.min(...lons) / BIN_DEG), Math.floor(Math.max(...lons) / BIN_DEG)];
-  const [south, north] = [Math.floor(Math.min(...lats) / BIN_DEG), Math.floor(Math.max(...lats) / BIN_DEG)];
-  for (let column = west; column <= east; column += 1) {
-    for (let row = south; row <= north; row += 1) {
-      memo(clearings, binKey(column, row), () => []).push(polygon);
+  return { west: Math.min(...lons), south: Math.min(...lats), east: Math.max(...lons), north: Math.max(...lats) };
+};
+
+/**
+ * File an item under every bin its polygon's box reaches.
+ * @template T
+ * @param {Map<number, T[]>} bins - the bins, which this extends
+ * @param {Clearing} polygon - the item's polygon
+ * @param {T} item - the item
+ */
+const fileUnder = (bins, polygon, item) => {
+  const { west, south, east, north } = boundsOf(polygon);
+  for (let column = Math.floor(west / BIN_DEG); column <= Math.floor(east / BIN_DEG); column += 1) {
+    for (let row = Math.floor(south / BIN_DEG); row <= Math.floor(north / BIN_DEG); row += 1) {
+      memo(bins, binKey(column, row), () => []).push(item);
     }
   }
 };
@@ -587,27 +568,37 @@ const segmentClearing = ([lon0, lat0], [lon1, lat1], half) => {
 };
 
 /**
- * The clearings of the loaded landscape where no tree stands: every piece of the planner's earthwork, a piste with its banks, a station platform or the cut under a rope leaving a station, and every lift's lane, each segment of its line a strip its half width either side, so no carrier or rope passes through a crown.
+ * The clearings of the loaded landscape where no tree stands: every piece of the planner's earthwork, a piste with its banks, a station platform or the cut under a rope leaving a station, every lift's lane, each segment of its line a strip its half width either side, so no carrier or rope passes through a crown, and every lake's water.
  * @param {readonly {rows: readonly (readonly (readonly number[])[])[]}[]} pieces - the planner's earthwork, each piece's rows of four points across it from bank to bank
  * @param {readonly Lane[]} lanes - every lift's lane
+ * @param {readonly SkiLake[]} lakes - the planner's lakes
  * @returns {Clearings} the clearings, binned
  */
-export const clearingsOf = (pieces, lanes) => {
+export const clearingsOf = (pieces, lanes, lakes) => {
   /** @type {Clearings} */
   const clearings = new Map();
+  /**
+   * File a clearing under every bin it reaches.
+   * @param {Clearing} polygon - the clearing
+   */
+  const file = (polygon) => {
+    fileUnder(clearings, polygon, polygon);
+  };
   for (const { rows } of pieces) {
     for (const [k, row] of rows.slice(0, -1).entries()) {
       const next = itemAt(rows, k + 1);
       const corners = [itemAt(row, 0), itemAt(row, -1), itemAt(next, -1), itemAt(next, 0)];
-      fileClearing(
-        clearings,
-        corners.map((point) => /** @type {[number, number]} */ ([numberAt(point, 0), numberAt(point, 1)])),
-      );
+      file(corners.map((point) => /** @type {[number, number]} */ ([numberAt(point, 0), numberAt(point, 1)])));
     }
   }
   for (const { line, half } of lanes) {
     for (const [k, from] of line.slice(0, -1).entries()) {
-      fileClearing(clearings, segmentClearing(from, itemAt(line, k + 1), half));
+      file(segmentClearing(from, itemAt(line, k + 1), half));
+    }
+  }
+  for (const { water } of lakes) {
+    for (const fan of water) {
+      file(pairsOf(fan));
     }
   }
   return clearings;
@@ -637,7 +628,7 @@ const isInside = (polygon, lon, lat) =>
  * @returns {boolean} true where no tree stands
  */
 const isCleared = (clearings, lon, lat) => {
-  const near = clearings.get(binKey(Math.floor(lon / BIN_DEG), Math.floor(lat / BIN_DEG)));
+  const near = clearings.get(binAt(lon, lat));
   if (near === undefined) {
     return false;
   } else if (Array.isArray(near)) {
@@ -666,12 +657,13 @@ const pixelTrees = (cell, column, row) =>
   });
 
 /**
- * The forest pixels of a cell within a box: their columns and rows.
+ * The pixels of a cell within a box that the water mask leaves dry, on the forest or off it.
  * @param {LandscapeCell} cell - the cell
  * @param {Box} box - the box
- * @returns {{column: number, row: number}[]} the pixels the forest mask marks and the water mask does not
+ * @param {0 | 1} forest - 1 for the pixels the forest mask marks, 0 for the open ground beside them
+ * @returns {{column: number, row: number}[]} their columns and rows
  */
-const forestPixels = (cell, box) => {
+const dryPixels = (cell, box, forest) => {
   const columns = [box.west, box.east].map((lon) => Math.floor((lon - cell.box.west) * ARCSEC_PER_DEGREE));
   const rows = [box.north, box.south].map((lat) => Math.floor((cell.box.north - lat) * ARCSEC_PER_DEGREE));
   const [west, east] = columns.map((column) => Math.min(Math.max(column, 0), MASK_SIDE - 1));
@@ -683,15 +675,53 @@ const forestPixels = (cell, box) => {
       pixels.push({
         column,
         row,
-        isForest: numberAt(cell.masks.forest, pixel) - numberAt(cell.masks.water, pixel),
+        isWanted: numberAt(cell.masks.forest, pixel) === forest && numberAt(cell.masks.water, pixel) === 0,
       });
     }
   }
-  return pixels.filter(({ isForest }) => isForest === 1);
+  return pixels.filter(({ isWanted }) => isWanted);
 };
 
 /**
- * The ski scene's trees near a point: on every pixel the mapped forest mask marks, never on water, a few conifers at repeatable places, each standing on the terrain, beyond every clearing and within the trees' distance of the point.
+ * The box within the trees' distance of a point.
+ * @param {readonly [number, number]} at - the point, lon and lat
+ * @returns {Box} the box
+ */
+const nearBox = ([lon, lat]) => {
+  const [reachLon, reachLat] = [
+    TREE_LOOK.nearM / (METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG)),
+    TREE_LOOK.nearM / METRES_PER_DEGREE,
+  ];
+  return { west: lon - reachLon, south: lat - reachLat, east: lon + reachLon, north: lat + reachLat };
+};
+
+/**
+ * Where the things of the landscape stand near a point: the point, lon and lat, the drawn terrain's height and where nothing stands.
+ * @typedef {{at: Readonly<[number, number]>, heightAt: (lon: number, lat: number) => number, clearings: Clearings}} Ground
+ */
+
+/**
+ * The things of the landscape that stand near a point: those within the trees' distance of it, beyond every clearing, on the loaded terrain, each with the drawn terrain's height under it.
+ * @template {{lon: number, lat: number}} T
+ * @param {readonly T[]} things - the things
+ * @param {Ground} ground - the point, the drawn terrain's height, NaN beyond the loaded terrain, and where nothing stands
+ * @returns {(T & {ground: number})[]} the things that stand
+ */
+const standing = (things, { at, heightAt, clearings }) => {
+  const [lon, lat] = at;
+  const metresPerLon = METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG);
+  return things
+    .filter(
+      (thing) =>
+        Math.hypot((thing.lon - lon) * metresPerLon, (thing.lat - lat) * METRES_PER_DEGREE) <= TREE_LOOK.nearM &&
+        !isCleared(clearings, thing.lon, thing.lat),
+    )
+    .map((thing) => ({ ...thing, ground: heightAt(thing.lon, thing.lat) }))
+    .filter(({ ground }) => !Number.isNaN(ground));
+};
+
+/**
+ * The ski scene's trees near a point: on every pixel the mapped forest mask marks, never on water, a few conifers at repeatable places, each standing on the drawn terrain, beyond every clearing and within the trees' distance of the point.
  * @param {object} args - where and on what the trees stand
  * @param {readonly LandscapeCell[]} args.cells - the loaded cells
  * @param {readonly [number, number]} args.at - the point, lon and lat
@@ -700,25 +730,13 @@ const forestPixels = (cell, box) => {
  * @returns {Placed} the trees
  */
 export const forestTrees = ({ cells, at, heightAt, clearings }) => {
-  const [lon, lat] = at;
-  const metresPerLon = METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG);
-  const [reachLon, reachLat] = [TREE_LOOK.nearM / metresPerLon, TREE_LOOK.nearM / METRES_PER_DEGREE];
-  const box = {
-    west: lon - reachLon,
-    south: lat - reachLat,
-    east: lon + reachLon,
-    north: lat + reachLat,
-  };
-  const trees = cells
-    .filter((cell) => overlaps(cell.box, box))
-    .flatMap((cell) => forestPixels(cell, box).flatMap(({ column, row }) => pixelTrees(cell, column, row)))
-    .filter(
-      (tree) =>
-        Math.hypot((tree.lon - lon) * metresPerLon, (tree.lat - lat) * METRES_PER_DEGREE) <= TREE_LOOK.nearM &&
-        !isCleared(clearings, tree.lon, tree.lat),
-    )
-    .map((tree) => ({ ...tree, ground: heightAt(tree.lon, tree.lat) }))
-    .filter(({ ground }) => !Number.isNaN(ground));
+  const box = nearBox(at);
+  const trees = standing(
+    cells
+      .filter((cell) => overlaps(cell.box, box))
+      .flatMap((cell) => dryPixels(cell, box, 1).flatMap(({ column, row }) => pixelTrees(cell, column, row))),
+    { at, heightAt, clearings },
+  );
   return placedOf(
     trees.map(({ lon: treeLon, lat: treeLat, height, turn, ground }) => ({
       at: [treeLon, treeLat, ground - TREE_LOOK.sinkM],
@@ -726,4 +744,313 @@ export const forestTrees = ({ cells, at, heightAt, clearings }) => {
       yaw: turn,
     })),
   );
+};
+
+// CHOICE drawing: on the open ground beside the forest, never on water, a rock stands on this share of the mask's pixels and a bush on this share below this height, m, each at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high and as wide, a bush a quarter of a tree's height high and twice as wide, and each reaches this share of its height into the drawn terrain.
+export const OPEN_LOOK = Object.freeze({
+  rockShare: 0.04,
+  bushShare: 0.06,
+  bushBelowM: 2300,
+  rockLow: 0.33,
+  bushHeight: 0.25,
+  bushWidth: 2,
+  sinkShare: 0.2,
+});
+// The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, the height of the tree it is sized by, its own share of that and its turn.
+const OPEN_SHARES = Object.freeze({ stands: 0, east: 1, south: 2, tree: 3, size: 4, turn: 5 });
+const OPEN_DRAW = TREE_LOOK.perPixel * SHARES_PER_TREE;
+const BUSH_DRAW = OPEN_DRAW + Object.keys(OPEN_SHARES).length;
+
+/**
+ * A thing of the open ground: a rock or a bush at a repeatable place, with its height and turn.
+ * @typedef {{kind: "rock" | "bush", lon: number, lat: number, height: number, turn: number}} OpenThing
+ */
+
+/**
+ * The rock and the bush of one pixel of open ground, where its draws let them stand.
+ * @param {LandscapeCell} cell - the cell
+ * @param {number} column - the pixel's column, west to east
+ * @param {number} row - the pixel's row, north to south
+ * @returns {OpenThing[]} the things
+ */
+const pixelOpenThings = (cell, column, row) =>
+  /** @type {const} */ ([
+    { kind: "rock", draw: OPEN_DRAW, share: OPEN_LOOK.rockShare },
+    { kind: "bush", draw: BUSH_DRAW, share: OPEN_LOOK.bushShare },
+  ])
+    .filter(({ draw, share }) => shareOf(column, row, draw + OPEN_SHARES.stands) < share)
+    .map(({ kind, draw }) => {
+      const share = (/** @type {number} */ k) => shareOf(column, row, draw + k);
+      const tree = TREE_LOOK.lowM + share(OPEN_SHARES.tree) * (TREE_LOOK.highM - TREE_LOOK.lowM);
+      const sizes = {
+        rock: tree * (OPEN_LOOK.rockLow + share(OPEN_SHARES.size) * (1 - OPEN_LOOK.rockLow)),
+        bush: tree * OPEN_LOOK.bushHeight,
+      };
+      return {
+        kind,
+        lon: cell.box.west + (column + share(OPEN_SHARES.east)) / ARCSEC_PER_DEGREE,
+        lat: cell.box.north - (row + share(OPEN_SHARES.south)) / ARCSEC_PER_DEGREE,
+        height: sizes[kind],
+        turn: share(OPEN_SHARES.turn) * FULL_TURN_DEG,
+      };
+    });
+
+/**
+ * The ski scene's rocks and bushes near a point: on the open ground the forest and the water masks leave, a sparse scatter at repeatable places, each standing on the drawn terrain beyond every clearing and within the trees' distance of the point, the bushes only below their height.
+ * @param {object} args - where and on what they stand
+ * @param {readonly LandscapeCell[]} args.cells - the loaded cells
+ * @param {readonly [number, number]} args.at - the point, lon and lat
+ * @param {(lon: number, lat: number) => number} args.heightAt - the drawn terrain's height, NaN beyond the loaded terrain
+ * @param {Clearings} args.clearings - where nothing stands
+ * @returns {{rocks: Placed, bushes: Placed}} the rocks and the bushes
+ */
+export const openGround = ({ cells, at, heightAt, clearings }) => {
+  const box = nearBox(at);
+  const things = standing(
+    cells
+      .filter((cell) => overlaps(cell.box, box))
+      .flatMap((cell) => dryPixels(cell, box, 0).flatMap(({ column, row }) => pixelOpenThings(cell, column, row))),
+    { at, heightAt, clearings },
+  );
+  /**
+   * The things of one kind, placed.
+   * @param {OpenThing["kind"]} kind - the kind
+   * @param {number} width - their width as a share of their height
+   * @returns {Placed} the things
+   */
+  const placed = (kind, width) =>
+    placedOf(
+      things
+        .filter((thing) => thing.kind === kind && (kind === "rock" || thing.ground < OPEN_LOOK.bushBelowM))
+        .map(({ lon, lat, height, turn, ground }) => ({
+          at: [lon, lat, ground - OPEN_LOOK.sinkShare * height],
+          scale: [height * width, height * width, height * (1 + OPEN_LOOK.sinkShare)],
+          yaw: turn,
+        })),
+    );
+  return { rocks: placed("rock", 1), bushes: placed("bush", OPEN_LOOK.bushWidth) };
+};
+
+// --- the lakes ----------------------------------------------------------------------------------------------------
+
+// CHOICE rendering: the ski scene sinks its drawn terrain under a lake's water this far below the lake's level, less than the skis ride above the snow, so the guest skis on the ice and the water shows whole; the sheet's edge reaches this far down into the drawn terrain, so it never floats where the ground falls away beyond the lake's lowest shore, m.
+export const LAKE_LOOK = Object.freeze({ sinkM: 0.05, edgeM: 3 });
+// A fan holds three points at least, a polyline two.
+const FAN_LEAST = 6;
+const LINE_LEAST = 4;
+// A water sheet's face looks straight up.
+const UP = Object.freeze([0, 0, 1]);
+
+/**
+ * @typedef {import("./protocol.mjs").SkiLake} SkiLake
+ * @typedef {import("./drape.mjs").TerrainRange} TerrainRange
+ * @typedef {import("./meshes.mjs").Mesh} Mesh
+ */
+/**
+ * The ski scene's lakes as the terrain worker holds them: every piece of water filed by place with the floor of its lake's basin, and each lake's bounds, floor and the points of its water.
+ * @typedef {{bins: Map<number, {polygon: Clearing, floor: number}[]>, lakes: {box: Box, floor: number, points: Clearing}[]}} LakeIndex
+ */
+
+/**
+ * Whether a value is a list of flat lists of finite lon and lat, each of at least so many numbers.
+ * @param {unknown} value - the value
+ * @param {number} least - the fewest numbers of a list
+ * @returns {boolean} true for such lists
+ */
+const isFlatLists = (value, least) =>
+  Array.isArray(value) &&
+  value.every(
+    (flat) =>
+      Array.isArray(flat) &&
+      flat.length >= least &&
+      flat.length % LONLAT === 0 &&
+      flat.every((number) => typeof number === "number" && Number.isFinite(number)),
+  );
+
+/**
+ * Whether a lake as the terrain worker receives it is whole: a level and its water's fans and its edge's polylines as flat lists of finite lon and lat.
+ * @param {unknown} value - the lake
+ * @returns {value is SkiLake} true for a lake
+ */
+export const isLake = (value) =>
+  typeof value === "object" &&
+  value !== null &&
+  "level" in value &&
+  Number.isFinite(value.level) &&
+  "water" in value &&
+  isFlatLists(value.water, FAN_LEAST) &&
+  "edge" in value &&
+  isFlatLists(value.edge, LINE_LEAST);
+
+/**
+ * The lakes the scene draws, filed for the drawn terrain's basins: a lake whose water every belt and platform covers draws none.
+ * @param {readonly SkiLake[]} lakes - the planner's lakes
+ * @returns {LakeIndex} the lakes, binned
+ */
+export const lakeIndexOf = (lakes) => {
+  /** @type {LakeIndex["bins"]} */
+  const bins = new Map();
+  const shown = lakes
+    .filter(({ water }) => water.length > 0)
+    .map(({ level, water }) => {
+      const floor = level - LAKE_LOOK.sinkM;
+      const polygons = water.map((fan) => pairsOf(fan));
+      for (const polygon of polygons) {
+        fileUnder(bins, polygon, { polygon, floor });
+      }
+      const points = polygons.flat();
+      return { box: boundsOf(points), floor, points };
+    });
+  return { bins, lakes: shown };
+};
+
+/**
+ * Whether any lake reaches into a box.
+ * @param {LakeIndex} index - the lakes
+ * @param {Box} box - the box
+ * @returns {boolean} true where one does
+ */
+export const lakesReach = (index, box) => index.lakes.some((lake) => overlaps(lake.box, box));
+
+/**
+ * The floor of the basin a lake's water lies over at a point, just below its level; infinitely high beyond every lake.
+ * @param {LakeIndex} index - the lakes
+ * @param {number} lon - longitude
+ * @param {number} lat - latitude
+ * @returns {number} the floor, m
+ */
+export const basinFloor = (index, lon, lat) => {
+  const near = index.bins.get(binAt(lon, lat));
+  if (near === undefined) {
+    return Infinity;
+  } else if (Array.isArray(near)) {
+    return Math.min(Infinity, ...near.filter(({ polygon }) => isInside(polygon, lon, lat)).map(({ floor }) => floor));
+  } else {
+    throw unreachable(near);
+  }
+};
+
+// The eight neighbours of a sample one pixel away, across, along and diagonally.
+const AROUND = Object.freeze([
+  [-1, -1],
+  [0, -1],
+  [1, -1],
+  [-1, 0],
+  [1, 0],
+  [-1, 1],
+  [0, 1],
+  [1, 1],
+]);
+
+/**
+ * The floor of the basin under a sample of a tile's ground: the lowest of every lake whose water lies within one of the tile's pixels of it, so the ground meshed between two samples never rises above a lake's level inside its shore and the sheet's own rounded edge is the shore seen at every zoom; infinitely high beyond every lake.
+ * @param {LakeIndex} index - the lakes
+ * @param {readonly [number, number]} pixel - the tile's pixel, degrees of lon and lat
+ * @param {number} lon - longitude
+ * @param {number} lat - latitude
+ * @returns {number} the floor, m
+ */
+export const basinFloorNear = (index, [across, along], lon, lat) =>
+  Math.min(
+    basinFloor(index, lon, lat),
+    ...AROUND.map(([east, north]) => basinFloor(index, lon + Number(east) * across, lat + Number(north) * along)),
+  );
+
+/**
+ * A point of a polygon's that lies in a box, its first where none does.
+ * @param {Clearing} points - the points
+ * @param {Box} box - the box
+ * @returns {[number, number]} the point
+ */
+const pointIn = (points, box) => {
+  const inside = points.find(
+    ([lon, lat]) => lon >= box.west && lon <= box.east && lat >= box.south && lat <= box.north,
+  );
+  if (inside === undefined) {
+    const [lon, lat] = itemAt(points, 0);
+    return [lon, lat];
+  } else if (typeof inside === "object") {
+    const [lon, lat] = inside;
+    return [lon, lat];
+  } else {
+    throw unreachable(inside);
+  }
+};
+
+/**
+ * The range of the basins under a box: the lowest floor of every lake reaching into it, at a point of that lake's water inside the box where one lies there, and nothing higher, since a basin only sinks the terrain.
+ * @param {LakeIndex} index - the lakes
+ * @param {Box} box - the box
+ * @returns {TerrainRange} the range, at infinite heights where no lake reaches into the box
+ */
+export const basinRange = (index, box) =>
+  index.lakes
+    .filter((lake) => overlaps(lake.box, box))
+    .reduce(
+      (/** @type {TerrainRange} */ range, { floor, points }) => {
+        const isLower = floor < range.low.height;
+        if (isLower) {
+          return { low: { at: pointIn(points, box), height: floor }, high: range.high };
+        } else if (!isLower) {
+          return range;
+        } else {
+          throw unreachable(isLower);
+        }
+      },
+      { low: { at: [0, 0], height: Infinity }, high: { at: [0, 0], height: -Infinity } },
+    );
+
+/**
+ * One corner of a water sheet's triangle: its point and its normal, east, north and up.
+ * @typedef {{at: number[], normal: readonly number[]}} SheetCorner
+ */
+
+/**
+ * The corners of the edge a lake's sheet reaches into the ground with along one polyline of its shore, the water on its left: each segment a face from the level down, facing out of the lake.
+ * @param {readonly number[]} flat - the polyline, lon, lat, …
+ * @param {number} level - the lake's level, m
+ * @returns {SheetCorner[]} the corners of its triangles
+ */
+const edgeCorners = (flat, level) => {
+  const line = pairsOf(flat);
+  return line.slice(0, -1).flatMap(([lon0, lat0], k) => {
+    const [lon1, lat1] = itemAt(line, k + 1);
+    const metresPerLon = METRES_PER_DEGREE * Math.cos(lat0 * RAD_PER_DEG);
+    const [east, north] = [(lon1 - lon0) * metresPerLon, (lat1 - lat0) * METRES_PER_DEGREE];
+    const length = Math.max(Math.hypot(east, north), Number.EPSILON);
+    // Out of the lake, a quarter turn to the right of the shore.
+    const normal = [north / length, -east / length, 0];
+    const [top0, top1] = [
+      [lon0, lat0, level],
+      [lon1, lat1, level],
+    ];
+    const [foot0, foot1] = [
+      [lon0, lat0, level - LAKE_LOOK.edgeM],
+      [lon1, lat1, level - LAKE_LOOK.edgeM],
+    ];
+    return [top0, top1, foot1, top0, foot1, foot0].map((at) => ({ at, normal }));
+  });
+};
+
+/**
+ * The flat sheets of every lake's water at its level, each fan a face looking up, with the edge it reaches into the ground with along its shore, as deck's mesh layer takes them: lon, lat and height per corner, each face's normal and white, which the layer colours.
+ * @param {readonly SkiLake[]} lakes - the planner's lakes
+ * @returns {Mesh} the sheets
+ */
+export const lakeSheets = (lakes) => {
+  const corners = lakes.flatMap(({ level, water, edge }) => [
+    ...water.flatMap((fan) => {
+      const points = pairsOf(fan).map(([lon, lat]) => [lon, lat, level]);
+      return points
+        .slice(1, -1)
+        .flatMap((point, k) => [itemAt(points, 0), point, itemAt(points, k + 2)])
+        .map((at) => ({ at, normal: UP }));
+    }),
+    ...edge.flatMap((line) => edgeCorners(line, level)),
+  ]);
+  return {
+    positions: { value: new Float32Array(corners.flatMap(({ at }) => at)), size: XYZ },
+    normals: { value: new Float32Array(corners.flatMap(({ normal }) => normal)), size: XYZ },
+    colors: { value: new Float32Array(corners.length * XYZ).fill(1), size: XYZ },
+  };
 };

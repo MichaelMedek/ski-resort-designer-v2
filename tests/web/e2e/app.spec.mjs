@@ -683,6 +683,91 @@ test("route planner between two nodes", async ({ page }) => {
   await expectHealthy(page, errors);
 });
 
+/**
+ * Every step of every route the route planner shows, of every difficulty cap and criterion.
+ * @param {Page} page - the app page
+ * @returns {Promise<PlannerRouteStep[]>} the steps
+ */
+const routeSteps = async (page) =>
+  page.evaluate(() => {
+    const { routes } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp;
+    if (routes === null) {
+      return [];
+    } else if (routes !== null) {
+      return Object.values(routes)
+        .flatMap((byCriterion) => Object.values(byCriterion))
+        .filter((route) => route !== null)
+        .flatMap((route) => route.steps);
+    } else {
+      throw new Error("unreachable: the planner shows routes or none");
+    }
+  });
+
+/**
+ * Plan the routes from one node to another with the route planner's two clicks.
+ * @param {Page} page - the app page
+ * @param {PlannerNode} start - the start node
+ * @param {PlannerNode} end - the end node
+ */
+async function planRoute(page, start, end) {
+  await enterMode(page, "🧭 Route planner");
+  for (const node of [start, end]) {
+    await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
+  }
+}
+
+test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift down only where it rides down", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const run = longestSlope(await appState(page));
+  const [topLon, topLat] = itemAt(run.coords, 0);
+  const [endLon, endLat] = itemAt(run.coords, -1);
+  const top = await project(page, topLon, topLat);
+  const end = await project(page, endLon, endLat);
+  // A T-bar from the run's top down to a place beside the run's end that no slope reaches.
+  const beside = { x: end.x + 160, y: end.y };
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.surface_lift }).click());
+  const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
+  await act(page, async () => clickAt(page, top));
+  await act(page, async () => clickAt(page, beside));
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  const placed = itemAt(
+    (await appState(page)).lifts.filter((lift) => !before.has(lift.id)),
+    0,
+  );
+  // Owner rule: every lift rides up only until ✏️ Edit sets it to ride down, a surface lift too.
+  expect([placed.type, placed.rides_down]).toEqual(["surface_lift", false]);
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.surface_lift }).click());
+  const nodes = new Map((await appState(page)).nodes.map((node) => [node.id, node]));
+  await planRoute(page, nodeById(nodes, placed.top), nodeById(nodes, placed.bottom));
+  expect((await routeSteps(page)).filter((step) => step.kind === "lift_down")).toEqual([]);
+  await act(page, async () => page.getByRole("button", { name: "🧭 Route planner" }).click());
+  const [nearLon, nearLat] = itemAt(placed.cable, Math.max(1, Math.round(placed.cable.length * 0.1)));
+  await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
+  expect(await selectedId(page)).toBe(placed.id);
+  // The details and the summary's lift overview show which way it rides, read from its riding down.
+  await expect(page.locator("#panel-body")).toContainText("⬆️ Up only");
+  await expect(page.locator("[data-summary]")).toContainText(/⬆️ \d+ up only · ⬆️⬇️ \d+ up and down/u);
+  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+  await expect(page.locator(".edit-rides-down")).toBeEnabled();
+  await expect(page.locator(".edit-rides-down")).not.toBeChecked();
+  await page.locator(".edit-rides-down").check();
+  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
+  expect(liftById(await appState(page), placed.id).rides_down).toBe(true);
+  await expect(page.locator("#panel-body")).toContainText("⬆️⬇️ Up and down");
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  await planRoute(page, nodeById(nodes, placed.top), nodeById(nodes, placed.bottom));
+  const steps = await routeSteps(page);
+  const down = steps.filter((step) => step.kind === "lift_down");
+  expect(down.length).toBeGreaterThan(0);
+  expect(down.every((step) => step.id === placed.id)).toBe(true);
+  await expectHealthy(page, errors);
+});
+
 test("lasso extension with progress, then accept and accept all; undo reverts a whole acceptance", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   // Grünten alone, with its one low practice lift, offers no valid extension; the open terrain around the Zugspitze does.
@@ -1096,6 +1181,42 @@ test("the rides-down box: a chairlift set to ride down rides down until a type c
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
   await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeDisabled();
   await expect(page.getByRole("checkbox", { name: "Rides down" })).not.toBeChecked();
+  await expectHealthy(page, errors);
+});
+
+test("a chairlift's seats are set with Edit from the chair sizes, space its chairs, and a type change to a gondola drops them", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, ZUGSPITZE);
+  const chair = itemAt(
+    (await appState(page)).lifts.filter((lift) => lift.type === "chairlift"),
+    0,
+  );
+  expect(chair.seat_sizes).toEqual([2, 4, 6, 8]);
+  await selectLift(page, chair);
+  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+  const seats = page.getByRole("combobox", { name: "Seats per chair" });
+  await expect(seats).toHaveValue(String(chair.stats.persons));
+  const wanted = present(
+    [8, 4].find((size) => size !== chair.stats.persons),
+    "other seats",
+  );
+  await seats.selectOption(String(wanted));
+  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
+  const seated = liftById(await appState(page), chair.id);
+  expect(seated.stats.persons).toBe(wanted);
+  expect([seated.stats.carrier_spacing, seated.stats.capacity]).not.toEqual([
+    chair.stats.carrier_spacing,
+    chair.stats.capacity,
+  ]);
+  await expect(page.locator("#panel-body")).toContainText(`${String(wanted)} persons each, `);
+  // A gondola carries its type's cabins and has no seats to set.
+  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.gondola }).click());
+  const gondola = liftById(await appState(page), chair.id);
+  expect(gondola.seat_sizes).toEqual([]);
+  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+  await expect(page.locator(".edit-seats")).toHaveCount(0);
   await expectHealthy(page, errors);
 });
 

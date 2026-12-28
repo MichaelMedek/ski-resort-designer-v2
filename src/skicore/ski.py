@@ -8,7 +8,7 @@ Ropes, carriers, speeds, dwell and the glide constants come along.
 
 import itertools
 import math
-from collections.abc import Mapping
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
@@ -28,6 +28,7 @@ from skicore.constants import (
     KMH_PER_M_S,
     LEVEL_EXIT,
     LIFT_PARAMS,
+    LINE_SPEED_M_S,
     MARKER_BEND_M,
     MARKER_CHUNK,
     MARKER_STEP_M,
@@ -36,12 +37,12 @@ from skicore.constants import (
     ROPE_LONLAT_DECIMALS,
     ROPE_SLOPE_STEP_M,
     ROPE_STEP_M,
-    ROPE_VERTEX_GAP_M,
     ROPE_Z_DECIMALS,
     SIGN_CHUNK,
     SIGN_LIFTS,
     SIGN_STEP_M,
     STATION_PLAN,
+    TRAM_DWELL_S,
     TUCK_TOP_BLUE_KMH,
     TUCK_TOP_RED_BLACK_KMH,
 )
@@ -50,17 +51,20 @@ from skicore.earthwork import graded_rows
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
+from skicore.grading import node_levels, platform_rows, runs_of, slope_rows, surface_tracks, under_rock
 from skicore.graph import EdgeKind, SkiGraph
-from skicore.junctions import slope_arc
+from skicore.junctions import ranks, slope_arc
 from skicore.kinds import LiftType, RunClass
+from skicore.lakes import lakes_json, trace
+from skicore.landscape import Cell
 from skicore.lifts import LiftGeometry, cable_heights
 from skicore.model import Model, Slope
-from skicore.polyline import cumulative_length, points_at
+from skicore.polyline import cumulative_length, points_at, points_to_polyline
 from skicore.pylons import PylonSolution
 from skicore.route_plan import walk_leg
 from skicore.rules import Rules
 from skicore.state import ll
-from skicore.stations import station_axis, station_end, station_plan
+from skicore.stations import station_end, station_plan
 from skicore.terrain import DemWindow, elevation
 from skicore.width import HALVES
 
@@ -322,13 +326,9 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
     geo = info.geo
     station = STATION_PLAN[geo.lift_type]
     s = geo.along
-    # The grid's inner points, each between two cable vertices; its ends are the stations, vertices already.
-    grid = np.linspace(0.0, s.item(-1), math.ceil(s.item(-1) / ROPE_STEP_M) + 1)[1:-1]
-    above = np.searchsorted(s, grid)
-    gap = np.minimum(grid - s[above - 1], s[above] - grid)
     # The exit towers stand at the layout's exits, which are cable vertices already.
     towers = exit_towers(geo=geo)
-    at = np.unique(np.concatenate((s, grid[gap > ROPE_VERTEX_GAP_M])))
+    at = _rope_points(s=s)
     lon, lat = np.interp(at, s, geo.cable[:, 0]), np.interp(at, s, geo.cable[:, 1])
     plan: list[list[float]] = np.round(np.column_stack((lon, lat)), ROPE_LONLAT_DECIMALS).tolist()
     heights: list[float] = np.round(rope_heights(geo=geo, at=at, levels=info.levels), ROPE_Z_DECIMALS).tolist()
@@ -337,15 +337,15 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
         ROPE_Z_DECIMALS,
     ).tolist()
     along: list[float] = np.round(at, ROPE_ALONG_DECIMALS).tolist()
-    slow, change = station_motion(lift_type=geo.lift_type, speed=info.speed, length=geo.length)
+    motion = station_motion(lift_type=geo.lift_type, speed=info.speed, length=geo.length)
     return {
         "cable": [[*p, z] for p, z in zip(plan, heights, strict=True)],
         "along": along,
         "ground": ground,
         "seats": seats,
         "speed": info.speed,
-        "station_speed": slow,
-        "speed_change": list(change),
+        "station_speed": motion[0],
+        "speed_change": list(motion[1]),
         "carrier_count": carrier_count(length=geo.length, spacing=info.carrier_spacing),
         "dwell": dwell,
         "plan": {"back": station.back, "front": station.front, "half": station.half, "top": station.top},
@@ -357,6 +357,22 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
         "boxes": np.round(np.asarray(geo.boxes), ROPE_ALONG_DECIMALS).tolist(),
         "clearance": LIFT_PARAMS[geo.lift_type].clearance,
     }
+
+
+def _rope_points(*, s: F64) -> F64:
+    """Where a rope is sampled: every cable vertex and, between two, evenly spaced points at most the rope step apart.
+
+    A stretch longer than the step holds points at least half the step apart, so no point lies near a vertex and no
+    segment has no length.
+
+    Args:
+        s: The cable vertices' distances from the bottom station, ascending, m.
+    """
+    gaps = np.diff(s)
+    parts = np.maximum(np.ceil(gaps / ROPE_STEP_M).astype(np.intp), 1)
+    piece = np.repeat(np.arange(gaps.size, dtype=np.intp), parts - 1)
+    inner = s[:-1][piece] + gaps[piece] * (ranks(counts=parts - 1) + 1) / parts[piece]
+    return np.unique(np.concatenate((s, inner)))
 
 
 def _on_platforms(*, geo: LiftGeometry, at: F64, terrain: F64, levels: tuple[float, float]) -> F64:
@@ -400,11 +416,11 @@ def _towers(*, geo: LiftGeometry, window: DemWindow, levels: tuple[float, float]
     return rows
 
 
-def _dwell(*, info: LiftInfo, rules: Rules) -> float | None:
-    """How long a shuttle's cabin stands in each station: the learned tram dwell; None for circulating carriers."""
+def _dwell(*, info: LiftInfo) -> float | None:
+    """How long a shuttle's cabin stands in each station: the tram's design dwell; None for circulating carriers."""
     spacing = info.carrier_spacing
     if spacing is None:
-        return rules.tram.dwell_s
+        return TRAM_DWELL_S
     elif isinstance(spacing, float):
         return None
     else:
@@ -427,26 +443,28 @@ def _tuck_drag(*, rules: Rules) -> float:
 def _glide(*, rules: Rules) -> dict[str, float]:
     """The constants the guest skis the terrain by: the glide model's, a tuck's drag and the speed it poles up to.
 
-    On level ground a guest poles along at a surface lift's learned line speed, the slowest lift's, and never faster.
+    On level ground a guest poles along at a surface lift's line speed, the slowest lift's, and never faster.
     """
     return {
         "gravity": GRAVITY_M_S2,
         "friction": GLIDE_FRICTION,
         "drag": DRAG_PER_M,
         "tuck": _tuck_drag(rules=rules),
-        "push": rules.lifts[LiftType.SURFACE_LIFT].speed,
+        "push": LINE_SPEED_M_S[LiftType.SURFACE_LIFT],
     }
 
 
-def ski_signs(*, model: Model, derived: Derived, window: DemWindow, rules: Rules) -> dict[str, object]:
+def ski_signs(
+    *, model: Model, derived: Derived, window: DemWindow, rules: Rules, masks: Sequence[tuple[Cell, NDArray[np.bool_]]]
+) -> dict[str, object]:
     """Per graph node that a guest leaves, its position and its ways, and a sign at every node where slopes split.
 
     Args:
         model: The design.
         derived: Its derivation.
         window: The loaded terrain, under the lifts' ropes.
-        rules: The learned parameters, for the persons per carrier, the tram dwell, the surface lift speed and the
-            merge distance.
+        rules: The learned parameters, for the glide and the merge distance.
+        masks: The water mask of every landscape cell under the loaded terrain, rows north to south.
 
     Returns:
         {"nodes": {node id: {"at": [lon, lat, z], "ways": [{kind, id, to, coords, width}]}},
@@ -464,11 +482,17 @@ def ski_signs(*, model: Model, derived: Derived, window: DemWindow, rules: Rules
         "glide": {"gravity": m/s², "friction", "drag": 1/m, "tuck": 1/m, "push": m/s},
         "board_m": m}, how near a station in plan the guest boards there: the learned merge distance, within which a
         place is the station's own,
-        "earthwork": [{"kind": "slope" | "bottom_platform" | "top_platform" | "notch", "id": slope or lift id, "rows":
-        graded rows}], the graded surface of every slope, of every station's platform and of the cut its rope leaves a
-        station through,
+        "earthwork": [{"kind": "track" | "slope" | "bottom_platform" | "top_platform" | "notch", "id": slope or lift
+        id, "rows": graded rows}], the graded surface of every surface lift's track, of every slope, of every
+        station's platform and of the cut its rope leaves a station through, the tracks first,
+        "lakes": [{"level": m, "water": [[lon, lat, ...]], "edge": [[lon, lat, ...]]}], every lake whose shore the
+        terrain holds whole: its level at its lowest shore, its water as fans of triangles from their first point and
+        its shore's polylines, both off every track, every slope's belt and every station's platform,
         "markers": {slope id: {"left": [[from, to]], "right": [[from, to]]}}, the stretches of each edge, looking
-        downhill, off every other slope's belt, where its piste markers stand, m along its line.
+        downhill, off every other slope's belt and outside its tunnels, where its piste markers stand, m along its line,
+        "tunnels": [{"slope": slope id, "portals": [[lon, lat, z]] entry and exit, "headings": [degrees] out of each
+        portal, "length": m}], every tunnel a slope passes through, each portal at the run's vertex beside it on its
+        graded surface and facing along the run away from the tunnel.
     """
     g = derived.graph
     kinds = g.edge_kind
@@ -500,17 +524,16 @@ def ski_signs(*, model: Model, derived: Derived, window: DemWindow, rules: Rules
             lift_id: _rope(
                 info=info,
                 window=window,
-                seats=carrier_persons(
-                    lift_type=model.lifts[lift_id].lift_type, occupancy=model.lifts[lift_id].occupancy
-                ),
-                dwell=_dwell(info=info, rules=rules),
+                seats=carrier_persons(lift_type=model.lifts[lift_id].lift_type, seats=model.lifts[lift_id].seats),
+                dwell=_dwell(info=info),
             )
             for lift_id, info in derived.lifts.items()
         },
         "glide": _glide(rules=rules),
         "board_m": rules.hubs.merge_m,
-        "earthwork": _earthwork(model=model, derived=derived, window=window, rules=rules),
-        "markers": _markers(model=model, derived=derived),
+        **_ground(model=model, derived=derived, window=window, rules=rules, masks=masks),
+        "markers": _markers(model=model, derived=derived, rules=rules),
+        "tunnels": _tunnels(model=model, derived=derived, rules=rules),
     }
 
 
@@ -522,16 +545,30 @@ def _piece(*, kind: str, piece_id: str, rows: F64) -> dict[str, object]:
     return {"kind": kind, "id": piece_id, "rows": listed}
 
 
-def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rules) -> list[dict[str, object]]:
-    """The graded surface of every slope, level across its width on its line, and of every station's platform and notch.
+def _ground(
+    *, model: Model, derived: Derived, window: DemWindow, rules: Rules, masks: Sequence[tuple[Cell, NDArray[np.bool_]]]
+) -> dict[str, object]:
+    """The graded ground: every slope's and station's earthwork, and every lake, whose water gives way to its belts."""
+    earthwork = _earthwork(model=model, derived=derived, window=window, rules=rules)
+    return {"earthwork": earthwork, "lakes": lakes_json(lakes=trace(masks=masks, window=window), earthwork=earthwork)}
 
-    Every slope lies on loaded terrain, so a slope vertex on unknown terrain is a broken contract.
+
+def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rules) -> list[dict[str, object]]:
+    """The graded surface of every surface lift's track, then of every slope and every station's platform and notch.
+
+    A track is graded first, so every slope that crosses it overrides it. Every slope lies on loaded terrain, so a
+    slope vertex on unknown terrain is a broken contract.
 
     Raises:
         ContractError: Where the terrain under a slope's vertex is not loaded.
     """
     step = rules.calibration.learn_gradient_m
-    pieces: list[dict[str, object]] = []
+    pieces: list[dict[str, object]] = [
+        _piece(kind="track", piece_id=lift_id, rows=rows)
+        for lift_id, rows in surface_tracks(
+            geos={lift_id: info.geo for lift_id, info in derived.lifts.items()}, on=(window, step)
+        ).items()
+    ]
     levels = platform_levels(model=model, derived=derived)
     for sid, slope in model.slopes.items():
         known = bool(np.all(np.isfinite(elevation(window=window, lon=slope.coords[:, 0], lat=slope.coords[:, 1]))))
@@ -539,11 +576,16 @@ def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rule
             msg = f"the terrain under slope {sid} is not loaded"
             raise ContractError(msg)
         elif known:
-            half = derived.slopes[sid].width / HALVES
-            rows = graded_rows(
-                window=window, line=flush_line(slope=slope, levels=levels), half=half, fills=True, step=step
+            pieces.extend(
+                _piece(kind="slope", piece_id=sid, rows=rows)
+                for rows in slope_rows(
+                    slope=slope,
+                    half=derived.slopes[sid].width / HALVES,
+                    levels=levels,
+                    under=under_rock(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules),
+                    on=(window, step),
+                )
             )
-            pieces.append(_piece(kind="slope", piece_id=sid, rows=rows))
         else:
             assert_never(known)
     for lift_id, info in derived.lifts.items():
@@ -556,36 +598,8 @@ def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rule
 
 
 def platform_levels(*, model: Model, derived: Derived) -> dict[tuple[str, bool], float]:
-    """The level of every station's platform by its node and whether it is a top station, m.
-
-    Lifts sharing a node stand their stations apart there, one lift's top and another's bottom each on its own level.
-    """
-    return {
-        (node, top): derived.lifts[lift_id].levels[int(top)]
-        for lift_id, lift in model.lifts.items()
-        for node, top in ((lift.bottom, False), (lift.top, True))
-    }
-
-
-def flush_line(*, slope: Slope, levels: Mapping[tuple[str, bool], float]) -> F64:
-    """A slope's line with every vertex at a station node at that station's platform level, so it meets it flush.
-
-    A skier leaves a slope's first node out of a top station and reaches its other nodes into a bottom station, so
-    where a node holds both, the first vertex takes the top's level and every other vertex the bottom's.
-    """
-    line = slope.coords.copy()
-    at = [
-        (k, levels[node, top])
-        for j, (k, node) in enumerate(zip(slope.breaks, slope.nodes, strict=True))
-        for top in _met(node=node, leaves=j == 0, levels=levels)
-    ]
-    line[[k for k, _level in at], 2] = [level for _k, level in at]
-    return line
-
-
-def _met(*, node: str, leaves: bool, levels: Mapping[tuple[str, bool], float]) -> list[bool]:
-    """Whether the station a slope vertex at a node meets is a top: the role it meets first, none without a station."""
-    return [top for top in (leaves, not leaves) if (node, top) in levels][:1]
+    """The level of every station's platform by its node and whether it is a top station, m."""
+    return node_levels(model=model, levels={lift_id: info.levels for lift_id, info in derived.lifts.items()})
 
 
 def _station(
@@ -604,13 +618,7 @@ def _station(
         step: The distance between two samples of a bank, m.
     """
     plan = STATION_PLAN[geo.lift_type]
-    frame = frame_for(lonlat=geo.cable[:, :2])
-    station, d = station_axis(geo=geo, top=top, frame=frame)
-    corners = frame.lonlat_of(xy=np.vstack((station - plan.back * d, station + plan.front * d)))
-    platform = (
-        _PLATFORM_KIND[top],
-        _platform(window=window, ends=corners, level=levels[int(top)], half=plan.half, step=step),
-    )
+    platform = (_PLATFORM_KIND[top], platform_rows(geo=geo, top=top, level=levels[int(top)], on=(window, step)))
     if plan.notch:
         return [platform, ("notch", _notch(geo=geo, top=top, levels=levels, window=window, step=step))]
     elif not plan.notch:
@@ -659,13 +667,6 @@ def _notch(*, geo: LiftGeometry, top: bool, levels: tuple[float, float], window:
     )
     return graded_rows(
         window=window, line=line, half=np.full(at.size, STATION_PLAN[geo.lift_type].half), fills=False, step=step
-    )
-
-
-def _platform(*, window: DemWindow, ends: F64, level: float, half: float, step: float) -> F64:
-    """The graded rows of a station's platform: level at its height from the plan's back to its front."""
-    return graded_rows(
-        window=window, line=np.column_stack((ends, np.full(2, level))), half=np.full(2, half), fills=True, step=step
     )
 
 
@@ -779,7 +780,55 @@ def _belts_where(*, belts: _Belts, keep: NDArray[np.bool_]) -> _Belts:
     )
 
 
-def _markers(*, model: Model, derived: Derived) -> dict[str, dict[str, list[list[float]]]]:
+def _rock_at(*, at: F64, arc: F64, under: NDArray[np.bool_]) -> NDArray[np.bool_]:
+    """Whether each place along a line lies in a tunnel: between the vertices either side of a run inside one."""
+    first, last = runs_of(flags=under)
+    lo = arc[np.maximum(first - 1, 0)]
+    hi = arc[np.minimum(last + 1, len(arc) - 1)]
+    return np.asarray(np.any((at[:, None] > lo[None, :]) & (at[:, None] < hi[None, :]), axis=1))
+
+
+def _tunnels(*, model: Model, derived: Derived, rules: Rules) -> list[dict[str, object]]:
+    """Every tunnel a slope passes through: at each portal the run's vertex beside it, facing along the run away.
+
+    Each entry also holds the tunnel's length. Regression: the portals stood at the tunnel's mapped ends, facing along
+    its axis, so a guest passing through came out on the run's line but skied straight on off its belt where the run
+    turns; it now arrives on the first vertex of the run's graded surface past the portal, facing down the run, or up
+    it at the entry.
+    """
+    out: list[dict[str, object]] = []
+    for sid, info in derived.slopes.items():
+        slope = model.slopes[sid]
+        xy = frame_for(lonlat=slope.coords[:, :2]).xy_of(lonlat=slope.coords[:, :2])
+        for t in info.tunnels:
+            inside = np.flatnonzero(under_rock(slope=slope, tunnels=(t,), rules=rules))
+            entry, beyond = max(int(inside[0]) - 1, 0), min(int(inside[-1]) + 1, len(xy) - 1)
+            out.append(
+                {
+                    "slope": sid,
+                    "portals": ll(a=slope.coords[[entry, beyond]]),
+                    "headings": [_away(xy=xy, at=entry, step=-1), _away(xy=xy, at=beyond, step=1)],
+                    "length": round(t.length),
+                }
+            )
+    return out
+
+
+def _away(*, xy: F64, at: int, step: int) -> float:
+    """The heading along a line from one of its vertices on, one vertex either way, degrees.
+
+    At the line's end it is the heading of its last segment out of it.
+    """
+    ahead = 0 <= at + step < len(xy)
+    if ahead:
+        return round(math.degrees(_heading(xy=xy[[at, at + step]])), 1)
+    elif not ahead:
+        return round(math.degrees(_heading(xy=xy[[at - step, at]])), 1)
+    else:
+        assert_never(ahead)
+
+
+def _markers(*, model: Model, derived: Derived, rules: Rules) -> dict[str, dict[str, list[list[float]]]]:
     """Per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt.
 
     Owner rule: a piste marker stands at the edges of the groomed area only, so where slopes merge or run side by side
@@ -793,7 +842,11 @@ def _markers(*, model: Model, derived: Derived) -> dict[str, dict[str, list[list
     belts = _belts(model=model, derived=derived, frame=frame)
     return {
         sid: _edge_stretches(
-            slope=slope, width=derived.slopes[sid].width, frame=frame, others=_others(belts=belts, k=k)
+            slope=slope,
+            width=derived.slopes[sid].width,
+            frame=frame,
+            others=_others(belts=belts, k=k),
+            under=under_rock(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules),
         )
         for k, (sid, slope) in enumerate(model.slopes.items())
     }
@@ -804,14 +857,17 @@ def _others(*, belts: _Belts, k: int) -> _Belts:
     return _belts_where(belts=belts, keep=belts.owner != k)
 
 
-def _edge_stretches(*, slope: Slope, width: F64, frame: LocalFrame, others: _Belts) -> dict[str, list[list[float]]]:
-    """The stretches of a slope's two edges off the other slopes' belts, as runs of free places along its line.
+def _edge_stretches(
+    *, slope: Slope, width: F64, frame: LocalFrame, others: _Belts, under: NDArray[np.bool_]
+) -> dict[str, list[list[float]]]:
+    """The stretches of a slope's two edges off the other slopes' belts and out of its tunnels, along its line.
 
     Args:
         slope: The slope.
         width: Its piste width at each vertex, m.
         frame: The frame of the design's nodes, the belts' own.
         others: The belt of every other slope.
+        under: Per vertex, whether it lies inside a tunnel.
     """
     arc = slope_arc(slope=slope)
     # Every vertex is judged on both its segments too, as the edge swings round it at a bend.
@@ -824,8 +880,9 @@ def _edge_stretches(*, slope: Slope, width: F64, frame: LocalFrame, others: _Bel
     # A quarter turn to the right of the line, looking downhill: east by its north and south by its east.
     right = np.column_stack((ahead[:, 1], -ahead[:, 0])) / np.hypot(ahead[:, 0], ahead[:, 1])[:, None]
     half = (np.interp(at, arc, width) / HALVES)[:, None]
+    open_air = ~_rock_at(at=at, arc=arc, under=under)
     return {
-        side: _stretches(at=at, free=_off_others(points=centre + sense * half * right, others=others))
+        side: _stretches(at=at, free=open_air & _off_others(points=centre + sense * half * right, others=others))
         for side, sense in (("left", -1.0), ("right", 1.0))
     }
 
@@ -1177,10 +1234,40 @@ def _parted(*, a: _Branch, b: _Branch, off: _Clear) -> list[_Fork]:
     # Regression (Ischgl, Greitspitz): judged only against the junction's own runs, signs stood up to 19 m inside
     # another slope's belt; the places in the fork are judged against every belt a chunk at a time, nearest first.
     apart_places = np.flatnonzero((clear > 0.0) & ~_in_plans(points=foot, plans=off.stations))
+    apart_places = apart_places[_in_fork(a=a, b=b, feet=foot[apart_places])]
     chunks = np.array_split(apart_places, max(1, math.ceil(apart_places.size / SIGN_CHUNK)))
     hits = (chunk[_off_belts(points=foot[chunk], belts=off.belts)][:1] for chunk in chunks if chunk.size > 0)
     free = next((hit for hit in hits if hit.size > 0), np.zeros(0, dtype=np.intp))
     return [_facing(a=a, b=b, at=s.item(k), foot=foot[k]) for k in free.tolist()]
+
+
+def _in_fork(*, a: _Branch, b: _Branch, feet: F64) -> NDArray[np.bool_]:
+    """Whether each place lies in the fork: to the right of the left branch and to the left of the right one.
+
+    Regression (Hochzeiger): where the two branches turn apart by more than half a turn, the line between their places
+    at one distance runs behind the junction, and the sign stood there, on the left run's left; each branch judges a
+    place by its nearest point and the branch's direction there.
+
+    Args:
+        a: The innermost branch of the left side.
+        b: The innermost branch of the right side.
+        feet: The places, (n, 2), m.
+    """
+    return np.asarray((_side_of(branch=a, points=feet) < 0.0) & (_side_of(branch=b, points=feet) > 0.0))
+
+
+def _side_of(*, branch: _Branch, points: F64) -> F64:
+    """Per point the cross product of the branch's direction at its nearest point with the way to the point there.
+
+    Positive where the point lies to the branch's left, negative to its right.
+    """
+    _gap, arc = points_to_polyline(points_xy=points, line_xy=branch.xy)
+    end = branch.arc.item(-1)
+    ahead = points_at(xy=branch.xy, arc=branch.arc, at=np.minimum(arc + SIGN_STEP_M, end))
+    back = points_at(xy=branch.xy, arc=branch.arc, at=np.maximum(arc - SIGN_STEP_M, 0.0))
+    near = points_at(xy=branch.xy, arc=branch.arc, at=arc)
+    step, out = ahead - back, points - near
+    return np.asarray(step[:, 0] * out[:, 1] - step[:, 1] * out[:, 0])
 
 
 def _facing(*, a: _Branch, b: _Branch, at: float, foot: F64) -> _Fork:
@@ -1204,17 +1291,26 @@ def _beside(*, a: _Branch, b: _Branch, off: _Clear) -> _Fork:
     """The sign of two branches that never part off every belt: at the nearest place to their junction on no slope.
 
     Places are sought on rings round the junction SIGN_STEP_M apart, each ring's places as far apart from the bisector
-    of the branches' directions out both ways, so of equally near places the one most in the fork stands; every belt
-    and plan is bounded, so some ring lies free. The sign faces that bisector, at the junction's height.
+    of the branches' directions out both ways, so of equally near places the one most in the fork stands. Regression
+    (Hochzeiger): where both pistes cover the fork near the junction, the nearest free place lay behind it, on the
+    left run's left; the rings out to the farther branch's end are searched within the fork's angle first, and only
+    where no place there lies free all round, where every belt and plan is bounded, so some ring lies free. The sign
+    faces that bisector, at the junction's height.
 
     Args:
         a: The innermost branch of the left side.
         b: The innermost branch of the right side.
         off: Every slope's belt and every station's plan, which the foot stays off.
     """
-    heading = _bisector(bearings=(_bearing(branch=a), _bearing(branch=b)))
-    rings = (_ring(centre=a.xy[0], radius=k * SIGN_STEP_M, towards=heading) for k in itertools.count(1))
-    free = (ring[_free(points=ring, off=off)] for ring in rings)
+    bearings = (_bearing(branch=a), _bearing(branch=b))
+    heading = _bisector(bearings=bearings)
+    within = abs((bearings[1] - bearings[0] + 180.0) % 360.0 - 180.0) / 2.0
+    reach = math.ceil(max(a.arc.item(-1), b.arc.item(-1)) / SIGN_STEP_M)
+    forked = (
+        _ring(centre=a.xy[0], radius=k * SIGN_STEP_M, towards=heading, within=within) for k in range(1, reach + 1)
+    )
+    around = (_ring(centre=a.xy[0], radius=k * SIGN_STEP_M, towards=heading, within=180.0) for k in itertools.count(1))
+    free = (ring[_free(points=ring, off=off)] for ring in itertools.chain(forked, around))
     foot = next(places for places in free if places.shape[0] > 0)[0]
     z = (a.z.item(0) + b.z.item(0)) / 2.0
     return _Fork(at=np.append(foot, z), heading=heading, width=max(a.width.item(0), b.width.item(0)))
@@ -1227,16 +1323,18 @@ def _bisector(*, bearings: tuple[float, float]) -> float:
     return math.degrees(math.atan2(east, north))
 
 
-def _ring(*, centre: F64, radius: float, towards: float) -> F64:
+def _ring(*, centre: F64, radius: float, towards: float, within: float) -> F64:
     """Places on a circle round a point, SIGN_STEP_M apart, from one direction out both ways in turn, (n, 2), m.
 
     Args:
         centre: The circle's centre, [x, y], m.
         radius: Its radius, m.
         towards: The direction its first place lies in, degrees from north.
+        within: How far from that direction its places lie at most, degrees; half a turn for the whole circle.
     """
     count = math.ceil(2.0 * math.pi * radius / SIGN_STEP_M)
     offsets = (np.arange(count) - count // 2) * (2.0 * math.pi / count)
+    offsets = offsets[np.abs(offsets) <= math.radians(within)]
     angles = math.radians(towards) + offsets[np.argsort(np.abs(offsets), kind="stable")]
     return np.asarray(centre + radius * np.column_stack((np.sin(angles), np.cos(angles))))
 

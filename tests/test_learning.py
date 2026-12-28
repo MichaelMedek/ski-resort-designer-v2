@@ -9,21 +9,24 @@ from typing import TYPE_CHECKING, assert_never, cast
 import calibrate
 import numpy as np
 import pytest
+from backtest import session_for
 from calibrate import Calibration, r
-from conftest import ROOT, load_area, load_window, loaded_session
+from conftest import ROOT, load_area
 from learn import (
     DomainPatterns,
     LiftContext,
     combined_lifts,
     commonness_rules,
     learning_steps,
-    mean_speeds,
     published_calibration,
     sample_area,
     shape_exclusion,
 )
+from sets import area as learning_area
+from sets import area_json, area_window
+from test_graph import SOELDEN
 
-from skicore.areas import validate
+from skicore.areas import importable, validate
 from skicore.constants import STEEP_LONG_M
 from skicore.geo import pair_distance
 from skicore.jsonvalue import json_nums, json_obj, load_json
@@ -45,12 +48,15 @@ def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, ru
 
     The import keeps the mapped way as the line it was imported with and runs the slope through the node its mapped
     start was joined into, within the merge distance of it: its first vertex, or one inside a slope joined there.
+    Learning reads every operating piste and the import each one once, so the runs compared are those both read:
+    Hochzeiger's two nearly level runs are pistes mapped again that the import leaves out, and Sölden's run 30 is a
+    nearly level piste of its own.
     """
-    a = validate(geojson=load_area(name="hochzeiger"))
+    a = learning_area(area_id=SOELDEN)
     eps = rules.hubs.level_eps_m
-    win = load_window(name="hochzeiger")
+    win = area_window(boxes=(a.bbox,))
     level = []
-    for run in a.runs:
+    for run in importable(area=a, merge_m=rules.hubs.merge_m).runs:
         z = elevation(window=win, lon=run.lonlat[[0, -1], 0], lat=run.lonlat[[0, -1], 1])
         if 0.0 < z.item(1) - z.item(0) <= eps:
             level.append(run)
@@ -59,10 +65,10 @@ def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, ru
         else:
             msg = "unreachable: the condition holds or not"
             raise ValueError(msg)
-    assert level  # the fixture holds runs whose mapped end lies within the noise above their start
+    assert level  # the resort holds a run whose mapped end lies within the noise above its start
     smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=eps)
     start = {e.key[0]: e.xy for e in smp.endpoints if e.key[1] == 0}
-    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=win)
+    s = session_for(rules_text=rules_text, areas=[area_json(area_id=SOELDEN)], win=win)
     imported = {src.id: (src.line, x.coords[:, :2]) for x in s.model.slopes.values() for src in x.sources}
     for run in level:
         key = identity(kind=Kind.SLOPE, source_id=run.source_id, line=run.lonlat)
@@ -97,18 +103,6 @@ def test_the_joint_sample_holds_every_real_lift_of_its_type_once(rules: Rules) -
         )
         want = sorted((r(x=x.length), r(x=x.rise)) for x in lifts if x.lift_type == t)
         assert got == want
-
-
-def test_a_lift_type_runs_at_the_median_speed_of_its_real_lifts_with_a_published_ride_time(rules: Rules) -> None:
-    """Regression: a hand-set line speed (5 m/s for every chairlift) misjudged real ride times."""
-    a = validate(geojson=load_area(name="hochzeiger"))
-    smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m)
-    lifts = [x for x in smp.lifts if x.length > 0]
-    timed = [x for x in lifts if x.duration > 0]
-    assert timed  # the fixture publishes ride times
-    want = float(np.median([np.hypot(x.length, x.rise) / x.duration for x in timed]))
-    untimed = replace(timed[0], duration=0.0)  # an unpublished ride time is no speed
-    assert float(np.median(mean_speeds(lifts=[*lifts, untimed]))) == pytest.approx(want)
 
 
 def test_every_run_spanning_the_long_window_is_a_learning_run_however_gentle(rules: Rules) -> None:

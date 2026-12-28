@@ -26,7 +26,7 @@ from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAI
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, load_json
 from skicore.loading import run_identity
-from skicore.rules import load_rules
+from skicore.rules import Rules, load_rules
 
 
 @pytest.mark.slow
@@ -73,7 +73,8 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
         (("commonness", "joint", "gondola"), {"length": [900.0, 1800.0], "vertical": [300.0, 600.0]}),  # not its n
         (("runs", "blue", "cap100"), 10.0),
         (("runs", "blue", "cross_max"), 13.5),
-        (("lifts", "gondola", "capacity", "p10"), 9000),
+        (("lifts", "gondola", "capacity"), 0),
+        (("lifts", "aerial_tram", "capacity"), 970.0),  # a tram's published capacity is never read, so none is learned
         (("lifts", "gondola", "share"), -0.1),
         (("lifts", "chairlift", "interval", "headway_s"), 0),
         (("lifts", "gondola", "interval", "per_person_s"), -0.5),
@@ -122,16 +123,16 @@ def test_a_ranking_tail_tied_between_its_tail_and_extreme_percentile_is_a_contra
         )
 
 
-def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity() -> None:
+def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity(rules: Rules) -> None:
     """Regression: features were kept by plain source id, which is not unique, so a hidden twin could stay loaded."""
     full = load_area(name="hochzeiger")
-    a = importable(area=validate(geojson=full))
+    a = importable(area=validate(geojson=full), merge_m=rules.hubs.merge_m)
     keep, hide, _ = half_split(a=a)
     kept = json_arr(
         value=json_obj(value=kept_area_json(keep=keep, hide=hide, full=full), where="kept")["features"],
         where="features",
     )
-    reread = importable(area=validate(geojson={**full, "features": kept}))
+    reread = importable(area=validate(geojson={**full, "features": kept}), merge_m=rules.hubs.merge_m)
     assert len(reread.lifts) == len(keep.lifts)
     assert len(reread.runs) == len(keep.runs)
     assert hide.lifts

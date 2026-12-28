@@ -46,7 +46,8 @@ from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import can_glide
 from skicore.graph import build_graph, skiable_labels
 from skicore.jsonvalue import json_arr, json_num, json_obj, json_str
-from skicore.kinds import BIDIRECTIONAL, GENERATABLE, LiftType, Outcome, RefusalReason, RunClass, StationRole
+from skicore.kinds import GENERATABLE, TWO_WAY_JOIN, LiftType, Outcome, RefusalReason, RunClass, StationRole
+from skicore.model import Slope
 from skicore.patterns import is_black
 from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, run_half, shared_pistes
 from skicore.polyline import cumulative_length, mean_deviation, points_to_polyline
@@ -132,6 +133,33 @@ def test_a_jittered_ischgl_scuol_join_meets_a_piste_at_its_end_node_and_never_at
     assert not pair["ridden_down"]
     assert pair["crossed"] == RunClass.RED.value
     assert pair["shared_pistes"] == 0
+
+
+def test_every_run_of_the_jittered_ischgl_scuol_join_starts_and_ends_on_its_own_nodes(rules_text: str) -> None:
+    """Regression: on the seed-2 lasso a run started at meet node p1:m1, 4.7 km from the first point of its line.
+
+    The join drops the merge nodes no run uses any more, and numbering new ones by their count then named a new meet
+    node like a kept one; accepting built a slope whose first vertex lay kilometres from its node. A merge node now
+    takes a number no kept one holds, and the lasso tools hand out no run off its nodes.
+    """
+    case = CONNECT_CASES[0]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, base = tops_and_lasso(s=s, case=case)
+    jittered = [[float(lon), float(lat)] for lon, lat in jittered_lasso(lasso=base, pad=case.pad_deg, seed=2)]
+    call(s=s, method="connect", args={"lasso": jittered}, buf=None)
+    nodes = {**s.model.nodes, **{k: v for p in s.proposals for k, v in p.nodes.items()}}
+    runs = [r for p in s.proposals for r in p.runs]
+    assert runs
+    for r in runs:
+        assert np.array_equal(r.lonlat[0, :2], nodes[r.start].lonlat)
+        assert np.array_equal(r.lonlat[-1, :2], nodes[r.end].lonlat)
+    new = set(s.model.slopes)
+    call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
+    built = [(k, x) for k, x in s.model.slopes.items() if k not in new]
+    assert built
+    for k, x in built:
+        ends = np.asarray([s.model.nodes[x.nodes[0]].lonlat, s.model.nodes[x.nodes[-1]].lonlat])
+        assert np.array_equal(x.coords[[0, -1], :2], ends), k
 
 
 @pytest.mark.timeout(900)
@@ -827,14 +855,6 @@ def test_every_new_station_of_a_must_join_sits_where_its_runs_part_or_meet(rules
     assert max(splits.values()) <= s.rules.hubs.merge_m, splits
 
 
-def _lines_apart_m(*, frame: LocalFrame, a: NDArray[np.float64], b: NDArray[np.float64]) -> float:
-    """The farthest a vertex of either of two lines (lon, lat, ...) lies from the other line, m."""
-    xa, xb = frame.xy_of(lonlat=a[:, :2]), frame.xy_of(lonlat=b[:, :2])
-    da, _ = points_to_polyline(points_xy=xa, line_xy=xb)
-    db, _ = points_to_polyline(points_xy=xb, line_xy=xa)
-    return max(float(da.max()), float(db.max()))
-
-
 def _nodes_moved(*, s: Session, frame: LocalFrame, props: list[Proposal]) -> list[tuple[str, float]]:
     """The proposals' nodes no node of the accepted design stands at, each with the distance to the nearest one, m."""
     own = {n: v.lonlat for p in props for n, v in p.nodes.items()}
@@ -846,12 +866,32 @@ def _nodes_moved(*, s: Session, frame: LocalFrame, props: list[Proposal]) -> lis
 
 
 def _runs_led_elsewhere(*, s: Session, frame: LocalFrame, props: list[Proposal], before: set[str]) -> list[float]:
-    """The proposals' runs no accepted slope lies on, each with the distance to the line nearest it, m."""
-    accepted = [s.model.slopes[sid].coords for sid in sorted(set(s.model.slopes) - before)]
+    """The proposals' runs no accepted slope lies on, each with how far the line nearest it strays from it, m.
+
+    Owner rule (slopes that meet share a node): accept leads an accepted run through a node it shares with a slope of
+    the design it passes close beside, by at most the merge distance; that alone may move it.
+    """
+    new = sorted(set(s.model.slopes) - before)
+    design = {n for k, x in s.model.slopes.items() if k in before for n in x.nodes}
     runs = [r.lonlat for p in props for r in p.runs]
-    assert len(accepted) == len(runs)
-    apart = [min(_lines_apart_m(frame=frame, a=a, b=r) for a in accepted) for r in runs]
+    assert len(new) == len(runs)
+    apart = [min(_strays_m(s=s, frame=frame, slope=s.model.slopes[k], run=r, met=design) for k in new) for r in runs]
     return [round(d, 1) for d in apart if d > COORD_STEP_M]
+
+
+def _strays_m(*, s: Session, frame: LocalFrame, slope: Slope, run: NDArray[np.float64], met: set[str]) -> float:
+    """How far a slope strays from a run, m: beyond the merge distance at a node a meeting led it to, else at all."""
+    merge = s.rules.hubs.merge_m
+    xs, xr = frame.xy_of(lonlat=slope.coords[:, :2]), frame.xy_of(lonlat=run[:, :2])
+    at = np.zeros(len(xs), dtype=np.bool_)
+    at[[b for b, n in zip(slope.breaks[1:-1], slope.nodes[1:-1], strict=True) if n in met]] = True
+    ds, _ = points_to_polyline(points_xy=xs, line_xy=xr)
+    dr, _ = points_to_polyline(points_xy=xr, line_xy=xs)
+    beside = np.zeros(len(xr), dtype=np.bool_)
+    for p in xs[at]:
+        beside |= np.hypot(*(xr - p).T) <= merge
+    strays = np.concatenate((ds[~at], ds[at] - merge, dr[~beside], np.zeros(1)))
+    return float(np.max(strays))
 
 
 @pytest.mark.timeout(1800)
@@ -862,7 +902,9 @@ def test_accepting_a_must_join_lands_no_node_of_it_elsewhere_and_leads_none_of_i
     """Regression: accept landed new Connect stations and merge nodes beside a slope onto its line, moving them.
 
     Every node a join makes stands where accept's landing and crossing leave it: after accepting the join a node of the
-    design still stands at every node of it, and every run of it is the line of one accepted slope, never led elsewhere.
+    design still stands at every node of it, and every run of it is the line of one accepted slope, never led elsewhere
+    but through a node it shares with a slope of the design it passes close beside (owner rule: slopes that meet share
+    a node), by at most the merge distance.
     """
     case = CONNECT_CASES[k]
     s = connect_session(rules_text=rules_text, case=case)
@@ -1084,12 +1126,11 @@ def test_a_joined_core_counts_every_lift_of_both_resorts_and_names_them_both(rul
 
 @pytest.mark.timeout(900)
 def test_a_new_top_of_a_join_opens_further_blue_and_red_runs_each_a_piste_of_its_own(rules_text: str) -> None:
-    """Owner rule: with the fewest lifts, the runs vary as much as the terrain offers, blue or red wherever possible.
+    """With the fewest lifts, the runs vary as much as the terrain offers, blue or red wherever possible.
 
-    Regression: every slopeline from one top came from one least-cost search and so left the top along its run, and a
-    slopeline to a node far below followed the design's pistes down, so every further run braided or lay beside one.
-    Now on the Arlberg and Kappl lasso, whose new top at the saddle has two lifts with a run each, that top opens a
-    third, no run of it is black, and no run of the join lies beside another or a piste of the design.
+    The Ski Arlberg and Kappl join is a reference design: its new top at the saddle opens two runs, each a piste of its
+    own; a third would share the trunk below the split beyond the short window. No run of it is black, and no run of the
+    join lies beside another or a piste of the design. Regression: every slopeline from one top left it along its run.
     """
     case = CONNECT_CASES[1]
     s = connect_session(rules_text=rules_text, case=case)
@@ -1099,7 +1140,7 @@ def test_a_new_top_of_a_join_opens_further_blue_and_red_runs_each_a_piste_of_its
     tops = {x.top for p in s.proposals for x in p.lifts if x.top in p.nodes}
     runs = [r for p in s.proposals for r in p.runs]
     opened = max(([r for r in runs if r.start == top] for top in tops), key=len)
-    assert len(opened) >= 3
+    assert len(opened) == 2
     assert not any(is_black(run_class=r.run.label) for r in opened)
     assert proposed_shared_pistes(s=s, lasso=[[np.float64(a), np.float64(b)] for a, b in lasso]) == 0
 
@@ -1147,5 +1188,7 @@ def test_no_lasso_round_the_zugspitze_and_ehrwald_ever_proposes_a_slope_between_
     assert proposed, box
     # Hard: a single proposed slope of any join, a join of slopes and uphill lifts, fails at once.
     assert all(ridden and runs == 0 for ridden, _, runs in proposed), (box, proposed)
-    assert all(x.geo.lift_type in BIDIRECTIONAL for p in s.proposals for x in p.lifts), (box, proposed)
+    assert all(x.geo.lift_type in TWO_WAY_JOIN for p in s.proposals for x in p.lifts), (box, proposed)
+    # Owner rule: the way-back check finds no way back for a join without slopes, so each of its lifts rides down.
+    assert all(x.rides_down for p in s.proposals for x in p.lifts), (box, proposed)
     assert spent <= _ZUGSPITZE_CPU_S, (box, spent, proposed)

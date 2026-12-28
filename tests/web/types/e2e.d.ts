@@ -35,7 +35,8 @@ interface PlannerSlope {
   class_set: boolean;
   coords: PlannerCoord[];
   width: number[];
-  stats: { length: number };
+  stats: { length: number; tunnel: number | null };
+  earthwork: { height: number; length: number } | null;
 }
 
 /**
@@ -50,10 +51,10 @@ interface PlannerLift {
   source_id: string | null;
   capacity_basis: "set" | "carriers" | "type";
   rides_down: boolean;
-  can_ride_down: boolean;
-  capacity_range: { least: number; greatest: number } | null;
+  capacity_range: { least: number; greatest: number; step: number } | null;
+  seat_sizes: number[];
   cable: PlannerCoord[];
-  stats: { length: number; capacity: number; persons: number };
+  stats: { length: number; capacity: number; persons: number; carrier_spacing: number | null };
 }
 
 /**
@@ -71,6 +72,7 @@ interface PlannerProposal {
  */
 interface PlannerState {
   version: number;
+  resort_ids: string[];
   nodes: PlannerNode[];
   slopes: PlannerSlope[];
   lifts: PlannerLift[];

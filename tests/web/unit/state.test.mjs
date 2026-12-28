@@ -3,9 +3,11 @@ import {
   areasToFetch,
   canAccept,
   colourOf,
+  directionLine,
   extremaOf,
   hubLinkFeatures,
   kmByColour,
+  liftDirection,
   liftLine,
   liftWarningSentence,
   nodeById,
@@ -84,6 +86,13 @@ const pythonEnum = (name) => {
   }
 };
 
+test("a lift's details and the resort summary show whether it rides up only or up and down, read from its riding down", () => {
+  assert.equal(liftDirection({ rides_down: false }), "⬆️ Up only");
+  assert.equal(liftDirection({ rides_down: true }), "⬆️⬇️ Up and down");
+  assert.equal(directionLine({ n_lifts: 20, lifts_down: 2 }), "⬆️ 18 up only · ⬆️⬇️ 2 up and down");
+  assert.equal(directionLine({ n_lifts: 0, lifts_down: 0 }), "⬆️ 0 up only · ⬆️⬇️ 0 up and down");
+});
+
 /**
  * Parse one JSON fixture file; its shape is cast where it is read.
  * @param {URL} url - the file
@@ -137,8 +146,7 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     no_valid_extension: {},
     proposal_depends: {},
     nothing_to_undo: {},
-    invalid_capacity: { capacity: 5000, least: 700, greatest: 4200 },
-    never_rides_down: {},
+    invalid_capacity: { capacity: 2050, least: 500, greatest: 2000, step: 100 },
     tram_capacity: { capacity: 1200 },
     line_profile: {},
     nothing_to_connect: {},
@@ -159,7 +167,7 @@ await test("every refusal reason has its sentence, and the extension refusal rea
   // A refused capacity names the range its lift's type allows.
   assert.match(
     refusalSentence({ reason: "invalid_capacity", detail: details.invalid_capacity }),
-    / from 700 to 4200, /u,
+    / in steps of 100 persons per hour from 500 to 2000, /u,
   );
   assert.match(
     refusalSentence({ reason: "no_feasible_class", detail: details.no_feasible_class }),

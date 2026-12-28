@@ -9,16 +9,17 @@ from typing import Final, assert_never
 import numpy as np
 
 from skicore.capacity import CapacityRange, carrier_persons
-from skicore.constants import COORD_DECIMALS, M_PER_KM, PERCENT, TRACK_GAUGE_M
+from skicore.constants import CHAIR_SEATS, COORD_DECIMALS, M_PER_KM, PERCENT, TRACK_GAUGE_M
 from skicore.cores import CoreGroup
 from skicore.derive import Derived
 from skicore.earthwork import SideCut
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.kinds import NEVER_DOWN, RUN_CLASS_ORDER, LiftType, Reach
+from skicore.kinds import RUN_CLASS_ORDER, LiftType, Reach
 from skicore.model import Model
 from skicore.pylons import PylonSolution
 from skicore.terrain import DemWindow
+from skicore.tunnels import Tunnel
 
 DECIMALS_Z: Final = 1
 # Coordinate rows: (lon, lat) for points, (lon, lat, z) for lines, (lon, lat, z_ground, z_top) for pylons.
@@ -82,6 +83,7 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
         "class_set": s.difficulty is not None,  # published or set by the user; else the terrain's
         "coords": ll(a=s.coords),
         "along": _rounded(a=m.s, nd=1),
+        "heights": _rounded(a=m.z, nd=1),  # as skied: the terrain's, a tunnel's floor inside one
         "grade": _rounded(a=m.grade, nd=2),
         "width": _rounded(a=info.width, nd=1),
         "sketch": ll(a=s.sketch),
@@ -94,6 +96,7 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
             "steep300": r(x=m.steep300, nd=1),
             "cross_slope": r(x=cross, nd=1),
             "width": r(x=width, nd=0),
+            "tunnel": _tunnel_length(tunnels=info.tunnels),
         },
         "reach": info.reach,
         "push": _optional(x=info.push, nd=0),  # none where it glides
@@ -111,6 +114,17 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
             for g in info.segments
         ],
     }
+
+
+def _tunnel_length(*, tunnels: tuple[Tunnel, ...]) -> float | None:
+    """The length of the tunnels a slope passes through, to the metre; none for a slope on the surface."""
+    through = bool(tunnels)
+    if through:
+        return r(x=sum(t.length for t in tunnels), nd=0)
+    elif not through:
+        return None
+    else:
+        assert_never(through)
 
 
 def _side_cut(*, cut: SideCut | None) -> dict[str, float] | None:
@@ -133,14 +147,25 @@ def _optional(*, x: float | None, nd: int) -> float | None:
         assert_never(x)
 
 
-def _capacity_range(*, span: CapacityRange | None) -> dict[str, int] | None:
-    """The least and greatest capacity an edit may set on a lift; none for an aerial tram, whose is never set."""
+def _capacity_range(*, span: CapacityRange | None) -> dict[str, float] | None:
+    """The least, greatest and step of the capacity an edit sets on a lift; none for an aerial tram."""
     if span is None:
         return None
     elif isinstance(span, CapacityRange):
-        return {"least": span.least, "greatest": span.greatest}
+        return {"least": span.least, "greatest": span.greatest, "step": span.step}
     else:
         assert_never(span)
+
+
+def _seat_sizes(*, lift_type: LiftType) -> list[int]:
+    """The seats per chair an edit sets on a chairlift, the chair sizes; none for every other type."""
+    chair = lift_type == LiftType.CHAIRLIFT
+    if chair:
+        return list(CHAIR_SEATS)
+    elif not chair:
+        return []
+    else:
+        assert_never(chair)
 
 
 def _pylon_along(*, solution: PylonSolution | None) -> list[float]:
@@ -164,9 +189,9 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
         "source_id": x.source_id,
         "type": x.lift_type.value,
         "capacity_basis": info.capacity.basis.value,  # set (published or edited), carriers or type
-        "rides_down": x.two_way,
-        "can_ride_down": x.lift_type not in NEVER_DOWN,  # a surface lift's riding down is never set
+        "rides_down": x.rides_down,
         "capacity_range": _capacity_range(span=info.capacity_range),  # none for an aerial tram
+        "seat_sizes": _seat_sizes(lift_type=x.lift_type),  # the chair sizes of a chairlift, none for another type
         "bottom": x.bottom,
         "top": x.top,
         "cable": ll(a=g.cable),
@@ -184,7 +209,7 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
             "n_pylons": g.n_pylons,
             "ride_time": r(x=g.ride_time, nd=0),
             "capacity": float(info.capacity.capacity),  # a published or set value unchanged, an estimate rounded
-            "persons": carrier_persons(lift_type=x.lift_type, occupancy=x.occupancy),  # per chair, cabin, hanger
+            "persons": carrier_persons(lift_type=x.lift_type, seats=x.seats),  # per chair, cabin, hanger
             "carrier_spacing": _optional(x=info.carrier_spacing, nd=1),  # none for a shuttle
             "gauge": TRACK_GAUGE_M[x.lift_type],
         },
@@ -223,6 +248,7 @@ def _figures(*, model: Model, d: Derived, slopes: Collection[str], lifts: Collec
         "total_drop": r(x=sum(d.slopes[sid].m.drop for sid in slopes), nd=0),
         "total_slope_length": r(x=sum(d.slopes[sid].m.length for sid in slopes), nd=0),
         "lifts_by_type": {t.value: by_type[t.value] for t in LiftType},
+        "lifts_down": sum(1 for lid in lifts if model.lifts[lid].rides_down),  # ridden up and down, the rest up only
         "total_lift_length": r(x=sum(d.lifts[lid].geo.length for lid in lifts), nd=0),
         "total_rise": r(x=sum(d.lifts[lid].geo.rise for lid in lifts), nd=0),
     }

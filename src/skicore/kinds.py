@@ -81,11 +81,8 @@ class LiftType(StrEnum):
     AERIAL_TRAM = "aerial_tram"
 
 
-# The lift types riders also ride down where the user set nothing; a chairlift rides down only where set, and a surface
-# lift, whose riders are towed uphill on the snow, never does.
-BIDIRECTIONAL: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
-NEVER_DOWN: frozenset[LiftType] = frozenset({LiftType.SURFACE_LIFT})
-assert not BIDIRECTIONAL & NEVER_DOWN
+# The lift types of Connect's join where no lift with its own slope fits, which skiers also ride down (owner rule).
+TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
 # The lift types that shuttle two cabins between the stations, one up while the other comes down.
 SHUTTLES: frozenset[LiftType] = frozenset({LiftType.AERIAL_TRAM})
 # Generated lift types, in the typing order of the extension's lift rule.
@@ -214,7 +211,6 @@ class RefusalReason(StrEnum):
     SKETCH_TOO_LARGE = "sketch_too_large"
     DESIGN_CHANGED = "design_changed"
     DROP_NOT_FOLLOWED = "drop_not_followed"
-    NEVER_RIDES_DOWN = "never_rides_down"
     TRAM_CAPACITY = "tram_capacity"
 
 

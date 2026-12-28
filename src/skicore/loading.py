@@ -17,7 +17,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, cKDTree
 
 from skicore.areas import AreaData, RealLift, RealRun, base_id, importable, run_grade
-from skicore.capacity import published
+from skicore.capacity import imported_seats, published_capacity
 from skicore.constants import ALPINFANS_DIFFICULTY, METRES_PER_DEG, STITCH_TOL_M
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, ball_pairs, frame_for, pair_distance, row_blocks
@@ -46,8 +46,8 @@ class Piece:
     mapped: F64  # the line its source keeps: a run's mapped vertices in its skiing direction; a lift's two stations
     lift_type: LiftType | None
     difficulty: RunClass | None  # a run's published class; None for a lift
-    capacity: float | None  # a lift's published capacity; None when unpublished or for a run
-    occupancy: float | None  # a lift's published persons per carrier; None when unpublished or for a run
+    capacity: float | None  # a circulating lift's published capacity; None when unpublished, for a tram or a run
+    seats: int | None  # a chairlift's published seats per chair, rounded to a chair size; None otherwise
 
 
 def identity(*, kind: Kind, source_id: str, line: F64) -> Identity:
@@ -65,11 +65,11 @@ def lift_identity(*, lift: RealLift) -> Identity:
     return identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts))
 
 
-def unique_features(*, areas: list[AreaData]) -> tuple[list[RealRun], list[RealLift]]:
-    """The importable runs and lifts of the areas, each feature once by its identity."""
+def unique_features(*, areas: list[AreaData], merge_m: float) -> tuple[list[RealRun], list[RealLift]]:
+    """The importable runs and lifts of the areas, each feature once by its identity, merge_m the merge distance."""
     runs: dict[Identity, RealRun] = {}
     lifts: dict[Identity, RealLift] = {}
-    for a in (importable(area=x) for x in areas):
+    for a in (importable(area=x, merge_m=merge_m) for x in areas):
         for r in a.runs:
             runs.setdefault(run_identity(run=r), r)
         for lift in a.lifts:
@@ -182,7 +182,7 @@ def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
         lift_type=None,
         difficulty=ALPINFANS_DIFFICULTY[run_grade(run=run)],  # every imported run is a confirmed piste with its grade
         capacity=None,
-        occupancy=None,
+        seats=None,
     )
 
 
@@ -208,8 +208,10 @@ def _lift_piece(*, lift: RealLift, window: DemWindow, rules: Rules) -> Piece:
         mapped=stations.copy(),
         lift_type=lift.lift_type,
         difficulty=None,
-        capacity=published(value=lift.capacity, where=f"lift {lift.source_id} capacity"),
-        occupancy=published(value=lift.occupancy, where=f"lift {lift.source_id} occupancy"),
+        capacity=published_capacity(
+            lift_type=lift.lift_type, value=lift.capacity, where=f"lift {lift.source_id} capacity"
+        ),
+        seats=imported_seats(lift_type=lift.lift_type, occupancy=lift.occupancy, where=f"lift {lift.source_id}"),
     )
 
 
@@ -347,6 +349,17 @@ def mapped_end_tol(*, rules: Rules) -> float:
         rules: The link distance and the routing step.
     """
     return rules.hubs.link_m + same_object_tol(rules=rules)
+
+
+def mapped_node_tol(*, rules: Rules) -> float:
+    """How far a real slope's chain vertex between its ends can lie from its mapped line, in metres.
+
+    A meeting leads a line through a node no farther than the merge distance from it (*Junctions*).
+
+    Args:
+        rules: The merge distance and the routing step.
+    """
+    return rules.hubs.merge_m + same_object_tol(rules=rules)
 
 
 def same_object_tol(*, rules: Rules) -> float:
@@ -533,9 +546,9 @@ def _deletions(
     return gone, renewed
 
 
-def known_features(*, areas: list[AreaData]) -> frozenset[Identity]:
-    """Every feature identity the given (already loaded) areas hold."""
-    runs, lifts = unique_features(areas=areas)
+def known_features(*, areas: list[AreaData], merge_m: float) -> frozenset[Identity]:
+    """Every feature identity the given (already loaded) areas hold, merge_m the merge distance."""
+    runs, lifts = unique_features(areas=areas, merge_m=merge_m)
     return frozenset([run_identity(run=r) for r in runs] + [lift_identity(lift=x) for x in lifts])
 
 
@@ -574,11 +587,11 @@ def _end_nodes(*, b: Builder, new: list[Piece], window: DemWindow, merge_m: floa
     return [(node_of[int(root[first + 2 * k])], node_of[int(root[first + 2 * k + 1])]) for k in range(len(new))]
 
 
-def _resorts_of(*, areas: list[AreaData], members: list[Identity]) -> list[frozenset[str]]:
+def _resorts_of(*, areas: list[AreaData], members: list[Identity], merge_m: float) -> list[frozenset[str]]:
     """The ids of the areas that hold each feature: the resorts it belongs to."""
     held = [
         (a.id, {run_identity(run=r) for r in a.runs} | {lift_identity(lift=x) for x in a.lifts})
-        for a in (importable(area=x) for x in areas)
+        for a in (importable(area=x, merge_m=merge_m) for x in areas)
     ]
     return [frozenset(k for k, ids in held if m in ids) for m in members]
 
@@ -804,13 +817,16 @@ def _landed(*, model: Model, nid: str, window: DemWindow, rules: Rules) -> Model
 def _through(*, model: Model, slope_id: str, node_id: str, on: tuple[DemWindow, Rules]) -> Model:
     """The design with the slope's line led through the node, unless that makes it need more push beyond the noise.
 
-    A real slope skied as mapped stays so: its line is led through the node only within the same-object distance.
+    A real slope on its mapped line stays so: a landing leads its line through the node only within the same-object
+    distance, a chain vertex too.
     """
     window, rules = on
     led = line_through(model=model, slope_id=slope_id, node_id=node_id, window=window)
     was, now = model.slopes[slope_id], led.slopes[slope_id]
     tol, end_tol = same_object_tol(rules=rules), mapped_end_tol(rules=rules)
-    mapped = now.on_mapped_line(tol=tol, end_tol=end_tol) or not was.on_mapped_line(tol=tol, end_tol=end_tol)
+    mapped = now.on_mapped_line(tol=tol, end_tol=end_tol, node_tol=tol) or not was.on_mapped_line(
+        tol=tol, end_tol=end_tol, node_tol=tol
+    )
     before = push_at_rest(slope=was, window=window, rules=rules)
     glides = push_at_rest(slope=now, window=window, rules=rules) <= before + rules.hubs.level_eps_m
     keeps = mapped and glides
@@ -1011,8 +1027,8 @@ def _add_lift(*, b: Builder, p: Piece, source: Source, start: str, end: str) -> 
             bottom=start,
             top=end,
             capacity=p.capacity,
-            occupancy=p.occupancy,
-            rides_down=None,  # the data publishes no lift direction, so its type's default applies
+            seats=p.seats,
+            rides_down=False,  # the data publishes no lift direction: the way-back check sets it after the walks
         )
     else:
         assert_never(lift_type)
@@ -1046,14 +1062,14 @@ def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rule
         else:
             msg = f"unreachable: resort {a.id} is loaded already or not"
             raise ValueError(msg)
-    every_run, every_lift = unique_features(areas=load.loaded + load.areas)
+    every_run, every_lift = unique_features(areas=load.loaded + load.areas, merge_m=rules.hubs.merge_m)
     gone, deleted = _deletions(
         deleted=model.deleted, runs=every_run, lifts=every_lift, tol=same_object_tol(rules=rules)
     )
     b.deleted = list(deleted)
     # A feature an already loaded area holds is in the design already, as it is or as the user changed or deleted it.
-    skip = known_features(areas=load.loaded) | gone
-    runs, lifts = unique_features(areas=load.areas)
+    skip = known_features(areas=load.loaded, merge_m=rules.hubs.merge_m) | gone
+    runs, lifts = unique_features(areas=load.areas, merge_m=rules.hubs.merge_m)
     fresh_runs = [r for r in runs if run_identity(run=r) not in skip]
     fresh_lifts = [x for x in lifts if lift_identity(lift=x) not in skip]
     new = pieces(
@@ -1087,7 +1103,11 @@ def _add_new(
     ends = _end_nodes(b=b, new=new, window=window, merge_m=rules.hubs.merge_m)
     members = [run_identity(run=r) for r in fresh_runs] + [lift_identity(lift=x) for x in fresh_lifts]
     new, ends = _carried_to_stations(
-        b=b, new=new, ends=ends, fresh=(_resorts_of(areas=areas, members=members), before), rules=rules
+        b=b,
+        new=new,
+        ends=ends,
+        fresh=(_resorts_of(areas=areas, members=members, merge_m=rules.hubs.merge_m), before),
+        rules=rules,
     )
     for p, (start, end) in zip(new, ends, strict=True):
         _add_piece(b=b, p=p, start=start, end=end, window=window)

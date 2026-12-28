@@ -1,6 +1,15 @@
-// The sidebar: search, build-mode buttons, Undo, Save and Load, and the resort summary.
+// The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
 import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI } from "../planner.mjs";
-import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
+import {
+  directionLine,
+  findObject,
+  fmtKm,
+  fmtM,
+  kmByColour,
+  liftTypeName,
+  liftsByType,
+  searchIndex,
+} from "../state.mjs";
 import { itemAt, present, unreachable } from "../strict.mjs";
 import { requireElement } from "../crash.mjs";
 
@@ -23,16 +32,7 @@ const KIND_EMOJI = { slope: "⛷️", lift: "🚡" };
  * @param {HTMLElement} element - the element
  * @param {string} key - the data key
  */
-const dataOf = (element, key) => {
-  const value = element.dataset[key];
-  if (value === undefined) {
-    throw new Error(`a sidebar button lacks data-${key}`);
-  } else if (typeof value === "string") {
-    return value;
-  } else {
-    throw unreachable(value);
-  }
-};
+const dataOf = (element, key) => defined(element.dataset[key], `a sidebar button lacks data-${key}`);
 
 /**
  * The buttons of the sidebar that carry a data attribute.
@@ -146,7 +146,7 @@ const wireSearch = (app, root) => {
 };
 
 /**
- * Wire the mode, lift, Undo, Save and Load buttons.
+ * Wire the mode, lift, Undo, Save, Load and Clear buttons.
  * @param {App} app - the app
  * @param {HTMLElement} root - the sidebar
  */
@@ -191,6 +191,9 @@ const wireButtons = (app, root) => {
     const file = present(fileInput.files, "the chosen files").item(0);
     fileInput.value = "";
     app.actions.loadProject(present(file, "the chosen file"));
+  });
+  requireElement(root, "#clear", HTMLButtonElement).addEventListener("click", () => {
+    app.actions.clear();
   });
 };
 
@@ -490,6 +493,7 @@ function designLines(totals, line) {
       .map(([type, count]) => `${LIFT_EMOJI[type]} ${count} ${liftTypeName(type)}`)
       .join(" · "),
   );
+  line(directionLine(totals));
 }
 
 /**

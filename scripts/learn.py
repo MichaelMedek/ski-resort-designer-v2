@@ -17,7 +17,7 @@ from collections import Counter
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, TypeVar, assert_never, cast
+from typing import TYPE_CHECKING, Protocol, TypeVar, assert_never, cast
 
 import numpy as np
 import scipy
@@ -45,7 +45,7 @@ from sets import (
 )
 
 from skicore.areas import AreaData, RealLift, RealRun, run_grade
-from skicore.capacity import cycle_capacity, interval_capacity
+from skicore.capacity import SECONDS_PER_HOUR, carriers, imported_seats, interval_capacity
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
@@ -79,6 +79,7 @@ from skicore.kinds import (
     GENERATABLE,
     PROFILES,
     RUN_CLASS_ORDER,
+    SHUTTLES,
     Carrier,
     Kind,
     LiftMeasure,
@@ -117,6 +118,7 @@ from skicore.rules import Rules, load_rules
 from skicore.sites import Sites, cell_grades, cell_sides, site_measures
 from skicore.terrain import CELL_NS_M, DemWindow, elevation, gradient_at, to_cell
 from skicore.terrain_file import cache_path
+from skicore.tunnels import find_tunnels, through_tunnels
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
@@ -128,7 +130,6 @@ else:
 LABEL = ALPINFANS_DIFFICULTY  # the one map, shared with the import
 CALIBRATION_DEFAULTS = ROOT / "scripts" / "calibration_defaults.json"
 HUB_NEIGHBOURS = 8  # nearest end points searched for the nearest end of another object
-TRAM_DWELLS_S = 601  # dwell candidates 0..600 s in 1 s steps
 # Stand in for the serving radius, the run length and the lift density while they are learned on the finished rules;
 # the fields they are learned with never read them, and they are replaced before the rules are written.
 UNLEARNED_RADIUS_M = 1.0
@@ -144,8 +145,9 @@ INTERVAL_MAX_ITER = 100_000
 HEADWAY_DECIMALS = 2
 PER_PERSON_DECIMALS = 3
 INTERVAL_OBJECTIVE = (
-    "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q "
-    "and occupancy n"
+    "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q, "
+    "n its persons per carrier as the planner reads them: a chairlift's published seats rounded to a chair size, of "
+    "chairlifts that publish them; a type of one carrier size fits the one headway a at its n, b = 0"
 )
 
 Key = tuple[str, str, bytes]  # (kind, base id, geometry): a feature's identity, the same in every domain holding it
@@ -243,7 +245,6 @@ class LearnLift:
     sag: float  # the largest depth of the ground below the chord, as a share of the rise
     capacity: float  # 0: unpublished
     occupancy: float
-    duration: float  # published ride time, s; 0: unpublished
     bottom_xy: F64
     top_xy: F64
 
@@ -439,7 +440,14 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
         out.pieces += [
             RunPiece(key=key, start=xy[0, :], end=xy[-1, :], label=LABEL[run_grade(run=r)]) for r in classified
         ]
-        m = measure(window=window, frame=frame, xy=resample(xy=xy, step=steps.step), gradient_h=steps.h)
+        # A tunnel's stretch lies on its floor, by the rule import shares; the resampled line lies within half a step
+        # of the mapped one.
+        m = through_tunnels(
+            m=measure(window=window, frame=frame, xy=resample(xy=xy, step=steps.step), gradient_h=steps.h),
+            frame=frame,
+            tunnels=find_tunnels(lonlat=run.lonlat[order], window=window, eps=terrain.level_eps_m, step=steps.step),
+            tol=steps.step / 2.0,
+        )
         # The first reason that excludes the run: its attributes, then its shape.
         why = run_exclusion(run=run) or shape_exclusion(m=m)
         out.exclusions[key] = why
@@ -452,6 +460,31 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
             msg = "unreachable: a run has an exclusion or none"
             raise ValueError(msg)
     return out
+
+
+def _circulating(*, lift: RealLift, value: float) -> float:
+    """A circulating lift's published count or measure as the data writes it; 0, unpublished, for an aerial tram.
+
+    The planner never reads a tram's published data, so no learned table does either.
+    """
+    shuttles = lift.lift_type in SHUTTLES
+    if shuttles:
+        return 0.0
+    elif not shuttles:
+        return value
+    else:
+        assert_never(shuttles)
+
+
+def _median_capacity(*, values: list[float], lift_type: LiftType) -> float | None:
+    """The median published capacity of a circulating type; none for a shuttle, whose capacity is never read."""
+    shuttles = lift_type in SHUTTLES
+    if shuttles:
+        return None
+    elif not shuttles:
+        return pct(values=values, q=50)
+    else:
+        assert_never(shuttles)
 
 
 def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64) -> LearnLift:
@@ -472,9 +505,8 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
         overshoot=float(np.max(ground)) - z.item(1),
         counter=-float(np.sum(np.minimum(np.diff(ground), 0.0), dtype=np.float64)),
         sag=profile_sag(ground=ground),
-        capacity=lift.capacity,
-        occupancy=lift.occupancy,
-        duration=lift.duration,
+        capacity=_circulating(lift=lift, value=lift.capacity),
+        occupancy=_circulating(lift=lift, value=lift.occupancy),
         bottom_xy=xy[0, :],
         top_xy=xy[1, :],
     )
@@ -573,10 +605,6 @@ def aspect_weights(*, runs: list[LearnRun]) -> dict[str, Json]:
     return {c.value: r(x=counts.item(k) / top) for k, c in enumerate(COMPASS_ORDER)}
 
 
-def _p5(*, values: list[float]) -> dict[str, Json]:
-    return {k: pct(values=values, q=q) for k, q in (("p1", 1), ("p10", 10), ("p50", 50), ("p90", 90), ("p99", 99))}
-
-
 def _shares(*, lifts: list[LearnLift]) -> dict[LiftType, float]:
     """The generated share per type; the first absorbs the rounding so the rounded shares sum to exactly one.
 
@@ -593,7 +621,7 @@ def interval_fit(*, lifts: list[LearnLift], lift_type: LiftType) -> dict[str, Js
     """The headway a and boarding time per person b that minimise the summed |ln(pred / Q)| of the carrier model.
 
     Least absolute deviations in log space is the estimator consistent with the median |ln| error the backtest gates;
-    a and b are fitted as logarithms, so both stay positive.
+    a and b are fitted as logarithms, so both stay positive; a type of one carrier size fits the one headway at it.
 
     Args:
         lifts: Every learning-set lift.
@@ -601,21 +629,66 @@ def interval_fit(*, lifts: list[LearnLift], lift_type: LiftType) -> dict[str, Js
 
     Returns:
         The interval table with its sample count and objective.
+    """
+    seated = lift_type == LiftType.CHAIRLIFT
+    fit = [x for x in lifts if x.lift_type == lift_type and x.capacity > 0 and (x.occupancy > 0 or not seated)]
+    n = np.asarray([_persons(lift=x) for x in fit], dtype=np.float64)
+    log_q = np.log(np.asarray([x.capacity for x in fit], dtype=np.float64))
+
+    def loss(*, a: float, b: float) -> float:
+        pred = interval_capacity(n=n, headway_s=a, per_person_s=b)
+        return float(np.sum(np.abs(np.log(pred) - log_q)))
+
+    if seated:
+        a, b = _two_part_interval(loss=loss, lift_type=lift_type)
+    elif not seated:
+        # One carrier size: the least absolute log deviation is at the median log capacity, so a = 3600 n / Q~.
+        a, b = SECONDS_PER_HOUR * n.item(0) / float(np.exp(np.median(log_q))), 0.0
+    else:
+        assert_never(seated)
+    report(line=f"{lift_type} interval a = {a:.4f} s, b = {b:.5f} s on {len(fit)} lifts, sum |ln| {loss(a=a, b=b):.4f}")
+    return {
+        "headway_s": round(float(a), HEADWAY_DECIMALS),
+        "per_person_s": round(float(b), PER_PERSON_DECIMALS),
+        "n": len(fit),
+        "objective": INTERVAL_OBJECTIVE,
+    }
+
+
+def _persons(*, lift: LearnLift) -> float:
+    """A learning lift's persons per carrier as the planner reads them, through the planner's own import and carriers.
+
+    Args:
+        lift: The learning lift.
+    """
+    seats = imported_seats(lift_type=lift.lift_type, occupancy=lift.occupancy, where=f"{lift.lift_type} occupancy")
+    return carriers(lift_type=lift.lift_type, seats=seats)
+
+
+class IntervalLoss(Protocol):
+    """The summed |ln| error of a carrier interval's headway a and boarding time per person b."""
+
+    def __call__(self, *, a: float, b: float) -> float:
+        """The error of a and b."""
+        ...
+
+
+def _two_part_interval(*, loss: IntervalLoss, lift_type: LiftType) -> tuple[float, float]:
+    """The headway a and boarding time per person b of a type of several carrier sizes, fitted as logarithms.
+
+    Args:
+        loss: The summed |ln| error of a and b, given by keyword.
+        lift_type: The type, for the error.
 
     Raises:
         RuntimeError: The optimiser did not converge.
     """
-    fit = [x for x in lifts if x.lift_type == lift_type and x.capacity > 0 and x.occupancy > 0]
-    n = np.asarray([x.occupancy for x in fit], dtype=np.float64)
-    log_q = np.log(np.asarray([x.capacity for x in fit], dtype=np.float64))
 
-    def loss(p: F64) -> float:
-        a, b = np.exp(p)
-        pred = interval_capacity(n=n, headway_s=float(a), per_person_s=float(b))
-        return float(np.sum(np.abs(np.log(pred) - log_q)))
+    def logs(p: F64) -> float:
+        return loss(a=float(np.exp(p.item(0))), b=float(np.exp(p.item(1))))
 
     res = minimize(
-        loss,
+        logs,
         x0=np.log(np.asarray(INTERVAL_START_S, dtype=np.float64)),
         method="Nelder-Mead",
         options={"xatol": INTERVAL_TOL, "fatol": INTERVAL_TOL, "maxiter": INTERVAL_MAX_ITER},
@@ -626,15 +699,9 @@ def interval_fit(*, lifts: list[LearnLift], lift_type: LiftType) -> dict[str, Js
         raise RuntimeError(msg)
     elif converged:
         a, b = np.exp(np.asarray(res.x, dtype=np.float64))
+        return float(a), float(b)
     else:
         assert_never(converged)
-    report(line=f"{lift_type} interval a = {a:.4f} s, b = {b:.5f} s on {len(fit)} lifts, sum |ln| {res.fun:.4f}")
-    return {
-        "headway_s": round(float(a), HEADWAY_DECIMALS),
-        "per_person_s": round(float(b), PER_PERSON_DECIMALS),
-        "n": len(fit),
-        "objective": INTERVAL_OBJECTIVE,
-    }
 
 
 def interval_entry(*, lifts: list[LearnLift], lift_type: LiftType) -> Json:
@@ -672,20 +739,6 @@ def _band(*, table: list[Json], pct_hi: int) -> list[Json]:
     return [table[COMMON_PERCENTILES - 1 - pct_hi], table[pct_hi]]
 
 
-def mean_speeds(*, lifts: list[LearnLift]) -> F64:
-    """Each lift's mean speed between its stations: its inclined length over its published ride time.
-
-    The median of these is the speed whose ride time L_incl / v has the least median log error against the published
-    ride times, the error measure of the capacity validation.
-
-    Returns:
-        The speed of every lift with a published ride time, m/s.
-    """
-    timed = [x for x in lifts if x.duration > 0]
-    length = np.asarray([np.hypot(x.length, x.rise) for x in timed], dtype=np.float64)
-    return np.asarray(length / np.asarray([x.duration for x in timed], dtype=np.float64), dtype=np.float64)
-
-
 def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
     """The learned lift table per type.
 
@@ -710,8 +763,7 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
             "extreme": {k: _band(table=tab[k], pct_hi=COMMON_EXTREME_PCT) for k in tab},
             "overshoot_max": pct(values=[x.overshoot for x in ls], q=95),
             "counter_max": pct(values=[x.counter for x in ls], q=95),
-            "capacity": _p5(values=cap),
-            "speed": pct(values=mean_speeds(lifts=ls), q=50),
+            "capacity": _median_capacity(values=cap, lift_type=t),
             "n": len(ls),
             "share": _share_of(share=share, lift_type=t),
             "interval": interval_entry(lifts=lifts, lift_type=t),
@@ -785,7 +837,9 @@ def _skiable_xy(*, smp: AreaSample, rules: Rules) -> tuple[F64, float] | None:
 def serving(*, samples: list[AreaSample], rules: Rules) -> tuple[float, float, float]:
     """The serving radius (the median distance from a real skiable cell to its nearest run) and two medians.
 
-    A domain whose hull no lasso can plan is left out, as no extension ever holds that much.
+    The run length per lift length reads the mapped lines alone (each kept run's mapped plan length, each lift's
+    station distance) over every domain with runs and generatable lifts, so no planner value enters it; the radius and
+    the density still read the planner's skiable cells, and a domain whose hull no lasso can plan is left out of them.
 
     Args:
         samples: The learning domains.
@@ -796,14 +850,17 @@ def serving(*, samples: list[AreaSample], rules: Rules) -> tuple[float, float, f
         the median over them of the number of those lifts per skiable area, per km2.
     """
     per: list[tuple[F64, list[F64]]] = []
-    run_m: list[float] = []
     density: list[float] = []
+    candidates = [(smp, [x for x in smp.lifts if x.lift_type in GENERATABLE]) for smp in samples]
+    served = [(smp, lifts) for smp, lifts in candidates if smp.runs and lifts]
+    run_m = [
+        sum(float(np.sum(segment_lengths(xy=x.mapped_xy))) for x in smp.runs) / sum(x.length for x in lifts)
+        for smp, lifts in served
+    ]
     # Lazily, domain by domain: a domain with runs and generatable lifts whose hull a lasso can plan.
-    candidates = ((smp, [x for x in smp.lifts if x.lift_type in GENERATABLE]) for smp in samples)
-    hulls = ((smp, lifts, _skiable_xy(smp=smp, rules=rules)) for smp, lifts in candidates if smp.runs and lifts)
+    hulls = ((smp, lifts, _skiable_xy(smp=smp, rules=rules)) for smp, lifts in served)
     for smp, lifts, (xy, cell) in ((smp, lifts, cells) for smp, lifts, cells in hulls if cells is not None):
         per.append((xy, [x.m.xy for x in smp.runs]))
-        run_m.append(sum(x.m.length for x in smp.runs) / sum(x.length for x in lifts))
         density.append(len(lifts) / (len(xy) * cell / M2_PER_KM2))
     d = [np.asarray(cKDTree(np.vstack(runs)).query(xy)[0], dtype=np.float64) for xy, runs in per]
     radius = float(np.percentile(np.concatenate(d), SERVE_RADIUS_PCT))
@@ -1001,38 +1058,6 @@ def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
         "purpose": dict.fromkeys(PROFILES, UNLEARNED_PURPOSE_WEIGHT),
         "top_classes": UNLEARNED_TOP_CLASSES,
     }
-
-
-@dataclass(frozen=True)
-class TramFit:
-    """The learned aerial-tram table and how well its dwell fits."""
-
-    rules: dict[str, Json]
-    n: int
-    err: float
-
-
-def tram_rules(*, lifts: list[LearnLift], lift_table: dict[str, Json]) -> TramFit:
-    """The dwell that minimises the median relative error of Q = 3600 n / (L_incl / v + dwell), in 1 s steps.
-
-    Args:
-        lifts: The learning lifts.
-        lift_table: The learned lift table, whose aerial-tram speed v every tram's ride time is built with.
-
-    Returns:
-        The tram table with the number of fitted trams and the median relative error.
-    """
-    tram_entry = json_obj(value=lift_table[LiftType.AERIAL_TRAM.value], where="lifts.aerial_tram")
-    speed = json_num(value=tram_entry["speed"], where="lifts.aerial_tram.speed")
-    trams = [x for x in lifts if x.lift_type == LiftType.AERIAL_TRAM and x.capacity > 0 and x.occupancy > 0]
-    length = np.asarray([x.length for x in trams], dtype=np.float64)
-    rise = np.asarray([x.rise for x in trams], dtype=np.float64)
-    ride = np.hypot(length, rise) / speed
-    n = np.asarray([x.occupancy for x in trams], dtype=np.float64)
-    q = np.asarray([x.capacity for x in trams], dtype=np.float64)
-    err = [float(np.median(np.abs(cycle_capacity(n=n, cycle=ride + d) - q) / q)) for d in range(TRAM_DWELLS_S)]
-    best = int(np.argmin(np.asarray(err, dtype=np.float64)))
-    return TramFit(rules={"dwell_s": float(best)}, n=len(trams), err=r(x=min(err)))
 
 
 def _end_gaps(*, smp: AreaSample) -> list[Record]:
@@ -1647,8 +1672,6 @@ def learn_tables() -> Learned:
     lifts = unique(items=[x for s in samples for x in s.lifts])
     bounds = class_bounds(runs=runs)
     lift_table = lift_rules(lifts=lifts)
-    tram = tram_rules(lifts=lifts, lift_table=lift_table)
-    report(line=f"tram dwell fitted on {tram.n} trams, median relative error {tram.err}")
     rules: dict[str, Json] = {
         "meta": {
             "alpinfans_version": alpinfans_version(),
@@ -1664,7 +1687,6 @@ def learn_tables() -> Learned:
         "classify300": list(bounds),
         "aspect_weight": aspect_weights(runs=runs),
         "lifts": lift_table,
-        "tram": tram.rules,
         "hubs": hub_rules(samples=samples, connections=connection_lengths(), level_eps_m=level_eps_m),
     }
     hubs = json_obj(value=rules["hubs"], where="hubs")

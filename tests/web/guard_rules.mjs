@@ -25,9 +25,10 @@ export const GUARD_RULES = [
       "A guard that ends its block: the guards are followed by the unreachable error, or both cases are named with if and else-if.",
   },
 ];
-// CLAUDE.md: the browser stores nothing persistently, so an app module fetches only with cache "no-store", which keeps every response out of the HTTP cache.
+// CLAUDE.md: the browser stores persistently only the current design, so an app module fetches only with cache "no-store", which keeps every response out of the HTTP cache.
 export const FETCH_RULE = {
   selector:
     "CallExpression:matches([callee.name='fetch'], [callee.name='platformFetch']):not(:has(ObjectExpression > Property[key.name='cache'][value.value='no-store']))",
-  message: 'A fetch the HTTP cache may keep: pass cache "no-store", as the browser stores nothing persistently.',
+  message:
+    'A fetch the HTTP cache may keep: pass cache "no-store", as the browser stores persistently only the current design.',
 };

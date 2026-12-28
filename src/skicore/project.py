@@ -14,7 +14,7 @@ import numpy as np
 
 from skicore.areas import AreaData
 from skicore.capacity import published_valid
-from skicore.constants import PROJECT_FORMAT, PROJECT_VERSION
+from skicore.constants import CHAIR_SEATS, PROJECT_FORMAT, PROJECT_VERSION
 from skicore.errors import ContractError
 from skicore.geo import F64, pair_distance
 from skicore.jsonvalue import (
@@ -27,14 +27,13 @@ from skicore.jsonvalue import (
     json_line,
     json_num,
     json_obj,
-    json_opt_bool,
     json_opt_run_class,
     json_opt_str,
     json_str,
     json_strs,
     load_json,
 )
-from skicore.kinds import NEVER_DOWN, SHUTTLES, Kind, LiftType, RunClass
+from skicore.kinds import SHUTTLES, Kind, LiftType, RunClass
 from skicore.loading import match_sources, renamed, same_object_tol, source_lines, unique_features
 from skicore.model import (
     ID_PREFIX,
@@ -65,9 +64,7 @@ TOP_KEYS = frozenset(
 )
 NODE_KEYS = frozenset({"lon", "lat", "z"})
 SLOPE_KEYS = frozenset({"name", "placeholder", "sources", "nodes", "coords", "sketch", "difficulty"})
-LIFT_KEYS = frozenset(
-    {"name", "placeholder", "sources", "type", "bottom", "top", "capacity", "occupancy", "rides_down"}
-)
+LIFT_KEYS = frozenset({"name", "placeholder", "sources", "type", "bottom", "top", "capacity", "seats", "rides_down"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
 COUNTER_KEYS = frozenset(kind.value for kind in ID_PREFIX)
@@ -125,7 +122,7 @@ def save(*, model: Model) -> str:
                 "bottom": x.bottom,
                 "top": x.top,
                 "capacity": x.capacity,
-                "occupancy": x.occupancy,
+                "seats": x.seats,
                 "rides_down": x.rides_down,
             }
             for k, x in sorted(model.lifts.items())
@@ -141,7 +138,7 @@ def _at(*, where: str) -> str:
 
 
 def _opt_published(*, v: Json, where: str) -> float | None:
-    """A published or set capacity or occupancy: null or a finite positive number."""
+    """A published or set capacity: null or a finite positive number."""
     if v is None:
         return None
     elif isinstance(v, JSON_VALUE):
@@ -151,7 +148,7 @@ def _opt_published(*, v: Json, where: str) -> float | None:
 
 
 def _published(*, v: Json, where: str) -> float:
-    """A published or set capacity or occupancy that is not null: a finite positive number."""
+    """A published or set capacity that is not null: a finite positive number."""
     value = json_num(value=v, where=_at(where=where))
     valid = published_valid(value=value)
     if not valid:
@@ -246,7 +243,7 @@ def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, to
     where = _at(where=f"lifts.{lid}")
     sources = _sources(v=x["sources"], where=f"lifts.{lid}.sources")
     capacity = _opt_published(v=x["capacity"], where=f"lifts.{lid}.capacity")
-    _no_set_tram_capacity(lift_type=LiftType(lift_type), real=bool(sources), capacity=capacity, where=where)
+    _no_tram_capacity(lift_type=LiftType(lift_type), capacity=capacity, where=where)
     return Lift(
         id=lid,
         name=json_opt_str(value=x["name"], where=f"{where}.name"),
@@ -256,37 +253,39 @@ def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, to
         bottom=bottom,
         top=top,
         capacity=capacity,
-        occupancy=_opt_published(v=x["occupancy"], where=f"lifts.{lid}.occupancy"),
-        rides_down=_rides_down(v=x["rides_down"], lift_type=LiftType(lift_type), where=f"{where}.rides_down"),
+        seats=_seats(v=x["seats"], lift_type=LiftType(lift_type), where=f"{where}.seats"),
+        rides_down=json_bool(value=x["rides_down"], where=f"{where}.rides_down"),
     )
 
 
-def _no_set_tram_capacity(*, lift_type: LiftType, real: bool, capacity: float | None, where: str) -> None:
-    """Only a real aerial tram holds a capacity, the one it publishes; a placed tram that holds one breaks the file.
+def _seats(*, v: Json, lift_type: LiftType, where: str) -> int | None:
+    """A chairlift's published or set seats: null, or one of the chair sizes on a chairlift; else a crash."""
+    if v is None:
+        return None
+    elif isinstance(v, JSON_VALUE):
+        value = json_num(value=v, where=where)
+        seated = lift_type == LiftType.CHAIRLIFT and value in CHAIR_SEATS
+        if seated:
+            return int(value)
+        elif not seated:
+            msg = f"{where}: a {lift_type} seats no {value}; only a chairlift seats one of {CHAIR_SEATS} or null"
+            raise ContractError(msg)
+        else:
+            assert_never(seated)
+    else:
+        assert_never(v)
 
-    No edit sets a tram's capacity, which follows from its length.
-    """
-    set_on_tram = lift_type in SHUTTLES and not real and capacity is not None
-    if set_on_tram:
-        msg = f"{where}: an aerial tram's capacity follows from its length, so a placed one holds none"
+
+def _no_tram_capacity(*, lift_type: LiftType, capacity: float | None, where: str) -> None:
+    """An aerial tram, a real one too, stores no capacity: its capacity always follows from its length."""
+    on_tram = lift_type in SHUTTLES and capacity is not None
+    if on_tram:
+        msg = f"{where}: an aerial tram's capacity follows from its length, so it stores none"
         raise ContractError(msg)
-    elif not set_on_tram:
+    elif not on_tram:
         return
     else:
-        assert_never(set_on_tram)
-
-
-def _rides_down(*, v: Json, lift_type: LiftType, where: str) -> bool | None:
-    """A set riding down, or null where none is set; a surface lift never rides down, so it holds none."""
-    rides_down = json_opt_bool(value=v, where=where)
-    fixed = lift_type in NEVER_DOWN and rides_down is not None
-    if fixed:
-        msg = f"{where}: a {lift_type.value} never rides down, so it holds no set riding down"
-        raise ContractError(msg)
-    elif not fixed:
-        return rides_down
-    else:
-        assert_never(fixed)
+        assert_never(on_tram)
 
 
 def parse(*, text: str) -> Model:
@@ -464,7 +463,7 @@ def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_ver
     joined at pass-through nodes matched on its own; an unmatched source stays as stored, its object real and unmoved,
     and is never imported twice, as its feature's area is loaded.
     """
-    runs, lifts = unique_features(areas=areas)
+    runs, lifts = unique_features(areas=areas, merge_m=rules.hubs.merge_m)
     fresh = source_lines(runs=runs, lifts=lifts)
     real: dict[Kind, list[tuple[str, Source]]] = {
         Kind.SLOPE: [(k, src) for k, s in stored.slopes.items() for src in s.sources],

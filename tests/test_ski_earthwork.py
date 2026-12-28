@@ -13,9 +13,10 @@ from skicore.api import Session
 from skicore.constants import BANK_SLOPE, LIFT_PARAMS, STATION_PLAN
 from skicore.errors import ContractError
 from skicore.geo import F64, frame_for
+from skicore.grading import flush_line
 from skicore.kinds import LiftType
 from skicore.lifts import LiftGeometry
-from skicore.ski import cut_reach, flush_line, platform_levels, rope_heights, ski_signs
+from skicore.ski import cut_reach, platform_levels, rope_heights, ski_signs
 from skicore.stations import lifts_frame, plan_gap, station_plan
 from skicore.terrain import elevation
 
@@ -27,7 +28,7 @@ TOE_TOL_M = 0.5
 
 
 def _earthwork(*, s: Session) -> list[J]:
-    return list(call(session=s, method="ski_signs", args={}, buf=None)["earthwork"].items)
+    return list(call(session=s, method="ski_signs", args={"water": []}, buf=None)["earthwork"].items)
 
 
 def _state(*, s: Session) -> J:
@@ -165,7 +166,7 @@ def test_every_station_its_rope_its_exit_towers_and_carriers_stand_on_its_platfo
     derived = hochzeiger.der()
     lowest = derived.lifts[placed[1]].geo.top.item(2)
     assert derived.lifts[placed[1]].levels[1] - lowest > 1.0
-    ropes = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["ropes"]
+    ropes = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"]
     for lift_id, info in derived.lifts.items():
         rope, levels = ropes[lift_id], np.asarray(info.levels)
         height = LIFT_PARAMS[info.geo.lift_type].station_height
@@ -182,7 +183,11 @@ def test_a_slope_on_terrain_that_is_not_loaded_raises(hochzeiger: Session) -> No
     """Every slope lies on loaded terrain, so grading one on unknown terrain is a broken contract."""
     with pytest.raises(ContractError, match="not loaded"):
         ski_signs(
-            model=hochzeiger.model, derived=hochzeiger.der(), window=load_window(name="nodata"), rules=hochzeiger.rules
+            model=hochzeiger.model,
+            derived=hochzeiger.der(),
+            window=load_window(name="nodata"),
+            rules=hochzeiger.rules,
+            masks=[],
         )
 
 

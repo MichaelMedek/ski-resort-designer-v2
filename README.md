@@ -21,19 +21,19 @@ Each example is one lasso drawn in the app on real resorts and terrain, with eve
 | ![The Zugspitze and Ehrwald joined](documentation/images/connect-zugspitze-ehrwald.jpg) | |
 | **🤝 The Zugspitze and Ehrwald**, where rock walls leave no slope, joined by lifts skiers also ride down. | |
 
-Every connection here but the Zugspitze and Ehrwald joins by blue and red slopes that skiers cross both ways; only the Zugspitze and Ehrwald, where rock walls leave no slope, joins by lifts skiers also ride down.
+Every other connection joins by blue and red slopes that skiers cross both ways.
 
 - 🏔️ **Start from real resorts:** load as many Alpine resorts as you like onto a 3D terrain map, and click an edge of the terrain to load more.
 - ⛷️ **Sketch a slope:** the planner routes a realistic run near your clicks and works out its difficulty and width from the terrain.
 - 🚡 **Build a lift:** pick a type and click two stations; pylons, cable and capacity are computed.
 - 🤝 **Connect resorts** and 🪄 **extend a resort** inside a lasso, every lift with its own slope back down.
-- 🔗 **Edit everything**, 🧭 **plan routes** by difficulty, 🏂 **ski** your design as a guest, and 💾 **save** it as a file; nothing is stored online.
+- 🔗 **Edit everything**, 🧭 **plan routes** by difficulty, 🏂 **ski** your design as a guest, and 💾 **save** it as a file; the browser keeps your current design across reloads, and nothing is stored online.
 
 The [User Guide](documentation/DETAILS_UI.md) explains every screen and tool, and [Algorithms](documentation/ALGORITHM.md) the mathematics behind them.
 
 ## Data
 
-- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) only, republished per ski area as the Hugging Face dataset [`MichaelMedek/alpinfans_ski_areas`](https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas) together with each area's [OpenStreetMap](https://www.openstreetmap.org/copyright) place names, extracted from the [Geofabrik](https://download.geofabrik.de) extracts, which name generated slopes and lifts, and the landscape extracted from the same extracts, whose forests and lakes 🏂 Ski draws in its snow scene, its trees clear of every lift's lane, while the map leaves forests, lakes and roads to its base map. A funicular, such as the Pitztal Glacier's Gletscherexpress, is imported as an aerial tram, a known limitation.
+- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) only, republished per ski area as the Hugging Face dataset [`MichaelMedek/alpinfans_ski_areas`](https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas) with each area's [OpenStreetMap](https://www.openstreetmap.org/copyright) place names, which name generated slopes and lifts, and its landscape, both extracted from the [Geofabrik](https://download.geofabrik.de) extracts; 🏂 Ski draws its forests and lakes, the trees clear of every lift's lane, while the map leaves forests, lakes and roads to its base map. A funicular, such as the Pitztal Glacier's Gletscherexpress, is imported as an aerial tram, a known limitation. A piste alpinfans maps twice, lying along its whole length within the merge distance of a longer piste, is imported once, as the longer piste; the dataset keeps every feature as alpinfans lists it.
 - **Terrain:** [EuroDEM](https://www.mapsforeurope.org/datasets/euro-dem) © EuroGeographics, hosted as [`MichaelMedek/alps_eurodem`](https://huggingface.co/datasets/MichaelMedek/alps_eurodem), the only terrain source.
 - **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA) tiles, draped over the loaded terrain only.
 
@@ -66,7 +66,7 @@ python -c "from huggingface_hub import snapshot_download; snapshot_download('Mic
 python -c "from skicore.terrain_file import ensure_cached; ensure_cached()"
 ```
 
-**2. Run the app.** The preview serves `docs/` and opens Chrome on the local data build; close the window to stop it. After a change to `src/skicore/` or `rules.json`, vendor the planner into `docs/` first, since the app runs the vendored wheel.
+**2. Run the app.** The preview serves `docs/` and opens Chrome on the local data build; close the window to stop it. The app runs the vendored wheel, so vendor the planner first after a change to `src/skicore/` or `rules.json`.
 
 ```bash
 python scripts/vendor_runtime.py         # runtime, skicore wheel and rules.json into docs
@@ -84,7 +84,7 @@ pytest -m slow                           # backtest regression and real-resort n
 (cd tests/web && node screenshots.mjs)   # retakes the documentation images
 ```
 
-**4. Build and upload the data, when needed.** Data is rebuilt by hand on your own machine; the data build prints the `curl` command of every OpenStreetMap extract it misses in `data/src/osm`.
+**4. Build and upload the data, when needed.** Data is rebuilt by hand on your own machine; the build prints the `curl` command of every OpenStreetMap extract missing from `data/src/osm`.
 
 ```bash
 python scripts/build_data.py             # alpinfans PMTiles + OSM extracts → data/hf

@@ -12,6 +12,7 @@ import {
   ribbonWidth,
   slopeRibbon,
   slopeSegments,
+  standInSegments,
   stationDotFeatures,
 } from "./state.mjs";
 import { COLOUR_HEX } from "./planner.mjs";
@@ -35,6 +36,7 @@ import { pisteEdges } from "./ski.mjs";
  * @property {string | null} selectedId - the selected slope or lift
  * @property {ReadonlySet<string>} selectedNodes - the selected nodes
  * @property {number} currentProposal - the index of the current proposal
+ * @property {import("./state.mjs").StandIn | null} standIn - the lift or slope a completing click builds, drawn as a current proposal until the planner answers
  */
 /**
  * The map and its drawing operations, as createMap resolves them.
@@ -86,7 +88,7 @@ const hitRadius = () => {
 /** @type {import("./state.mjs").Collection<never>} */
 export const EMPTY = { type: "FeatureCollection", features: [] };
 
-// The ski scene's tiles of forests and lakes come through the landscape:// protocol, into the scene's own source and layer, which it lays on the snow under its pistes; the map draws no landscape of its own, as its topographic tiles show forests, lakes and roads.
+// The ski scene's tiles of the forest floor come through the landscape:// protocol, into the scene's own source and layer, which it lays on the snow under its pistes; the map draws no landscape of its own, as its topographic tiles show forests, lakes and roads.
 const LANDSCAPE_SCHEME = "landscape://";
 const SCENE_LANDSCAPE = "ski-landscape";
 
@@ -399,7 +401,7 @@ const maskTile = async (bytes, mask) => {
 const fetchTopo = async ({ z, x, y }, signal) => {
   const sub = itemAt(TOPO_SUBDOMAINS, (x + y) % TOPO_SUBDOMAINS.length);
   const url = `https://${sub}.tile.opentopomap.org/${String(z)}/${String(x)}/${String(y)}.png`;
-  // The app stores nothing persistently, so no tile is kept in the browser's HTTP cache either.
+  // The browser keeps only the current design persistently, so no tile is kept in its HTTP cache either.
   const response = await fetch(url, { signal, cache: "no-store" });
   if (!response.ok) {
     throw new Error(`OpenTopoMap tile ${url} answered ${String(response.status)}`);
@@ -439,7 +441,7 @@ const addTopoProtocol = (drape) => {
 };
 
 /**
- * Serve the ski scene's tiles of forests and lakes through the landscape:// protocol, which the terrain worker draws on the loaded terrain only; a tile that shows nothing has no image.
+ * Serve the ski scene's tiles of the forest floor through the landscape:// protocol, which the terrain worker draws on the loaded terrain only; a tile that shows nothing has no image.
  * @param {(z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>} landscapeTile - draws one landscape tile
  */
 const addLandscapeProtocol = (landscapeTile) => {
@@ -514,6 +516,8 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     /** @type {ReadonlySet<string>} */
     selectedNodes: new Set(),
     currentProposal: 0,
+    /** @type {import("./state.mjs").StandIn | null} */
+    standIn: null,
     // A dragged node shows its preview position until the next render puts it back where the state has it.
     isPreviewed: false,
     sketch: "",
@@ -752,7 +756,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     return `${LANDSCAPE_SCHEME}v${String(drawn.landscapeVersion)}${TILE_XYZ}`;
   };
   /**
-   * Draw the ski scene's landscape tiles anew: the terrain or the landscape the terrain worker holds changed.
+   * Draw the ski scene's landscape tiles anew: the terrain they lie on changed.
    */
   const redrawLandscape = () => {
     rasterSource(map, SCENE_LANDSCAPE).setTiles([landscapeTiles()]);
@@ -820,7 +824,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     },
     edgeAt,
     /**
-     * Lay the ski scene's landscape on its snow, under the scene's layer that is named: the forests and lakes of the landscape the terrain worker holds, none before it has loaded it.
+     * Lay the ski scene's forest floor on its snow, under the scene's layer that is named, from the landscape the terrain worker holds.
      * @param {string} before - the scene's layer the landscape lies under
      */
     showSceneLandscape(before) {
@@ -828,12 +832,11 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
         type: "raster",
         tiles: [landscapeTiles()],
         tileSize: TILE_PX,
-        // Deeper than the scene's terrain tiles: the mesh's texture is drawn at the camera's zoom, and a shore or a forest's edge drawn from a coarser tile smears into a blur.
+        // Deeper than the scene's terrain tiles: the mesh's texture is drawn at the camera's zoom, and a forest's edge drawn from a coarser tile smears into a blur.
         maxzoom: LANDSCAPE_MAXZOOM,
       });
       map.addLayer({ id: SCENE_LANDSCAPE, type: "raster", source: SCENE_LANDSCAPE }, before);
     },
-    redrawLandscape,
     /**
      * Remove the ski scene's landscape, as the scene draws nothing outside its mode.
      */
@@ -842,7 +845,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       map.removeSource(SCENE_LANDSCAPE);
     },
     /**
-     * Grade the mesh with the planner's earthwork the terrain worker holds, for the ski scene, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay.
+     * Grade the mesh with the ground the terrain worker holds for the ski scene, the planner's lakes and earthwork, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay.
      * @param {boolean} isGraded - whether the mesh is graded
      */
     gradeTerrain(isGraded) {
@@ -904,7 +907,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
      * @param {import("./protocol.mjs").State} state - the planner state
      * @param {MapSelection} selection - what is highlighted
      */
-    render(state, { selectedId, selectedNodes, currentProposal }) {
+    render(state, { selectedId, selectedNodes, currentProposal, standIn }) {
       const isNewState = state !== drawn.state;
       const isNewNodeSelection = [...selectedNodes].join("\n") !== [...drawn.selectedNodes].join("\n");
       // Each source with whether its inputs changed and how it is drawn; only the changed ones are drawn again.
@@ -935,7 +938,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
           },
         },
         {
-          isStale: isNewState || currentProposal !== drawn.currentProposal,
+          isStale: isNewState || currentProposal !== drawn.currentProposal || standIn !== drawn.standIn,
           draw: () => {
             const proposalSlopes = state.proposals.flatMap(
               (proposal, index) =>
@@ -945,7 +948,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
             );
             update("proposal-slopes", {
               type: "FeatureCollection",
-              features: proposalSlopes,
+              features: [...proposalSlopes, ...standInSegments(standIn, INK)],
             });
           },
         },
@@ -958,6 +961,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       drawn.selectedId = selectedId;
       drawn.selectedNodes = new Set(selectedNodes);
       drawn.currentProposal = currentProposal;
+      drawn.standIn = standIn;
     },
     /**
      * A dragged node follows the mouse until the worker answers the move.

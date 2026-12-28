@@ -3,7 +3,8 @@
 
 The rope runs level out of each station to its exit, and the first and last pylon stand under their station's 30 degree
 line; inside a station's fixed box the rope rises over the station's cut, beyond the boxes it keeps the clearance above
-the exact terrain and the other stations in every span.
+the exact terrain raised to every graded fill over it, the bound of the final shown surface, and the other stations in
+every span.
 """
 
 import math
@@ -15,6 +16,7 @@ from numpy.typing import NDArray
 
 from skicore.catenary import params
 from skicore.constants import (
+    CLEARANCE_RISE_FACTOR,
     CLEARANCE_STEP_M,
     EXIT_TOWER_M,
     LEVEL_EXIT,
@@ -52,6 +54,7 @@ class Ground:
     knot_z: F64  # terrain height at each knot, m
     mid_z: F64  # terrain height in the middle of each piece between neighbouring knots, m
     covers: F64  # (k, 3) each stretch [s0, s1] of the line over another station's plan and that station's top, m
+    fills: F64  # (k, 4) each stretch [s0, s1, z0, z1] of the line over a graded triangle, its height linear along it, m
 
     def piece(self, *, k: Ints) -> tuple[F64, F64, F64, F64, F64]:
         """Each piece's start, length and quadratic h0 + beta t + gamma t^2 on the share t along it, m."""
@@ -91,7 +94,7 @@ def _with_knots(*, ground: Ground, extra: F64) -> Ground:
         _, knot_z = _quadratic(ground=ground, x=knot_s)
         _, mid_z = _quadratic(ground=ground, x=0.5 * (knot_s[:-1] + knot_s[1:]))
         knot_z[np.isin(knot_s, ground.knot_s)] = ground.knot_z  # the old knots keep their sampled heights exactly
-        return Ground(s=ground.s, z=ground.z, knot_s=knot_s, knot_z=knot_z, mid_z=mid_z, covers=ground.covers)
+        return replace(ground, knot_s=knot_s, knot_z=knot_z, mid_z=mid_z)
     else:
         msg = "unreachable: extra knots fall inside or none"
         raise ValueError(msg)
@@ -222,11 +225,13 @@ class _Spans:
 
 @dataclass(frozen=True, eq=False)
 class Exit:
-    """Where a lift's rope leaves one of its stations, the ground under it there and the station's protected box.
+    """Where a lift's rope leaves one of its stations, the ground under it there, the station's box and clearance.
 
     The rope runs level at the station height out to the exit; from there it climbs at most the station rope angle
     steeper than the ground line under it, the terrain's chord from the exit, and the box ends where a rope climbing
-    half that angle steeper than the ground line first stands the type's lowest pylon above the terrain.
+    half that angle steeper than the ground line first stands the type's lowest pylon above the terrain. The cable
+    keeps the clearance from the later of the box's end and the rise factor times the distance past the exit at which
+    the full angle's line first stands it above the shown ground.
     """
 
     s: float  # the exit's distance from the bottom station along the line, m
@@ -234,6 +239,7 @@ class Exit:
     z: float  # the rope's height there, m
     ground: float  # the terrain's height there, m
     box: float  # where the protected box ends, its distance from the bottom station along the line, m
+    clear: float  # where the cable starts keeping the clearance, its distance from the bottom station, m
 
 
 def line_top(*, exit_: tuple[float, float], run: F64, ground: F64, angle: float) -> F64:
@@ -270,21 +276,25 @@ def lowest_pylon(*, lift_type: LiftType) -> float:
 class _Rule:
     """What a layout search asks of its spans.
 
-    The type, the clearance beyond the boxes, the stations' exits and whether the first and last pylon stand under
-    their station's 30 degree line.
+    The type, the clearance beyond the boxes, the stations' exits, whether the first and last pylon stand under their
+    station's 30 degree line, the bare terrain at every knot, which those lines stand on, and the pieces where no
+    layout keeps the clearance, which ask only the relaxed one.
     """
 
     lift_type: LiftType
     clearance: float
     exits: tuple[Exit, Exit]
     steep: bool
+    terrain: F64  # the terrain height at each knot, without the graded fill beyond the boxes, m
+    relaxed: NDArray[np.bool_]  # per terrain piece whether it asks only the relaxed clearance
+    relaxed_clearance: float  # the clearance those pieces ask, m
 
 
-def _under_lines(*, ground: Ground, spans: _Spans, rule: _Rule) -> NDArray[np.bool_]:
+def _under_lines(*, spans: _Spans, rule: _Rule) -> NDArray[np.bool_]:
     """Which spans keep a station's far anchor under its 30 degree line over the ground line to that anchor's foot.
 
     The cable sags under its chord, so then the whole span does. A span between two pylons, or a search that drops the
-    lines, passes.
+    lines, passes. The ground line is the bare terrain's chord, as the stations' boxes are.
     """
     bottom, top = rule.exits
     angle = math.radians(STATION_ROPE_ANGLE_DEG)
@@ -292,8 +302,8 @@ def _under_lines(*, ground: Ground, spans: _Spans, rule: _Rule) -> NDArray[np.bo
     into_top = (spans.j == top.knot) & rule.steep
     up = np.maximum(spans.x1 - bottom.s, TINY)
     down = np.maximum(top.s - spans.x0, TINY)
-    high_bottom = line_top(exit_=(bottom.z, bottom.ground), run=up, ground=ground.knot_z[spans.j], angle=angle)
-    high_top = line_top(exit_=(top.z, top.ground), run=down, ground=ground.knot_z[spans.i], angle=angle)
+    high_bottom = line_top(exit_=(bottom.z, bottom.ground), run=up, ground=rule.terrain[spans.j], angle=angle)
+    high_top = line_top(exit_=(top.z, top.ground), run=down, ground=rule.terrain[spans.i], angle=angle)
     under_bottom = spans.z1 <= high_bottom + TINY
     under_top = spans.z0 <= high_top + TINY
     return np.asarray((~from_bottom | under_bottom) & (~into_top | under_top), dtype=np.bool_)
@@ -312,8 +322,8 @@ def _covers_clear(*, covers: F64, spans: _Spans, rule: _Rule) -> NDArray[np.bool
     p = LIFT_PARAMS[rule.lift_type]
     bottom, top = rule.exits
     a, x_m, z_c = params(x0=spans.x0, z0=spans.z0, x1=spans.x1, z1=spans.z1, sag=p.sag)
-    lo = np.maximum(np.maximum(covers[None, :, 0], spans.x0[:, None]), bottom.box)
-    hi = np.minimum(np.minimum(covers[None, :, 1], spans.x1[:, None]), top.box)
+    lo = np.maximum(np.maximum(covers[None, :, 0], spans.x0[:, None]), bottom.clear)
+    hi = np.minimum(np.minimum(covers[None, :, 1], spans.x1[:, None]), top.clear)
     # A stretch beyond the span is judged nowhere: its point stays on the span, where the cable is finite.
     x = np.clip(np.clip(x_m[:, None], lo, np.maximum(lo, hi)), spans.x0[:, None], spans.x1[:, None])
     cable = z_c[:, None] + a[:, None] * np.cosh((x - x_m[:, None]) / a[:, None])
@@ -366,7 +376,10 @@ def _raised(*, ground: Ground, spans: _Spans, watch: _Watch, rule: _Rule) -> _Pi
     bottom, top = rule.exits
     s = watch.span
     on_snow = ((spans.i == bottom.knot) | (spans.j == top.knot))[s] & (rule.lift_type == LiftType.SURFACE_LIFT)
-    lift = np.where(on_snow, min(rule.clearance, 0.0), rule.clearance)
+    # Owner rule: while a rope rises out of its station to its clearance it only stays above the snow.
+    rising = (lo < bottom.clear) | (lo + length > top.clear)
+    need = np.where(rule.relaxed[watch.k], min(rule.relaxed_clearance, rule.clearance), rule.clearance)
+    lift = np.where(on_snow | rising, np.minimum(need, 0.0), need)
     return _Pieces(
         lo=lo,
         hi=ground.knot_s[watch.k + 1],
@@ -419,8 +432,7 @@ def _holding(*, ground: Ground, spans: _Spans, watch: _Watch, rule: _Rule) -> ND
         rule: The type, the clearance, the exits and whether the 30 degree lines apply.
     """
     kept = np.flatnonzero(
-        _under_lines(ground=ground, spans=spans, rule=rule)
-        & _covers_clear(covers=ground.covers, spans=spans, rule=rule)
+        _under_lines(spans=spans, rule=rule) & _covers_clear(covers=ground.covers, spans=spans, rule=rule)
     )
     holds = np.zeros(spans.i.size, dtype=np.bool_)
     holds[kept] = _terrain(
@@ -580,7 +592,7 @@ def _exits(*, ground: Ground, lift_type: LiftType) -> tuple[Ground, tuple[Exit, 
     g = _with_knots(ground=ground, extra=np.asarray((reach, length - reach), dtype=np.float64))
     knot = np.searchsorted(g.knot_s, np.asarray((reach, length - reach)))
     exits = [
-        Exit(s=s, knot=int(k), z=float(g.knot_z[end]) + p.station_height, ground=float(g.knot_z[k]), box=s)
+        Exit(s=s, knot=int(k), z=float(g.knot_z[end]) + p.station_height, ground=float(g.knot_z[k]), box=s, clear=s)
         for s, k, end in ((reach, knot[0], 0), (length - reach, knot[1], -1))
     ]
     boxed = [
@@ -591,6 +603,186 @@ def _exits(*, ground: Ground, lift_type: LiftType) -> tuple[Ground, tuple[Exit, 
     g = _with_knots(ground=g, extra=edges)
     knot = np.searchsorted(g.knot_s, np.asarray((reach, length - reach)))
     return g, (replace(boxed[0], knot=int(knot[0])), replace(boxed[1], knot=int(knot[1])))
+
+
+@dataclass(frozen=True, eq=False)
+class _Fills:
+    """The graded fills over the line beyond the boxes, each the line z = c + k s on its stretch [a, b]."""
+
+    a: F64
+    b: F64
+    c: F64
+    k: F64
+
+    def at(self, *, x: F64, j: Ints) -> F64:
+        """The height of fill j at positions x, m."""
+        return np.asarray(self.c[j] + self.k[j] * x)
+
+
+def _fills_between(*, ground: Ground, lo: float, hi: float) -> _Fills:
+    """The ground's graded fills held to the stretch between the box ends, each as its line along the line.
+
+    Args:
+        ground: The terrain with its graded fills.
+        lo: Where the bottom station's box ends, m.
+        hi: Where the top station's box ends, m.
+    """
+    f = ground.fills
+    k = (f[:, 3] - f[:, 2]) / (f[:, 1] - f[:, 0])
+    c = f[:, 2] - k * f[:, 0]
+    a, b = np.maximum(f[:, 0], lo), np.minimum(f[:, 1], hi)
+    on = b > a
+    return _Fills(a=a[on], b=b[on], c=c[on], k=k[on])
+
+
+def _runs(*, first: Ints, counts: Ints) -> tuple[Ints, Ints]:
+    """Per fill a run of consecutive knots or pieces from its first: the fill of every item and the item's index."""
+    j = np.repeat(np.arange(first.size, dtype=np.intp), counts)
+    return j, first[j] + ranks(counts=counts)
+
+
+def _terrain_crossings(*, ground: Ground, fills: _Fills) -> F64:
+    """Where each fill crosses the terrain inside a piece under it.
+
+    On a piece the terrain is the quadratic h0 + beta t + gamma t^2 of its share t and a fill A + B t, so they cross at
+    the roots of gamma t^2 + (beta - B) t + h0 - A, taken in the stable form, which keeps the linear root of a straight
+    piece.
+
+    Args:
+        ground: The terrain, with a knot at both ends of every fill.
+        fills: The fills.
+    """
+    first = np.searchsorted(ground.knot_s, fills.a)
+    j, piece = _runs(first=first, counts=np.searchsorted(ground.knot_s, fills.b) - first)
+    lo, length, h0, beta, gamma = ground.piece(k=piece)
+    q1, q0 = beta - fills.k[j] * length, h0 - fills.at(x=lo, j=j)
+    disc = q1 * q1 - 4.0 * gamma * q0
+    real = disc >= 0.0
+    q = -0.5 * (q1 + np.copysign(np.sqrt(np.where(real, disc, 0.0)), q1))
+    t = np.concatenate(
+        (
+            np.divide(q, gamma, out=np.full(q.size, np.nan), where=real & ((gamma > 0.0) | (gamma < 0.0))),
+            np.divide(q0, q, out=np.full(q.size, np.nan), where=real & ((q > 0.0) | (q < 0.0))),
+        )
+    )
+    inside = (t > 0.0) & (t < 1.0)
+    return np.asarray((np.tile(lo, 2) + np.tile(length, 2) * t)[inside])
+
+
+def _fill_crossings(*, fills: _Fills) -> F64:
+    """Where two fills whose stretches overlap cross, inside the overlap."""
+    order = np.argsort(fills.a)
+    a, b, c, k = fills.a[order], fills.b[order], fills.c[order], fills.k[order]
+    # The fills after each in start order that start before it ends overlap it.
+    i, o = _runs(first=np.arange(a.size, dtype=np.intp) + 1, counts=np.searchsorted(a, b) - np.arange(a.size) - 1)
+    meet = np.divide(c[o] - c[i], k[i] - k[o], out=np.full(i.size, np.nan), where=(k[i] > k[o]) | (k[i] < k[o]))
+    return np.asarray(meet[(meet > np.maximum(a[i], a[o])) & (meet < np.minimum(b[i], b[o]))])
+
+
+def _filled(*, ground: Ground, lo: float, hi: float) -> tuple[Ground, F64]:
+    """The ground beyond the boxes raised to the highest graded fill over it, exactly, and the bare terrain's knots.
+
+    Owner rule: beyond the boxes the cable clears the final shown surface, which never stands above the terrain and
+    every fill the graded rows paint there, each linear along the line over its triangle; with a knot at both ends of
+    every fill and wherever two of them or a fill and the terrain cross, one of them lies highest on every piece.
+
+    Args:
+        ground: The terrain, with a knot at both box ends.
+        lo: Where the bottom station's box ends, m.
+        hi: Where the top station's box ends, m.
+    """
+    fills = _fills_between(ground=ground, lo=lo, hi=hi)
+    g = _with_knots(ground=ground, extra=np.concatenate((fills.a, fills.b)))
+    crossings = np.concatenate((_terrain_crossings(ground=g, fills=fills), _fill_crossings(fills=fills)))
+    g = _with_knots(ground=g, extra=crossings)
+    first = np.searchsorted(g.knot_s, fills.a)
+    counts = np.searchsorted(g.knot_s, fills.b) - first
+    j, knot = _runs(first=first, counts=counts + 1)
+    knot_z = g.knot_z.copy()
+    np.maximum.at(knot_z, knot, fills.at(x=g.knot_s[knot], j=j))
+    j, piece = _runs(first=first, counts=counts)
+    mid_z = g.mid_z.copy()
+    np.maximum.at(mid_z, piece, fills.at(x=0.5 * (g.knot_s[piece] + g.knot_s[piece + 1]), j=j))
+    return replace(g, knot_z=knot_z, mid_z=mid_z), g.knot_z
+
+
+def _cleared(*, bare: Ground, exits: tuple[Exit, Exit], lift_type: LiftType) -> tuple[Ground, F64, tuple[Exit, Exit]]:
+    """The shown ground beyond the boxes, the bare terrain at its knots, and the exits with where the clearance starts.
+
+    Owner rule: a rope leaving its station first rises to its clearance, so the cable keeps it beyond the box and from
+    the rise factor times the distance past the exit at which the station's 30 degree line first stands it above the
+    shown ground, room for its sag; before that the rope stays above the snow. The ground has a knot there.
+
+    Args:
+        bare: The terrain, with a knot at the exits and the box ends.
+        exits: The stations' exits.
+        lift_type: The lift type.
+    """
+    bottom, top = exits
+    shown, _terrain = _filled(ground=bare, lo=bottom.box, hi=top.box)
+    reach = [
+        _clear_from(bare=bare, shown=shown, exit_=e, away=away, lift_type=lift_type)
+        for e, away in ((bottom, 1.0), (top, -1.0))
+    ]
+    clear = (
+        max(bottom.box, bottom.s + CLEARANCE_RISE_FACTOR * (reach[0] - bottom.s)),
+        min(top.box, top.s - CLEARANCE_RISE_FACTOR * (top.s - reach[1])),
+    )
+    g, terrain = _filled(ground=_with_knots(ground=bare, extra=np.asarray(clear)), lo=bottom.box, hi=top.box)
+    marked = (replace(e, knot=int(np.searchsorted(g.knot_s, e.s)), clear=c) for e, c in zip(exits, clear, strict=True))
+    out_bottom, out_top = marked
+    return g, terrain, (out_bottom, out_top)
+
+
+def _over_shown(*, bare: Ground, shown: Ground, exit_: Exit, x: F64) -> F64:
+    """How high a station's 30 degree line from its exit stands above the shown ground at positions x, m."""
+    _k, under = _quadratic(ground=bare, x=x)
+    _k, over = _quadratic(ground=shown, x=x)
+    run = np.maximum(np.abs(x - exit_.s), TINY)
+    angle = math.radians(STATION_ROPE_ANGLE_DEG)
+    return np.asarray(line_top(exit_=(exit_.z, exit_.ground), run=run, ground=under, angle=angle) - over)
+
+
+def _clear_from(*, bare: Ground, shown: Ground, exit_: Exit, away: float, lift_type: LiftType) -> float:
+    """Where a station's 30 degree line first stands the clearance above the shown ground, from the bottom station, m.
+
+    Found at the first knot it does, then by bisection inside the piece before it on the exact ground: at the exit
+    where the level rope already stands that high, at the other end of the line where it never does.
+
+    Args:
+        bare: The terrain, which the 30 degree line's ground line follows.
+        shown: The shown ground beyond the boxes.
+        exit_: The station's exit.
+        away: +1 for the bottom station, -1 for the top.
+        lift_type: The lift type.
+    """
+    clearance = LIFT_PARAMS[lift_type].clearance
+    knots = shown.knot_s
+    ahead = np.concatenate((np.asarray([exit_.s]), knots[(knots - exit_.s) * away > 0.0][:: int(away)]))
+    high = np.flatnonzero(_over_shown(bare=bare, shown=shown, exit_=exit_, x=ahead) >= clearance)
+    reached = high.size > 0
+    if reached:
+        return _first_clear(
+            bare=bare,
+            shown=shown,
+            exit_=exit_,
+            bracket=ahead[[max(int(high[0]) - 1, 0), int(high[0])]],
+            clearance=clearance,
+        )
+    elif not reached:
+        return float(knots[-1]) * float(away > 0.0)
+    else:
+        assert_never(reached)
+
+
+def _first_clear(*, bare: Ground, shown: Ground, exit_: Exit, bracket: F64, clearance: float) -> float:
+    """Where inside a bracket [near, far] the 30 degree line first stands the clearance above the shown ground, m."""
+    near, far = float(bracket[0]), float(bracket[1])
+    for _ in range(BISECTION_STEPS):
+        mid = 0.5 * (near + far)
+        gap = float(_over_shown(bare=bare, shown=shown, exit_=exit_, x=np.asarray([mid])).item(0))
+        near, far = _bracketed(above=gap >= clearance, near=near, mid=mid, far=far)
+    return far
 
 
 def _anchors(*, ground: Ground, exits: tuple[Exit, Exit], lift_type: LiftType) -> _Anchors:
@@ -944,12 +1136,12 @@ def _layout(*, grid: _Grid, rule: _Rule) -> tuple[Ints, Ints] | None:
 
 
 def _best(*, grid: _Grid, rule: _Rule) -> tuple[tuple[Ints, Ints], bool]:
-    """The cheapest layout keeping the full clearance, else the one keeping the greatest clearance any layout keeps.
+    """The cheapest layout keeping the full clearance, else the one confining the shortfall to where it is unavoidable.
 
-    Owner rule: every lift gets a layout, at worst running close to the ground once. A cable's least height over the
-    terrain only grows as the clearance asked of it falls, so bisection finds the greatest between one every layout
-    keeps, the whole relief of the line and the stations under it below them, and the full one; where even that finds
-    none under the 30 degree lines, they are dropped.
+    Owner rule: every lift gets a layout, at worst running close to the ground once. Where some pieces no holding span
+    passes over at the full clearance, only those ask less: the greatest clearance any layout keeps there, found by
+    bisection, while every other piece keeps the full one; where that holds no layout, the whole line asks the greatest
+    clearance any layout keeps.
 
     Returns:
         The layout, and whether it keeps the full clearance.
@@ -958,21 +1150,97 @@ def _best(*, grid: _Grid, rule: _Rule) -> tuple[tuple[Ints, Ints], bool]:
     if isinstance(full, tuple):
         return full, True
     elif full is None:
-        p, g = LIFT_PARAMS[rule.lift_type], grid.ground
-        _lo, _length, h0, beta, gamma = g.piece(k=np.arange(g.knot_s.size - 1, dtype=np.intp))
-        # Every attachment stands on a knot and no cable sags further below it than the line's design sag, so a
-        # cable allowed below the highest terrain and every station top under the line by this much always holds.
-        top = max([float(np.max(_highest(h0=h0, beta=beta, gamma=gamma))), *g.covers[:, 2].tolist()])
-        deep = -(top - float(np.min(g.knot_z)) + p.pylon_height + p.sag * float(g.knot_s[-1]))
-        steep = _layout(grid=grid, rule=replace(rule, clearance=deep)) is not None
+        deep = _deep(grid=grid, rule=rule)
+        confined = _confined(grid=grid, rule=rule, deep=deep)
+        if isinstance(confined, tuple):
+            return confined, False
+        elif confined is None:
+            return _uniform(grid=grid, rule=rule, deep=deep), False
+        else:
+            assert_never(confined)
+    else:
+        assert_never(full)
+
+
+def _deep(*, grid: _Grid, rule: _Rule) -> float:
+    """A clearance every layout keeps: below the whole relief of the line and the stations under it, m.
+
+    Every attachment stands on a knot and no cable sags further below it than the line's design sag, so a cable allowed
+    below the highest terrain and every station top under the line by this much always holds.
+    """
+    p, g = LIFT_PARAMS[rule.lift_type], grid.ground
+    _lo, _length, h0, beta, gamma = g.piece(k=np.arange(g.knot_s.size - 1, dtype=np.intp))
+    top = max([float(np.max(_highest(h0=h0, beta=beta, gamma=gamma))), *g.covers[:, 2].tolist()])
+    return -(top - float(np.min(g.knot_z)) + p.pylon_height + p.sag * float(g.knot_s[-1]))
+
+
+def _confined(*, grid: _Grid, rule: _Rule, deep: float) -> tuple[Ints, Ints] | None:
+    """The cheapest layout asking less only of the pieces no holding span passes over, or None where none holds.
+
+    Args:
+        grid: The anchors and the pylon heights.
+        rule: The full rule.
+        deep: A clearance every layout keeps over the whole line, m.
+    """
+    stuck = ~_covered(grid=grid, rule=rule)
+    some = bool(np.any(stuck))
+    if some:
+        return _relaxed(grid=grid, rule=replace(rule, relaxed=stuck), deep=deep)
+    elif not some:
+        return None
+    else:
+        assert_never(some)
+
+
+def _relaxed(*, grid: _Grid, rule: _Rule, deep: float) -> tuple[Ints, Ints] | None:
+    """The cheapest layout keeping the greatest relaxed clearance its relaxed pieces allow, or None where none does."""
+    held = _layout(grid=grid, rule=replace(rule, relaxed_clearance=deep)) is not None
+    if held:
         low, high = deep, rule.clearance
         while high - low > CLEARANCE_STEP_M:
             mid = 0.5 * (low + high)
-            held = _layout(grid=grid, rule=replace(rule, clearance=mid, steep=steep)) is not None
-            low, high = _halved(held=held, low=low, mid=mid, high=high)
-        return _held(found=_layout(grid=grid, rule=replace(rule, clearance=low, steep=steep))), False
+            low, high = _halved(
+                held=_layout(grid=grid, rule=replace(rule, relaxed_clearance=mid)) is not None,
+                low=low,
+                mid=mid,
+                high=high,
+            )
+        return _held(found=_layout(grid=grid, rule=replace(rule, relaxed_clearance=low)))
+    elif not held:
+        return None
     else:
-        assert_never(full)
+        assert_never(held)
+
+
+def _uniform(*, grid: _Grid, rule: _Rule, deep: float) -> tuple[Ints, Ints]:
+    """The cheapest layout keeping the greatest clearance any layout keeps over the whole line.
+
+    A cable's least height over the terrain only grows as the clearance asked of it falls, so bisection finds it
+    between one every layout keeps and the full one; where even that finds none under the 30 degree lines, they are
+    dropped.
+    """
+    steep = _layout(grid=grid, rule=replace(rule, clearance=deep)) is not None
+    low, high = deep, rule.clearance
+    while high - low > CLEARANCE_STEP_M:
+        mid = 0.5 * (low + high)
+        held = _layout(grid=grid, rule=replace(rule, clearance=mid, steep=steep)) is not None
+        low, high = _halved(held=held, low=low, mid=mid, high=high)
+    return _held(found=_layout(grid=grid, rule=replace(rule, clearance=low, steep=steep)))
+
+
+def _covered(*, grid: _Grid, rule: _Rule) -> NDArray[np.bool_]:
+    """Which terrain pieces some span that holds under a rule passes over, at any heights of its pylons.
+
+    The span from station to station holds nowhere where the full layout failed, so only spans over pylons count.
+    """
+    m, n = grid.anchors.x.size, grid.heights.size
+    ii, jj = _into(x=grid.anchors.x, ends=np.arange(1, m, dtype=np.intp), lift_type=rule.lift_type)
+    least = _verdicts(grid=grid, ii=ii, jj=jj, ends=_station_ends(grid=grid, rule=rule), rule=rule)
+    holding = np.any(least < n, axis=1)
+    edges = np.zeros(grid.ground.knot_s.size, dtype=np.intp)
+    np.add.at(edges, grid.anchors.at[ii[holding]], 1)
+    np.add.at(edges, grid.anchors.at[jj[holding]], -1)
+    return np.asarray(np.cumsum(edges)[:-1] > 0, dtype=np.bool_)
 
 
 def _halved(*, held: bool, low: float, mid: float, high: float) -> tuple[float, float]:
@@ -1007,17 +1275,28 @@ def place(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
 
     Owner rules: two pylons of half the height cost as much as one of the full height; every lift gets a layout, the
     full clearance where one keeps it and else the greatest clearance any layout keeps; the rope runs level out of each
-    station to its exit, the first and last pylon under their station's 30 degree line.
+    station to its exit, the first and last pylon under their station's 30 degree line. The exits, the boxes and the 30
+    degree lines stand on the bare terrain; beyond the boxes every pylon stands on, and every span clears, the terrain
+    raised to the graded fills over it.
 
     Args:
-        ground: The terrain under the lift line.
+        ground: The terrain under the lift line, with the graded fills over it.
         lift_type: The lift type whose pylon parameters apply.
     """
     p = LIFT_PARAMS[lift_type]
-    g, exits = _exits(ground=ground, lift_type=lift_type)
+    bare, boxed = _exits(ground=ground, lift_type=lift_type)
+    g, terrain, exits = _cleared(bare=bare, exits=boxed, lift_type=lift_type)
     anchors = _anchors(ground=g, exits=exits, lift_type=lift_type)
     grid = _Grid(ground=g, anchors=anchors, heights=np.arange(lowest_pylon(lift_type=lift_type), p.pylon_height + 1.0))
-    rule = _Rule(lift_type=lift_type, clearance=p.clearance, exits=exits, steep=True)
+    rule = _Rule(
+        lift_type=lift_type,
+        clearance=p.clearance,
+        exits=exits,
+        steep=True,
+        terrain=terrain,
+        relaxed=np.zeros(g.knot_s.size - 1, dtype=np.bool_),
+        relaxed_clearance=p.clearance,
+    )
     (path, height), full = _best(grid=grid, rule=rule)
     return PylonSolution(
         s=anchors.x[path[1:-1]],

@@ -113,23 +113,49 @@ def run_belts(*, runs: "list[GenRun]", rules: Rules, frame: LocalFrame) -> list[
     return [(frame.xy_of(lonlat=r.lonlat), run_half(run=r, rules=rules)) for r in runs]
 
 
-def in_reach(*, a: tuple[F64, F64], belts: list[tuple[F64, F64]]) -> Arr:
-    """Per belt, whether its box and a's, each grown by its widest half, meet, as two belts must to overlap."""
+@dataclass(frozen=True, eq=False)
+class BeltBoxes:
+    """Per belt the lowest and the highest corner of its line's box and its widest half-width, m."""
+
+    low: F64  # (n, 2)
+    high: F64  # (n, 2)
+    widest: F64  # (n,)
+
+
+def belt_boxes(*, belts: list[tuple[F64, F64]]) -> BeltBoxes:
+    """The boxes of belts, read once for every run compared with the same belts.
+
+    Args:
+        belts: Each belt's line and its half-width per vertex, m.
+    """
     if not belts:
-        return np.zeros(0, dtype=np.bool_)
+        return BeltBoxes(low=np.zeros((0, 2)), high=np.zeros((0, 2)), widest=np.zeros(0))
     elif belts:
         starts = np.cumsum([0, *(len(o) for o, _ in belts[:-1])])
         lines = np.concatenate([o for o, _ in belts])
         widest = np.maximum.reduceat(np.concatenate([h for _, h in belts]), starts)
-        reach = (np.max(a[1]) + widest)[:, None]
-        lo, hi = np.min(a[0], axis=0) - reach, np.max(a[0], axis=0) + reach
-        apart = np.any(np.maximum.reduceat(lines, starts) < lo, axis=1) | np.any(
-            np.minimum.reduceat(lines, starts) > hi, axis=1
-        )
-        return np.asarray(~apart, dtype=np.bool_)
+        return BeltBoxes(low=np.minimum.reduceat(lines, starts), high=np.maximum.reduceat(lines, starts), widest=widest)
     else:
         msg = "unreachable: there are belts or none"
         raise ValueError(msg)
+
+
+def in_reach(*, a: tuple[F64, F64], belts: list[tuple[F64, F64]]) -> Arr:
+    """Per belt, whether its box and a's, each grown by its widest half, meet, as two belts must to overlap."""
+    return in_reach_of(a=a, boxes=belt_boxes(belts=belts))
+
+
+def in_reach_of(*, a: tuple[F64, F64], boxes: BeltBoxes) -> Arr:
+    """Per belt of the boxes, whether its box and a's, each grown by its widest half, meet.
+
+    Args:
+        a: The run's line and its half-width per vertex, m.
+        boxes: The belts' boxes.
+    """
+    reach = (np.max(a[1]) + boxes.widest)[:, None]
+    lo, hi = np.min(a[0], axis=0) - reach, np.max(a[0], axis=0) + reach
+    apart = np.any(boxes.high < lo, axis=1) | np.any(boxes.low > hi, axis=1)
+    return np.asarray(~apart, dtype=np.bool_)
 
 
 def design_belts(

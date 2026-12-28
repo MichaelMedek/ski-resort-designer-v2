@@ -254,7 +254,7 @@ export default [
   {
     files: ["docs/js/**/*.mjs"],
     languageOptions: { globals: { ...globals.browser } },
-    // CLAUDE.md: the browser stores nothing persistently, so every download of the app bypasses the HTTP cache.
+    // CLAUDE.md: the browser stores persistently only the current design, so every download of the app bypasses the HTTP cache.
     rules: { "no-restricted-syntax": ["error", ...RESTRICTED, FETCH_RULE] },
   },
   {

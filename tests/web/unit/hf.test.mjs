@@ -1,4 +1,4 @@
-// The Hugging Face client: bounded retry with linear backoff and the no-progress watchdog; it stores nothing.
+// The Hugging Face client: bounded retry with linear backoff and the no-progress watchdog; it keeps no download.
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -701,7 +701,7 @@ await test("a vendored runtime file must match the SHA-256 its manifest pins", a
   );
 });
 
-await test("every controlled download bypasses the browser's HTTP cache, since the app stores nothing", async () => {
+await test("every controlled download bypasses the browser's HTTP cache, since the browser keeps only the current design", async () => {
   // Regression: downloads used the default HTTP caching, which keeps HF files and the runtime on the device.
   /** @type {(RequestInit | undefined)[]} */
   const inits = [];

@@ -71,7 +71,7 @@ from skicore.kinds import (
     StationRole,
     profile_key,
 )
-from skicore.landing import insert_node, line_through, nearest_slope
+from skicore.landing import landing_vertex, line_through, nearest_slope
 from skicore.lifts import (
     LiftGeometry,
     LiftLine,
@@ -91,17 +91,21 @@ from skicore.patterns import (
     is_black,
     is_summit,
     is_valley,
+    no_way_back,
     non_black_edges,
     purposes,
     reached,
     ski_edges,
 )
 from skicore.pistes import (
+    BeltBoxes,
     Braid,
     FrameGround,
     PisteGauge,
+    belt_boxes,
     design_belts,
     in_reach,
+    in_reach_of,
     run_belts,
     run_half,
     shared_with,
@@ -166,6 +170,7 @@ class GenLift:
     top: str
     geo: LiftGeometry
     capacity: LiftCapacity
+    rides_down: bool  # up only until the way-back check on the design with its proposal finds no way back without it
 
 
 @dataclass(frozen=True, eq=False)
@@ -178,7 +183,11 @@ class Proposal:
     runs: tuple[GenRun, ...]
     lifts: tuple[GenLift, ...]
     score: float
-    ridden_down: bool  # its lifts run both ways and skiers ride them down: Connect's join where no system fits
+
+    @property
+    def ridden_down(self) -> bool:
+        """Whether skiers ride a lift of it down: one of its lifts rides down by the way-back check."""
+        return any(x.rides_down for x in self.lifts)
 
 
 @dataclass(frozen=True, eq=False)
@@ -320,8 +329,8 @@ def gen_lift(*, lid: str, lift: GenLift, bottom: str, top: str) -> Lift:
         bottom=bottom,
         top=top,
         capacity=None,
-        occupancy=None,
-        rides_down=None,  # a generated lift rides down as its type does
+        seats=None,
+        rides_down=lift.rides_down,
     )
 
 
@@ -365,6 +374,7 @@ class Network:
     segs: "RunSegments"  # every run of the grown design as segments
     stops: "RunStops"  # where a new station on a run meets the graph
     pistes: Pistes  # every slope of the grown design as its piste, whatever its class
+    piste_boxes: BeltBoxes  # the boxes of the pistes, which every system of the round is compared with
 
 
 def design_networks(*, model: Model, window: DemWindow, rules: Rules) -> tuple[frozenset[str], ...]:
@@ -472,6 +482,35 @@ def _fields(*, ctx: Ctx, sources: NDArray[np.intp], report: Report) -> dict[tupl
     return fields
 
 
+def with_ways_back(*, ctx: Ctx, prop: Proposal, on: list[Proposal]) -> Proposal:
+    """A proposal whose lifts ride down where the way-back check finds no way back on the design with it (owner rule).
+
+    Args:
+        ctx: The extension state.
+        prop: The proposal.
+        on: The proposals it builds on, applied before it.
+    """
+    model = working_model(base=ctx.model, proposals=[*on, prop])
+    graph = build_graph(model=model, window=ctx.window, rules=ctx.rules)
+    ids = [lift_id(proposal_id=prop.id, k=k) for k in range(len(prop.lifts))]
+    black = black_runs(ctx=ctx, proposals=[*on, prop])
+    down = no_way_back(graph=graph, black=black, lifts=[model.lifts[i] for i in ids])
+    return replace(prop, lifts=tuple(replace(x, rides_down=i in down) for i, x in zip(ids, prop.lifts, strict=True)))
+
+
+def ways_back(*, ctx: Ctx, proposals: list[Proposal]) -> list[Proposal]:
+    """Every proposal, its lifts set to ride down by the way-back check on the design, what it builds on and itself.
+
+    A proposal is accepted only with what it builds on, its dependencies closed already, so the check holds for every
+    set accepted with it.
+
+    Args:
+        ctx: The extension state.
+        proposals: The proposals of the lasso tool, each after every proposal it builds on.
+    """
+    return [with_ways_back(ctx=ctx, prop=p, on=[q for q in proposals if q.id in p.depends_on]) for p in proposals]
+
+
 def black_runs(*, ctx: Ctx, proposals: list[Proposal]) -> frozenset[str]:
     """The black runs of the design with the proposals applied, by slope id.
 
@@ -564,7 +603,7 @@ def network(*, ctx: Ctx, design: "_Grown", report: Report) -> Network | None:
         fields = _fields(ctx=ctx, sources=sources, report=report)
         node_cells = ctx.pg.cells_of(xy=ctx.frame.xy_of(lonlat=model.lonlats(ids=sorted(in_core))))
         back = edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=True)
-        bottoms = np.asarray([graph.index(node_id=x.bottom) for x in model.lifts.values()], dtype=np.intp)
+        pistes = design_belts(model=model, window=ctx.window, rules=ctx.rules, cache=ctx.cache, frame=ctx.frame)
         return Network(
             sources=sources,
             dist_core=_distances_to(pts=core_xy, act=act),
@@ -576,13 +615,17 @@ def network(*, ctx: Ctx, design: "_Grown", report: Report) -> Network | None:
             skiable=skiable_cells(pg=ctx.pg, fields=fields.values()),
             node_cells=np.unique(node_cells[node_cells >= 0]),
             graph=graph,
-            to_bottom=reached(adj=back, sources=bottoms),
+            to_bottom=reached(
+                adj=back,
+                sources=np.asarray([graph.index(node_id=x.bottom) for x in model.lifts.values()], dtype=np.intp),
+            ),
             back=back,
             reach_to={},
             standing={},
             segs=run_segments(ctx=ctx, model=model),
             stops=run_stops(model=model, graph=graph),
-            pistes=design_belts(model=model, window=ctx.window, rules=ctx.rules, cache=ctx.cache, frame=ctx.frame),
+            pistes=pistes,
+            piste_boxes=belt_boxes(belts=pistes),
         )
     else:
         msg = "unreachable: the network has sources or not"
@@ -1691,15 +1734,17 @@ def landing_place(*, ctx: Ctx, model: Model, at: Node, own: Mapping[str, Node]) 
         return at
     elif isinstance(on, str):
         held = _own_on_line(ctx=ctx, model=model, slope_id=on, nodes=own)
-        split = insert_node(model=held, slope_id=on, at=at.lonlat, merge_m=merge, window=ctx.window)
-        known = split.new_id in held.nodes
-        if known:
-            return held.nodes[split.new_id]
-        elif not known:
-            foot = split.model.nodes[split.new_id]
-            return Node(id=at.id, lon=foot.lon, lat=foot.lat, z=foot.z)
+        # Where accept would split the line: only the place matters here, so no design is built around it.
+        landed = landing_vertex(model=held, slope_id=on, at=at.lonlat, merge_m=merge, window=ctx.window)
+        if isinstance(landed, str):
+            return held.nodes[landed]
+        elif isinstance(landed, tuple):
+            line, k = landed
+            return Node(
+                id=at.id, lon=float(line.coords[k, 0]), lat=float(line.coords[k, 1]), z=float(line.coords[k, 2])
+            )
         else:
-            assert_never(known)
+            assert_never(landed)
     else:
         assert_never(on)
 
@@ -1912,7 +1957,7 @@ def generated_capacity(*, geo: LiftGeometry, rules: Rules) -> LiftCapacity:
         geo: The lift's geometry.
         rules: The planner parameters.
     """
-    return lift_capacity(lift_type=geo.lift_type, capacity=None, occupancy=None, ride=geo.ride_time, rules=rules)
+    return lift_capacity(lift_type=geo.lift_type, capacity=None, seats=None, ride=geo.ride_time, rules=rules)
 
 
 def _chair_built(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> bool:
@@ -2355,7 +2400,7 @@ def _passed(
     boxed = np.all((line_xy.min(axis=0) - walk <= at) & (at <= line_xy.max(axis=0) + walk), axis=1)
     _, along = points_to_polyline(points_xy=at, line_xy=line_xy)
     ids = [n.id for n in stations]
-    board = {x.bottom for x in model.lifts.values()} | {x.top for x in model.lifts.values() if x.two_way}
+    board = {x.bottom for x in model.lifts.values()} | {x.top for x in model.lifts.values() if x.rides_down}
     open_end = gen.end in nodes and gen.end not in ids and not gen.end.startswith(_MERGE_PREFIX)
     unboarded = np.asarray([open_end and n not in board for n in ids], dtype=np.bool_)
     other = np.asarray([n not in {gen.start, gen.end} for n in ids], dtype=np.bool_)
@@ -2598,7 +2643,11 @@ def system_of(
             runs=(),
             own=len(merged.own),
             lift=GenLift(
-                bottom=bottom, top=top, geo=placed.geo, capacity=generated_capacity(geo=placed.geo, rules=ctx.rules)
+                bottom=bottom,
+                top=top,
+                geo=placed.geo,
+                capacity=generated_capacity(geo=placed.geo, rules=ctx.rules),
+                rides_down=False,
             ),
             score=0.0,
             weight=0.0,
@@ -2631,9 +2680,7 @@ def lands_in_place(*, ctx: Ctx, model: Model, sys: System) -> bool:
         model: The grown model.
         sys: The system.
     """
-    draft = Proposal(
-        id=_NEW_PREFIX, depends_on=(), nodes=sys.nodes, runs=sys.runs, lifts=(sys.lift,), score=0.0, ridden_down=False
-    )
+    draft = Proposal(id=_NEW_PREFIX, depends_on=(), nodes=sys.nodes, runs=sys.runs, lifts=(sys.lift,), score=0.0)
     grown = working_model(base=model, proposals=[draft])
     merge = ctx.rules.hubs.merge_m
     beside = [
@@ -2777,7 +2824,9 @@ def one_piste(
     listed, missing = runs
     # Only a piste within reach of the system's runs can braid with or lie beside one of them.
     xy = np.vstack([r.run.xy for r in listed])
-    near = in_reach(a=(xy, np.concatenate([run_half(run=r, rules=ctx.rules) for r in listed])), belts=net.pistes)
+    near = in_reach_of(
+        a=(xy, np.concatenate([run_half(run=r, rules=ctx.rules) for r in listed])), boxes=net.piste_boxes
+    )
     belts = [b for b, ok in zip(net.pistes, near.tolist(), strict=True) if ok]
 
     def fresh() -> Merging:
@@ -3061,7 +3110,11 @@ def _built_as(*, ctx: Ctx, sys: System, lift_type: LiftType) -> System | None:
             return None
         elif isinstance(geo, LiftGeometry):
             lift = GenLift(
-                bottom=sys.lift.bottom, top=sys.lift.top, geo=geo, capacity=generated_capacity(geo=geo, rules=ctx.rules)
+                bottom=sys.lift.bottom,
+                top=sys.lift.top,
+                geo=geo,
+                capacity=generated_capacity(geo=geo, rules=ctx.rules),
+                rides_down=False,
             )
             return replace(
                 sys, lift=lift, score=score(ctx=ctx, runs=list(sys.runs), geo=geo, opens=sys.opens, weight=sys.weight)
@@ -3427,7 +3480,7 @@ def _braided_pieces(
         node_of(nodes=known, model=state.model, ref=run.start),
         node_of(nodes=known, model=state.model, ref=run.end),
     )
-    k = len(state.merges)
+    k = _free_merge_number(state=state, count=int(not braid.leaves) + int(not braid.rejoins))
     # A run that does not leave the other line starts with its own stretch down to where it meets it, and one that
     # does not rejoin it ends with its own stretch from where it leaves it on.
     built = [
@@ -3445,6 +3498,20 @@ def _braided_pieces(
     trimmed = _without_short_branch(braid=braid, spec=spec, pieces=pieces)
     _note_refused(state=state, run=run, refused=len(trimmed[1]) < len(pieces) and pieces[-1] is None)
     return trimmed
+
+
+def _free_merge_number(*, state: Merging, count: int) -> int:
+    """The first number from the count of merge nodes on whose next `count` numbers name no merge node yet.
+
+    A braid names its new merge nodes k, k + 1 and on. Counting alone would reuse a kept node's name once a join drops
+    the merge nodes no run uses any more, and a run would then start or end at another place's node.
+    """
+    taken = set(state.merges)
+    return next(
+        k
+        for k in itertools.count(len(state.merges))
+        if all(f"{state.prefix}{k + j}" not in taken for j in range(count))
+    )
 
 
 def _note_refused(*, state: Merging, run: GenRun, refused: bool) -> None:
@@ -4115,6 +4182,32 @@ def reaches_network(*, ctx: Ctx, proposals: list[Proposal]) -> bool:
     return _gate(ctx=ctx, proposals=proposals).reached
 
 
+def on_their_nodes(*, model: Model, proposals: list[Proposal]) -> list[Proposal]:
+    """The proposals a lasso tool hands out, every run's line starting exactly at its start node and ending at its end.
+
+    Args:
+        model: The design the proposals were planned on.
+        proposals: The proposals.
+
+    Raises:
+        ContractError: A run's line starts or ends elsewhere than its node, which accepting would build as a slope
+            whose first or last vertex lies away from its node.
+    """
+    nodes = {**model.nodes, **{k: v for p in proposals for k, v in p.nodes.items()}}
+    for p in proposals:
+        for r in p.runs:
+            ends = np.asarray([nodes[r.start].lonlat, nodes[r.end].lonlat], dtype=np.float64)
+            on = bool(np.array_equal(r.lonlat[[0, -1], :2], ends))
+            if not on:
+                msg = f"proposal {p.id}: a run from {r.start} to {r.end} does not start and end at its nodes"
+                raise ContractError(msg)
+            elif on:
+                pass  # the run lies on its nodes
+            else:
+                assert_never(on)
+    return proposals
+
+
 def next_proposal_id(*, ctx: Ctx) -> str:
     """The id of the next proposal of the extension."""
     return f"p{len(ctx.proposals) + 1}"
@@ -4144,7 +4237,7 @@ def rename_system(*, sys: System, pid: str) -> tuple[dict[str, Node], tuple[GenR
 
     nodes = {m(ref=k): Node(id=m(ref=k), lon=v.lon, lat=v.lat, z=v.z) for k, v in sys.nodes.items()}
     runs = tuple(GenRun(start=m(ref=r.start), end=m(ref=r.end), lonlat=r.lonlat, run=r.run) for r in sys.runs)
-    lift = GenLift(bottom=m(ref=sys.lift.bottom), top=m(ref=sys.lift.top), geo=sys.lift.geo, capacity=sys.lift.capacity)
+    lift = replace(sys.lift, bottom=m(ref=sys.lift.bottom), top=m(ref=sys.lift.top))
     return nodes, runs, lift
 
 
@@ -4265,7 +4358,7 @@ def _drafted(*, ctx: Ctx, sys: System) -> Proposal:
     """The system, of its final type, renamed into the next proposal, its dependencies not yet found."""
     pid = next_proposal_id(ctx=ctx)
     nodes, runs, lift = rename_system(sys=sys, pid=pid)
-    return Proposal(id=pid, depends_on=(), nodes=nodes, runs=runs, lifts=(lift,), score=sys.score, ridden_down=False)
+    return Proposal(id=pid, depends_on=(), nodes=nodes, runs=runs, lifts=(lift,), score=sys.score)
 
 
 def leads(*, ctx: Ctx, sys: System) -> bool:

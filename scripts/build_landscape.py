@@ -15,7 +15,6 @@ import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, assert_never
@@ -25,20 +24,22 @@ import osmium
 from build_places import inside_rings
 from numpy.typing import NDArray
 
-from skicore.constants import COORD_DECIMALS, UNASSIGNED_CELL_DEG, WINDOW_MARGIN_DEG
+from skicore.constants import UNASSIGNED_CELL_DEG, WINDOW_MARGIN_DEG
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.jsonvalue import Json, json_arr, json_keys, json_str, load_json
+from skicore.jsonvalue import Json, json_arr, json_str, load_json
+from skicore.landscape import (
+    MASK_SIDE,
+    Cell,
+    MaskLayer,
+    cell_box,
+    cell_key,
+    need,
+    parse_cell_key,
+    validate_cell,
+)
 from skicore.terrain import ARCSEC_PER_DEG, Bounds, DemWindow, coverage, elevation
 from skicore.terrain_file import cache_path, read_window
-
-
-class MaskLayer(StrEnum):
-    """A mask layer of the landscape cells: OpenStreetMap areas rasterised at one arc second, under its own key."""
-
-    FOREST = "forest"
-    WATER = "water"
-
 
 # A tag rule holds for an area when each of its keys carries one of the rule's values, None standing for the key absent.
 TagRule = Mapping[str, frozenset[str | None]]
@@ -58,25 +59,8 @@ PUBLISHED_MASKS: Final = (MaskLayer.FOREST, MaskLayer.WATER)
 AREA_KEYS: Final = tuple(
     sorted({k for rules in MASK_TAGS.values() for rule in rules for k, allowed in rule.items() if None not in allowed})
 )
-ROW_KEYS: Final = frozenset({"cell", "bbox"})  # a cell's keys besides its mask layers
-MASK_SIDE: Final = round(UNASSIGNED_CELL_DEG * ARCSEC_PER_DEG)  # pixels per cell side: one per arc second
-MASK_BYTES: Final = MASK_SIDE * MASK_SIDE // 8  # the bit-packed mask
-assert MASK_SIDE * MASK_SIDE % 8 == 0
 COVER_STEP_ARCSEC: Final = 30  # CHOICE protocol: the probe spacing of the check that a cell lies inside the extracts
 EXTRACT_WORKERS: Final = 4  # CHOICE architecture: extracts read at once (each holds its node locations in memory)
-Cell = tuple[int, int]  # (column, row) of the quarter-degree grid, floor(lon / size), floor(lat / size)
-
-
-def cell_key(*, cell: Cell) -> str:
-    """The cell's name, as the unassigned grid names it: `<column>_<row>`."""
-    return f"{cell[0]}_{cell[1]}"
-
-
-def cell_box(*, cell: Cell) -> list[float]:
-    """The cell's [w, s, e, n] at the dataset's coordinate precision."""
-    i, j = cell
-    c = UNASSIGNED_CELL_DEG
-    return [round(v * c, COORD_DECIMALS) for v in (i, j, i + 1, j + 1)]
 
 
 def window_cells(*, boxes: Iterable[list[float]]) -> frozenset[Cell]:
@@ -301,23 +285,6 @@ def encode_mask(*, mask: NDArray[np.bool_]) -> str:
     return base64.b64encode(zlib.compress(np.packbits(mask[::-1].ravel()).tobytes(), level=9)).decode("ascii")
 
 
-def decode_mask(*, text: str, where: str) -> NDArray[np.bool_]:
-    """The contract's mask, rows north to south; anything but a deflated mask of one cell is a ContractError."""
-    try:
-        raw = zlib.decompress(base64.b64decode(text, validate=True))
-    except (ValueError, zlib.error) as e:  # the boundary: a broken cell file
-        msg = f"{where} is no base64 deflated mask"
-        raise ContractError(msg) from e
-    if len(raw) != MASK_BYTES:
-        msg = f"{where} holds {len(raw)} bytes, not {MASK_BYTES}"
-        raise ContractError(msg)
-    elif len(raw) == MASK_BYTES:
-        return np.unpackbits(np.frombuffer(raw, dtype=np.uint8)).astype(np.bool_).reshape(MASK_SIDE, MASK_SIDE)
-    else:
-        msg = "unreachable: the mask has its length or not"
-        raise ValueError(msg)
-
-
 def _row(*, value: Json, size: int, where: str) -> list[Json]:
     row = json_arr(value=value, where=where)
     if len(row) != size:
@@ -330,46 +297,15 @@ def _row(*, value: Json, size: int, where: str) -> list[Json]:
         raise ValueError(msg)
 
 
-def _need(*, ok: bool, where: str, rule: str) -> None:
-    if not ok:
-        msg = f"{where}: {rule}"
-        raise ContractError(msg)
-    elif ok:
-        return
-    else:
-        assert_never(ok)
-
-
-def validate_cell(*, doc: Json, cell: Cell, layers: tuple[MaskLayer, ...]) -> dict[MaskLayer, NDArray[np.bool_]]:
-    """A landscape cell file of the given mask layers exactly as the contract defines it, else a ContractError.
-
-    A mask layer beyond the given ones breaks the contract as any other key does.
-
-    Returns:
-        Each layer's mask, rows north to south, columns west to east, one pixel per arc second centred inside the box.
-    """
-    key = cell_key(cell=cell)
-    d = json_keys(value=doc, keys=ROW_KEYS | {m.value for m in layers}, where=f"landscape {key}")
-    _need(ok=json_str(value=d["cell"], where=f"{key} cell") == key, where=key, rule="its own cell name")
-    _need(ok=d["bbox"] == cell_box(cell=cell), where=key, rule=f"the bbox {cell_box(cell=cell)}")
-    return {m: decode_mask(text=json_str(value=d[m.value], where=f"{key} {m}"), where=f"{key} {m}") for m in layers}
-
-
-def parse_cell_key(*, key: str) -> Cell:
-    """The cell a name `<column>_<row>` names."""
-    i, j = key.split("_")
-    return int(i), int(j)
-
-
 def validate_index(*, doc: Json) -> list[Cell]:
     """landscape.json: one [cell, [w, s, e, n]] row per cell, each box its cell's own."""
     cells = []
     for k, r in enumerate(json_arr(value=doc, where="landscape.json")):
         row = _row(value=r, size=2, where=f"landscape.json[{k}]")
         cell = parse_cell_key(key=json_str(value=row[0], where=f"landscape.json[{k}] cell"))
-        _need(ok=row[1] == cell_box(cell=cell), where=f"landscape.json[{k}]", rule="the cell's own box")
+        need(ok=row[1] == cell_box(cell=cell), where=f"landscape.json[{k}]", rule="the cell's own box")
         cells.append(cell)
-    _need(ok=len(set(cells)) == len(cells), where="landscape.json", rule="each cell once")
+    need(ok=len(set(cells)) == len(cells), where="landscape.json", rule="each cell once")
     return cells
 
 

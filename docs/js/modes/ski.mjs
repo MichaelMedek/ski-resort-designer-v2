@@ -3,7 +3,7 @@ import { nodeAt } from "./common.mjs";
 import { present, unreachable } from "../strict.mjs";
 
 /**
- * Start the skier at a node, asking the planner for the signs once per design version.
+ * Start the skier at a node behind the scene's loading screen: the scene's landscape downloads first, once per entry, and the planner shapes its water into lakes in the signs it computes once per design version.
  * @param {import("../main.mjs").App} app - the app
  * @param {string} node - the clicked node
  */
@@ -11,11 +11,13 @@ const startAt = (app, node) => {
   void app.act(async () => {
     const state = present(app.state, "the state");
     const skier = present(app.skier, "the skier");
+    skier.load(state.version);
+    const water = await skier.water();
     const isCurrent = skier.isCurrent(state.version);
     if (isCurrent) {
       skier.restart(node);
     } else if (!isCurrent) {
-      const signs = present(await app.request("ski_signs", {}, null), "the ski signs");
+      const signs = present(await app.request("ski_signs", { water }, null), "the ski signs");
       skier.start(state, signs, node);
     } else {
       throw new Error("unreachable: the signs are current or not");

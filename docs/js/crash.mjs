@@ -1,4 +1,4 @@
-// The crash screen: a broken contract or an internal error stops the app with what failed and a Reload button.
+// The crash screen: a broken contract or an internal error stops the app with what failed, Reload, which starts the app anew with the design the browser keeps, and 🗑️ Start empty, which clears that design first, so a kept design that cannot load never locks the app.
 const status = { hasCrashed: false };
 
 /**
@@ -59,18 +59,22 @@ export const crash = (what, message) => {
     requireElement(overlay, "[data-crash-what]", HTMLElement).textContent = what;
     requireElement(overlay, "[data-crash-message]", HTMLElement).textContent = message;
     overlay.hidden = false;
-    requireElement(overlay, "button", HTMLButtonElement).focus();
+    requireElement(overlay, "[data-crash-reload]", HTMLButtonElement).focus();
   } else {
     throw new Error("unreachable: the app has crashed or not");
   }
 };
 
 /**
- * Wire the Reload button and turn every uncaught error and rejection into the crash screen.
+ * Wire the Reload and Start empty buttons and turn every uncaught error and rejection into the crash screen.
+ * @param {() => void} clearApp - empty the app to its start once the user confirms, as 🗑️ Clear does
  */
-export const installCrashHandlers = () => {
-  requireElement(document, "#crash button", HTMLButtonElement).addEventListener("click", () => {
+export const installCrashHandlers = (clearApp) => {
+  requireElement(document, "#crash [data-crash-reload]", HTMLButtonElement).addEventListener("click", () => {
     location.reload();
+  });
+  requireElement(document, "#crash [data-crash-empty]", HTMLButtonElement).addEventListener("click", () => {
+    clearApp();
   });
   addEventListener("error", (event) => {
     crash("Internal error", failureText(event.error, event.message));

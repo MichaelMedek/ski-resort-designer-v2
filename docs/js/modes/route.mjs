@@ -1,6 +1,6 @@
 // 🧭 Route planner: a start node and an end node send one route_plan request; between them a straight line follows the mouse from the start.
 import { followFrom, nodeAt } from "./common.mjs";
-import { present, unreachable } from "../strict.mjs";
+import { defined, present, unreachable } from "../strict.mjs";
 import { nodeById } from "../state.mjs";
 
 /**
@@ -42,14 +42,11 @@ const waitingStart = (app) => {
   const [start] = app.routeEnds;
   const isWaiting = start !== undefined && app.routeEnds.length === 1;
   if (isWaiting) {
-    const node = nodeById(present(app.state, "the state")).get(start);
-    if (node === undefined) {
-      throw new Error(`the route start ${start} is no node of the design`);
-    } else if (node !== undefined) {
-      return [[node.lon, node.lat]];
-    } else {
-      throw new Error("unreachable: the start is a node or not");
-    }
+    const node = defined(
+      nodeById(present(app.state, "the state")).get(start),
+      `the route start ${start} is no node of the design`,
+    );
+    return [[node.lon, node.lat]];
   } else if (!isWaiting) {
     return [];
   } else {

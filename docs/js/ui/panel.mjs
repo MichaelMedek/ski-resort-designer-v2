@@ -11,6 +11,7 @@ import {
   fmtKm,
   fmtM,
   fmtPct,
+  liftDirection,
   liftTypeName,
   liftWarningSentence,
   nodeById,
@@ -311,7 +312,7 @@ const difficultyChoice = (slope, draft) => {
 };
 
 /**
- * A typed capacity held to the greatest its lift may have: a number above it becomes the greatest, anything else stays as typed, and one below the least is refused with its reason on Apply.
+ * A typed capacity held to the greatest its lift may have: a number above it becomes the greatest, anything else stays as typed, and one below the least or between two steps is refused with its reason on Apply.
  * @param {string} typed - the field's text
  * @param {number} greatest - the greatest capacity, persons per hour
  * @returns {string} the field's text
@@ -328,7 +329,7 @@ const heldToGreatest = (typed, greatest) => {
 };
 
 /**
- * The capacity field of a circulating lift's edit, bounded to the least and greatest capacity of its type.
+ * The capacity field of a circulating lift's edit, bounded to the least and greatest capacity of its type and stepping by its capacity step.
  * @param {Lift} lift - the lift
  * @param {import("../protocol.mjs").CapacityRange} range - the capacities its edit may set
  * @param {EditDraft} draft - the open edit
@@ -340,7 +341,7 @@ const capacityField = (lift, range, draft) => {
     class: "edit-capacity",
     min: String(range.least),
     max: String(range.greatest),
-    step: "1",
+    step: String(range.step),
     value: shown(draft.value, String(lift.stats.capacity)),
     "aria-label": "Capacity, persons per hour",
   });
@@ -369,7 +370,35 @@ const capacityFields = (lift, draft) => {
 };
 
 /**
- * The rides-down checkbox of a lift's edit, disabled for a lift whose type never rides down.
+ * The labelled seats choice of a chairlift's edit, its chair sizes; every other type carries its type's persons and has none.
+ * @param {Lift} lift - the lift
+ * @param {EditDraft} draft - the open edit
+ * @returns {HTMLLabelElement[]} the choice, or none
+ */
+const seatsFields = (lift, draft) => {
+  const sizes = lift.seat_sizes;
+  const isChair = sizes.length > 0;
+  if (isChair) {
+    const select = h("select", { class: "edit-seats", "aria-label": "Seats per chair" });
+    const chosen = shown(draft.seats, lift.stats.persons);
+    for (const size of sizes) {
+      const option = h("option", { value: String(size) }, `${String(size)} seats`);
+      option.selected = size === chosen;
+      select.append(option);
+    }
+    select.addEventListener("change", () => {
+      draft.seats = Number(select.value);
+    });
+    return [h("label", {}, "Seats per chair", select)];
+  } else if (!isChair) {
+    return [];
+  } else {
+    throw unreachable(isChair);
+  }
+};
+
+/**
+ * The rides-down checkbox of a lift's edit, offered for every lift of every type.
  * @param {Lift} lift - the lift
  * @param {EditDraft} draft - the open edit
  * @returns {HTMLInputElement} the checkbox
@@ -378,7 +407,6 @@ const ridesDownBox = (lift, draft) => {
   const box = h("input", {
     type: "checkbox",
     class: "edit-rides-down",
-    disabled: !lift.can_ride_down,
     "aria-label": "Rides down",
   });
   box.checked = shown(draft.ridesDown, lift.rides_down);
@@ -410,7 +438,7 @@ const onEnter = (field, target) => {
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @returns {EditDraft} the draft
  */
-export const newDraft = (found) => ({ id: found.obj.id, name: null, value: null, ridesDown: null });
+export const newDraft = (found) => ({ id: found.obj.id, name: null, value: null, seats: null, ridesDown: null });
 
 /**
  * Whether a draft can be applied: an object needs a name.
@@ -432,6 +460,7 @@ const editFields = (found, draft) => {
   } else if (found.kind === "lift") {
     return [
       ...capacityFields(found.obj, draft),
+      ...seatsFields(found.obj, draft),
       h("label", { class: "edit-check" }, ridesDownBox(found.obj, draft), "Rides down"),
     ];
   } else {
@@ -497,6 +526,7 @@ const editBlock = (app, found, draft, busy) => {
       object_id: draft.id,
       name: editedName(draft),
       ...editedValue(found, draft),
+      seats: draft.seats,
       rides_down: draft.ridesDown,
     });
   };
@@ -510,7 +540,7 @@ const editBlock = (app, found, draft, busy) => {
     onEnter(field, apply);
   }
   // A fresh edit takes the keyboard; a render of a draft already typed in leaves the focus where the user put it.
-  const isFresh = draft.name === null && draft.value === null && draft.ridesDown === null;
+  const isFresh = draft.name === null && draft.value === null && draft.seats === null && draft.ridesDown === null;
   if (isFresh) {
     queueMicrotask(() => {
       name.focus();
@@ -638,6 +668,21 @@ export const segmentDetails = (slope) =>
   );
 
 /**
+ * The row of a slope's details that states the tunnel part of it and its length; none for a slope on the surface.
+ * @param {number | null} tunnel - the length of its tunnels, m, null for none
+ * @returns {[string, string][]} the rows
+ */
+const tunnelRows = (tunnel) => {
+  if (tunnel === null) {
+    return [];
+  } else if (typeof tunnel === "number") {
+    return [["Tunnel", `part of the run, ${fmtM(tunnel)} through the rock`]];
+  } else {
+    throw unreachable(tunnel);
+  }
+};
+
+/**
  * The panel of a slope.
  * @param {App} app - the app
  * @param {Slope} slope - the slope
@@ -662,6 +707,7 @@ const slopeView = (app, slope, busy) => {
       ["Difficulty", difficultyBasis(slope)],
       ["Cross-slope", fmtPct(stats.cross_slope)],
       ["Width", widths],
+      ...tunnelRows(stats.tunnel),
     ]),
     slopeProfile(slope),
     warningsBlock(slopeWarnings(slope), "warnings", "⚠️"),
@@ -710,6 +756,7 @@ const liftView = (app, lift, busy) => {
       ["Ride time", fmtDuration(stats.ride_time)],
       ["Capacity", `${String(stats.capacity)} p/h, ${capacityBasis(lift)}`],
       ["Carriers", carriersText(stats)],
+      ["Direction", liftDirection(lift)],
     ]),
     liftProfile(lift),
     liftNotes(lift),
@@ -976,7 +1023,7 @@ const skiingLine = (skier, way) => {
 };
 
 /**
- * What the skier does now: the prompt before the start, the run it skis or the ride it rides.
+ * What the skier does now: the prompt before the start, the run it skis, or the ride it rides with its live countdown to its carrier's departure and then to its arrival.
  * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
  * @returns {Element[]} the lines
  */
@@ -992,6 +1039,7 @@ const skierStatus = (skier) => {
     case "riding": {
       return [
         h("p", { class: "info" }, `🚡 Riding ${skier.wayName(phase.way)} ${lookup(RIDE_WAY, phase.way.kind, "ride")}`),
+        skier.countdown(),
       ];
     }
     default: {
@@ -1044,7 +1092,7 @@ const proposalItems = (proposal) => [
 ];
 
 /**
- * The warning of a proposal whose lifts skiers also ride down, which Connect builds only where no lift with its own slope fits; none for any other proposal.
+ * The warning of a proposal with a lift skiers also ride down, where no blue or red way leads from its top back to its bottom, as in Connect's join where no lift with its own slope fits; none for any other proposal.
  * @param {import("../protocol.mjs").Proposal} proposal - the proposal
  * @returns {string[]} its warning sentences
  */
@@ -1052,7 +1100,7 @@ const ridingDown = (proposal) => {
   const ridden = proposal.ridden_down;
   if (ridden) {
     return [
-      "No lift with its own slope fits between these resorts inside the lasso, so skiers ride this one down as well.",
+      "No blue or red way leads from a top of this proposal back to its lift's bottom, so skiers ride it down as well.",
     ];
   } else if (!ridden) {
     return [];

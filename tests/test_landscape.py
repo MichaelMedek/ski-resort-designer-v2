@@ -13,20 +13,14 @@ import osmium
 import pytest
 from build_landscape import (
     AREA_KEYS,
-    MASK_SIDE,
     MASK_TAGS,
     PUBLISHED_MASKS,
-    Cell,
     Landscape,
-    MaskLayer,
-    cell_box,
-    cell_key,
     collect,
     coverage_cells,
     encode_mask,
     read_one,
     uncovered,
-    validate_cell,
     validate_index,
     write_landscape,
 )
@@ -35,6 +29,7 @@ from numpy.typing import NDArray
 
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_obj, load_json
+from skicore.landscape import MASK_SIDE, Cell, MaskLayer, cell_box, cell_key, validate_cell
 
 WEST: Cell = (40, 188)  # 10.00-10.25 E, 47.00-47.25 N
 EAST: Cell = (41, 188)

@@ -1,4 +1,4 @@
-// The landscape: the map draws none of its own, 🏂 Ski downloads the landscape under the loaded terrain on every entry, stands its conifers on the mapped forest beyond every lift's lane and lays its forests and lakes on the snow in its scene only, and a broken cell stops the app.
+// The landscape: the map draws none of its own, 🏂 Ski downloads the landscape under the loaded terrain on every entry, stands its conifers on the mapped forest beyond every lift's lane, lays its forest floor on the snow and the planner's lakes as flat sheets of water in its scene only, and a broken cell stops the app.
 import {
   GRUENTEN,
   act,
@@ -69,6 +69,26 @@ const deckItems = async (page) =>
   });
 
 /**
+ * The corners of the triangles of the ski scene's lake sheets, none where it draws no lake.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} the corners
+ */
+const lakeCorners = async (page) =>
+  page.evaluate(() => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    const { _controls: controls } =
+      /** @type {{_controls: {_props?: {layers: {id: string, props: {mesh: {positions: {value: Float32Array}}}}[]}}[]}} */
+      (/** @type {unknown} */ (map));
+    return controls
+      .flatMap((control) => [control._props].filter((props) => props !== undefined))
+      .flatMap((props) => props.layers)
+      .filter((layer) => layer.id === "ski-lakes")
+      .reduce((sum, layer) => sum + layer.props.mesh.positions.value.length / 3, 0);
+  });
+
+/**
  * The places of the trees the ski scene's tree layer draws now, lon and lat, and every lift's lane as the scene clears it, from the state's lifts on the ropes of the planner's ski signs.
  * @param {Page} page - the app page
  * @returns {Promise<{trees: [number, number][], lanes: import("../../../docs/js/landscape.mjs").Lane[]}>} the trees and the lanes
@@ -90,7 +110,7 @@ const treesAndLanes = async (page) => {
       /** @type {unknown} */ (harnessApp)
     );
     const signs = /** @type {import("../../../docs/js/protocol.mjs").SkiSigns} */ (
-      await planner.request("ski_signs", {}, null)
+      await planner.request("ski_signs", { water: [] }, null)
     );
     return {
       trees: Array.from(
@@ -169,7 +189,7 @@ const skiAtFirstNode = async (page) => {
   await waitCameraRest(page);
 };
 
-test("the map draws no landscape; 🏂 Ski downloads it on every entry, stands its trees beyond every lift's lane and lays its forests and lakes on the snow, and leaving removes all of it", async ({
+test("the map draws no landscape; 🏂 Ski downloads it on every entry, stands its trees beyond every lift's lane, lays its forest floor on the snow and its lakes as flat sheets, and leaving removes all of it", async ({
   page,
 }) => {
   const { errors, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -183,11 +203,14 @@ test("the map draws no landscape; 🏂 Ski downloads it on every entry, stands i
     await waitLandscapes(page, entry);
     // The laid-out layers join the deck on the simulator's next frames.
     await expect.poll(async () => (await deckItems(page))["ski-trees"], { timeout: JOIN_MS }).toBeGreaterThan(0);
-    // The scene draws no building and no road, only its trees.
+    // The planner shapes the water of the cells into lakes, which the scene draws as one mesh of flat sheets.
+    expect((await deckItems(page))["ski-lakes"]).toBe(1);
+    expect(await lakeCorners(page)).toBeGreaterThan(0);
+    // The scene draws no building and no road, only its trees and its lakes.
     expect(Object.keys(await deckItems(page)).filter((id) => /building|roof|road/u.test(id))).toEqual([]);
     // No tree stands in a lift's lane.
     await expectLanesClear(page);
-    // The forests and lakes lie on the loose snow, under the pistes.
+    // The forest floor lies on the loose snow, under the pistes.
     const { layers } = await styleIds(page);
     expect(layers.indexOf("ski-landscape")).toBeGreaterThan(layers.indexOf("ski-snow"));
     expect(layers.indexOf("ski-landscape")).toBeLessThan(layers.indexOf("ski-piste-feather"));

@@ -29,7 +29,9 @@ from skicore.propose import (
     build_loop,
     design_networks,
     lasso_networks,
+    on_their_nodes,
     runs_serve,
+    ways_back,
 )
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
@@ -242,7 +244,7 @@ def extend(
         if not ctx.proposals:
             return Refusal(reason=empty_reason(connecting=False), detail={})
         elif ctx.proposals:
-            return Done(value=ctx.proposals)
+            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ctx.proposals)))
         else:
             msg = "unreachable: the extension proposes systems or none"
             raise ValueError(msg)
@@ -286,7 +288,7 @@ def _join(
     elif not few:
         joined = yield from connect_networks(ctx=ctx, progress=progress)
         if joined:
-            return Done(value=ctx.proposals)
+            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ctx.proposals)))
         elif not joined:
             return Refusal(reason=RefusalReason.NO_LIFT_FITS, detail={})
         else:

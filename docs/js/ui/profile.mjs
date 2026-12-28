@@ -101,13 +101,13 @@ const steepnessShare = (grade, steepest) => {
 };
 
 /**
- * The profile of a slope: slope.along and slope.grade are the planner's distance of each vertex and grade of each segment.
+ * The profile of a slope: slope.along, slope.heights and slope.grade are the planner's distance and height as skied of each vertex, a tunnel's floor inside one, and grade of each segment.
  * @param {import("../protocol.mjs").Slope} slope - the slope
  * @returns {SVGElement} the profile
  */
 export const slopeProfile = (slope) => {
   const d = slope.along;
-  const z = slope.coords.map((c) => c[2]);
+  const z = slope.heights;
   const height = extremaOf(z);
   const { svg, x, y } = frame(itemAt(d, -1), height.min, height.max);
   const grades = slope.grade.map((grade) => Math.abs(grade));

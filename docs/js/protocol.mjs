@@ -50,6 +50,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number} steep300 - steepest 300 m section in percent
  * @property {number} cross_slope - median cross-slope in percent
  * @property {number} width - median width
+ * @property {number | null} tunnel - the length of the tunnels its line passes through, null for a slope on the surface
  */
 /**
  * A slope of the design.
@@ -61,6 +62,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {boolean} class_set - whether the difficulty is published or set
  * @property {LonLatZ[]} coords - the line
  * @property {number[]} along - distance of each vertex
+ * @property {number[]} heights - the height of each vertex as skied: the terrain's, a tunnel's floor inside one
  * @property {number[]} grade - grade of each segment
  * @property {number[]} width - width at each vertex
  * @property {LonLatZ[]} sketch - the sketch polyline
@@ -110,10 +112,11 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number | null} carrier_spacing - metres between carriers along the line, null for an aerial tram, which shuttles two cabins
  */
 /**
- * The whole capacities ✏️ Edit may set on a circulating lift, its type's least to greatest, persons per hour.
+ * The capacities ✏️ Edit may set on a circulating lift: its type's design range in whole steps, persons per hour.
  * @typedef {object} CapacityRange
  * @property {number} least - the least
  * @property {number} greatest - the greatest
+ * @property {number} step - the step between two capacities
  */
 /**
  * A lift of the design.
@@ -123,9 +126,9 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string | null} source_id - alpinfans id of a real lift
  * @property {import("./planner.mjs").LiftType} type - lift type
  * @property {"set" | "carriers" | "type"} capacity_basis - where its capacity comes from: set (published or edited), estimated from its carriers, or its type's median
- * @property {boolean} rides_down - whether riders also ride it down: as set with Edit, else as its type does
- * @property {boolean} can_ride_down - whether its riding down can be set: false for a surface lift, which never rides down
+ * @property {boolean} rides_down - whether riders also ride it down: up only unless the import's or a lasso tool's way-back check or ✏️ Edit set it to ride down
  * @property {CapacityRange | null} capacity_range - the capacities ✏️ Edit may set, null for an aerial tram, whose capacity follows from its length
+ * @property {number[]} seat_sizes - the seats per chair ✏️ Edit may set on a chairlift, none on another type, whose carriers always carry its type's persons
  * @property {string} bottom - bottom station node id
  * @property {string} top - top station node id
  * @property {LonLatZ[]} cable - the cable line
@@ -165,7 +168,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string[]} depends_on - the proposals it builds on
  * @property {ProposalSlope[]} slopes - its slopes
  * @property {ProposalLift[]} lifts - its lifts
- * @property {boolean} ridden_down - whether its lifts run both ways and skiers ride them down, Connect's join where no lift with its own slope fits
+ * @property {boolean} ridden_down - whether skiers also ride one of its lifts down: the way-back check finds no blue or red way from its top back to its bottom, as in Connect's join where no lift with its own slope fits
  */
 /**
  * A walk connection between two network points.
@@ -187,6 +190,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number} total_drop - summed drop
  * @property {number} total_slope_length - summed slope length
  * @property {Readonly<Record<string, number>>} lifts_by_type - number of lifts per type
+ * @property {number} lifts_down - number of lifts that ride up and down, as their riding down sets it; the others ride up only
  * @property {number} total_lift_length - summed lift length
  * @property {number} total_rise - summed rise
  */
@@ -333,8 +337,24 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{left: [number, number][], right: [number, number][]}} SkiMarkers
  */
 /**
- * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, station platform and notch under a rope leaving a station, and per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt, where its piste markers stand.
- * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], markers: Readonly<Record<string, SkiMarkers>>}} SkiSigns
+ * A tunnel a slope passes through: the slope, its entry and its exit portal on the terrain, the heading out of each portal, degrees, and its length, m.
+ * @typedef {{slope: string, portals: [LonLatZ, LonLatZ], headings: [number, number], length: number}} SkiTunnel
+ */
+/**
+ * A lake whose shore the loaded terrain holds whole: its level at its lowest shore, m, its water as fans of triangles from their first point and its shore's polylines with the water on their left, each a flat list of lon and lat, both off every slope's belt and every station's platform.
+ * @typedef {{level: number, water: number[][], edge: number[][]}} SkiLake
+ */
+/**
+ * The cell of the landscape under the loaded terrain whose water mask the planner shapes into lakes, exactly as its file holds it: its name, its box and its mask's deflated base64 text.
+ * @typedef {{cell: string, bbox: number[], water: string}} WaterCell
+ */
+/**
+ * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, station platform and notch under a rope leaving a station, every lake, per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt and outside its tunnels, where its piste markers stand, and every tunnel a slope passes through.
+ * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], markers: Readonly<Record<string, SkiMarkers>>, tunnels: SkiTunnel[]}} SkiSigns
+ */
+/**
+ * The ground the ski scene's terrain is graded with: the planner's earthwork and its lakes, whose basins the drawn terrain sinks under first.
+ * @typedef {{earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[]}} SceneGround
  */
 /**
  * The reply of a save.

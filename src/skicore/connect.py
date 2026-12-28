@@ -52,10 +52,10 @@ from skicore.graph import (
     skiable_within,
 )
 from skicore.kinds import (
-    BIDIRECTIONAL,
     COMPASS_ORDER,
     GENERATABLE,
     RUN_CLASS_ORDER,
+    TWO_WAY_JOIN,
     LiftType,
     Pattern,
     RunClass,
@@ -124,6 +124,7 @@ from skicore.propose import (
     slopelines_below,
     snapped_run,
     with_crossings,
+    with_ways_back,
     working_model,
 )
 from skicore.route_plan import usable_at
@@ -178,8 +179,8 @@ def _merged(*, graph: SkiGraph, labels: NDArray[np.int32], a: set[str], b: set[s
     )
 
 
-def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built", ridden_down: bool) -> Proposal:
-    """The systems of one join as one proposal.
+def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built") -> Proposal:
+    """The systems of one join as one proposal, its lifts up only until the way-back check.
 
     The chain's stations keep one id across its systems and stay known as stations to the later joins; every other
     proposal-local node is renamed per system. Its dependencies are set where it is kept, as trials only test it.
@@ -188,7 +189,6 @@ def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built", ridden_down: bool)
         ctx: The extension context.
         plan: The station graph; learns the chain's stations under their proposal ids.
         built: The chain's systems, bottom first, and its stations.
-        ridden_down: Whether its lifts are two-way lifts skiers also ride down, without runs of their own.
     """
     pid = next_proposal_id(ctx=ctx)
     systems, shared = built.systems, built.shared
@@ -213,9 +213,7 @@ def _to_proposal(*, ctx: Ctx, plan: "_Plan", built: "_Built", ridden_down: bool)
         lifts.append(replace(sys_lift, bottom=keep(ref=sys_lift.bottom), top=keep(ref=sys_lift.top)))
     runs += [GenRun(start=keep(ref=r.start), end=keep(ref=r.end), lonlat=r.lonlat, run=r.run) for r in built.slopes]
     return _used_nodes(
-        prop=Proposal(
-            id=pid, depends_on=(), nodes=nodes, runs=tuple(runs), lifts=tuple(lifts), score=0.0, ridden_down=ridden_down
-        )
+        prop=Proposal(id=pid, depends_on=(), nodes=nodes, runs=tuple(runs), lifts=tuple(lifts), score=0.0)
     )
 
 
@@ -1442,7 +1440,13 @@ def _system(*, ctx: Ctx, ends: tuple[Node, Node], runs: tuple[GenRun, ...], geo:
         nodes={},
         runs=runs,
         own=len(runs),  # every run of a join's system is its lift's own way down
-        lift=GenLift(bottom=bottom.id, top=top.id, geo=geo, capacity=generated_capacity(geo=geo, rules=ctx.rules)),
+        lift=GenLift(
+            bottom=bottom.id,
+            top=top.id,
+            geo=geo,
+            capacity=generated_capacity(geo=geo, rules=ctx.rules),
+            rides_down=False,
+        ),
         score=0.0,
         weight=0.0,  # a join is not ranked either
         fitting=(geo.lift_type,),
@@ -2217,7 +2221,7 @@ def _crosses(*, graph: SkiGraph, pair: _Join) -> bool:
 
 def _merged_with(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built) -> bool:
     """Whether a built join joins its networks."""
-    return _joins_pair(ctx=ctx, pair=pair, prop=_to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=False))
+    return _joins_pair(ctx=ctx, pair=pair, prop=_to_proposal(ctx=ctx, plan=plan, built=built))
 
 
 def _holds(*, ctx: Ctx, plan: _Plan, pair: _Join, built: tuple[_Built, int]) -> bool:
@@ -2227,7 +2231,7 @@ def _holds(*, ctx: Ctx, plan: _Plan, pair: _Join, built: tuple[_Built, int]) -> 
     piste between a run's pieces never makes the way across harder (owner rule: black never the only way).
     """
     join, cap = built
-    design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=join, ridden_down=False))
+    design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=join))
     graph, model = design.graph, design.model
     skied = np.asarray([k not in {EdgeKind.LIFT, EdgeKind.LIFT_DOWN} for k in graph.edge_kind], dtype=np.bool_)
     proposed = [x for k, x in model.lifts.items() if k not in ctx.model.lifts]
@@ -2260,7 +2264,7 @@ def _one_piste(
     if pending:
         return None, orders[0][1]
     elif not pending:
-        design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=single, ridden_down=False))
+        design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=single))
         cap = _crossing_index(ctx=ctx, pair=pair, design=(design.model, design.graph))
         found = next((m for m in orders if _holds(ctx=ctx, plan=plan, pair=pair, built=(m[0], cap))), None)
         return _found(found=found, lost=orders[0][1])
@@ -2978,7 +2982,7 @@ def _joined(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built) -> tuple[Propo
     Raises:
         ContractError: The built join does not join the networks.
     """
-    prop = _to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=False)
+    prop = _to_proposal(ctx=ctx, plan=plan, built=built)
     whole = grown_with(ctx=ctx, prop=prop)
     merged = _crosses(graph=whole.graph, pair=pair)
     if not merged:
@@ -3301,7 +3305,8 @@ def _further_from_tops(*, ctx: Ctx, plan: _Plan, progress: Progress) -> Routing:
         plan: The station graph, counting the routing rounds of the progress bar.
         progress: The progress sink.
     """
-    # Owner rule: a join of two-way lifts skiers ride down has no slope of its own, so its tops open none.
+    # Owner rule: a join whose lifts skiers ride down, the way-back check finding no way back, has no slope of its own,
+    # so its tops open none.
     sloped = [i for i, prop in enumerate(ctx.proposals) if not prop.ridden_down]
     offers = [_offers_of(ctx=ctx, prop=ctx.proposals[i]) for i in sloped]
     k = plan.rounds
@@ -3685,7 +3690,9 @@ def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
     if built is None:
         return _Outcome(joined=None, placed=[], in_way=frozenset())
     elif isinstance(built, _Built):
-        raw = _to_proposal(ctx=ctx, plan=plan, built=built, ridden_down=True)
+        # Owner rule: its lifts ride down where the way-back check finds no way back, as every lift a lasso tool builds.
+        drafted = _to_proposal(ctx=ctx, plan=plan, built=built)
+        raw = with_ways_back(ctx=ctx, prop=drafted, on=ctx.proposals)
         prop = replace(raw, depends_on=depends(ctx=ctx, prop=raw))
         joined = working_model(base=ctx.model, proposals=[*ctx.proposals, prop])
         graph = build_graph(model=joined, window=ctx.window, rules=ctx.rules)
@@ -3784,7 +3791,7 @@ def _two_way_lift(
         bottom, top = ends
         fit = preferred_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
         return first_admitted(
-            ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in fit if t in BIDIRECTIONAL]
+            ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in fit if t in TWO_WAY_JOIN]
         )
     else:
         assert_never(clear)

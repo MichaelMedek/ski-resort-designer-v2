@@ -147,7 +147,7 @@ def _slope_edges(*, runs: Runs, stops: list[_Stops]) -> _Edges:
 def _lift_edges(*, model: Model, index: Mapping[str, int], lonlat: F64, z: F64) -> _Edges:
     """Every lift ride up, then every ride down of a lift that runs both ways."""
     lifts = list(model.lifts.values())
-    down = [x for x in lifts if x.two_way]
+    down = [x for x in lifts if x.rides_down]
     bottom = np.asarray([index[x.bottom] for x in lifts + down], dtype=np.int64)
     top = np.asarray([index[x.top] for x in lifts + down], dtype=np.int64)
     up = np.arange(bottom.size) < len(lifts)
@@ -180,7 +180,7 @@ def _stations(*, model: Model, index: Mapping[str, int]) -> _Stations:
     Riders leave a lift at its top and board at its bottom, and do both at both stations of a lift that also rides down.
     """
     lifts = np.asarray([(index[x.bottom], index[x.top]) for x in model.lifts.values()], dtype=np.int64).reshape(-1, 2)
-    both = [(index[x.bottom], index[x.top]) for x in model.lifts.values() if x.two_way]
+    both = [(index[x.bottom], index[x.top]) for x in model.lifts.values() if x.rides_down]
     down = np.asarray(both, dtype=np.int64).reshape(-1, 2)
     leave, board = np.zeros((2, len(index)), dtype=np.bool_)
     leave[lifts[:, 1]] = True

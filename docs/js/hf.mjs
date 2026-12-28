@@ -363,7 +363,7 @@ const rangeHeaders = (range) => {
 const download = async ({ url, range, onBytes }, watchdog) => {
   const headers = rangeHeaders(range);
   const response = await overNetwork(url, async () =>
-    // The app stores nothing persistently, so no controlled download is kept in the browser's HTTP cache either.
+    // The browser keeps only the current design persistently, so no controlled download is kept in its HTTP cache either.
     platformFetch(url, { headers, signal: watchdog.controller.signal, cache: "no-store" }),
   );
   checkStatus(response, range, url);
