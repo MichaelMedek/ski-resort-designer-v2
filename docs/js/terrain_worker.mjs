@@ -1,7 +1,7 @@
 /*
-Terrain worker: loads the terrain mosaic (disjoint rectangles of DEM cells, one Range request per run of strips it lacks, decoded off the main thread), keeps exactly the planner's current mosaic, and renders from it the terrarium tiles of the map and the drape of its topo tiles.
+Terrain worker: loads the terrain mosaic (disjoint rectangles of DEM cells, one Range request per run of strips it lacks, decoded off the main thread), keeps exactly the planner's current mosaic, and renders from it the terrarium tiles of the map, graded with the planner's earthwork in the ski scene, and the drape of its topo tiles; while the ski scene shows, it holds the landscape cells under the mosaic, downloaded on the scene's entry and forgotten on its exit, and renders from them the scene's tiles of forests and lakes and its trees, which give way to the planner's earthwork and to every lift's lane.
 */
-import { ContractError, downloadBytes } from "./hf.mjs";
+import { ContractError, downloadBytes, downloadJson, landscapeCellUrl, landscapeIndexUrl } from "./hf.mjs";
 import {
   HEADER_BYTES,
   SIDES,
@@ -11,6 +11,7 @@ import {
   grownMosaic,
   mergeRects,
   mosaicBounds,
+  mosaicRange,
   readHeader,
   rectOfRange,
   rowsToLoad,
@@ -18,17 +19,43 @@ import {
   sampleMosaic,
   stripSpan,
   unionRects,
+  windowBounds,
   withinCoverage,
 } from "./eurodem.mjs";
-import { TILE_PX, drapeOf, meshHeights, tileHeights } from "./drape.mjs";
-import { lookup } from "./planner.mjs";
+import {
+  SKI_TERRAIN_MAXZOOM,
+  TILE_PX,
+  TERRAIN_MAXZOOM,
+  boundedHeights,
+  drapeOf,
+  earthworkRange,
+  gradedBounds,
+  gradedHeights,
+  gradingOf,
+  meshHeights,
+  tileBounds,
+  tileHeights,
+  widerRange,
+} from "./drape.mjs";
+import {
+  cellsOver,
+  cellsUnder,
+  landscapePixels,
+  parseCell,
+  parseLandscapeIndex,
+  clearingsOf,
+  forestTrees,
+} from "./landscape.mjs";
 import { messageOf, unreachable } from "./strict.mjs";
+import { CHANNEL_MAX } from "./state.mjs";
+import { lookup } from "./planner.mjs";
 
 /**
  * @typedef {import("./eurodem.mjs").MosaicRect} MosaicRect
  * @typedef {import("./eurodem.mjs").WindowMeta} WindowMeta
  * @typedef {import("./eurodem.mjs").Side} Side
  * @typedef {import("./protocol.mjs").Box} Box
+ * @typedef {import("./landscape.mjs").LandscapeCell} LandscapeCell
  */
 /**
  * The answer of one operation and the buffers it hands over.
@@ -48,17 +75,33 @@ const PERCENT = 100;
 // Terrarium encoding z + 32768 = R * 256 + G + B / 256, one opaque RGBA pixel per sample.
 const TERRARIUM_OFFSET = 32_768;
 const BYTE_BASE = 256;
-const OPAQUE = 255;
 const RGBA = 4;
 const GREEN = 1;
 const BLUE = 2;
 const ALPHA = 3;
+// A graded point is lon, lat and z, a row holds four points, and a piece at least its two end rows and two vertex rows.
+const GRADE_POINT_LENGTH = 3;
+const GRADE_ROW_POINTS = 4;
+const GRADE_LEAST_ROWS = 4;
+const GRADE_KINDS = Object.freeze(["slope", "bottom_platform", "top_platform", "notch"]);
+// A lane's point is lon and lat, and its line holds its two stations at least.
+const LANE_POINT_LENGTH = 2;
+const LANE_LEAST_POINTS = 2;
 
 /**
- * The DEM file at its pinned revision and the file header, each set once, and the rectangles of the planner's current mosaic, none while it holds no terrain.
- * @type {{url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: MosaicRect[]}}
+ * The DEM file at its pinned revision and the file header, each set once, the rectangles of the planner's current mosaic, none while it holds no terrain, and the planner's earthwork the ski scene's tiles are graded with, null outside the scene; the dataset folder at its pinned revision, set once, the landscape cells the ski scene shows, none outside it, and the number of the scene's entries and exits so far, so a download the scene left before it ended is never shown.
+ * @type {{url: string | null, header: import("./eurodem.mjs").DemHeader | null, current: MosaicRect[], grading: import("./drape.mjs").Grading[] | null, dataset: string | null, cells: LandscapeCell[], clearings: import("./landscape.mjs").Clearings, turns: number}}
  */
-const session = { url: null, header: null, current: [] };
+const session = {
+  url: null,
+  header: null,
+  current: [],
+  grading: null,
+  dataset: null,
+  cells: [],
+  clearings: new Map(),
+  turns: 0,
+};
 
 /**
  * Report terrain bytes as progress.
@@ -269,7 +312,7 @@ const encodePixel = (rgba, pixel, height) => {
   rgba[pixel] = Math.floor(value / BYTE_BASE);
   rgba[pixel + GREEN] = Math.floor(value) % BYTE_BASE;
   rgba[pixel + BLUE] = Math.floor((value - Math.floor(value)) * BYTE_BASE);
-  rgba[pixel + ALPHA] = OPAQUE;
+  rgba[pixel + ALPHA] = CHANNEL_MAX;
 };
 
 /**
@@ -280,13 +323,66 @@ const encodePixel = (rgba, pixel, height) => {
 const elevation = (lon, lat) => sampleMosaic(session.current, lon, lat);
 
 /**
+ * The terrain of one tile: the current mosaic's, graded with the planner's earthwork in the ski scene.
+ * @param {{z: number, x: number, y: number, graded: boolean}} tileId - the tile and whether it is graded
+ * @returns {Float64Array} one height per pixel, NaN without data
+ */
+const terrainOf = (tileId) => {
+  if (tileId.graded && session.grading !== null) {
+    return gradedHeights(tileId, elevation, session.grading);
+  } else if (tileId.graded && session.grading === null) {
+    throw new Error("a graded terrain tile was asked for outside the ski scene");
+  } else if (!tileId.graded) {
+    return tileHeights(tileId, elevation);
+  } else {
+    throw new Error("unreachable: a tile is graded or not");
+  }
+};
+
+/**
+ * The range of the terrain under a tile: the mosaic's under it, and in the ski scene the mosaic's and the earthwork's its graded heights are made of.
+ * @param {{z: number, x: number, y: number, graded: boolean}} tileId - the tile and whether it is graded
+ * @returns {import("./drape.mjs").TerrainRange} the range
+ */
+const rangeOf = (tileId) => {
+  if (tileId.graded && session.grading !== null) {
+    const bounds = gradedBounds(tileId);
+    return widerRange(mosaicRange(session.current, bounds), earthworkRange(session.grading, bounds));
+  } else if (tileId.graded && session.grading === null) {
+    throw new Error("a graded terrain tile was asked for outside the ski scene");
+  } else if (!tileId.graded) {
+    return mosaicRange(session.current, tileBounds(tileId));
+  } else {
+    throw new Error("unreachable: a tile is graded or not");
+  }
+};
+
+/**
+ * The heights of one tile as the mesh is drawn from them: a tile coarser than the deepest holds the lowest and the highest terrain under it, so its range bounds every finer tile under it.
+ * @param {{z: number, x: number, y: number, graded: boolean}} tileId - the tile and whether it is graded
+ * @returns {Float64Array} one height per pixel, NaN without data
+ */
+const heightsOf = (tileId) => {
+  const deepest = Number(tileId.graded) * SKI_TERRAIN_MAXZOOM + Number(!tileId.graded) * TERRAIN_MAXZOOM;
+  const isCoarse = tileId.z < deepest;
+  // Regression: a ski camera low in a valley saw the ground only in the two tiles round its centre, MapLibre culling the rest by a coarse tile's samples, all above the valley's floor.
+  if (isCoarse) {
+    return boundedHeights(tileId, terrainOf(tileId), rangeOf(tileId));
+  } else if (!isCoarse) {
+    return terrainOf(tileId);
+  } else {
+    throw unreachable(isCoarse);
+  }
+};
+
+/**
  * Render one terrarium tile from the current mosaic.
- * @param {{z: number, x: number, y: number}} tileId - the tile
+ * @param {{z: number, x: number, y: number, graded: boolean}} tileId - the tile and whether it is graded
  * @returns {Promise<ImageBitmap>} the tile image
  */
 const tile = async (tileId) => {
   const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
-  for (const [pixel, height] of meshHeights(tileHeights(tileId, elevation)).entries()) {
+  for (const [pixel, height] of meshHeights(heightsOf(tileId)).entries()) {
     encodePixel(rgba, RGBA * pixel, height);
   }
   return createImageBitmap(new ImageData(rgba, TILE_PX, TILE_PX));
@@ -304,7 +400,7 @@ const drape = async (tileId) => {
   } else if (found.kind === "masked") {
     const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
     for (const [pixel, flag] of found.keep.entries()) {
-      rgba[RGBA * pixel + ALPHA] = flag * OPAQUE;
+      rgba[RGBA * pixel + ALPHA] = flag * CHANNEL_MAX;
     }
     const mask = await createImageBitmap(new ImageData(rgba, TILE_PX, TILE_PX));
     /**
@@ -314,6 +410,155 @@ const drape = async (tileId) => {
     return { result, transfer: [mask] };
   } else {
     throw unreachable(found);
+  }
+};
+
+/**
+ * The dataset folder at the revision init pinned.
+ */
+const datasetUrl = () => {
+  if (session.dataset === null) {
+    throw new Error("the terrain worker has no dataset folder before init");
+  } else if (session.dataset !== null) {
+    return session.dataset;
+  } else {
+    throw new Error("unreachable: init pinned the dataset folder or not");
+  }
+};
+
+/**
+ * The landscape index, downloaded anew on every entry of the ski scene like its cells, since the browser keeps no copy of dataset files: the only cells the worker downloads.
+ * @returns {Promise<Map<string, Box>>} every cell's bounds by name
+ */
+const landscapeIndex = async () =>
+  parseLandscapeIndex(await downloadJson({ url: landscapeIndexUrl(datasetUrl()), onBytes: ignoreBytes, onSlow }));
+
+/**
+ * The landscape cells under the current mosaic, every one its rectangles reach, each downloaded and checked whole; the scene's tiles appear as the cells arrive, so their bytes move no bar.
+ * @returns {Promise<LandscapeCell[]>} the cells
+ */
+const loadCells = async () => {
+  const listed = await landscapeIndex();
+  const keys = cellsUnder(
+    listed,
+    session.current.map(({ meta }) => windowBounds(meta)),
+  );
+  return Promise.all(
+    keys.map(async (key) =>
+      parseCell(
+        await downloadJson({ url: landscapeCellUrl(datasetUrl(), listed, key), onBytes: ignoreBytes, onSlow }),
+        key,
+      ),
+    ),
+  );
+};
+
+/**
+ * The planner's earthwork the ski scene's terrain is graded with, none outside the scene.
+ * @returns {import("./drape.mjs").Grading[]} the pieces
+ */
+const earthwork = () => {
+  const { grading } = session;
+  if (grading === null) {
+    return [];
+  } else if (Array.isArray(grading)) {
+    return grading;
+  } else {
+    throw unreachable(grading);
+  }
+};
+
+/**
+ * One turn of the worker's event loop, so the tiles the map asks for meanwhile are drawn between two long steps.
+ * @returns {Promise<void>} resolves on the next task
+ */
+const nextTask = async () =>
+  new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+
+/**
+ * Placed meshes as a worker's answer, their arrays transferred.
+ * @param {unknown} result - the answer
+ * @param {readonly import("./landscape.mjs").Placed[]} placed - the placed meshes it holds
+ * @returns {OpResult} the answer
+ */
+const placedAnswer = (result, placed) => ({
+  result,
+  transfer: placed.flatMap(({ at, matrix }) => [at.buffer, matrix.buffer]),
+});
+
+/**
+ * The ski scene's entry: the landscape cells under the current mosaic, downloaded anew and held for the scene's tiles and trees with their clearings, the planner's earthwork and every lift's lane. A download the scene left before it ended is dropped.
+ * @param {readonly import("./landscape.mjs").Lane[]} lanes - every lift's lane
+ * @returns {Promise<OpResult>} nothing, once the landscape is held
+ */
+const enterLandscape = async (lanes) => {
+  session.turns += 1;
+  const turn = session.turns;
+  const cells = await loadCells();
+  await nextTask();
+  const clearings = clearingsOf(earthwork(), lanes);
+  const isCurrent = turn === session.turns;
+  if (isCurrent) {
+    session.cells = cells;
+    session.clearings = clearings;
+  } else if (!isCurrent) {
+    // The scene was left meanwhile, and holds no landscape.
+  } else {
+    throw unreachable(isCurrent);
+  }
+  return { result: {}, transfer: [] };
+};
+
+/**
+ * The ski scene's trees near a point, on the forest the landscape it holds marks.
+ * @param {{lon: number, lat: number}} at - the point
+ * @returns {OpResult} the trees
+ */
+const treesNear = ({ lon, lat }) => {
+  const trees = forestTrees({
+    cells: session.cells,
+    at: [lon, lat],
+    heightAt: elevation,
+    clearings: session.clearings,
+  });
+  return placedAnswer(trees, [trees]);
+};
+
+/**
+ * A landscape tile's answer: none where it shows nothing, else its image, transferred.
+ * @param {Uint8ClampedArray<ArrayBuffer> | null} pixels - its RGBA pixels, null where it shows nothing
+ * @returns {Promise<OpResult>} the answer
+ */
+const landscapeImage = async (pixels) => {
+  if (pixels === null) {
+    return { result: { kind: "none" }, transfer: [] };
+  } else if (pixels instanceof Uint8ClampedArray) {
+    const image = await createImageBitmap(new ImageData(pixels, TILE_PX, TILE_PX));
+    /** @type {import("./landscape.mjs").LandscapeImage} */
+    const result = { kind: "image", image };
+    return { result, transfer: [image] };
+  } else {
+    throw unreachable(pixels);
+  }
+};
+
+/**
+ * The ski scene's tile of the forests and lakes of the landscape it holds, shown exactly where the topo tile's drape shows: none where it shows nothing, and none outside the scene, which holds no cell.
+ * @param {{z: number, x: number, y: number}} tileId - the tile
+ * @returns {Promise<OpResult>} the tile, with its image transferred
+ */
+const landscapeTile = async (tileId) => {
+  const cells = cellsOver(session.cells, tileId);
+  const isBeyond = cells.length === 0;
+  if (isBeyond) {
+    // A tile beyond every held cell lies beyond the loaded terrain or outside the scene, so it is not even draped.
+    return { result: { kind: "none" }, transfer: [] };
+  } else if (!isBeyond) {
+    return landscapeImage(landscapePixels({ tile: tileId, cells, drape: drapeOf(tileId, elevation) }));
+  } else {
+    throw unreachable(isBeyond);
   }
 };
 
@@ -452,17 +697,186 @@ const tileArg = (args) => {
 };
 
 /**
- * The argument of the init request: the DEM file at its pinned revision.
+ * The arguments of a terrain tile request: the tile and whether it is graded.
  * @param {unknown} args - the arguments
+ * @returns {{z: number, x: number, y: number, graded: boolean}} the tile and the flag
+ */
+const terrainTileArg = (args) => {
+  const object = argsObject(args);
+  if (!("graded" in object) || typeof object.graded !== "boolean") {
+    throw new TypeError("terrain tile arguments hold no graded flag");
+  } else if (typeof object.graded === "boolean") {
+    return { ...tileArg(args), graded: object.graded };
+  } else {
+    throw new Error("unreachable: tile arguments hold a graded flag or not");
+  }
+};
+
+/**
+ * A point of a graded row: three finite numbers.
+ * @param {unknown} value - the point
+ * @returns {import("./drape.mjs").GradePoint} the point
+ */
+const gradePoint = (value) => {
+  if (!Array.isArray(value) || value.length !== GRADE_POINT_LENGTH || value.some((v) => !Number.isFinite(v))) {
+    throw new TypeError("a graded point is not [lon, lat, z] of finite numbers");
+  } else if (Array.isArray(value)) {
+    return [Number(value[0]), Number(value[1]), Number(value[2])];
+  } else {
+    throw new Error("unreachable: a graded point is [lon, lat, z] or not");
+  }
+};
+
+/**
+ * A graded row: four points.
+ * @param {unknown} value - the row
+ * @returns {import("./drape.mjs").GradePoint[]} the points
+ */
+const gradeRow = (value) => {
+  if (!Array.isArray(value) || value.length !== GRADE_ROW_POINTS) {
+    throw new TypeError("a graded row is not four points");
+  } else if (Array.isArray(value)) {
+    return value.map((point) => gradePoint(point));
+  } else {
+    throw new Error("unreachable: a graded row is four points or not");
+  }
+};
+
+/**
+ * Whether a value names a kind of graded piece.
+ * @param {unknown} value - the value
+ * @returns {value is import("./drape.mjs").GradedPiece["kind"]} true for a slope, a platform or a notch
+ */
+const isGradeKind = (value) => GRADE_KINDS.some((kind) => kind === value);
+
+/**
+ * One piece of the planner's earthwork: its kind, its object and its rows, its two end rows and at least two vertex rows.
+ * @param {unknown} value - the piece
+ * @returns {import("./drape.mjs").GradedPiece} the piece
+ */
+const gradedPiece = (value) => {
+  const piece = argsObject(value);
+  if (
+    !("kind" in piece) ||
+    !isGradeKind(piece.kind) ||
+    !("id" in piece) ||
+    typeof piece.id !== "string" ||
+    !("rows" in piece) ||
+    !Array.isArray(piece.rows) ||
+    piece.rows.length < GRADE_LEAST_ROWS
+  ) {
+    throw new TypeError("a graded piece is not {kind, id, rows} with at least four rows");
+  } else if (Array.isArray(piece.rows)) {
+    return { kind: piece.kind, id: piece.id, rows: piece.rows.map((row) => gradeRow(row)) };
+  } else {
+    throw new Error("unreachable: a graded piece is {kind, id, rows} or not");
+  }
+};
+
+/**
+ * One point of a lane's line: lon and lat.
+ * @param {unknown} value - the point
+ * @returns {[number, number]} the point
+ */
+const lanePoint = (value) => {
+  if (!Array.isArray(value) || value.length !== LANE_POINT_LENGTH || value.some((v) => !Number.isFinite(v))) {
+    throw new TypeError("a lane's point is not [lon, lat] of finite numbers");
+  } else if (Array.isArray(value)) {
+    return [Number(value[0]), Number(value[1])];
+  } else {
+    throw new Error("unreachable: a lane's point is [lon, lat] or not");
+  }
+};
+
+/**
+ * One lift's lane: its line of at least two points and its half width, a positive number.
+ * @param {unknown} value - the lane
+ * @returns {import("./landscape.mjs").Lane} the lane
+ */
+const laneArg = (value) => {
+  const lane = argsObject(value);
+  if (
+    !("line" in lane) ||
+    !Array.isArray(lane.line) ||
+    lane.line.length < LANE_LEAST_POINTS ||
+    !("half" in lane) ||
+    typeof lane.half !== "number" ||
+    !Number.isFinite(lane.half) ||
+    lane.half <= 0
+  ) {
+    throw new TypeError("a lane is not {line, half} with at least two points and a positive half width");
+  } else if (Array.isArray(lane.line) && typeof lane.half === "number") {
+    return { line: lane.line.map((point) => lanePoint(point)), half: lane.half };
+  } else {
+    throw new Error("unreachable: a lane is {line, half} or not");
+  }
+};
+
+/**
+ * The arguments of the enter request: every lift's lane, where no tree stands.
+ * @param {unknown} args - the arguments
+ * @returns {import("./landscape.mjs").Lane[]} the lanes
+ */
+const lanesArgs = (args) => {
+  const object = argsObject(args);
+  if (!("lanes" in object) || !Array.isArray(object.lanes)) {
+    throw new TypeError("terrain enter arguments hold no lanes array");
+  } else if (Array.isArray(object.lanes)) {
+    return object.lanes.map((lane) => laneArg(lane));
+  } else {
+    throw new Error("unreachable: the lanes are an array or not");
+  }
+};
+
+/**
+ * The argument of the grade request: the planner's earthwork, or null outside the ski scene.
+ * @param {unknown} args - the arguments
+ * @returns {import("./drape.mjs").Grading[] | null} the earthwork ready for painting
+ */
+const gradeArgs = (args) => {
+  const object = argsObject(args);
+  if (!("earthwork" in object) || (object.earthwork !== null && !Array.isArray(object.earthwork))) {
+    throw new TypeError("terrain grade arguments hold no earthwork array or null");
+  } else if (object.earthwork === null) {
+    return null;
+  } else if (Array.isArray(object.earthwork)) {
+    return gradingOf(object.earthwork.map((piece) => gradedPiece(piece)));
+  } else {
+    throw new Error("unreachable: the earthwork is an array or null");
+  }
+};
+
+/**
+ * The arguments of a trees request: the point the trees stand near.
+ * @param {unknown} args - the arguments
+ * @returns {{lon: number, lat: number}} the point
+ */
+const pointArgs = (args) => {
+  const object = argsObject(args);
+  if (!("lon" in object) || typeof object.lon !== "number" || !("lat" in object) || typeof object.lat !== "number") {
+    throw new TypeError("trees arguments are not {lon, lat}");
+  } else if (typeof object.lat === "number") {
+    return { lon: object.lon, lat: object.lat };
+  } else {
+    throw new Error("unreachable: trees arguments are {lon, lat} or not");
+  }
+};
+
+/**
+ * The arguments of the init request: the DEM file and the dataset folder, each at its pinned revision.
+ * @param {unknown} args - the arguments
+ * @returns {{dem: string, dataset: string}} the DEM file and the dataset folder
  */
 const initArgs = (args) => {
   const object = argsObject(args);
   if (!("dem" in object) || typeof object.dem !== "string") {
     throw new TypeError("terrain init arguments hold no dem string");
-  } else if (typeof object.dem === "string") {
-    return object.dem;
+  } else if (!("dataset" in object) || typeof object.dataset !== "string") {
+    throw new TypeError("terrain init arguments hold no dataset string");
+  } else if (typeof object.dem === "string" && typeof object.dataset === "string") {
+    return { dem: object.dem, dataset: object.dataset };
   } else {
-    throw new Error("unreachable: init arguments hold a dem string or not");
+    throw new Error("unreachable: init arguments hold a dem and a dataset string or not");
   }
 };
 
@@ -471,7 +885,9 @@ const initArgs = (args) => {
  */
 const OPS = Object.freeze({
   init: (args) => {
-    session.url = initArgs(args);
+    const { dem, dataset } = initArgs(args);
+    session.url = dem;
+    session.dataset = dataset;
     return { result: {}, transfer: [] };
   },
   mosaic: async (args) => {
@@ -496,11 +912,26 @@ const OPS = Object.freeze({
     session.current = [];
     return { result: {}, transfer: [] };
   },
+  // The ski scene's tiles are graded with the planner's earthwork, which it hands over on entry and drops on leaving.
+  grade: (args) => {
+    session.grading = gradeArgs(args);
+    return { result: {}, transfer: [] };
+  },
   tile: async (args) => {
-    const bitmap = await tile(tileArg(args));
+    const bitmap = await tile(terrainTileArg(args));
     return { result: bitmap, transfer: [bitmap] };
   },
   drape: async (args) => drape(tileArg(args)),
+  landscape: async (args) => landscapeTile(tileArg(args)),
+  // The ski scene downloads its landscape on every entry and the worker forgets it on its exit, as the scene draws nothing outside its mode.
+  enter: async (args) => enterLandscape(lanesArgs(args)),
+  leave: () => {
+    session.turns += 1;
+    session.cells = [];
+    session.clearings = new Map();
+    return { result: {}, transfer: [] };
+  },
+  trees: (args) => treesNear(pointArgs(args)),
 });
 
 /**

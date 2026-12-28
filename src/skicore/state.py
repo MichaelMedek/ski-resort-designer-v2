@@ -8,13 +8,14 @@ from typing import Final, assert_never
 
 import numpy as np
 
-from skicore.constants import COORD_DECIMALS, M_PER_KM, PERCENT
+from skicore.capacity import CapacityRange, carrier_persons
+from skicore.constants import COORD_DECIMALS, M_PER_KM, PERCENT, TRACK_GAUGE_M
 from skicore.cores import CoreGroup
 from skicore.derive import Derived
 from skicore.earthwork import SideCut
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.kinds import RUN_CLASS_ORDER, LiftType, Reach
+from skicore.kinds import NEVER_DOWN, RUN_CLASS_ORDER, LiftType, Reach
 from skicore.model import Model
 from skicore.pylons import PylonSolution
 from skicore.terrain import DemWindow
@@ -95,7 +96,7 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
             "width": r(x=width, nd=0),
         },
         "reach": info.reach,
-        "push": _whole(x=info.push),
+        "push": _optional(x=info.push, nd=0),  # none where it glides
         "earthwork": _side_cut(cut=info.earthwork),
         "segments": [
             {
@@ -104,7 +105,7 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
                 "mean_grade": r(x=PERCENT * g.m.drop / g.m.length, nd=1),
                 "steep100": r(x=g.m.steep100, nd=1),
                 "class": g.terrain_class.value,
-                "push": _whole(x=g.push),
+                "push": _optional(x=g.push, nd=0),
                 "earthwork": _side_cut(cut=g.earthwork),
             }
             for g in info.segments
@@ -122,14 +123,24 @@ def _side_cut(*, cut: SideCut | None) -> dict[str, float] | None:
         assert_never(cut)
 
 
-def _whole(*, x: float | None) -> float | None:
-    """A slope's push to the metre; none where it glides."""
+def _optional(*, x: float | None, nd: int) -> float | None:
+    """A number that may be absent for JSON, rounded to the given decimals: a slope's push, a lift's carrier spacing."""
     if x is None:
         return None
     elif isinstance(x, float):
-        return r(x=x, nd=0)
+        return r(x=x, nd=nd)
     else:
         assert_never(x)
+
+
+def _capacity_range(*, span: CapacityRange | None) -> dict[str, int] | None:
+    """The least and greatest capacity an edit may set on a lift; none for an aerial tram, whose is never set."""
+    if span is None:
+        return None
+    elif isinstance(span, CapacityRange):
+        return {"least": span.least, "greatest": span.greatest}
+    else:
+        assert_never(span)
 
 
 def _pylon_along(*, solution: PylonSolution | None) -> list[float]:
@@ -153,6 +164,9 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
         "source_id": x.source_id,
         "type": x.lift_type.value,
         "capacity_basis": info.capacity.basis.value,  # set (published or edited), carriers or type
+        "rides_down": x.two_way,
+        "can_ride_down": x.lift_type not in NEVER_DOWN,  # a surface lift's riding down is never set
+        "capacity_range": _capacity_range(span=info.capacity_range),  # none for an aerial tram
         "bottom": x.bottom,
         "top": x.top,
         "cable": ll(a=g.cable),
@@ -170,7 +184,9 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
             "n_pylons": g.n_pylons,
             "ride_time": r(x=g.ride_time, nd=0),
             "capacity": float(info.capacity.capacity),  # a published or set value unchanged, an estimate rounded
-            "cabin": info.capacity.cabin,
+            "persons": carrier_persons(lift_type=x.lift_type, occupancy=x.occupancy),  # per chair, cabin, hanger
+            "carrier_spacing": _optional(x=info.carrier_spacing, nd=1),  # none for a shuttle
+            "gauge": TRACK_GAUGE_M[x.lift_type],
         },
         "notes": info.notes,
         "warnings": info.warnings,
@@ -206,7 +222,6 @@ def _figures(*, model: Model, d: Derived, slopes: Collection[str], lifts: Collec
         "km_by_class": {c.value: r(x=km[c.value], nd=2) for c in RUN_CLASS_ORDER},
         "total_drop": r(x=sum(d.slopes[sid].m.drop for sid in slopes), nd=0),
         "total_slope_length": r(x=sum(d.slopes[sid].m.length for sid in slopes), nd=0),
-        "greatest_descent": r(x=max((d.slopes[sid].m.drop for sid in slopes), default=0.0), nd=0),
         "lifts_by_type": {t.value: by_type[t.value] for t in LiftType},
         "total_lift_length": r(x=sum(d.lifts[lid].geo.length for lid in lifts), nd=0),
         "total_rise": r(x=sum(d.lifts[lid].geo.rise for lid in lifts), nd=0),

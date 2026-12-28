@@ -4,6 +4,7 @@ No DOM access: the main thread, the terrain worker and the planner worker (runti
 */
 import { COVERAGE } from "./eurodem.mjs";
 import { itemAt, unreachable } from "./strict.mjs";
+import { MS_PER_S } from "./state.mjs";
 
 // The only retry policy for external downloads (CHOICE architecture values, kept here and nowhere else in JS).
 export const RETRIES = 3;
@@ -17,7 +18,6 @@ export const DEM_REPO = "MichaelMedek/alps_eurodem";
 const DEM_FILE = "alps_dem.tif";
 // A commit sha (40 hex digits), the immutable name of one revision.
 const COMMIT_SHA = /^[\da-f]{40}$/u;
-const MS_PER_S = 1000;
 const HTTP_OK = 200;
 const HTTP_PARTIAL = 206;
 const HTTP_TOO_MANY = 429;
@@ -155,7 +155,7 @@ const overNetwork = async (url, step) => {
 const isTransientStatus = (status) => status >= HTTP_SERVER_ERROR || status === HTTP_TOO_MANY;
 
 /**
- * Restart the watchdog's countdown.
+ * Restart the watchdog's timer.
  * @param {Watchdog} watchdog - the watchdog
  */
 const arm = (watchdog) => {
@@ -629,6 +629,30 @@ export const areaUrl = (pinned, indexIds, id) => {
   }
 };
 
+/**
+ * The URL of the landscape index of the pinned dataset, which lists every landscape cell with its box.
+ * @param {string} folder - the dataset folder at its pinned commit, ending in a slash
+ */
+export const landscapeIndexUrl = (folder) => `${folder}landscape.json`;
+
+/**
+ * The URL of a landscape cell; only a cell the landscape index lists names one, as only an indexed id names an area file.
+ * @param {string} folder - the dataset folder at its pinned commit, ending in a slash
+ * @param {ReadonlyMap<string, unknown>} listed - the cells of the landscape index by name
+ * @param {string} key - the cell's name
+ */
+export const landscapeCellUrl = (folder, listed, key) => {
+  const isListed = listed.has(key);
+  const isForeign = !isListed;
+  if (isListed) {
+    return `${folder}landscape/${key}.json`;
+  } else if (isForeign) {
+    throw new ContractError(`the landscape cell ${JSON.stringify(key)} is no cell of landscape.json`);
+  } else {
+    throw new Error("unreachable: a cell is in the landscape index or not");
+  }
+};
+
 // --- the dataset contract -------------------------------------------------------------------------------------------
 // Every downloaded index and area file is checked whole, before any filter or clip can drop a part of it: a
 // broken record must crash, never disappear. The planner checks every feature it receives again on import.
@@ -700,7 +724,7 @@ const byCodeUnits = (left, right) => {
  * @param {string} where - the location named in the error
  * @returns {Record<string, unknown>} the object
  */
-const exactKeys = (value, keys, where) => {
+export const exactKeys = (value, keys, where) => {
   if (!isRecord(value)) {
     throw new ContractError(`${where} is no object`);
   } else if (isRecord(value)) {
@@ -749,7 +773,7 @@ const isAllowedNumber = (value, isPublished) => isNumber(value) || (value === nu
  * @param {string} where - the location named in the error
  * @returns {unknown[]} the array
  */
-const arrayOf = (value, where) => {
+export const arrayOf = (value, where) => {
   if (!Array.isArray(value)) {
     throw new ContractError(`${where} is no array`);
   } else if (Array.isArray(value)) {
@@ -796,7 +820,7 @@ const checkOptionalText = (value, where) => {
  * @param {string} where - the location named in the error
  * @returns {number[]} the numbers
  */
-const numbersOf = (value, size, where) => {
+export const numbersOf = (value, size, where) => {
   const items = arrayOf(value, where);
   const numbers = items.filter((item) => isNumber(item));
   if (items.length !== size || numbers.length !== size) {

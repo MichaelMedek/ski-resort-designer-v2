@@ -9,6 +9,7 @@ import heapq
 import math
 from collections.abc import Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from enum import StrEnum
 from itertools import combinations, count, pairwise
 from typing import Final, Protocol, TypeVar, assert_never
 
@@ -49,7 +50,6 @@ from skicore.graph import (
     scc_labels,
     skiable_labels,
     skiable_within,
-    star_walks,
 )
 from skicore.kinds import (
     BIDIRECTIONAL,
@@ -100,7 +100,7 @@ from skicore.propose import (
     Trace,
     braid_of,
     depends,
-    first_layout,
+    first_admitted,
     further_runs,
     generated_capacity,
     grown_labels,
@@ -131,6 +131,7 @@ from skicore.router import RoutedRun
 from skicore.rules import Rules
 from skicore.sites import site_feasible, site_log_commonness, site_measures
 from skicore.terrain import elevation
+from skicore.walks import ground_climbs
 from skicore.width import belt_half
 
 _NONE = dict.fromkeys(GENERATABLE, 0)  # no lifts pending in the current step
@@ -229,6 +230,25 @@ def _used_nodes(*, prop: Proposal) -> Proposal:
     return replace(prop, nodes={k: v for k, v in prop.nodes.items() if k in used})
 
 
+def _network_stations(*, model: Model, nodes: set[str]) -> set[str]:
+    """A network's nodes and every lift bottom its slopes lead into, the places a join's lift may leave it from.
+
+    Owner rule: a new lift of a join may start at a bottom station the network's slopes lead into even where nothing
+    leads on from it, since its own ride carries the skier on.
+
+    Args:
+        model: The working model.
+        nodes: The network's nodes.
+    """
+    reached = set(nodes)
+    grown = True
+    while grown:
+        more = {n for x in model.slopes.values() for k, n in enumerate(x.nodes) if reached & set(x.nodes[:k])}
+        grown = not more <= reached
+        reached |= more
+    return set(nodes) | (reached & {x.bottom for x in model.lifts.values()})
+
+
 def _inside_nodes(*, ctx: Ctx, model: Model, nodes: set[str]) -> list[str]:
     """The node ids of a network inside the lasso polygon and on its planning cells, sorted."""
     ids = sorted(nodes)
@@ -266,9 +286,6 @@ def _uphill_pairs(
         xy: The same coordinates, (n, 2).
         z: Station elevations, (n,).
         r: The largest pair distance.
-
-    Yields:
-        The lower and the higher station of each pair of a chunk.
     """
     per_pair = 2 * xy.shape[1]
     counts: NDArray[np.intp] = np.asarray(tree.query_ball_point(xy, r=r, return_length=True), dtype=np.intp)
@@ -308,9 +325,8 @@ def _profiles(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> Profiles:
 def _system_edges(*, ctx: Ctx, ll: F64, pairs: "MeasuredPairs", gliding: bool) -> SystemEdges:
     """Every station pair close enough for a lift whose run down could glide, which lift type may take its line.
 
-    A pair's run is a candidate whether a lift may serve it or not; it needs only the glide rule's energy bound, and a
-    lift's own run is that run. Lift lines are measured by the lift builder's own checks at the stations' positions.
-    The pairs whose run cannot glide serve only a two-way lift ridden down, the last resort, and are kept apart.
+    A pair's run needs only the glide rule's energy bound and is the lift's own run; lift lines are measured by the lift
+    builder's own checks. Pairs whose run cannot glide serve only a two-way lift ridden down, kept apart.
 
     Args:
         ctx: The extension context.
@@ -397,9 +413,6 @@ def _best_types(*, lines: Lines, serves: dict[LiftType, Arr], rules: Rules) -> N
         lines: The measured lines.
         serves: Per type, which lines it serves.
         rules: The planner parameters.
-
-    Returns:
-        The type index per line.
     """
     contested = np.sum([serves[t] for t in GENERATABLE], axis=0) > 1
     post = np.full((len(GENERATABLE), lines.length.size), -np.inf)
@@ -553,9 +566,6 @@ def _rankings(*, xy: F64, z: F64, edges: SystemEdges) -> tuple[_Ranking, _Rankin
         xy: Station plane coordinates.
         z: Station elevations.
         edges: The systems.
-
-    Returns:
-        The ranking per top station and the ranking per bottom station.
     """
     low, high = edges.low, edges.high
     d = xy[low] - xy[high]
@@ -577,7 +587,7 @@ def _view_ranks(*, rankings: tuple[_Ranking, _Ranking], gone: NDArray[np.bool_])
     """Per system its best rank within its groups among the systems still in the search; a system out of it has none.
 
     In view at a depth are the first `depth` + 1 systems still in the search of every group: a system out of it
-    exposes the next of its groups, so a shorter line stands in for an extreme one whose run or layout fails.
+    exposes the next of its groups, so a shorter line stands in for an extreme one whose run or lift fails.
 
     Args:
         rankings: The groups, best first.
@@ -645,15 +655,11 @@ class _Plan:
 def _lattice(*, ctx: Ctx) -> NDArray[np.intp]:
     """The lattice stations: every point of the lasso lies within half the station separation of one.
 
-    On a lasso whose lattice holds more station pairs within the longest lift line than the hard time limit lets one
-    Connect plan, the lattice spacing is the station separation itself, so every point lies within it over the square
-    root of two of a station.
+    Where the lattice holds more station pairs within the longest lift line than the hard time limit allows, the spacing
+    is the station separation itself, so every point lies within it over the square root of two.
 
     Args:
         ctx: The extension context.
-
-    Returns:
-        The active cells on the lattice.
     """
     sep = ctx.rules.calibration.ext_station_sep_m
     fine = _strided(ctx=ctx, spacing=sep / float(np.sqrt(2.0)))
@@ -695,9 +701,6 @@ def _peaks(*, ctx: Ctx) -> NDArray[np.intp]:
 
     Args:
         ctx: The extension context.
-
-    Returns:
-        The active cells that are peaks.
     """
     pg = ctx.pg
     z: F64 = np.full(pg.terrain.shape, -np.inf)
@@ -718,7 +721,7 @@ def stations(*, ctx: Ctx, model: Model, nets: list[set[str]]) -> Stations:
     pg = ctx.pg
     ids: list[str] = []
     for n in nets:
-        ids += _inside_nodes(ctx=ctx, model=model, nodes=n)
+        ids += _inside_nodes(ctx=ctx, model=model, nodes=_network_stations(model=model, nodes=n))
     node_ll: F64 = model.lonlats(ids=ids)
     node_xy = ctx.frame.xy_of(lonlat=node_ll)
     node_cells = pg.cells_of(xy=node_xy)
@@ -811,9 +814,6 @@ def _keeps_cap(*, ctx: Ctx, cells: NDArray[np.intp], cls: RunClass) -> bool:
         ctx: The extension context.
         cells: The slopeline's cells.
         cls: The run class.
-
-    Returns:
-        Whether its steepest 300 m keep within the cap.
     """
     s_along = cumulative_length(xy=ctx.pg.xy(cells=cells))
     return steepest_window(s=s_along, z=ctx.pg.z(cells=cells), w=STEEP_LONG_M) <= ctx.rules.runs[cls].cap300
@@ -900,9 +900,6 @@ def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> R
         plan: The station graph.
         edges: The systems to verify.
         progress: The progress sink.
-
-    Yields:
-        The route batches.
     """
     todo = [k for k in edges if k not in plan.runs]
     promising = {k: _promising(ctx=ctx, plan=plan, edge=k) for k in todo}
@@ -994,9 +991,8 @@ class SystemOrder:
 class ChainSearch:
     """The cheapest joins of two station sets that hold no forbidden combination of lifts, cheapest first.
 
-    A join goes there and back, up by lifts (each with its run), down by runs; a lift costs 1, a run skied across that
-    is black or not routed yet 1/(2n + 1), and rarity and glide deficit at most 1/(2n + 1)^2 per lift or run alone
-    (n stations): fewer lifts, then fewer black runs across, make a join cheaper; forbidden sets split (Lawler 1972).
+    A join goes up by lifts and down by runs; a lift costs 1, a black or unrouted run across 1/(2n + 1), rarity and
+    glide deficit at most 1/(2n + 1)^2 each (n stations); forbidden sets split (Lawler 1972).
     """
 
     low: NDArray[np.intp]  # each system's bottom station
@@ -1366,7 +1362,7 @@ class _Placed:
 
 @dataclass(frozen=True, eq=False)
 class _Hop:
-    """One system of a chain before its lift is laid out: its stations, its run back down and its line."""
+    """One system of a chain before its lift is built: its stations, its run back down and its line."""
 
     bottom: Node
     top: Node
@@ -1439,7 +1435,7 @@ def _system(*, ctx: Ctx, ends: tuple[Node, Node], runs: tuple[GenRun, ...], geo:
         ctx: The extension context.
         ends: The bottom and the top station.
         runs: Its own run, or none for a two-way lift skiers ride down.
-        geo: The lift's layout.
+        geo: The lift's geometry.
     """
     bottom, top = ends
     return System(
@@ -1459,7 +1455,7 @@ def _system(*, ctx: Ctx, ends: tuple[Node, Node], runs: tuple[GenRun, ...], geo:
 class _Built:
     """A join's systems and runs once every one is built, else why some are not.
 
-    `dead` systems fail their run's gates, `liftless` ones their lift (leaves the lasso, conflicts or has no layout),
+    `dead` systems fail their run's gates, `liftless` ones their lift (leaves the lasso, conflicts or is refused),
     `blocked` ones conflict with earlier joins' lifts, and each of `pairs` is two of the join's conflicting lifts.
     """
 
@@ -1572,7 +1568,7 @@ def _build(*, ctx: Ctx, plan: _Plan, chain: Chain, node_at: dict[int, Node], ear
 def _check_lifts(*, ctx: Ctx, plan: _Plan, systems: list[int]) -> bool:
     """The cheap checks of a join's lifts before any of their runs is routed.
 
-    The line lies inside the lasso, clear of the design's lifts, with a strict layout of a type its line admits.
+    The line lies inside the lasso, clear of the design's lifts, and a type the line admits passes its line checks.
 
     Args:
         ctx: The extension context.
@@ -1636,7 +1632,11 @@ def _ends(
     node_at: dict[int, Node] = {}
     ends: list[NDArray[np.intp]] = []
     for nodes in (pair.a, pair.b):
-        own = {plan.stations.of[n]: model.nodes[n] for n in sorted(nodes) if n in plan.stations.of}
+        own = {
+            plan.stations.of[n]: model.nodes[n]
+            for n in sorted(_network_stations(model=model, nodes=nodes))
+            if n in plan.stations.of
+        }
         node_at.update({k: n for k, n in own.items() if k not in node_at})
         ends.append(np.asarray(sorted(own), dtype=np.intp))
     return node_at, (ends[0], np.setdiff1d(ends[1], ends[0]))
@@ -1698,9 +1698,8 @@ def _join(
 ) -> Generator[RouteBatch, list[F64 | None], _Outcome]:
     """The best join of two networks by lifts with their own runs and runs skied alone; none when none exists.
 
-    Lifts are checked before runs are routed: a failed run removes its system, a failed lift leaves its run, and two
-    lifts in conflict exclude only joins holding both. After the first join that builds, the joins `_further` admits
-    are built too, each excluded once built, and the best by `_rank` is the join.
+    Lifts are checked before runs are routed: a failed run removes its system, a failed lift leaves its run, and lifts
+    in conflict exclude only joins holding both; the joins `_further` admits are built too, best by `_rank`.
 
     Args:
         ctx: The extension context.
@@ -1710,9 +1709,6 @@ def _join(
 
     Returns:
         The joining proposal or none, and the earlier joins' lifts that were in the way.
-
-    Yields:
-        The route batches.
     """
     spent = _budget_spent(plan=plan)
     if spent:
@@ -1733,6 +1729,14 @@ def _order(*, plan: _Plan) -> "SystemOrder":
     )
 
 
+class _Next(StrEnum):
+    """What a join's search does with the next chain it finds."""
+
+    GO = "go"
+    STOP = "stop"
+    SKIP = "skip"
+
+
 @dataclass(eq=False)
 class _Bans:
     """The systems out of a search of a join and those whose lift is, gathered anew only when one of their parts grew.
@@ -1743,6 +1747,8 @@ class _Bans:
     plan: _Plan
     dead: set[int]  # the systems the join's builds found dead
     blocked: dict[int, frozenset[int]]  # the systems whose lift an earlier join's lifts are in the way of
+    pending: set[int]  # the runs routed black that a join a skier crosses only on black skis across
+    crossed: set[int]  # those left out once the search would stop with every join crossed only on black
     sizes: tuple[int, ...]  # the parts' sizes the sets were gathered at
     banned: set[int]
     liftless: set[int]
@@ -1750,10 +1756,17 @@ class _Bans:
     def current(self) -> tuple[set[int], set[int]]:
         """The systems out of the search, and those whose lift is."""
         plan = self.plan
-        sizes = (len(self.dead), len(plan.transport), len(plan.runs), len(plan.liftless), len(self.blocked))
+        sizes = (
+            len(self.dead),
+            len(plan.transport),
+            len(plan.runs),
+            len(plan.liftless),
+            len(self.blocked),
+            len(self.crossed),
+        )
         grown = sizes != self.sizes
         if grown:
-            self.banned = self.dead | plan.transport | {k for k, r in plan.runs.items() if r is None}
+            self.banned = self.dead | plan.transport | self.crossed | {k for k, r in plan.runs.items() if r is None}
             self.liftless = plan.liftless | set(self.blocked)
             self.sizes = sizes
         elif not grown:
@@ -1761,6 +1774,39 @@ class _Bans:
         else:
             assert_never(grown)
         return self.banned, self.liftless
+
+    def step(self, *, beyond: bool, joins: "list[_Candidate]") -> "_Next":
+        """What the search does with a chain: go on with it, stop, or pass it over with the black crossings left out.
+
+        Owner rule: black only as a further slope, never the only way across. Where the search would stop and every
+        join so far is crossed only on black, the runs routed black they ski across leave the search, once, and it
+        passes the chain over and goes on.
+
+        Args:
+            beyond: Whether the chain lies past the joins built so far, where the search stops.
+            joins: The joins built so far.
+        """
+        if not beyond:
+            return _Next.GO
+        elif beyond:
+            return self._past(joins=joins)
+        else:
+            assert_never(beyond)
+
+    def _past(self, *, joins: "list[_Candidate]") -> "_Next":
+        """Stop at a chain past the joins, or pass it over once with the black crossings of black joins left out."""
+        fresh = all(c.black for c in joins) and not self.pending <= self.crossed
+        if fresh:
+            self.crossed |= self.pending
+            return _Next.SKIP
+        elif not fresh:
+            return _Next.STOP
+        else:
+            assert_never(fresh)
+
+    def in_way(self) -> frozenset[int]:
+        """The earlier joins' lifts that were in the way of this one's."""
+        return frozenset[int]().union(*self.blocked.values())
 
 
 def _budget_spent(*, plan: _Plan) -> bool:
@@ -1781,9 +1827,6 @@ def _searched_join(
 
     Returns:
         The joining proposal or none, and the lifts of the joins before that were in the way.
-
-    Yields:
-        The route batches.
     """
     model = working_model(base=ctx.model, proposals=ctx.proposals)
     node_at, between = _ends(model=model, plan=plan, pair=pair)
@@ -1791,29 +1834,32 @@ def _searched_join(
     # The runs an earlier join routed keep their deficits: they are verified once per lasso, never again.
     _note_deficits(ctx=ctx, plan=plan, search=search, edges=list(plan.runs))
     search.forbidden += pair.forbidden
-    dead: set[int] = set()
-    blocked: dict[int, frozenset[int]] = {}
     joins: list[_Candidate] = []
-    bans = _Bans(plan=plan, dead=dead, blocked=blocked, sizes=(), banned=set(), liftless=set())
+    bans = _Bans(
+        plan=plan, dead=set(), blocked={}, pending=set(), crossed=set(), sizes=(), banned=set(), liftless=set()
+    )
     while True:
         banned, liftless = bans.current()
         found = search.next(banned=banned, liftless=liftless)
         if found is None:
-            return _best(joins=joins, in_way=frozenset[int]().union(*blocked.values()))
+            return _best(joins=joins, in_way=bans.in_way())
         elif isinstance(found, tuple):
             chain = found[0]
             plan.visible = chain.visible
         else:
             assert_never(found)
-        if joins and not _further(plan=plan, search=search, chain=chain, joins=joins):
-            return _best(joins=joins, in_way=frozenset[int]().union(*blocked.values()))
-        elif not _check_lifts(ctx=ctx, plan=plan, systems=chain.systems):
-            continue
+        step = bans.step(
+            beyond=bool(joins) and not _further(plan=plan, search=search, chain=chain, joins=joins), joins=joins
+        )
+        if step == _Next.STOP:
+            return _best(joins=joins, in_way=bans.in_way())
+        elif step == _Next.SKIP or not _check_lifts(ctx=ctx, plan=plan, systems=chain.systems):
+            continue  # a chain past the stop with the black crossings left out, or one whose lifts fail
         elif (edges := _unverified(plan=plan, search=search, chain=chain, excluded=found[1])) and _budget_spent(
             plan=plan
         ):
             # The search budget of the hard time limit is spent: the joins built so far decide, else the two-way lifts.
-            return _best(joins=joins, in_way=frozenset[int]().union(*blocked.values()))
+            return _best(joins=joins, in_way=bans.in_way())
         elif edges:
             yield from _verify(ctx=ctx, plan=plan, edges=edges, progress=progress)
             _note_deficits(ctx=ctx, plan=plan, search=search, edges=edges)
@@ -1822,8 +1868,9 @@ def _searched_join(
                 ctx=ctx, plan=plan, search=search, chain=chain, at=(node_at, model, pair, progress)
             )
             joins += candidate
-            dead |= built.dead
-            blocked.update(built.blocked)
+            bans.pending |= _black_crossing(plan=plan, search=search, chain=chain, joins=candidate)
+            bans.dead |= built.dead
+            bans.blocked.update(built.blocked)
         else:
             msg = "unreachable: the join's runs are verified or not"
             raise ValueError(msg)
@@ -1848,9 +1895,6 @@ def _built_join(
 
     Returns:
         The join as first built, with the reasons some part fails, and the candidate it gives, none when it fails.
-
-    Yields:
-        One batch of the crossings its braiding runs need per round of merging.
     """
     node_at, model, pair, progress = at
     built = _build(ctx=ctx, plan=plan, chain=chain, node_at=node_at, earlier=pair.earlier)
@@ -1896,7 +1940,8 @@ def _candidates(*, ctx: Ctx, plan: _Plan, pair: _Join, built: "tuple[_Built | No
         whole, climbs = _split(ctx=ctx, plan=plan, pair=pair, built=single)
         prop, design = _joined(ctx=ctx, plan=plan, pair=pair, built=whole)
         rank = _rank(ctx=ctx, pair=pair, prop=prop, at=(design, climbs))
-        return [_Candidate(lifts=lifts, joined=prop, placed=whole.placed, rank=rank)]
+        black = is_black(run_class=RUN_CLASS_ORDER[rank[1]])
+        return [_Candidate(lifts=lifts, joined=prop, placed=whole.placed, rank=rank, black=black)]
     else:
         assert_never(single)
 
@@ -1909,31 +1954,53 @@ class _Candidate:
     joined: Proposal
     placed: list[_Placed]
     rank: tuple[int, int, int, int, float]
+    black: bool  # a skier crosses between the networks only on black
 
 
 def _further(*, plan: _Plan, search: ChainSearch, chain: Chain, joins: list[_Candidate]) -> bool:
-    """Whether a chain found after the first join that builds competes with the joins so far: no more lifts than it.
+    """Whether a chain found after the first join that builds competes with the joins so far.
 
-    Its runs are all routed, or every join so far needs black to cross and no run it skies across is routed black, so
-    its runs are routed for a join a skier crosses on blue and red (owner rule: black only as a further slope).
+    It holds no more lifts than they do and its runs are all routed; or every join so far needs black to cross and
+    no run it skies across is routed black, whatever its lifts, so its runs are routed for a join a skier crosses on
+    blue and red (owner rule: black only as a further slope, never the only way across).
     """
     routed = all(k in plan.runs for k in (*chain.systems, *chain.slopes))
-    needs_black = all(is_black(run_class=RUN_CLASS_ORDER[c.rank[1]]) for c in joins)
-    skied_black = any(k in plan.runs and search.hard.item(k) > 0 for k in chain.skied)
-    return len(chain.systems) <= joins[0].lifts and (routed or (needs_black and not skied_black))
+    needs_black = all(c.black for c in joins)
+    return (len(chain.systems) <= joins[0].lifts and routed) or (
+        needs_black and not _skied_black(search=search, plan=plan, chain=chain)
+    )
+
+
+def _black_crossing(*, plan: _Plan, search: ChainSearch, chain: Chain, joins: list[_Candidate]) -> set[int]:
+    """The runs routed black a chain skis across where its join is crossed only on black, left out of the search after.
+
+    Such a join is none (owner rule: black only as a further slope), and every later chain of as many lifts that skis
+    the same black runs is crossed on black too, so the search leaves those runs out rather than passing over each.
+    """
+    black = any(c.black for c in joins)
+    return {k for k in chain.skied if black and k in plan.runs and search.hard.item(k) > 0}
+
+
+def _skied_black(*, search: ChainSearch, plan: _Plan, chain: Chain) -> bool:
+    """Whether a chain skis across a run that is routed black."""
+    return any(k in plan.runs and search.hard.item(k) > 0 for k in chain.skied)
 
 
 def _best(*, joins: list[_Candidate], in_way: frozenset[int]) -> _Outcome:
     """The best of the joins that build by `_rank`, the first found of equal rank; none when none builds.
 
+    Owner rule: black is only ever a further slope, never the only way across, so a join a skier crosses only on black
+    is none, whatever its lifts.
+
     Args:
         joins: The joins that build, in the order found.
         in_way: The earlier joins' lifts that were in the way.
     """
-    if not joins:
+    crossed = [c for c in joins if not c.black]
+    if not crossed:
         return _Outcome(joined=None, placed=[], in_way=in_way)
-    elif joins:
-        best = joins[min(range(len(joins)), key=lambda i: joins[i].rank)]
+    elif crossed:
+        best = crossed[min(range(len(crossed)), key=lambda i: crossed[i].rank)]
         return _Outcome(joined=best.joined, placed=best.placed, in_way=in_way)
     else:
         msg = "unreachable: some join builds or none does"
@@ -1943,9 +2010,8 @@ def _best(*, joins: list[_Candidate], in_way: frozenset[int]) -> _Outcome:
 def _rank(*, ctx: Ctx, pair: _Join, prop: Proposal, at: tuple[_Design, int]) -> tuple[int, int, int, int, float]:
     """A join's rank: its lifts, its crossing class, its stations above their split, its rocky tops, its length.
 
-    Owner rules: a join crossed only on black ranks below every one crossed on blue or red; a join with a station left
-    above the point where its runs part ranks below one without; a top on a rocky crest that falls away on every side
-    ranks below one that is not, never refused; of joins alike, a longer one brings nothing.
+    Owner rules: crossed only on black ranks below blue or red; a station above where its runs part ranks below one
+    without; a rocky-crest top ranks below one that is not, never refused; of joins alike, shorter first.
 
     Args:
         ctx: The extension context.
@@ -2038,7 +2104,10 @@ def _station_pairs(*, built: _Built, model: Model) -> list[tuple[Node, frozenset
 def _transfer_to(
     *, ctx: Ctx, node: Node, served: frozenset[str], others: list[tuple[Node, frozenset[str]]]
 ) -> Node | None:
-    """The nearest station of other lifts a new station is a transfer to, both ways, as the walk rules admit one.
+    """The nearest station of other lifts within the link distance a new station shares, as one station complex.
+
+    Sharing a station is no walk: two stations join where known ground between them climbs at most the station-transfer
+    height either way.
 
     Args:
         ctx: The extension context.
@@ -2050,15 +2119,14 @@ def _transfer_to(
         That station, or None when no station of other lifts lies within the link distance on a transfer.
     """
     cands = [o for o, lifts in others if o.id != node.id and not lifts & served]
-    near, d, walks = star_walks(
-        station=np.asarray([node.lon, node.lat, node.z], dtype=np.float64),
-        nodes=np.asarray([(o.lon, o.lat, o.z) for o in cands], dtype=np.float64).reshape(-1, 3),
-        transfer=np.ones(len(cands), dtype=np.bool_),
-        radius=ctx.rules.hubs.link_m,
-        on=(ctx.window, ctx.rules),
-    )
-    both = np.flatnonzero(walks.ij & walks.ji)
-    best = [near.item(k) for k in both[np.argsort(d[both], kind="stable")].tolist()]
+    at = np.asarray([o.lonlat for o in cands], dtype=np.float64).reshape(-1, 2)
+    here = np.broadcast_to(node.lonlat, at.shape)
+    d = pair_distance(a=here, b=at)
+    near = np.flatnonzero(d <= ctx.rules.hubs.link_m)
+    known, up, down = ground_climbs(window=ctx.window, a=here[near], b=at[near])
+    dz = ctx.rules.hubs.transfer_dz_m
+    both = near[known & (up <= dz) & (down <= dz)]
+    best: list[int] = both[np.argsort(d[both], kind="stable")].tolist()
     found = bool(best)
     if found:
         return cands[best[0]]
@@ -2072,7 +2140,7 @@ def _shared(*, ctx: Ctx, plan: _Plan, chain: Chain, at: tuple[dict[int, Node], M
     """The join with each new lift station that is a transfer to another lift's station moved onto that station.
 
     Owner rule: lifts ending close together share one station. The join is built again on the moved stations, its
-    lifts laid out and its runs gated anew; it keeps them only when it still builds whole and joins the networks.
+    lifts built and its runs gated anew; it keeps them only when it still builds whole and joins the networks.
 
     Args:
         ctx: The extension context.
@@ -2112,9 +2180,6 @@ def _moves(*, ctx: Ctx, built: _Built, stations: list[tuple[Node, frozenset[str]
         ctx: The extension context.
         built: The join as built.
         stations: Every lift station of the join and of the design, each with the lifts it serves, the new ones first.
-
-    Returns:
-        The moved stations' plan station and the node each moves onto.
     """
     moved: dict[int, Node] = {}
     taken: set[str] = set()
@@ -2158,9 +2223,8 @@ def _merged_with(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built) -> bool:
 def _holds(*, ctx: Ctx, plan: _Plan, pair: _Join, built: tuple[_Built, int]) -> bool:
     """Whether a built join joins its networks, crossed no harder than a class, and every lift's top reaches its bottom.
 
-    `built` holds the join and the class index the join crossed at before its runs were merged into one per piste:
-    riding a harder piste between the pieces of a run never makes the way across harder (owner rule: black only as a
-    further slope, never as the only way across).
+    `built` holds the join and the class index it crossed at before its runs were merged one per piste: riding a harder
+    piste between a run's pieces never makes the way across harder (owner rule: black never the only way).
     """
     join, cap = built
     design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=join, ridden_down=False))
@@ -2183,10 +2247,8 @@ def _one_piste(
 ) -> tuple[_Built | None, frozenset[int]]:
     """The join with one run per piste: doubled runs removed, braiding and side-by-side runs merged into one.
 
-    Owner rule, strict: no braided or doubled slope stays. A run one piste with a kept line of which the run gates
-    refuse a piece goes; where the join then leaves its networks apart or a lift without its own way down, the join
-    has no one run per piste and is none. `built` holds the join and the list that collects the crossings not routed
-    yet.
+    Owner rule, strict: no braided or doubled slope stays; a run of which the gates refuse a piece goes, and a join then
+    apart or with a lift lacking its own way down is none. `built` holds the join and the unrouted crossings.
 
     Returns:
         The join, or None, and the identities of its runs that lose a piece to the refusal.
@@ -2279,10 +2341,8 @@ def _run_ref(*, run: GenRun, role: StationRole) -> str:
 def _split_at(*, ctx: Ctx, plan: _Plan, pair: _Join, built: _Built, at: tuple[str, StationRole]) -> tuple[_Built, int]:
     """The join with one new station moved to where its runs part, the stretches beyond it removed.
 
-    The station moves to the split point of its descent or, where the move fails, to the first point back along the
-    trunk by steps of the merge distance where it holds (`_split_arcs`, `_moved_to`): its cut runs pass their gates,
-    its lifts keep a layout and their own runs, the networks still join, and no two runs become one piste. A top tries
-    each point of the trunk, then the crest its lifts' lines climb over just before it (`_station_points`).
+    It moves to its descent's split point or, failing that, steps back along the trunk by the merge distance until every
+    gate, lift, own run and join holds (`_split_arcs`, `_moved_to`); a top also tries the crest before it.
 
     Args:
         ctx: The extension context.
@@ -2381,9 +2441,8 @@ def _oriented(*, xy: F64, role: StationRole) -> F64:
 def _descent(*, ctx: Ctx, built: _Built, at: tuple[str, StationRole]) -> _Descent | None:
     """A new station's paths and where they part; none where it is a junction already or its runs part at it.
 
-    A station a run of the join reaches at a top (leaves at a bottom), or that is also another lift's station of the
-    other role, is where the runs from above meet those below: moving it for one role would move the other lift's
-    station past the point where its own runs meet or part, so it stays.
+    A station a run of the join reaches at a top (leaves at a bottom), or another lift's station of the other role, is
+    where runs meet and part: moving it would move the other lift's station past that point, so it stays.
     """
     ref, role = at
     runs = _join_runs(built=built)
@@ -2560,7 +2619,7 @@ def _split_arcs(*, ctx: Ctx, tree: _Descent) -> list[float]:
 
 
 def _moved_to(*, ctx: Ctx, plan: _Plan, built: _Built, tree: _Descent, at: tuple[float, F64]) -> _Built | None:
-    """The join with the station at a point for arc s along its trunk, its runs cut there and its lifts laid onto it.
+    """The join with the station at a point for arc s along its trunk, its runs cut there and its lifts built onto it.
 
     Args:
         ctx: The extension context.
@@ -2570,7 +2629,7 @@ def _moved_to(*, ctx: Ctx, plan: _Plan, built: _Built, tree: _Descent, at: tuple
         at: The arc s, and the station's point (lon, lat): the trunk's point there or the crest beside it.
 
     Returns:
-        The join, or none when a cut run fails its gates or a lift at the new point has no valid layout.
+        The join, or none when a cut run fails its gates or a lift at the new point is refused.
     """
     s, ll = at
     arc = cumulative_length(xy=tree.trunk.xy)
@@ -2603,9 +2662,8 @@ def _moved_to(*, ctx: Ctx, plan: _Plan, built: _Built, tree: _Descent, at: tuple
 def _station_points(*, ctx: Ctx, built: _Built, tree: _Descent, s: float) -> list[F64]:
     """Where a moved station may stand for arc s: the trunk's point, then for a top the crest just before it.
 
-    A point of the trunk just past a crest lies behind ground its lifts climb over, which no real lift top does; each
-    lift's line moves the top back onto that crest (`crest_top`), a second point to try where it lies within the merge
-    distance of the trunk's point, the same node, and is not that point itself.
+    A trunk point just past a crest lies behind ground its lifts climb over, so each lift's line moves the top back onto
+    that crest (`crest_top`), tried where it lies within the merge distance and is not that point itself.
 
     Args:
         ctx: The extension context.
@@ -2716,10 +2774,10 @@ def _snapped_cut(
 def _rebuilt(
     *, ctx: Ctx, plan: _Plan, built: _Built, fates: dict[int, list[GenRun]], at: tuple[str, StationRole, Node]
 ) -> _Built | None:
-    """The join with every run as it becomes and every lift at the moved station laid out again onto it.
+    """The join with every run as it becomes and every lift at the moved station built again onto it.
 
     Returns:
-        The join, or none when a lift loses its own run, or has no layout, leaves the lasso or conflicts there.
+        The join, or none when a lift loses its own run, or is refused, leaves the lasso or conflicts there.
     """
     trial = _with_pieces(built=built, final=fates)
     pairs = [_relifted_system(ctx=ctx, plan=plan, built=trial, k=k, at=at) for k in range(len(trial.systems))]
@@ -2747,7 +2805,7 @@ def _rebuilt(
 def _relifted_system(
     *, ctx: Ctx, plan: _Plan, built: _Built, k: int, at: tuple[str, StationRole, Node]
 ) -> tuple[System, _Placed] | None:
-    """One system of the join with its lift laid out onto the new node where its station moves, else as it is."""
+    """One system of the join with its lift built onto the new node where its station moves, else as it is."""
     ref, role, node = at
     sys, line = built.systems[k], built.placed[k]
     moves = _station_ref(lift=sys.lift, role=role) == ref
@@ -2761,15 +2819,15 @@ def _relifted_system(
         for i, other in enumerate(built.systems):
             extra[other.lift.geo.lift_type] += int(i != k)
         geo = ranked_lift(ctx=ctx, bottom_ll=ends[0].lonlat, top_ll=ends[1].lonlat, extra=extra)
-        return _laid_out(ctx=ctx, plan=plan, sys=sys, at=(ends, moved), geo=geo)
+        return _moved_system(ctx=ctx, plan=plan, sys=sys, at=(ends, moved), geo=geo)
     else:
         assert_never(moves)
 
 
-def _laid_out(
+def _moved_system(
     *, ctx: Ctx, plan: _Plan, sys: System, at: tuple[tuple[Node, Node], _Placed], geo: LiftGeometry | None
 ) -> tuple[System, _Placed] | None:
-    """A system on its new stations and line where its lift has a layout and the line is clear, else none.
+    """A system on its new stations and line where its lift is built and the line is clear, else none.
 
     Owner rule: an aerial tram serves only where neither a chairlift nor a gondola can, so a move that would turn a
     chairlift or gondola into a tram is no move there; the station then steps back towards where it was.
@@ -2807,9 +2865,6 @@ def _single_runs(*, ctx: Ctx, built: _Built) -> _Built:
     Args:
         ctx: The extension context.
         built: The join's systems and runs.
-
-    Returns:
-        The join with each such shorter run removed.
     """
     gap, merge = ctx.rules.calibration.ext_run_gap_m, ctx.rules.hubs.merge_m
     kept: list[GenRun] = []
@@ -2837,9 +2892,8 @@ def _single_runs(*, ctx: Ctx, built: _Built) -> _Built:
 def _merged_runs(*, ctx: Ctx, built: tuple[_Built, list[RouteJob]]) -> Iterator[tuple[_Built, frozenset[int]]]:
     """The join with each run that braids with or lies beside a kept run riding that run between its pieces.
 
-    Real runs that meet merge, so a run crossing a kept one twice rides it from the first crossing (*Walks*) to the
-    last, unless it passes its end within the merge distance; a run whose piece fails the gates is left out, in each
-    order `merged_runs` tries.
+    A run crossing a kept one twice rides it from the first crossing to the last unless it passes its end within the
+    merge distance; a run whose piece fails the gates is left out, in each order `merged_runs` tries.
 
     Args:
         ctx: The extension context.
@@ -2999,9 +3053,6 @@ def _then_rest(
 
     Returns:
         None once one network remains, else the lifts of the joins so far that were in the way.
-
-    Yields:
-        The route batches.
     """
     ctx.proposals.append(prop)
     _count(ctx=ctx, prop=prop, by=1)
@@ -3032,9 +3083,6 @@ def _join_rest(
 
     Returns:
         None once one network remains, else the lifts of the joins so far that were in the way.
-
-    Yields:
-        The route batches.
     """
     model = working_model(base=ctx.model, proposals=ctx.proposals)
     comps = _groups(ctx=ctx, model=model, comps=components(ctx=ctx, model=model), two_way=plan.two_way)
@@ -3087,9 +3135,6 @@ def _join_pair(
 
     Returns:
         None once one network remains, else whether some chain of systems joins the pair and the lifts in the way.
-
-    Yields:
-        The route batches.
     """
     a, b = pair
     in_way: set[int] = set()
@@ -3174,9 +3219,6 @@ def _two_way_rest(
 
     Returns:
         None once one network remains, else the lifts of the joins so far that were in the way.
-
-    Yields:
-        The route batches.
     """
     out = _two_way_join(ctx=ctx, plan=plan, pair=pair)
     if out.joined is None:
@@ -3200,9 +3242,6 @@ def connect_networks(*, ctx: Ctx, progress: Progress) -> Generator[RouteBatch, l
 
     Returns:
         Whether one network remains; false only when not even a two-way lift fits inside the lasso.
-
-    Yields:
-        The route batches.
     """
     model = working_model(base=ctx.model, proposals=ctx.proposals)
     plan = _plan(ctx=ctx, model=model, nets=components(ctx=ctx, model=model))
@@ -3261,9 +3300,6 @@ def _further_from_tops(*, ctx: Ctx, plan: _Plan, progress: Progress) -> Routing:
         ctx: The extension context; its proposals receive the runs.
         plan: The station graph, counting the routing rounds of the progress bar.
         progress: The progress sink.
-
-    Yields:
-        The one route batch.
     """
     # Owner rule: a join of two-way lifts skiers ride down has no slope of its own, so its tops open none.
     sloped = [i for i, prop in enumerate(ctx.proposals) if not prop.ridden_down]
@@ -3400,9 +3436,8 @@ def _offered(
 ) -> list[Trace]:
     """The blue and red slopelines from a join's new top, one per way a skier of the class leaves it.
 
-    Per class and kind of `_class_lines` the slopelines are taken the farthest way from the top's runs first, each kept
-    as a way of its own by `_apart_first` with the class's narrowest belt, so one that could only be one piste with a
-    way kept is never routed.
+    Per class and kind of `_class_lines` the farthest way from the top's runs comes first, each kept by `_apart_first`
+    with the class's narrowest belt, so a line one piste with a kept way is never routed.
 
     Args:
         ctx: The extension context.
@@ -3437,9 +3472,8 @@ def _class_lines(
 ) -> tuple[list[NDArray[np.intp]], list[NDArray[np.intp]]]:
     """The slopelines of a class from a top, of two kinds: one per way off it, one per place below that a run meets.
 
-    A way off the top is one step of the class's skiing graph onto a king neighbour, then the class's field down to
-    where it first meets what the join builds on but the top's runs (*Run fields*); a place below is reached by the
-    top's least-cost slopeline, cut where it first meets the design again after leaving it.
+    A way off is one step onto a king neighbour, then the class's field down to where it meets what the join builds on;
+    a place below lies on the top's least-cost slopeline, cut where it first meets the design again.
 
     Args:
         ctx: The extension context.
@@ -3503,9 +3537,8 @@ def _apart_first(*, offers: list[tuple[F64, float, _W]], kept: list[tuple[F64, f
 def _with_further(*, ctx: Ctx, prop: Proposal, tops: list[tuple[GenLift, list[Trace]]], state: Merging) -> Proposal:
     """A join with the further runs of its new tops that are pistes of their own, each blue or red.
 
-    Of a top's routed runs on their final lines, `_apart_first` keeps those that are ways of their own and braid with
-    and lie beside no run of the design or of the joins (*One piste per run*), each kept counting for the next: no two
-    kept runs are one piste and none is left in pieces.
+    `_apart_first` keeps the routed runs that are ways of their own and braid with no run of the design or the joins,
+    each counting for the next, so no two kept runs are one piste and none is left in pieces.
 
     Args:
         ctx: The extension context.
@@ -3633,7 +3666,7 @@ def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
     """The join of two groups by the fewest two-way lifts that skiers ride up and down, without runs of their own.
 
     The last resort where no chain of systems joins: each lift is a generatable two-way type its line admits, inside the
-    lasso, strictly laid out and in conflict with no lift of an earlier join or of its own path.
+    lasso and in conflict with no lift of an earlier join or of its own path.
 
     Args:
         ctx: The extension context.
@@ -3750,7 +3783,7 @@ def _two_way_lift(
     elif clear:
         bottom, top = ends
         fit = preferred_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
-        return first_layout(
+        return first_admitted(
             ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in fit if t in BIDIRECTIONAL]
         )
     else:

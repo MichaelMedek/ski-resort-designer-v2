@@ -16,9 +16,10 @@ from sets import index_row
 
 from skicore.api import Session
 from skicore.areas import importable, validate
-from skicore.constants import METRES_PER_DEG
+from skicore.constants import ALPINFANS_LIFT_TYPE, METRES_PER_DEG
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
+from skicore.kinds import LiftType
 from skicore.loading import lift_stations, same_object_tol, same_objects
 from skicore.model import Lift, Source
 
@@ -180,7 +181,7 @@ def test_the_planner_designs_with_operating_lifts_and_downhill_runs() -> None:
 
 
 def test_a_lift_mapped_as_a_closed_loop_gets_its_farthest_vertices_as_stations() -> None:
-    """Regression: a real funicular is mapped as a loop whose first and last points coincide; it must load."""
+    """Regression: a real lift mapped as a loop whose first and last points coincide must load."""
     area = copy.deepcopy(load_area(name="hochzeiger"))
     lift = _first(area=area, kind="lift")
     line = _coords(feat=lift)
@@ -192,6 +193,19 @@ def test_a_lift_mapped_as_a_closed_loop_gets_its_farthest_vertices_as_stations()
         _point(value=line[0]),
         _point(value=line[-1]),
     }
+
+
+@pytest.mark.parametrize("af_type", sorted(k for k, t in ALPINFANS_LIFT_TYPE.items() if t == LiftType.AERIAL_TRAM))
+def test_every_alpinfans_shuttle_type_loads_and_builds_as_an_aerial_tram(rules_text: str, af_type: str) -> None:
+    """Owner rule: the planner has no rail shuttle; a real one loads as an aerial tram, a known limitation."""
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    lift = _first(area=area, kind="lift")
+    _props(feat=lift)["type"] = af_type
+    s = loaded_session(rules_text=rules_text, areas=[area], win=load_window(name="hochzeiger"))
+    lid = next(k for k, x in s.model.lifts.items() if x.source_id == _props(feat=lift)["id"])
+    assert s.model.lifts[lid].lift_type == LiftType.AERIAL_TRAM
+    assert s.der().lifts[lid].geo.lift_type == LiftType.AERIAL_TRAM
+    assert {t.value for t in LiftType} == {"surface_lift", "chairlift", "gondola", "aerial_tram"}
 
 
 def _area_of(*, aid: str, features: list[Json]) -> Area:
@@ -227,7 +241,7 @@ def test_a_distinct_run_beside_a_deleted_one_is_imported_on_every_later_load(hoc
     The deleted run is still loaded, so a distinct run lying within the same-object tolerance of it, loaded later, is
     never taken for the deleted one, on the first later load or on the next.
     """
-    slope = next(x for x in hochzeiger.model.slopes.values() if x.source is not None)
+    slope = next(x for x in hochzeiger.model.slopes.values() if len(x.sources) == 1)
     feats = [json_obj(value=f, where="feature") for f in _features(area=load_area(name="hochzeiger"))]
     feat = next(f for f in feats if _props(feat=f)["id"] == slope.source_id)
     call(session=hochzeiger, method="delete_object", args={"object_id": slope.id}, buf=None)
@@ -269,14 +283,14 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
         return "state" in out
 
     # Lazily, lift by lift, so the moves stop at the first one taken, as the loop's break did.
-    real = [x for x in hochzeiger.model.lifts.values() if x.source is not None]
+    real = [x for x in hochzeiger.model.lifts.values() if x.sources]
     moved = next((hochzeiger.model.lifts[lift.id] for lift in real if lengthened(lift=lift)), None)
     assert moved is not None
-    assert moved.source is not None
+    (source,) = moved.sources
     stations = np.vstack([hochzeiger.model.nodes[moved.bottom].lonlat, hochzeiger.model.nodes[moved.top].lonlat])
     tol = same_object_tol(rules=hochzeiger.rules)
-    assert not same_objects(stored=[moved.source], fresh=[Source(id="x", line=stations)], tol=tol)  # edited away
-    gone = next(x for x in hochzeiger.model.slopes.values() if x.source is not None)
+    assert not same_objects(stored=[source], fresh=[Source(id="x", line=stations)], tol=tol)  # edited away
+    gone = next(x for x in hochzeiger.model.slopes.values() if len(x.sources) == 1)
     call(session=hochzeiger, method="delete_object", args={"object_id": gone.id}, buf=None)
     text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
     area = _rebuilt(area=load_area(name="hochzeiger"))
@@ -289,14 +303,13 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
         buf=win.buffer(),
     )
     assert "state" in out, out.value
-    again = s.model.lifts[moved.id]
-    assert again.source is not None
-    assert again.source.id == f"v2-{moved.source.id}"
-    np.testing.assert_array_equal(again.source.line, moved.source.line)
+    (again,) = s.model.lifts[moved.id].sources
+    assert again.id == f"v2-{source.id}"
+    np.testing.assert_array_equal(again.line, source.line)
     assert [d.source.id for d in s.model.deleted] == [f"v2-{gone.source_id}"]  # it stays deleted under its new id
     # Every real object, edited or not, is matched to its own rebuilt feature.
-    assert all(x.source is None or x.source.id.startswith("v2-") for x in s.model.lifts.values())
-    assert all(x.source is None or x.source.id.startswith("v2-") for x in s.model.slopes.values())
+    assert all(src.id.startswith("v2-") for x in s.model.lifts.values() for src in x.sources)
+    assert all(src.id.startswith("v2-") for x in s.model.slopes.values() for src in x.sources)
 
 
 def test_a_polygon_lift_fails_the_data_build_and_a_polygon_run_is_the_one_skip() -> None:

@@ -93,15 +93,6 @@ class Pct5:
 
 
 @dataclass(frozen=True)
-class Pct3:
-    """Three percentiles of a learned distribution."""
-
-    p10: float
-    p50: float
-    p90: float
-
-
-@dataclass(frozen=True)
 class Interval:
     """The learned interval between a circulating lift's carriers: a headway plus a boarding time per person."""
 
@@ -121,8 +112,7 @@ class LiftRules:
     extreme: Ranges
     overshoot_max: float  # how far the ground under the line may rise above the top station, m
     counter_max: float  # the ground's largest cumulative descent along the line from bottom to top, m
-    capacity: Pct5
-    occupancy: Pct3
+    capacity: Pct5  # of the published capacities; p1 to p99 is the range an edit may set on a circulating lift
     speed: float  # mean travel speed between the stations: inclined length over the published ride time, m/s
     n: int
     share: float | None  # among serious lifts (chairlift, gondola, aerial tram); None for the surface lift
@@ -407,7 +397,6 @@ def _ranges(*, r: dict[str, Json], where: str) -> tuple[Ranges, Ranges]:
 
 def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
     cap = _obj(v=r["capacity"], keys=frozenset({"p1", "p10", "p50", "p90", "p99"}), where=f"{where}.capacity")
-    occ = _obj(v=r["occupancy"], keys=frozenset({"p10", "p50", "p90"}), where=f"{where}.occupancy")
     share = r["share"]
     _need(ok=(share is None) == (t not in GENERATABLE), where=f"{where}.share", rule="exactly generated types have one")
     interval = r["interval"]
@@ -439,15 +428,13 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
         overshoot_max=_f(v=r["overshoot_max"], where=f"{where}.overshoot_max"),
         counter_max=_f(v=r["counter_max"], where=f"{where}.counter_max"),
         capacity=Pct5(**{k: _f(v=cap[k], where=f"{where}.capacity.{k}") for k in ("p1", "p10", "p50", "p90", "p99")}),
-        occupancy=Pct3(**{k: _f(v=occ[k], where=f"{where}.occupancy.{k}") for k in ("p10", "p50", "p90")}),
         speed=_f(v=r["speed"], where=f"{where}.speed"),
         n=_i(v=r["n"], where=f"{where}.n"),
         share=share_v,
         interval=interval_v,
     )
-    c, o = out.capacity, out.occupancy
+    c = out.capacity
     _ordered(values=(c.p1, c.p10, c.p50, c.p90, c.p99), where=f"{where}.capacity")
-    _ordered(values=(o.p10, o.p50, o.p90), where=f"{where}.occupancy")
     _need(ok=out.counter_max >= 0, where=f"{where}.counter_max", rule="a cumulative descent is non-negative")
     _need(ok=out.speed > 0, where=f"{where}.speed", rule="a speed is positive")
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")

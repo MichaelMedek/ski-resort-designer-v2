@@ -12,18 +12,19 @@ from typing import TypeVar, assert_never, cast
 import numpy as np
 import pytest
 from backtest import mix_most, proposed_shared_pistes
-from conftest import J, call, load_area, load_window, loaded_session, shared_fixture
+from conftest import J, call, decoded, load_area, load_window, loaded_session, shared_fixture
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import shortest_path
 from scipy.spatial import cKDTree
 
 from skicore import edits
-from skicore.api import Session
+from skicore.api import Session, renamed_nodes
 from skicore.areas import validate
 from skicore.capacity import lift_capacity
 from skicore.commonness import log_lower, log_two_sided, log_type_posterior, log_upper
 from skicore.constants import (
     COMMON_TAIL_PCT,
+    COORD_STEP_M,
     DEM_CELL_ARCSEC,
     DEM_TIE_X_ARCSEC,
     DEM_TIE_Y_ARCSEC,
@@ -46,7 +47,7 @@ from skicore.geo import (
 )
 from skicore.glide import AT_REST, CRUISE_HEAD_M, entry_heads, new_glide_memo, node_head, push_head
 from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, scc_labels, skiable_labels
-from skicore.junctions import crossings, runs_of, search_of
+from skicore.junctions import crossings, node_stops, runs_of, search_of
 from skicore.kinds import (
     BIDIRECTIONAL,
     GENERATABLE,
@@ -59,9 +60,11 @@ from skicore.kinds import (
     RefusalReason,
     Stage,
 )
-from skicore.lifts import LiftLine, Lines, build, crest_top, measure_lines
+from skicore.lifts import LiftLine, Lines, build, crest_top, measure_lines, straight
+from skicore.loading import landed_on_lines
 from skicore.model import Builder, Lift, Model, Node, Slope
 from skicore.patterns import edge_adjacency, non_black_edges, reached, ski_edges
+from skicore.pistes import run_half
 from skicore.polyline import measure
 from skicore.progress import Recorder
 from skicore.propose import (
@@ -69,12 +72,14 @@ from skicore.propose import (
     PREFERRED_TYPES,
     Ctx,
     GenRun,
+    Merging,
     Network,
     Proposal,
     RouteBatch,
     System,
     admit,
     beside_runs,
+    braid_of,
     depends,
     design_networks,
     distinct_within,
@@ -92,6 +97,7 @@ from skicore.propose import (
     node_of,
     one_piste,
     onto_run,
+    piste_gauge,
     preferred_masks,
     preferred_types,
     prune_dead_ends,
@@ -107,6 +113,7 @@ from skicore.propose import (
     skis_to_a_bottom,
     snapped_run,
     stop_places,
+    unbraided,
     ways_on,
     with_crossings,
     with_runs,
@@ -191,7 +198,7 @@ def test_generated_lifts_are_typical_real_types_within_the_quota(
     assert LiftType.SURFACE_LIFT.value not in types
     for p in out["state"]["proposals"]:
         for lift in p["lifts"]:
-            assert lift["warnings"].value == []  # inside p1-p99 of real lifts of its type, with a strict layout
+            assert lift["warnings"].value == []  # inside p1-p99 of real lifts of its type
     for t in GENERATABLE:
         # The learned mix within its extreme binomial room (the documented bar), whatever the terrain favours.
         assert types.count(t.value) <= mix_most(rules=s.rules, lift_type=t, n=len(types))
@@ -531,6 +538,8 @@ def hand_ctx(*, s: Session, lasso: list[list[float]], n_generated: dict[LiftType
         entries={},
         grown={},
         connectors={},
+        pistes={},
+        braids={},
         served_before=runs_serve(pg=pg, frame=frame, model=s.model, rules=s.rules),
         anchors=lasso_networks(model=s.model, networks=networks, frame=frame, lasso_xy=lasso_xy),
         networks=networks,
@@ -580,7 +589,7 @@ def test_every_proposed_run_glides_from_the_head_its_start_has_in_the_design_wit
 def test_the_hops_of_a_joining_chain_count_each_other_in_the_type_mix(
     connected: tuple[Session, J, list[list[float]]],
 ) -> None:
-    """Regression: a joining lift takes the best-ranked type with a layout, counting the earlier hops of its chain.
+    """Regression: a joining lift takes the best-ranked type its line checks admit, counting its chain's earlier hops.
 
     The types rank by the line's posterior times the mix's commonness; the mix never blocks a join.
     """
@@ -670,7 +679,7 @@ def test_a_generated_lift_over_a_crest_is_refused_and_the_same_line_placed_by_ha
     win = DemWindow(rects=(DemRect(values=ridge.astype(np.float32), row0=5000, col0=10000),))
     lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (5000 + n / 2)) / 3600.0
     a, b = (np.asarray([(DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (10000 + j + 0.5)) / 3600.0, lat]) for j in (2, 55))
-    generated = build(
+    generated = straight(
         line=LiftLine(a=a, b=b, lift_type=LiftType.GONDOLA, origin=LiftOrigin.GENERATED), window=win, rules=rules
     )
     assert generated.kind == Outcome.REFUSED
@@ -695,13 +704,13 @@ def test_a_generated_chairlift_whose_top_lies_beyond_the_crest_of_its_line_stand
 
     a, b = (np.asarray([(DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (10000 + j + 0.5)) / 3600.0, lat]) for j in (2, 42))
     chair = LiftType.CHAIRLIFT
-    beyond = build(line=LiftLine(a=a, b=b, lift_type=chair, origin=LiftOrigin.GENERATED), window=win, rules=rules)
+    beyond = straight(line=LiftLine(a=a, b=b, lift_type=chair, origin=LiftOrigin.GENERATED), window=win, rules=rules)
     assert beyond.kind == Outcome.REFUSED
     assert beyond.reason == RefusalReason.LINE_PROFILE
     top = crest_top(window=win, bottom_ll=a, top_ll=b, rules=rules)
     assert top.item(1) == lat
     assert crest - 1 < col_of(lon=top.item(0)) <= crest
-    on = build(line=LiftLine(a=a, b=top, lift_type=chair, origin=LiftOrigin.GENERATED), window=win, rules=rules)
+    on = straight(line=LiftLine(a=a, b=top, lift_type=chair, origin=LiftOrigin.GENERATED), window=win, rules=rules)
     assert on.kind == Outcome.DONE
     assert np.array_equal(crest_top(window=win, bottom_ll=a, top_ll=top, rules=rules), top)  # the crest stays
 
@@ -735,6 +744,44 @@ def test_a_snapped_generated_run_carries_the_measures_of_its_final_line(
     assert gen.run.m.length < r.run.m.length  # the start really moved
 
 
+def test_a_branch_off_a_kept_piste_whose_entry_head_cannot_be_measured_is_refused_not_entered_at_rest(
+    extended: tuple[Session, J, list[list[float]], Recorder],
+) -> None:
+    """Regression: a branch leaving a kept piste whose top lies on unknown terrain was entered at rest, an assumed head.
+
+    The same run parting from the same piste on known terrain keeps its branch; with the piste's top beyond the loaded
+    terrain no head is measured, so the branch is refused and the run noted refused.
+    """
+    s, _, lasso, _ = extended
+    ctx = hand_ctx(s=s, lasso=lasso, n_generated={})
+    p, r = next((p, r) for p in s.proposals for r in p.runs if len(r.run.xy) >= 12)
+    xy = r.run.xy
+    shared = xy[: int(0.6 * len(xy))]  # the piste the run rides down from its start and then parts from
+    up = (xy[0, :] - xy[1, :]) / np.hypot(*(xy[0, :] - xy[1, :]))
+    off = xy[0, :] + up * 1e6  # far beyond any loaded terrain
+    half = run_half(run=r, rules=s.rules)
+
+    def merged(kept: NDArray[np.float64]) -> tuple[int, int]:
+        state = Merging(
+            model=s.model,
+            nodes=dict(p.nodes),
+            merges={},
+            belts=[(kept, np.full(len(kept), half.max()))],
+            gauge=piste_gauge(ctx=ctx),
+            prefix="m:",
+            refused=[],
+            missing=[],
+        )
+        braid = braid_of(ctx=ctx, state=state, run=r)[1]
+        assert braid is not None
+        assert braid.leaves
+        assert not braid.rejoins
+        return len(unbraided(ctx=ctx, state=state, run=r)), len(state.refused)
+
+    assert merged(kept=shared) == (1, 0)
+    assert merged(kept=np.vstack((off[None, :], shared))) == (0, 1)
+
+
 def test_every_proposed_run_ends_on_its_nodes_with_the_heights_of_its_final_line(
     extended: tuple[Session, J, list[list[float]], Recorder],
 ) -> None:
@@ -750,7 +797,7 @@ def test_every_proposed_run_ends_on_its_nodes_with_the_heights_of_its_final_line
 
 
 def other_types(*, ctx: Ctx, s: Session, p: Proposal) -> list[LiftType]:
-    """The other types the type rule admits on the line of a proposal's lift and that have a layout there."""
+    """The other types the type rule admits on the line of a proposal's lift and whose line checks admit it."""
     lift = p.lifts[0]
     ends = [node_of(nodes=p.nodes, model=s.model, ref=n).lonlat for n in (lift.bottom, lift.top)]
     return [
@@ -764,7 +811,7 @@ def other_types(*, ctx: Ctx, s: Session, p: Proposal) -> list[LiftType]:
 def test_a_retyped_system_carries_the_lift_and_score_of_its_final_type(
     extended: tuple[Session, J, list[list[float]], Recorder],
 ) -> None:
-    """Regression: a system retyped for the mix kept the lift, pylons and capacity of its first type."""
+    """Regression: a system retyped for the mix kept the lift and capacity of its first type."""
     s, _, lasso, _ = extended
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = design_network(ctx=ctx)
@@ -1003,13 +1050,15 @@ def design_network(*, ctx: Ctx) -> Network:
 def system_of(*, ctx: Ctx, net: Network, p: Proposal, fitting: tuple[LiftType, ...], value: float) -> System:
     """A proposal's system as it stood before admission, with the types that fit it and a given score.
 
-    It serves every planning cell, so it opens more than real lifts serve per length and admission ranks it.
+    It serves every planning cell, so it opens more than real lifts serve per length and admission ranks it. Its own
+    way down is every run it holds: the one-piste rule may leave the own run in pieces with the pistes they ride
+    between them, and every run of an admitted proposal passed the SCC gate with them.
     """
     lift = p.lifts[0]
     return System(
         nodes=p.nodes,
         runs=p.runs,
-        own=1,
+        own=len(p.runs),
         lift=lift,
         score=value,
         weight=1.0,
@@ -1446,9 +1495,13 @@ def test_a_system_the_gate_refuses_only_for_a_further_run_keeps_its_own_runs_and
     assert [(r.start, r.end) for r in ctx.proposals[0].runs] == [(r.start, r.end) for r in own.runs]
 
 
+# The accepted design's session, the design before, the lasso and the extension's answer that showed the proposals.
+Accepted = tuple[Session, Model, list[list[float]], J]
+
+
 @shared_fixture
-def accepted(rules_text: str) -> tuple[Session, Model, list[list[float]]]:
-    """The hochzeiger design with every proposal of its extension accepted, the design before and the lasso.
+def accepted(rules_text: str) -> Accepted:
+    """The hochzeiger design with every proposal of its extension accepted, the design before, the lasso and the answer.
 
     One Extend serves every test that only reads the accepted design, as each Hochzeiger Extend takes minutes.
     """
@@ -1457,7 +1510,36 @@ def accepted(rules_text: str) -> tuple[Session, Model, list[list[float]]]:
     before = s.model
     out = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
-    return s, before, lasso
+    return s, before, lasso, out
+
+
+def test_a_proposal_draws_its_lifts_straight_and_accepting_lays_out_their_pylons(accepted: Accepted) -> None:
+    """Owner rule: a proposal computes no pylons; they are laid out once it is accepted, as for a lift the user places.
+
+    Regression (owner): a proposed lift drawn as the straight chord between its stations passed through a ridge. Each
+    proposed lift lies straight in plan between its stations, at the station height over the terrain under it, so it
+    never passes through the ground, and carries no pylons; each accepted one is built with its full layout.
+    """
+    s, before, _, shown = accepted
+    window = s.win()
+    proposed = [x for p in shown["state"]["proposals"] for x in p["lifts"]]
+    assert proposed
+    for x in proposed:
+        assert "pylons" not in x
+        assert "n_pylons" not in x["stats"]
+        cable = x["cable"].floats
+        plan = frame_for(lonlat=cable[:, :2]).xy_of(lonlat=cable[:, :2])
+        chord = plan[-1, :] - plan[0, :]
+        across = np.abs(np.cross(chord, plan - plan[0, :])) / np.hypot(*chord)
+        assert across.max() < 1.0, x["id"].text  # straight in plan to the rounding of the answer
+        ground = elevation(window=window, lon=cable[:, 0], lat=cable[:, 1])
+        assert np.all(cable[:, 2] > ground), x["id"].text  # never through the ground
+    built = [x for x in decoded(text=json.dumps(s.state()), where="state")["lifts"] if x["id"].text not in before.lifts]
+    assert len(built) == len(proposed)
+    for x in built:
+        assert x["strict"].value is True, x["id"].text
+        assert len(x["pylons"]) == len(x["pylon_along"]) == x["stats"]["n_pylons"].num
+    assert sum(len(x["pylons"]) for x in built) > 0
 
 
 def stations_beside_runs(*, ctx: Ctx, s: Session) -> list[Node]:
@@ -1517,12 +1599,13 @@ def station_on_run(*, model: Model, slope: Slope) -> tuple[Model, Node]:
         id="new:l0",
         name=None,
         placeholder=False,
-        source=None,
+        sources=(),
         lift_type=LiftType.CHAIRLIFT,
         bottom="new:n1",
         top=node.id,
         capacity=None,
         occupancy=None,
+        rides_down=None,
     )
     return b.done(), node
 
@@ -1609,14 +1692,14 @@ def test_two_new_stations_on_one_stretch_of_a_run_reach_each_other_downhill_only
 
 
 def test_every_generated_bottom_is_reached_from_the_runs_beside_it(
-    accepted: tuple[Session, Model, list[list[float]]],
+    accepted: Accepted,
 ) -> None:
     """Regression (the owner's Höllkar 11 and 13): no new bottom stands beside a run its skiers cannot board it from.
 
     No walk joins a station to a run passing by, so every run within the link distance of a new bottom is one it stands
     on or one a connecting slope joins to it, never one left beside it.
     """
-    s, before, lasso = accepted
+    s, before, lasso, _ = accepted
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     net = design_network(ctx=ctx)
     for lid, x in s.model.lifts.items():
@@ -1629,15 +1712,39 @@ def test_every_generated_bottom_is_reached_from_the_runs_beside_it(
             raise ValueError(msg)
 
 
+def test_accepting_an_extension_lands_no_node_of_its_proposals_anywhere_else(
+    extended: tuple[Session, J, list[list[float]], Recorder],
+) -> None:
+    """Regression: accept landed proposal nodes beside a slope onto its line, so a station had unjoined runs beside it.
+
+    Every node a proposal makes stands where accept's landing leaves it: landing the proposals' stations and run ends
+    on the lines beside them, up to the merge distance away, keeps each of them, or the node it becomes, in its place.
+    """
+    s, _, _, _ = extended
+    model = working_model(base=s.model, proposals=s.proposals)
+    own = {n for p in s.proposals for n in p.nodes}
+    ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
+    stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
+    refs = sorted(own & (ends | stations))
+    landed = landed_on_lines(model=model, nodes=refs, window=s.win(), rules=s.rules)
+    now = {**{n: n for n in refs}, **renamed_nodes(before=model, after=landed)}
+    frame = frame_for(lonlat=model.lonlats(ids=refs))
+    after = frame.xy_of(lonlat=landed.lonlats(ids=[now[n] for n in refs]))
+    moved = np.hypot(*(after - frame.xy_of(lonlat=model.lonlats(ids=refs))).T)
+    assert float(moved.max()) <= COORD_STEP_M, [
+        n for n, d in zip(refs, moved.tolist(), strict=True) if d > COORD_STEP_M
+    ]
+
+
 def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_runs_below(
-    accepted: tuple[Session, Model, list[list[float]]],
+    accepted: Accepted,
 ) -> None:
     """Owner rule (the Bidnerspitze case): no dead end stays beside a new station.
 
-    A run within the longest walk that a skier skis down from to a new station, or down to from it, is joined to it on
-    skis, by a walk or a connecting slope.
+    A run within the longest walk that a skier skis down from to a new station, or down to from a new top, is joined to
+    it on skis, by a walk or a connecting slope; a skier leaves a bottom station by its lift, never walking out of it.
     """
-    s, before, lasso = accepted
+    s, before, lasso, _ = accepted
     ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     adj = edge_adjacency(graph=graph, edges=ski_edges(graph=graph), reverse=False)
@@ -1648,6 +1755,7 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
         for ref in (x.bottom, x.top)
         if ref not in before.nodes
     ]
+    tops = {x.top for x in s.model.lifts.values()}
     pairs = [
         (
             ref,
@@ -1666,32 +1774,38 @@ def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_ru
         k = graph.index(node_id=ref)
         start, end = graph.index(node_id=slope.nodes[0]), graph.index(node_id=slope.nodes[-1])
         assert not len(near.down_from) or reached(adj=adj, sources=np.asarray([start], dtype=np.intp)).item(k), slope.id
-        assert not len(near.down_to) or reached(adj=adj, sources=np.asarray([k], dtype=np.intp)).item(end), slope.id
+        left = ref in tops and len(near.down_to)
+        assert not left or reached(adj=adj, sources=np.asarray([k], dtype=np.intp)).item(end), slope.id
 
 
 def test_accepting_an_extension_shares_one_node_at_every_crossing_and_no_vertex_holds_two(
-    accepted: tuple[Session, Model, list[list[float]]],
+    accepted: Accepted,
 ) -> None:
     """Regression: accept crashed with a slope whose breaks (0, 1, 1, ...) repeated a vertex.
 
     A crossing on a vertex that already holds a chain node is that node; accepted runs that cross the design's runs
     share one node with them, and every slope still has one chain node per vertex at most.
     """
-    s, _, _ = accepted
+    s, _, _, _ = accepted
     assert all(list(x.breaks) == sorted(set(x.breaks)) for x in s.model.slopes.values())
     ids = sorted(s.model.nodes)
     runs = runs_of(model=s.model, index={n: k for k, n in enumerate(ids)})
+    search = search_of(runs=runs, nodes=s.model.lonlats(ids=ids))
+    merge_m = s.rules.hubs.merge_m
     left = crossings(
-        search=search_of(runs=runs, nodes=s.model.lonlats(ids=ids)), spacing=s.rules.calibration.grid_route_m
+        search=search,
+        spacing=s.rules.calibration.grid_route_m,
+        stops=node_stops(search=search, merge_m=merge_m),
+        merge_m=merge_m,
     )
     assert left.on_a.run.size == 0
 
 
 def test_no_generated_lift_top_is_reached_only_over_black_runs(
-    accepted: tuple[Session, Model, list[list[float]]],
+    accepted: Accepted,
 ) -> None:
     """Owner rule (never black-only connections): every proposed lift's top is reached without skiing a black run."""
-    s, before, _ = accepted
+    s, before, _, _ = accepted
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     black = design_black(model=s.model, window=s.win(), rules=s.rules, cache=s.cache)
     adj = edge_adjacency(graph=graph, edges=non_black_edges(graph=graph, black=black), reverse=False)

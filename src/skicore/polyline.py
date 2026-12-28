@@ -24,7 +24,8 @@ def segment_lengths(*, xy: F64) -> F64:
     Returns:
         The (n - 1,) segment lengths, m.
     """
-    return np.asarray(np.hypot(*np.diff(xy, axis=0).T))
+    d = xy[1:] - xy[:-1]
+    return np.asarray(np.hypot(d[:, 0], d[:, 1]))
 
 
 def cumulative_length(*, xy: F64) -> F64:
@@ -36,7 +37,10 @@ def cumulative_length(*, xy: F64) -> F64:
     Returns:
         The cumulative length per vertex, m.
     """
-    return np.concatenate([[0.0], np.cumsum(segment_lengths(xy=xy))])
+    seg = segment_lengths(xy=xy)
+    out = np.zeros(seg.size + 1, dtype=np.float64)
+    np.cumsum(seg, out=out[1:])
+    return out
 
 
 def distinct_points(*, lonlat: F64) -> F64:
@@ -53,9 +57,6 @@ def points_at(*, xy: F64, arc: F64, at: F64) -> F64:
         xy: The line's vertices, (n, columns).
         arc: Their arc lengths, increasing.
         at: The arc lengths of the points.
-
-    Returns:
-        The points.
     """
     return np.column_stack([np.interp(at, arc, xy[:, k]) for k in range(xy.shape[1])])
 

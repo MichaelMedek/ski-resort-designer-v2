@@ -100,7 +100,7 @@ def member(*, tar: tarfile.TarFile, name: str) -> bytes:
         assert_never(f)
 
 
-def write(*, path: Path, data: bytes) -> None:
+def write_bytes(*, path: Path, data: bytes) -> None:
     """Write only on change, so a re-run leaves file times and bytes untouched.
 
     Args:
@@ -191,7 +191,7 @@ def vendor_pyodide() -> dict[str, str]:
     tar = npm_tarball(package="pyodide", version=PYODIDE_VERSION)
     out = VENDOR / "pyodide"
     for name in PYODIDE_CORE:
-        write(path=out / name, data=member(tar=tar, name=name))
+        write_bytes(path=out / name, data=member(tar=tar, name=name))
     lock = json_obj(value=load_json(text=member(tar=tar, name="pyodide-lock.json").decode()), where="pyodide-lock")
     packages = json_obj(value=lock["packages"], where="pyodide-lock packages")
     info = json_obj(value=lock["info"], where="pyodide-lock info")
@@ -220,11 +220,11 @@ def vendor_pyodide() -> dict[str, str]:
             msg = f"{field(name=name, key='file_name')}: sha256 differs from the lock file"
             raise SystemExit(msg)
         elif locked:
-            write(path=out / field(name=name, key="file_name"), data=wheel)
+            write_bytes(path=out / field(name=name, key="file_name"), data=wheel)
         else:
             assert_never(locked)
     trimmed = {"info": info, "packages": {name: packages[name] for name in keep}}
-    write(path=out / "pyodide-lock.json", data=(json.dumps(trimmed, indent=4, sort_keys=True) + "\n").encode())
+    write_bytes(path=out / "pyodide-lock.json", data=(json.dumps(trimmed, indent=4, sort_keys=True) + "\n").encode())
     _remove_stale(
         out=out, wanted=set(PYODIDE_CORE) | {"pyodide-lock.json"} | {field(name=n, key="file_name") for n in keep}
     )
@@ -237,13 +237,13 @@ def vendor_maplibre() -> None:
     """Vendor MapLibre GL JS: its module, worker and stylesheet."""
     tar = npm_tarball(package="maplibre-gl", version=MAPLIBRE_VERSION)
     for name in ("maplibre-gl.mjs", "maplibre-gl-worker.mjs", "maplibre-gl.css"):
-        write(path=VENDOR / "maplibre-gl" / name, data=member(tar=tar, name=f"dist/{name}"))
+        write_bytes(path=VENDOR / "maplibre-gl" / name, data=member(tar=tar, name=f"dist/{name}"))
 
 
 def vendor_deck() -> None:
     """Vendor the deck.gl bundle."""
     tar = npm_tarball(package="deck.gl", version=DECK_VERSION)
-    write(path=VENDOR / "deck.gl" / "dist.min.js", data=member(tar=tar, name="dist.min.js"))
+    write_bytes(path=VENDOR / "deck.gl" / "dist.min.js", data=member(tar=tar, name="dist.min.js"))
 
 
 def _no_caches(_folder: str, names: list[str]) -> set[str]:
@@ -306,13 +306,13 @@ def _build_and_vendor(*, builder: ProjectBuilder, dist: Path) -> str:
         else:
             msg = "unreachable: the condition holds or not"
             raise ValueError(msg)
-    write(path=out / wheel.name, data=wheel.read_bytes())
+    write_bytes(path=out / wheel.name, data=wheel.read_bytes())
     return wheel.name.split("-")[1]
 
 
 def copy_rules() -> None:
     """Copy rules.json into the app folder."""
-    write(path=DOCS / "rules.json", data=(ROOT / "rules.json").read_bytes())
+    write_bytes(path=DOCS / "rules.json", data=(ROOT / "rules.json").read_bytes())
 
 
 def manifest(*, versions: dict[str, str]) -> None:
@@ -326,7 +326,7 @@ def manifest(*, versions: dict[str, str]) -> None:
         data = path.read_bytes()
         files[path.relative_to(VENDOR).as_posix()] = {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
     body = {"versions": versions, "files": files}
-    write(path=VENDOR / "VERSIONS.json", data=(json.dumps(body, indent=4, sort_keys=True) + "\n").encode())
+    write_bytes(path=VENDOR / "VERSIONS.json", data=(json.dumps(body, indent=4, sort_keys=True) + "\n").encode())
 
 
 def main() -> None:

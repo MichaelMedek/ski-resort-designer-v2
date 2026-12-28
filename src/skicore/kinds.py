@@ -79,12 +79,15 @@ class LiftType(StrEnum):
     CHAIRLIFT = "chairlift"
     GONDOLA = "gondola"
     AERIAL_TRAM = "aerial_tram"
-    FUNICULAR = "funicular"  # a straight track through the terrain, often in a tunnel: no pylons, no cable
 
 
-BIDIRECTIONAL: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM, LiftType.FUNICULAR})
-# A lift without a cable span: its track runs straight between the stations, through or on the terrain.
-TRACKED: frozenset[LiftType] = frozenset({LiftType.FUNICULAR})
+# The lift types riders also ride down where the user set nothing; a chairlift rides down only where set, and a surface
+# lift, whose riders are towed uphill on the snow, never does.
+BIDIRECTIONAL: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
+NEVER_DOWN: frozenset[LiftType] = frozenset({LiftType.SURFACE_LIFT})
+assert not BIDIRECTIONAL & NEVER_DOWN
+# The lift types that shuttle two cabins between the stations, one up while the other comes down.
+SHUTTLES: frozenset[LiftType] = frozenset({LiftType.AERIAL_TRAM})
 # Generated lift types, in the typing order of the extension's lift rule.
 GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM)
 
@@ -118,7 +121,6 @@ CARRIER: dict[LiftType, Carrier] = {
     LiftType.CHAIRLIFT: Carrier.INTERVAL,
     LiftType.GONDOLA: Carrier.INTERVAL,
     LiftType.AERIAL_TRAM: Carrier.CYCLE,
-    LiftType.FUNICULAR: Carrier.MEDIAN,
 }
 assert set(CARRIER) == set(LiftType)
 
@@ -212,6 +214,8 @@ class RefusalReason(StrEnum):
     SKETCH_TOO_LARGE = "sketch_too_large"
     DESIGN_CHANGED = "design_changed"
     DROP_NOT_FOLLOWED = "drop_not_followed"
+    NEVER_RIDES_DOWN = "never_rides_down"
+    TRAM_CAPACITY = "tram_capacity"
 
 
 class PlaceKind(StrEnum):

@@ -25,6 +25,7 @@ from learn import (
 
 from skicore.areas import validate
 from skicore.constants import STEEP_LONG_M
+from skicore.geo import pair_distance
 from skicore.jsonvalue import json_nums, json_obj, load_json
 from skicore.kinds import GENERATABLE, Kind, RunClass
 from skicore.loading import identity
@@ -40,7 +41,11 @@ else:
 
 
 def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, rules: Rules) -> None:
-    """Regression: learning turned round every run whose end lay above its start, import only beyond the noise."""
+    """Regression: learning turned round every run whose end lay above its start, import only beyond the noise.
+
+    The import keeps the mapped way as the line it was imported with and runs the slope through the node its mapped
+    start was joined into, within the merge distance of it: its first vertex, or one inside a slope joined there.
+    """
     a = validate(geojson=load_area(name="hochzeiger"))
     eps = rules.hubs.level_eps_m
     win = load_window(name="hochzeiger")
@@ -58,11 +63,14 @@ def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, ru
     smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=eps)
     start = {e.key[0]: e.xy for e in smp.endpoints if e.key[1] == 0}
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=win)
-    imported = {x.source.id: x.coords[0, :2] for x in s.model.slopes.values() if x.source is not None}
+    imported = {src.id: (src.line, x.coords[:, :2]) for x in s.model.slopes.values() for src in x.sources}
     for run in level:
         key = identity(kind=Kind.SLOPE, source_id=run.source_id, line=run.lonlat)
         assert np.allclose(start[key], smp.frame.xy_of(lonlat=run.lonlat[:1, :])[0, :])  # learning keeps the mapped way
-        assert np.allclose(imported[run.source_id], run.lonlat[0, :])  # and so does import
+        line, coords = imported[run.source_id]
+        assert np.array_equal(line, run.lonlat)  # and so does import
+        mapped_start = np.broadcast_to(run.lonlat[:1, :], coords.shape)
+        assert float(np.amin(pair_distance(a=coords, b=mapped_start))) <= rules.hubs.merge_m
 
 
 def test_a_measurement_that_is_no_number_stops_learning_and_an_infinite_extreme_does_not(rules: Rules) -> None:
@@ -92,7 +100,7 @@ def test_the_joint_sample_holds_every_real_lift_of_its_type_once(rules: Rules) -
 
 
 def test_a_lift_type_runs_at_the_median_speed_of_its_real_lifts_with_a_published_ride_time(rules: Rules) -> None:
-    """Regression: hand-set line speeds (5 m/s for every chairlift, 10 m/s for funiculars) misjudged real ride times."""
+    """Regression: a hand-set line speed (5 m/s for every chairlift) misjudged real ride times."""
     a = validate(geojson=load_area(name="hochzeiger"))
     smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m)
     lifts = [x for x in smp.lifts if x.length > 0]

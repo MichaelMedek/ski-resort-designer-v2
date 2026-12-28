@@ -67,9 +67,6 @@ def _segments(*, s: F64, z: F64) -> tuple[F64, F64, F64]:
 
     Along the slope length L the head follows dh/dl = a - beta h with a = (drop - mu ds) / L, so k = a / beta is the
     head the segment tends to and e = exp(-beta L); a segment of zero length leaves the head as it is.
-
-    Returns:
-        k, e and the slope length L per segment.
     """
     ds = np.diff(s)
     dz = np.diff(z)
@@ -225,9 +222,8 @@ def entry_heads(
 ) -> dict[str, float]:
     """The head a skier carries into each node of the design: the best over the runs that pass or end there.
 
-    A run passes every node the resort graph puts on it and carries on past each with the better head; a lift top is
-    at rest. Heads are re-walked until none grows, at most once per run of its group of runs sharing nodes: a chain
-    repeating no run is no longer, and a mapped cycle could gain every lap.
+    A run carries on past each of its nodes with the better head and a lift top is at rest; heads are re-walked until
+    none grows, at most once per run of its group, since a chain repeating no run is no longer.
 
     Args:
         model: The design.
@@ -346,8 +342,5 @@ def can_glide(*, drop: F64, horizontal: F64, rules: Rules) -> NDArray[np.bool_]:
         drop: The height the run would descend, m.
         horizontal: The horizontal straight-line distance of its ends, m.
         rules: The planner rules.
-
-    Returns:
-        Per pair whether a gliding run is possible.
     """
     return np.asarray(drop + rules.hubs.level_eps_m + CRUISE_HEAD_M >= GLIDE_FRICTION * horizontal, dtype=np.bool_)

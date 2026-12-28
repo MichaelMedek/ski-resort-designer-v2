@@ -78,7 +78,7 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
         (("lifts", "chairlift", "interval", "headway_s"), 0),
         (("lifts", "gondola", "interval", "per_person_s"), -0.5),
         (("lifts", "gondola", "interval"), None),
-        (("lifts", "funicular", "interval"), {"headway_s": 5.0, "per_person_s": 0.5, "n": 3, "objective": "x"}),
+        (("lifts", "surface_lift", "interval"), {"headway_s": 5.0, "per_person_s": 0.5, "n": 3, "objective": "x"}),
         (("classify300",), [30.1, 30.1]),
         (("meta", "n_resorts"), 59),
         (("meta", "built_utc"), 20261221),

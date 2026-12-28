@@ -40,9 +40,9 @@ from skicore.connect import (
     stations,
     systems_of,
 )
-from skicore.constants import CONNECT_ROUNDS_MAX, STEEP_SHORT_M, VALID_CONNECT_SEEDS
+from skicore.constants import CONNECT_ROUNDS_MAX, COORD_STEP_M, STEEP_SHORT_M, VALID_CONNECT_SEEDS
 from skicore.fields import PLAN_VALUES, STEPS, lasso_fits
-from skicore.geo import F64, frame_for
+from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import can_glide
 from skicore.graph import build_graph, skiable_labels
 from skicore.jsonvalue import json_arr, json_num, json_obj, json_str
@@ -50,7 +50,7 @@ from skicore.kinds import BIDIRECTIONAL, GENERATABLE, LiftType, Outcome, Refusal
 from skicore.patterns import is_black
 from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, run_half, shared_pistes
 from skicore.polyline import cumulative_length, mean_deviation, points_to_polyline
-from skicore.propose import PREFERRED_TYPES, horizon
+from skicore.propose import PREFERRED_TYPES, Proposal, horizon
 from skicore.route_plan import plan
 from skicore.rules import load_rules
 from skicore.terrain import CELL_NS_M, DemRect, DemWindow, elevation
@@ -88,6 +88,10 @@ def test_every_pair_joins_within_bounded_route_rounds_on_every_jittered_lasso(ru
             assert not pair["ridden_down"], (case, seed)
             assert pair["shared_pistes"] == 0, (case, seed)
             assert pair["rounds"] <= CONNECT_ROUNDS_MAX, (case, seed, pair["rounds"])
+            # Every test connection but the Zugspitze to Ehrwald joins by built blue and red slopes, on every lasso.
+            crossed = pair["crossed"]
+            assert isinstance(crossed, str), (case, seed)
+            assert not is_black(run_class=RunClass(crossed)), (case, seed)
 
 
 def test_a_jittered_arlberg_kappl_join_braids_with_no_piste_of_the_design(rules_text: str) -> None:
@@ -412,20 +416,8 @@ def test_two_network_nodes_in_one_routing_cell_stay_two_stations(rules_text: str
 
 def _arlberg_kappl(*, rules_text: str) -> tuple[Session, tuple[float, float, float, float]]:
     """The Ski Arlberg and Kappl session of the second must-join pair, and its window's bounds."""
-    case = CONNECT_CASES[1]
-    rows = [
-        max((r for r in index() if r.name == name and (r.n_lifts > 0 or r.km > 0)), key=lambda r: r.km)
-        for name, _ in case.ends
-    ]
-    box = (
-        min(r.bbox[0] for r in rows),
-        min(r.bbox[1] for r in rows),
-        max(r.bbox[2] for r in rows),
-        max(r.bbox[3] for r in rows),
-    )
-    win = area_window(boxes=(box,))
-    s = session_for(rules_text=rules_text, areas=[area_json(area_id=r.id) for r in rows], win=win)
-    b = win.bounds()
+    s = connect_session(rules_text=rules_text, case=CONNECT_CASES[1])
+    b = s.win().bounds()
     return s, (b.west, b.south, b.east, b.north)
 
 
@@ -833,6 +825,59 @@ def test_every_new_station_of_a_must_join_sits_where_its_runs_part_or_meet(rules
     assert parting
     splits = {at: min(_overlap_end(a=a, b=b) for a, b in permutations(w, 2)) for at, w in parting.items()}
     assert max(splits.values()) <= s.rules.hubs.merge_m, splits
+
+
+def _lines_apart_m(*, frame: LocalFrame, a: NDArray[np.float64], b: NDArray[np.float64]) -> float:
+    """The farthest a vertex of either of two lines (lon, lat, ...) lies from the other line, m."""
+    xa, xb = frame.xy_of(lonlat=a[:, :2]), frame.xy_of(lonlat=b[:, :2])
+    da, _ = points_to_polyline(points_xy=xa, line_xy=xb)
+    db, _ = points_to_polyline(points_xy=xb, line_xy=xa)
+    return max(float(da.max()), float(db.max()))
+
+
+def _nodes_moved(*, s: Session, frame: LocalFrame, props: list[Proposal]) -> list[tuple[str, float]]:
+    """The proposals' nodes no node of the accepted design stands at, each with the distance to the nearest one, m."""
+    own = {n: v.lonlat for p in props for n, v in p.nodes.items()}
+    refs = sorted(own)
+    at = frame.xy_of(lonlat=np.asarray([own[n] for n in refs], dtype=np.float64))
+    near = cKDTree(frame.xy_of(lonlat=s.model.lonlats(ids=sorted(s.model.nodes)))).query(at)[0]
+    gap: list[float] = np.asarray(near, dtype=np.float64).tolist()
+    return [(n, round(d, 1)) for n, d in zip(refs, gap, strict=True) if d > COORD_STEP_M]
+
+
+def _runs_led_elsewhere(*, s: Session, frame: LocalFrame, props: list[Proposal], before: set[str]) -> list[float]:
+    """The proposals' runs no accepted slope lies on, each with the distance to the line nearest it, m."""
+    accepted = [s.model.slopes[sid].coords for sid in sorted(set(s.model.slopes) - before)]
+    runs = [r.lonlat for p in props for r in p.runs]
+    assert len(accepted) == len(runs)
+    apart = [min(_lines_apart_m(frame=frame, a=a, b=r) for a in accepted) for r in runs]
+    return [round(d, 1) for d in apart if d > COORD_STEP_M]
+
+
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize("k", range(len(CONNECT_CASES)))
+def test_accepting_a_must_join_lands_no_node_of_it_elsewhere_and_leads_none_of_its_lines_elsewhere(
+    rules_text: str, k: int
+) -> None:
+    """Regression: accept landed new Connect stations and merge nodes beside a slope onto its line, moving them.
+
+    Every node a join makes stands where accept's landing and crossing leave it: after accepting the join a node of the
+    design still stands at every node of it, and every run of it is the line of one accepted slope, never led elsewhere.
+    """
+    case = CONNECT_CASES[k]
+    s = connect_session(rules_text=rules_text, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
+    ring = [[float(lon), float(lat)] for lon, lat in lasso]
+    out = call(s=s, method="connect", args={"lasso": ring}, buf=None)
+    assert "state" in out
+    props = list(s.proposals)
+    before = set(s.model.slopes)
+    call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
+    frame = frame_for(lonlat=np.asarray(ring, dtype=np.float64))
+    moved = _nodes_moved(s=s, frame=frame, props=props)
+    assert not moved, moved
+    led = _runs_led_elsewhere(s=s, frame=frame, props=props, before=before)
+    assert not led, led
 
 
 @pytest.mark.timeout(900)

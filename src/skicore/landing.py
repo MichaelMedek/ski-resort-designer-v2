@@ -6,15 +6,16 @@ line, split there by a shared node.
 """
 
 from dataclasses import dataclass, replace
-from typing import assert_never
+from typing import Final, assert_never
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from skicore.constants import COORD_STEP_M
+from skicore.constants import COORD_STEP_M, METRES_PER_DEG
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for, project_onto_segments
+from skicore.geo import F64, content_key, frame_for, project_onto_segments
 from skicore.glide import AT_REST, push_head
-from skicore.junctions import crossings, runs_of, search_of, starts
+from skicore.junctions import crossings, node_stops, runs_of, search_of, starts
 from skicore.model import Builder, Model, Node, Slope
 from skicore.polyline import cumulative_length, measure, points_at, points_to_polyline, resample
 from skicore.rules import Rules
@@ -73,6 +74,63 @@ def _landing(*, slope: Slope, at: F64) -> tuple[F64, float, F64]:
     return frame.lonlat_of(xy=foot)[0], float(s_proj[0]), cum
 
 
+@dataclass(frozen=True, eq=False)
+class _SlopeBoxes:
+    """A design's slopes in id order with the (west, south, east, north) box of each line, lon and lat."""
+
+    slopes: tuple[Slope, ...]
+    boxes: F64  # (n, 4)
+
+
+# Slopes and designs are immutable and every landing asks which slopes pass near a point, so each slope's box is read
+# once and each design's boxes are stacked once.
+_SLOPE_BOX: "WeakKeyDictionary[Slope, tuple[float, float, float, float]]" = WeakKeyDictionary()
+_DESIGN_BOXES: "WeakKeyDictionary[Model, _SlopeBoxes]" = WeakKeyDictionary()
+
+
+def _slope_box(*, slope: Slope) -> tuple[float, float, float, float]:
+    """The (west, south, east, north) box of a slope's line."""
+    known = slope in _SLOPE_BOX
+    if not known:
+        ll = slope.coords[:, :2]
+        lo, hi = np.min(ll, axis=0), np.max(ll, axis=0)
+        _SLOPE_BOX[slope] = (lo.item(0), lo.item(1), hi.item(0), hi.item(1))
+    elif known:
+        pass  # read once per slope
+    else:
+        assert_never(known)
+    return _SLOPE_BOX[slope]
+
+
+def _design_boxes(*, model: Model) -> _SlopeBoxes:
+    """The design's slopes in id order and their boxes."""
+    known = model in _DESIGN_BOXES
+    if not known:
+        slopes = tuple(s for _, s in sorted(model.slopes.items()))
+        boxes = np.asarray([_slope_box(slope=s) for s in slopes], dtype=np.float64).reshape(-1, 4)
+        _DESIGN_BOXES[model] = _SlopeBoxes(slopes=slopes, boxes=boxes)
+    elif known:
+        pass  # stacked once per design
+    else:
+        assert_never(known)
+    return _DESIGN_BOXES[model]
+
+
+def _slopes_near(*, model: Model, lonlat: F64, reach: float) -> list[Slope]:
+    """The design's slopes in id order whose box comes within a distance of the point in its own frame, m.
+
+    A segment lies inside its line's box, so a line whose box stays farther than the distance in either axis passes no
+    nearer; the coordinate step covers every rounding of the frame.
+    """
+    near = _design_boxes(model=model)
+    lon, lat = lonlat.item(0), lonlat.item(1)
+    d_lon = (reach + COORD_STEP_M) / frame_for(lonlat=lonlat[None, :]).kx
+    d_lat = (reach + COORD_STEP_M) / METRES_PER_DEG
+    b = near.boxes
+    inside = (b[:, 0] <= lon + d_lon) & (b[:, 2] >= lon - d_lon) & (b[:, 1] <= lat + d_lat) & (b[:, 3] >= lat - d_lat)
+    return [s for s, ok in zip(near.slopes, inside.tolist(), strict=True) if ok]
+
+
 def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozenset[str]) -> str | None:
     """The slope whose line passes nearest a point within the distance, other than those through given nodes.
 
@@ -88,7 +146,7 @@ def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozense
     Returns:
         The slope, of equal distances the first by id; None when no other slope passes within the distance.
     """
-    others = [s for _, s in sorted(model.slopes.items()) if not besides & set(s.nodes)]
+    others = [s for s in _slopes_near(model=model, lonlat=lonlat, reach=within) if not besides & set(s.nodes)]
     if not others:
         return None
     elif others:
@@ -117,9 +175,8 @@ def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozense
 def insert_node(*, model: Model, slope_id: str, at: F64, merge_m: float, window: DemWindow) -> EditResult:
     """Project the point onto the slope's nearest segment and split there by a new node, or land on a chain node.
 
-    A node closer than the merge distance to another is the same node, so a landing point within it along the line of
-    a chain node is that node and the design stays as it is. Elsewhere the landing point becomes a vertex of the line,
-    on the terrain, unless it is one already.
+    A landing point within the merge distance of a chain node along the line is that node and the design stays as it is;
+    elsewhere it becomes a vertex of the line, on the terrain, unless it is one already.
 
     Args:
         model: The design.
@@ -147,12 +204,18 @@ def _with_vertex(*, slope: Slope, foot: F64, s_at: float, cum: F64, window: DemW
     Raises:
         ContractError: The terrain under the slope's own line is missing.
     """
-    near = int(np.argmin(np.abs(cum - s_at)))
     # A vertex within the coordinate step, the finest place the data resolves, is the landing point itself: a vertex
-    # beside it would make a segment of no length.
+    # beside it would make a segment of no length. A chain vertex there comes first, so no chain node gets a second
+    # one a hair beside it, which a later merge of the two would turn into a segment from a node to itself.
+    chain = np.asarray(slope.breaks, dtype=np.intp)
+    held = int(chain[np.argmin(np.abs(cum[chain] - s_at))])
+    near = int(np.argmin(np.abs(cum - s_at)))
+    at_chain = bool(abs(cum.item(held) - s_at) <= COORD_STEP_M)
     at_vertex = bool(abs(cum.item(near) - s_at) <= COORD_STEP_M)
     k = int(np.searchsorted(cum, s_at))
-    if at_vertex:
+    if at_chain:
+        return slope, held
+    elif at_vertex:
         return slope, near
     elif not at_vertex:
         z = point_z(window=window, lonlat=foot)
@@ -179,14 +242,54 @@ def _split_at(*, model: Model, slope: tuple[Slope, int]) -> EditResult:
 
 
 def push_at_rest(*, slope: Slope, window: DemWindow, rules: Rules) -> float:
-    """How far a skier who starts the slope at rest has to push along it, m."""
+    """How far a skier who starts the slope at rest has to push along it, m.
+
+    Landing weighs the same lines again for every end it lands, as new slopes of equal lines, so each line's push is
+    kept by its content with the terrain window and the rules it was measured on.
+    """
+    held = window in _PUSH and _PUSH[window][0] is rules
+    if not held:
+        _PUSH[window] = (rules, {})
+    elif held:
+        pass  # pushes on this terrain with these rules are kept already
+    else:
+        assert_never(held)
+    pushes = _PUSH[window][1]
+    key = content_key(arrays=(slope.coords[:, :2],))
+    known = key in pushes
+    if not known:
+        full = len(pushes) >= PUSH_MEMO_LINES
+        if full:
+            pushes.clear()
+        elif not full:
+            pass  # room for one more line
+        else:
+            assert_never(full)
+        pushes[key] = _push_at_rest(slope=slope, window=window, rules=rules)
+    elif known:
+        pass  # measured on this terrain with these rules before
+    else:
+        assert_never(known)
+    return pushes[key]
+
+
+# The push at rest of each line on one terrain window by one rule set, by the line's content; the window is held
+# weakly, so a replaced window leaves memory with its pushes.
+_PUSH: "WeakKeyDictionary[DemWindow, tuple[Rules, dict[bytes, float]]]" = WeakKeyDictionary()
+# CHOICE architecture: the most lines whose push the memo keeps, far beyond the lines one lasso lands on, so a long
+# session's memo stays a few megabytes; a full memo starts anew.
+PUSH_MEMO_LINES: Final = 1 << 16
+
+
+def _push_at_rest(*, slope: Slope, window: DemWindow, rules: Rules) -> float:
+    """How far a skier who starts the slope at rest has to push along it, measured on its line, m."""
     frame = frame_for(lonlat=slope.coords[:, :2])
     xy = resample(xy=frame.xy_of(lonlat=slope.coords[:, :2]), step=rules.calibration.grid_route_m)
     m = measure(window=window, frame=frame, xy=xy, gradient_h=rules.calibration.learn_gradient_m)
     return push_head(m=m, entry_head=AT_REST)
 
 
-def shared_crossings(*, model: Model, window: DemWindow, spacing: float) -> Model:
+def shared_crossings(*, model: Model, window: DemWindow, spacing: float, merge_m: float) -> Model:
     """Every place where two slopes cross between their chain nodes made one node both slopes share.
 
     Owner rule: slopes that cross share a node there, as the resort graph joins them; lifts pass above and share none.
@@ -195,39 +298,59 @@ def shared_crossings(*, model: Model, window: DemWindow, spacing: float) -> Mode
         model: The design.
         window: The loaded DEM window the crossing nodes stand on.
         spacing: The sample spacing of the crossing search, the routing step, m.
-
-    Returns:
-        The design with a shared node at each crossing.
+        merge_m: The learned merge distance: a meeting within it of a node is that node.
     """
     # A node at one crossing sets the other slope's vertex on it, a hair off its line, which can make a new touch next
-    # to it: the crossings are joined again until none is left, so joining a design once more changes nothing.
-    out, joined = _crossings_joined(model=model, window=window, spacing=spacing)
+    # to it: the crossings are joined again until a pass changes nothing, so joining once more changes nothing.
+    out, joined = _crossings_joined(model=model, window=window, search=(spacing, merge_m))
     while joined:
-        out, joined = _crossings_joined(model=out, window=window, spacing=spacing)
+        out, joined = _crossings_joined(model=out, window=window, search=(spacing, merge_m))
     return out
 
 
-def _crossings_joined(*, model: Model, window: DemWindow, spacing: float) -> tuple[Model, bool]:
-    """The design with a shared node at every crossing found in it, and whether it had any."""
+def _crossings_joined(*, model: Model, window: DemWindow, search: tuple[float, float]) -> tuple[Model, bool]:
+    """The design with a shared node at every crossing found in it, and whether that changed it.
+
+    A meeting a hair beside a node both slopes share already is that node and changes nothing, so the joins stop.
+    """
+    spacing, merge_m = search
     ids = sorted(model.nodes)
     runs = runs_of(model=model, index={n: k for k, n in enumerate(ids)})
-    cross = crossings(search=search_of(runs=runs, nodes=model.lonlats(ids=ids)), spacing=spacing)
+    found = search_of(runs=runs, nodes=model.lonlats(ids=ids))
+    stops = node_stops(search=found, merge_m=merge_m)
+    cross = crossings(search=found, spacing=spacing, stops=stops, merge_m=merge_m)
     out = model
     for k in range(cross.on_a.run.size):
         pair = (runs.ids[cross.on_a.run.item(k)], runs.ids[cross.on_b.run.item(k)])
         out = _crossed(model=out, slopes=pair, at=cross.on_a.lonlat[k, :], window=window)
-    return out, bool(cross.on_a.run.size)
+    return out, out is not model
 
 
 def _crossed(*, model: Model, slopes: tuple[str, str], at: F64, window: DemWindow) -> Model:
     """Two slopes joined at their crossing by one node there: a chain node either holds at that vertex, else a new one.
 
     A crossing on a chain vertex is that node, so no second node lands on one vertex and no segment has zero length.
+    The crossings are found once for many joins, so one at a node an earlier join made both slopes share is that node.
     """
     a, b = (model.slopes[sid] for sid in slopes)
     line_a, ka = _vertex_at(slope=a, at=at, window=window)
-    first = _node_on(model=model, slope=(line_a, ka))
-    return line_through(model=first.model, slope_id=b.id, node_id=first.new_id, window=window)
+    # The second slope is judged at the first one's vertex, exactly where it is then led through.
+    line_b, kb = _vertex_at(slope=b, at=line_a.coords[ka, :2], window=window)
+    on_b = kb in line_b.breaks
+    if on_b:
+        node = line_b.nodes[line_b.breaks.index(kb)]
+        shared = node in a.nodes
+        if shared:
+            return model
+        elif not shared:
+            return line_through(model=model, slope_id=a.id, node_id=node, window=window)
+        else:
+            assert_never(shared)
+    elif not on_b:
+        first = _node_on(model=model, slope=(line_a, ka))
+        return line_through(model=first.model, slope_id=b.id, node_id=first.new_id, window=window)
+    else:
+        assert_never(on_b)
 
 
 def line_through(*, model: Model, slope_id: str, node_id: str, window: DemWindow) -> Model:
@@ -332,7 +455,7 @@ def _split_by(*, b: Builder, slope: tuple[Slope, int], nid: str) -> EditResult:
             id=s.id,
             name=s.name,
             placeholder=s.placeholder,
-            source=s.source,
+            sources=s.sources,
             nodes=(*s.nodes[:j], nid, *s.nodes[j:]),
             breaks=tuple(sorted([*s.breaks, k])),
             coords=s.coords,

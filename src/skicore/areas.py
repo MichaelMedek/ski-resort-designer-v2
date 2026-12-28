@@ -122,9 +122,6 @@ def base_id(*, source_id: str) -> str:
 
     Args:
         source_id: An alpinfans feature id, possibly with the suffix #k.
-
-    Returns:
-        The id without the multi-part suffix #k.
     """
     return source_id.split("#", 1)[0]
 

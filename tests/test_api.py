@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, assert_never, cast
@@ -34,27 +35,32 @@ from sets import area_json
 from test_graph import FLAT, FRAME, net, terrain
 
 from skicore import edits, landing, router
-from skicore.api import METHODS, STEPPED, Session, new_session, steps
+from skicore.api import METHODS, STEPPED, Session, new_session, steps, still_open
 from skicore.areas import run_grade, validate
 from skicore.capacity import lift_capacity
 from skicore.classify import classify
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
+    CARRIER_PERSONS,
+    COORD_DECIMALS,
     COORD_STEP_M,
     EXTENSION_MARGIN_DEG,
+    METRES_PER_DEG,
     PERCENT,
     PROJECT_VERSION,
+    STATION_SHIFT_MAX_M,
     STEEP_LONG_M,
     WIDTH_BAND,
 )
 from skicore.derive import skied_as_mapped
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
+from skicore.graph import EdgeKind, build_graph
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
-from skicore.kinds import RUN_CLASS_ORDER, CapacityBasis, LiftType, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, CapacityBasis, LiftType, RefusalReason, RunClass
 from skicore.lifts import measure_lines
 from skicore.loading import landed_on_lines
-from skicore.model import Slope, Source
+from skicore.model import Slope, frozen_map
 from skicore.polyline import cumulative_length, points_to_polyline, resample_n
 from skicore.progress import Recorder
 from skicore.propose import GenLift, Proposal
@@ -72,7 +78,7 @@ elif not TYPE_CHECKING:
 else:
     assert_never(TYPE_CHECKING)
 
-LIFT_TYPES = ["surface_lift", "chairlift", "gondola", "aerial_tram", "funicular"]
+LIFT_TYPES = ["surface_lift", "chairlift", "gondola", "aerial_tram"]
 
 
 def state(*, s: Session) -> J:
@@ -121,6 +127,7 @@ def test_the_protocol_has_exactly_the_documented_methods() -> None:
         "name_objects",
         "discard_proposals",
         "route_plan",
+        "ski_signs",
         "route_path",
         "confirm_edit",
         "undo",
@@ -240,7 +247,7 @@ def _carrier_model(*, s: Session, lift_type: LiftType, n: float, ride: float) ->
         return 3600.0 * n / (interval.headway_s + interval.per_person_s * n), CapacityBasis.CARRIERS
     elif lift_type == LiftType.AERIAL_TRAM:
         return 3600.0 * n / (ride + s.rules.tram.dwell_s), CapacityBasis.CARRIERS
-    elif lift_type in {LiftType.SURFACE_LIFT, LiftType.FUNICULAR}:
+    elif lift_type == LiftType.SURFACE_LIFT:
         return rules.capacity.p50, CapacityBasis.TYPE
     else:
         msg = f"unreachable: lift type {lift_type} with interval {interval}"
@@ -248,13 +255,14 @@ def _carrier_model(*, s: Session, lift_type: LiftType, n: float, ride: float) ->
 
 
 def assert_type_capacity(*, s: Session, lift: J) -> None:
-    """A placed lift has no published carrier: its type's median occupancy in its type's formula, or its median."""
+    """A placed lift has no published carrier: its type's carrier size in its type's formula, or its median."""
     t = LiftType(lift["type"].text)
     ride = s.der().lifts[lift["id"].text].geo.ride_time
     # The ride time is the inclined length at the type's learned mean speed, never a hand-set line speed.
     assert ride == pytest.approx(s.der().lifts[lift["id"].text].geo.inclined_length / s.rules.lifts[t].speed)
-    q, basis = expected_capacity(s=s, lift_type=t, n=s.rules.lifts[t].occupancy.p50, ride=ride)
+    q, basis = expected_capacity(s=s, lift_type=t, n=CARRIER_PERSONS[t], ride=ride)
     assert lift["stats"]["capacity"].num == round(q)
+    assert lift["stats"]["persons"].num == CARRIER_PERSONS[t]
     assert lift["capacity_basis"].text == basis.value
     assert lift_capacity(
         lift_type=t, capacity=None, occupancy=None, ride=ride, rules=s.rules
@@ -272,18 +280,6 @@ def test_a_lift_of_each_type_and_a_type_change_keeps_the_name(hochzeiger: Sessio
     assert lift["stats"]["rise"].num > 0
     assert lift["type"].text == lift_type
     assert_type_capacity(s=hochzeiger, lift=lift)
-    if lift_type == "funicular":  # a straight track through the terrain: no pylons, no sag
-        c = lift["cable"].floats
-        t = np.linspace(0.0, 1.0, len(c))[:, None]
-        line = c[0] + t * (c[-1] - c[0])
-        assert lift["pylons"].value == []
-        assert np.allclose(c[:, :2], line[:, :2], atol=1e-5)
-        assert np.allclose(c[:, 2], line[:, 2], atol=0.2)  # heights are sent to a decimetre
-    elif lift_type != "funicular":
-        pass  # the other case leaves everything as it is
-    else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
     # The planner sends the ground under every cable vertex, so the profile never samples terrain itself.
     assert all(g.num <= c[2].num for g, c in zip(lift["ground"], lift["cable"], strict=True))
     assert lift["along"][0].num == 0
@@ -323,7 +319,7 @@ def test_a_sketch_beyond_the_loaded_terrain_is_refused_and_the_session_is_unchan
 def test_a_slope_with_two_four_and_eight_points_routes_with_one_class(hochzeiger: Session, n: int) -> None:
     # Regression: every sketch of the old test was refused, so it asserted nothing; a sketch along the longest real
     # run is always routed, and the slope carries the one class its terrain gives, within black's cap.
-    lines = [x.source.line for x in hochzeiger.model.slopes.values() if x.source is not None]
+    lines = [src.line for x in hochzeiger.model.slopes.values() for src in x.sources]
     sketch: list[list[float]] = resample_n(xy=max(lines, key=len), n=n).tolist()
     out = call(session=hochzeiger, method="route_slope", args={"sketch": sketch}, buf=None)
     assert "state" in out, out.value
@@ -341,7 +337,7 @@ def test_the_route_job_finds_the_same_path_as_a_search_without_the_potential(
     # The route search is A* with a potential of the least cost per metre times the distance to the end; a consistent
     # potential changes which states are searched, never the cheapest path, so every class's path along every real
     # run is the one the search without it finds, point for point.
-    lines = sorted((x.source.line for x in hochzeiger.model.slopes.values() if x.source is not None), key=len)[-4:]
+    lines = sorted((src.line for x in hochzeiger.model.slopes.values() for src in x.sources), key=len)[-4:]
 
     def paths() -> list[J]:
         out: list[J] = []
@@ -385,7 +381,8 @@ def test_dragging_a_station_rebuilds_its_lift_there_or_is_refused_and_changes_no
             landed = s.model.nodes[s.model.lifts[lift_id].top].lonlat
             off = LocalFrame(lon0=to[0], lat0=to[1]).xy_of(lonlat=landed[None, :])[0]
             assert float(np.hypot(off[0], off[1])) <= 2 * s.rules.hubs.merge_m + 1e-6
-            assert np.allclose(s.der().lifts[lift_id].geo.top[:2], landed)
+            built = LocalFrame(lon0=landed[0], lat0=landed[1]).xy_of(lonlat=s.der().lifts[lift_id].geo.top[None, :2])[0]
+            assert float(np.hypot(built[0], built[1])) <= STATION_SHIFT_MAX_M + 1e-6
         elif "refused" in out:
             refused[lift_id] = out["refused"]["reason"].text
             assert state(s=s).value == before.value
@@ -453,21 +450,20 @@ def test_a_design_summary_holds_the_resorts_and_every_stored_line_before_any_ter
 ) -> None:
     a, b = two_points(s=hochzeiger, dy=0.012)
     call(session=hochzeiger, method="place_lift", args={"a": a, "b": b, "type": "chairlift"}, buf=None)
-    real = next(x.id for x in hochzeiger.model.lifts.values() if x.source is not None)
+    real = next(x.id for x in hochzeiger.model.lifts.values() if x.sources)
     call(session=hochzeiger, method="delete_object", args={"object_id": real}, buf=None)
     text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
     m = hochzeiger.model
-    sources = [o.source for o in m.slopes.values()] + [o.source for o in m.lifts.values()]
-    n_real = sum(o is not None for o in sources)
+    n_real = sum(len(o.sources) for o in m.slopes.values()) + sum(len(o.sources) for o in m.lifts.values())
     assert m.deleted, "the deleted real lift's imported line is part of the summary"
-    assert any(x.source is None for x in m.lifts.values()), "the placed lift has no imported line"
+    assert any(not x.sources for x in m.lifts.values()), "the placed lift has no imported line"
     # The file stores every map by sorted id, the order the summary reads it in.
     slopes = [m.slopes[k] for k in sorted(m.slopes)]
     lifts = [m.lifts[k] for k in sorted(m.lifts)]
     expected = [
         *(np.asarray([[m.nodes[k].lon, m.nodes[k].lat]]) for k in sorted(m.nodes)),
-        *(line for s in slopes for line in (s.coords[:, :2], s.sketch, *_own_source(obj=s.source))),
-        *(line for x in lifts for line in (m.lonlats(ids=(x.bottom, x.top)), *_own_source(obj=x.source))),
+        *(line for s in slopes for line in (s.coords[:, :2], s.sketch, *(src.line for src in s.sources))),
+        *(line for x in lifts for line in (m.lonlats(ids=(x.bottom, x.top)), *(src.line for src in x.sources))),
         *(d.source.line for d in m.deleted),
     ]
     assert len(expected) == len(m.nodes) + 2 * len(m.slopes) + len(m.lifts) + n_real + len(m.deleted)
@@ -478,15 +474,6 @@ def test_a_design_summary_holds_the_resorts_and_every_stored_line_before_any_ter
         buf=None,
     )
     assert out.value == {"resort_ids": list(m.resort_ids), "lines": [ll(a=line) for line in expected]}
-
-
-def _own_source(*, obj: Source | None) -> list[F64]:
-    if obj is None:
-        return []
-    elif isinstance(obj, Source):
-        return [obj.line]
-    else:
-        assert_never(obj)
 
 
 @pytest.mark.parametrize(
@@ -836,6 +823,9 @@ def test_real_objects_keep_their_published_difficulty_and_capacity(hochzeiger: S
     assert all(x["class"].text == mapped[x["source_id"].text].value and x["class_set"] for x in slopes)
     assert all(x["stats"]["capacity"].num == round(published[x["source_id"].text]) for x in lifts)
     assert all(x["capacity_basis"].text == CapacityBasis.SET.value for x in lifts)
+    # A published capacity spaces a real circulating lift's carriers so they carry exactly it.
+    for x in (y for y in lifts if not y["stats"]["carrier_spacing"].is_null):
+        _assert_carriers_deliver(s=hochzeiger, lift=x)
 
 
 def test_a_derived_capacity_is_rounded_to_100_and_a_published_one_stays_as_given(hochzeiger: Session) -> None:
@@ -865,7 +855,13 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
     out = call(
         session=hochzeiger,
         method="edit",
-        args={"object_id": slope["id"].text, "name": "Testpiste", "difficulty": other, "capacity": None},
+        args={
+            "object_id": slope["id"].text,
+            "name": "Testpiste",
+            "difficulty": other,
+            "capacity": None,
+            "rides_down": None,
+        },
         buf=None,
     )
     edited = next(x for x in out["state"]["slopes"] if x["id"].text == slope["id"].text)
@@ -876,7 +872,13 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
     out = call(
         session=hochzeiger,
         method="edit",
-        args={"object_id": lift["id"].text, "name": lift["name"].text, "difficulty": None, "capacity": 1234},
+        args={
+            "object_id": lift["id"].text,
+            "name": lift["name"].text,
+            "difficulty": None,
+            "capacity": 1234,
+            "rides_down": None,
+        },
         buf=None,
     )
     assert next(x for x in out["state"]["lifts"] if x["id"].text == lift["id"].text)["stats"]["capacity"].num == 1234
@@ -910,6 +912,102 @@ def test_a_drag_back_onto_its_place_and_a_retype_to_the_same_type_keep_published
     assert (hochzeiger.model.lifts[lid].capacity, hochzeiger.model.lifts[lid].occupancy) == (x.capacity, x.occupancy)
 
 
+def _edit_down(*, s: Session, lid: str, name: str | None, rides_down: bool | None) -> J:
+    """One edit of a lift's name and riding down, its capacity left as it is."""
+    args: dict[str, Json] = {
+        "object_id": lid,
+        "name": name,
+        "difficulty": None,
+        "capacity": None,
+        "rides_down": rides_down,
+    }
+    return call(session=s, method="edit", args=args, buf=None)
+
+
+def _rides_down(*, s: Session, lid: str) -> int:
+    """How many rides down of one lift the resort graph holds."""
+    g = s.der().graph
+    return sum(k == EdgeKind.LIFT_DOWN and e == lid for k, e in zip(g.edge_kind, g.edge_entity, strict=True))
+
+
+def _first_of(*, s: Session, lift_type: LiftType) -> str:
+    return next(k for k, x in sorted(s.model.lifts.items()) if x.lift_type == lift_type)
+
+
+def test_a_lift_rides_down_as_its_type_does_until_edit_sets_it_and_only_a_retype_resets_it(
+    hochzeiger: Session,
+) -> None:
+    """Owner rule: unset, a gondola and an aerial tram ride both ways and a chairlift and a surface lift up only.
+
+    A riding down set with Edit holds through a rename and a station drag, unlike a set capacity, until a type change.
+    """
+    two_way = {LiftType.GONDOLA, LiftType.AERIAL_TRAM}
+    for lift in state(s=hochzeiger)["lifts"]:
+        lift_type = LiftType(lift["type"].text)
+        assert lift["rides_down"].value is (lift_type in two_way), lift["name"].text
+        assert lift["can_ride_down"].value is (lift_type != LiftType.SURFACE_LIFT)
+        assert _rides_down(s=hochzeiger, lid=lift["id"].text) == int(lift_type in two_way)
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.CHAIRLIFT)
+    out = _edit_down(s=hochzeiger, lid=lid, name=None, rides_down=True)
+    assert next(x for x in out["state"]["lifts"] if x["id"].text == lid)["rides_down"].value is True
+    assert (hochzeiger.model.lifts[lid].rides_down, _rides_down(s=hochzeiger, lid=lid)) == (True, 1)
+    assert "state" in _edit_down(s=hochzeiger, lid=lid, name="Talbahn", rides_down=None)
+    top = hochzeiger.model.nodes[hochzeiger.model.lifts[lid].top]
+    moved = call(
+        session=hochzeiger,
+        method="move_node",
+        args={"node_id": hochzeiger.model.lifts[lid].top, "to": [top.lon + 0.0002, top.lat]},
+        buf=None,
+    )
+    assert "state" in moved, moved.value
+    assert (hochzeiger.model.lifts[lid].rides_down, _rides_down(s=hochzeiger, lid=lid)) == (True, 1)
+    for lift_type, down in ((LiftType.GONDOLA, 1), (LiftType.CHAIRLIFT, 0)):
+        out = call(
+            session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": lift_type.value}, buf=None
+        )
+        assert "state" in out, out.value
+        assert (hochzeiger.model.lifts[lid].rides_down, _rides_down(s=hochzeiger, lid=lid)) == (None, down)
+
+
+def test_a_set_riding_down_is_saved_and_loaded(hochzeiger: Session) -> None:
+    """A gondola set not to ride down stays so through a save and a load; an unset lift saves null."""
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.GONDOLA)
+    assert "state" in _edit_down(s=hochzeiger, lid=lid, name=None, rides_down=False)
+    assert _rides_down(s=hochzeiger, lid=lid) == 0
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    doc = json_obj(value=load_json(text=text), where="project")
+    lifts = json_obj(value=doc["lifts"], where="project.lifts")
+    saved = {k: json_obj(value=v, where=k)["rides_down"] for k, v in lifts.items()}
+    assert saved == {**dict.fromkeys(lifts), lid: False}
+    before = state(s=hochzeiger)["lifts"].value
+    assert "state" in _reload(s=hochzeiger, doc=doc)
+    assert (hochzeiger.model.lifts[lid].rides_down, _rides_down(s=hochzeiger, lid=lid)) == (False, 0)
+    assert state(s=hochzeiger)["lifts"].value == before
+
+
+@pytest.mark.parametrize("rides_down", [True, False])
+def test_a_surface_lift_never_rides_down_so_setting_it_is_refused_while_the_new_name_is_kept(
+    *, hochzeiger: Session, rides_down: bool
+) -> None:
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.SURFACE_LIFT)
+    out = _edit_down(s=hochzeiger, lid=lid, name="Schlepper", rides_down=rides_down)
+    assert out["refused"]["reason"].text == RefusalReason.NEVER_RIDES_DOWN.value
+    assert next(x for x in out["state"]["lifts"] if x["id"].text == lid)["name"].text == "Schlepper"
+    assert (hochzeiger.model.lifts[lid].rides_down, _rides_down(s=hochzeiger, lid=lid)) == (None, 0)
+
+
+@pytest.mark.parametrize(("lift_type", "value"), [(LiftType.SURFACE_LIFT, True), (LiftType.CHAIRLIFT, "yes")])
+def test_a_project_riding_down_of_a_surface_lift_or_no_boolean_is_a_contract_error(
+    hochzeiger: Session, lift_type: LiftType, value: Json
+) -> None:
+    lid = _first_of(s=hochzeiger, lift_type=lift_type)
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    doc = json_obj(value=load_json(text=text), where="project")
+    json_obj(value=json_obj(value=doc["lifts"], where="project.lifts")[lid], where=lid)["rides_down"] = value
+    with pytest.raises(ContractError):
+        _reload(s=hochzeiger, doc=doc)
+
+
 def test_a_built_lift_and_its_candidate_check_measure_one_station_to_station_length(hochzeiger: Session) -> None:
     """Regression: the build measured in the bottom station's frame and candidate checks in the lasso frame."""
     frame = LocalFrame(lon0=10.7, lat0=47.0)  # a planning frame away from the stations
@@ -921,8 +1019,8 @@ def test_a_built_lift_and_its_candidate_check_measure_one_station_to_station_len
         assert lines.length.item(0) == pytest.approx(pair, rel=1e-12, abs=1e-9), lid
 
 
-@pytest.mark.parametrize("capacity", [0, -100, 1234.5])
-def test_a_capacity_that_is_no_whole_positive_number_is_refused_while_the_new_name_is_kept(
+@pytest.mark.parametrize("capacity", [0, -100, 1234.5, 100_000])
+def test_a_capacity_that_is_no_whole_number_within_its_types_range_is_refused_while_the_new_name_is_kept(
     hochzeiger: Session, capacity: float
 ) -> None:
     """Regression: a rename typed together with an invalid capacity was lost with the refused capacity."""
@@ -932,13 +1030,98 @@ def test_a_capacity_that_is_no_whole_positive_number_is_refused_while_the_new_na
     out = call(
         session=hochzeiger,
         method="edit",
-        args={"object_id": lid, "name": "Renamed lift", "difficulty": None, "capacity": capacity},
+        args={"object_id": lid, "name": "Renamed lift", "difficulty": None, "capacity": capacity, "rides_down": None},
         buf=None,
     )
     assert out["refused"]["reason"].text == "invalid_capacity"
+    assert out["refused"]["detail"]["greatest"].num == lift["capacity_range"]["greatest"].num
     assert next(x for x in out["state"]["lifts"] if x["id"].text == lid)["name"].text == "Renamed lift"
     assert hochzeiger.model.lifts[lid].name == "Renamed lift"
     assert hochzeiger.model.lifts[lid].capacity == held
+
+
+def _set_capacity(*, s: Session, lid: str, capacity: float) -> J:
+    """One edit of a lift's capacity alone."""
+    args: dict[str, Json] = {
+        "object_id": lid,
+        "name": None,
+        "difficulty": None,
+        "capacity": capacity,
+        "rides_down": None,
+    }
+    return call(session=s, method="edit", args=args, buf=None)
+
+
+def _lift_of(*, out: J, lid: str) -> J:
+    return next(x for x in out["state"]["lifts"] if x["id"].text == lid)
+
+
+def _assert_carriers_deliver(*, s: Session, lift: J) -> None:
+    """The carriers hang as far apart as carries exactly the capacity shown: d = 3600 v n / Q, to its rounding."""
+    info = s.der().lifts[lift["id"].text]
+    stats = lift["stats"]
+    delivered = 3600.0 * info.speed * stats["persons"].num / stats["carrier_spacing"].num
+    assert delivered == pytest.approx(stats["capacity"].num, rel=0.051 / stats["carrier_spacing"].num)
+
+
+@pytest.mark.parametrize("lift_type", [LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA])
+def test_a_capacity_set_within_its_types_range_is_the_capacity_its_carriers_deliver(
+    hochzeiger: Session, lift_type: LiftType
+) -> None:
+    """Regression: the edit showed a set capacity the details did not; now the set capacity spaces the carriers.
+
+    Every value from the type's least to its greatest capacity is set and shown as set, its carriers spaced to carry it,
+    and the simulator circulates as many carriers as that spacing gives; one above the greatest is refused unchanged.
+    """
+    lid = _first_of(s=hochzeiger, lift_type=lift_type)
+    span = hochzeiger.rules.lifts[lift_type].capacity
+    least, greatest = math.ceil(span.p1), math.floor(span.p99)
+    for capacity in (least, (least + greatest) // 2, greatest):
+        lift = _lift_of(out=_set_capacity(s=hochzeiger, lid=lid, capacity=capacity), lid=lid)
+        assert lift["capacity_range"].value == {"least": least, "greatest": greatest}
+        assert (lift["stats"]["capacity"].num, lift["capacity_basis"].text) == (capacity, CapacityBasis.SET.value)
+        _assert_carriers_deliver(s=hochzeiger, lift=lift)
+    rope = call(session=hochzeiger, method="ski_signs", args={}, buf=None)["ropes"][lid]
+    spacing = hochzeiger.der().lifts[lid].carrier_spacing
+    assert isinstance(spacing, float)
+    assert rope["carrier_count"].num == max(1, math.floor(2.0 * hochzeiger.der().lifts[lid].geo.length / spacing + 0.5))
+    before = state(s=hochzeiger)
+    assert rope["seats"].num == next(x for x in before["lifts"] if x["id"].text == lid)["stats"]["persons"].num
+    out = _set_capacity(s=hochzeiger, lid=lid, capacity=greatest + 1)
+    assert out["refused"]["reason"].text == RefusalReason.INVALID_CAPACITY.value
+    assert (out["refused"]["detail"]["least"].num, out["refused"]["detail"]["greatest"].num) == (least, greatest)
+    assert state(s=hochzeiger).value == before.value
+
+
+def test_an_aerial_tram_carries_its_cabins_by_its_length_and_has_no_capacity_to_set(hochzeiger: Session) -> None:
+    """An aerial tram's 100-person cabins leave once per ride plus dwell; an edit that sets its capacity is refused."""
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.CHAIRLIFT)
+    out = call(session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": "aerial_tram"}, buf=None)
+    tram = _lift_of(out=out, lid=lid)
+    assert tram["capacity_range"].is_null
+    assert tram["stats"]["carrier_spacing"].is_null
+    assert tram["stats"]["persons"].num == CARRIER_PERSONS[LiftType.AERIAL_TRAM]
+    assert_type_capacity(s=hochzeiger, lift=tram)
+    before = state(s=hochzeiger).value
+    out = _set_capacity(s=hochzeiger, lid=lid, capacity=tram["stats"]["capacity"].num)
+    assert out["refused"]["reason"].text == RefusalReason.TRAM_CAPACITY.value
+    assert "state" not in out
+    assert state(s=hochzeiger).value == before
+    assert hochzeiger.model.lifts[lid].capacity is None
+
+
+def test_a_set_capacity_and_its_carrier_spacing_are_saved_and_loaded(hochzeiger: Session) -> None:
+    """A gondola's set capacity comes back from a save and a load with the same carriers."""
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.GONDOLA)
+    greatest = math.floor(hochzeiger.rules.lifts[LiftType.GONDOLA].capacity.p99)
+    set_lift = _lift_of(out=_set_capacity(s=hochzeiger, lid=lid, capacity=greatest), lid=lid)
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    doc = json_obj(value=load_json(text=text), where="project")
+    saved = json_obj(value=json_obj(value=doc["lifts"], where="project.lifts")[lid], where=lid)
+    assert saved["capacity"] == greatest
+    loaded = _lift_of(out=_reload(s=hochzeiger, doc=doc), lid=lid)
+    assert loaded["stats"].value == set_lift["stats"].value
+    assert loaded["capacity_basis"].text == CapacityBasis.SET.value
 
 
 def test_discarding_a_proposal_drops_it_and_the_proposals_built_on_it(rules_text: str) -> None:
@@ -1124,7 +1307,7 @@ def test_a_rename_keeps_the_derivation_and_changes_only_the_name(hochzeiger: Ses
         out = call(
             session=hochzeiger,
             method="edit",
-            args={"object_id": oid, "name": "Umbenannt", "difficulty": None, "capacity": None},
+            args={"object_id": oid, "name": "Umbenannt", "difficulty": None, "capacity": None, "rides_down": None},
             buf=None,
         )
         assert hochzeiger.der().graph is derived.graph
@@ -1186,7 +1369,7 @@ def test_a_slight_drag_keeps_blue_on_a_real_run_steeper_than_blues_cap(fresh: "C
     steep_blue = [
         k
         for k, x in sorted(probe.model.slopes.items())
-        if x.source is not None and x.difficulty == RunClass.BLUE and probe.der().slopes[k].m.steep300 > cap
+        if x.sources and x.difficulty == RunClass.BLUE and probe.der().slopes[k].m.steep300 > cap
     ]
     assert steep_blue
     applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in steep_blue]
@@ -1196,7 +1379,7 @@ def test_a_slight_drag_keeps_blue_on_a_real_run_steeper_than_blues_cap(fresh: "C
 def test_a_slight_drag_keeps_red_on_a_real_red_run(fresh: "Callable[[], Session]") -> None:
     """Regression: the re-route of a slight drag took the class whose line followed the old one most closely."""
     s = fresh()
-    red = [k for k, x in sorted(s.model.slopes.items()) if x.source is not None and x.difficulty == RunClass.RED]
+    red = [k for k, x in sorted(s.model.slopes.items()) if x.sources and x.difficulty == RunClass.RED]
     assert red
     applied = [_slight_drag_keeps(s=fresh(), sid=sid) for sid in red]
     assert any(applied)
@@ -1212,7 +1395,7 @@ def test_a_drag_re_routes_a_slope_as_its_own_class_and_never_steeper_than_it(fre
     sid = next(
         k
         for k, x in sorted(s.model.slopes.items())
-        if x.source is not None and x.difficulty == black and s.der().slopes[k].m.steep300 < s.rules.classify300[0]
+        if x.sources and x.difficulty == black and s.der().slopes[k].m.steep300 < s.rules.classify300[0]
     )
     out = _dragged(s=s, node_id=s.model.slopes[sid].nodes[-1], east_m=0.0, north_m=-10.0)
     assert "state" in out, out.value
@@ -1314,6 +1497,18 @@ def test_a_project_capacity_or_occupancy_that_is_not_positive_is_a_contract_erro
         _reload(s=hochzeiger, doc=doc)
 
 
+def test_a_project_capacity_on_a_placed_aerial_tram_is_a_contract_error(hochzeiger: Session) -> None:
+    """No edit sets an aerial tram's capacity, which follows from its length, so a placed tram's file holds none."""
+    a, b = two_points(s=hochzeiger, dy=0.012)
+    placed = call(session=hochzeiger, method="place_lift", args={"a": b, "b": a, "type": "aerial_tram"}, buf=None)
+    text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
+    doc = json_obj(value=load_json(text=text), where="project")
+    lifts = json_obj(value=doc["lifts"], where="project.lifts")
+    json_obj(value=lifts[placed["lift_id"].text], where="project.lifts.tram")["capacity"] = 1200.0
+    with pytest.raises(ContractError, match="aerial tram"):
+        _reload(s=hochzeiger, doc=doc)
+
+
 @pytest.mark.parametrize("new_id", ["x1", "s²", "s999999"])
 def test_a_project_slope_id_without_its_prefix_and_number_or_above_its_counter_is_a_contract_error(
     hochzeiger: Session, new_id: str
@@ -1352,22 +1547,22 @@ def test_an_unpublished_capacity_is_estimated_from_the_lifts_published_carriers(
     """Regression: an unpublished capacity was sized from the flow its runs carry (Zeblasbahn, 6-seat: 3,905 p/h).
 
     A chairlift or gondola carries 3600 n / (a + b n) with its published occupancy n, an aerial tram one cabin of n
-    per cycle, and a surface lift or funicular its type's median.
+    per cycle, and a surface lift its type's median.
     """
     s = hidden_session(rules_text=rules_text)
     occupancy = {x.source_id: x.occupancy for x in validate(geojson=load_area(name="hochzeiger")).lifts}
     lifts = {x["id"].text: x for x in state(s=s)["lifts"]}
     assert lifts
     for lid, x in s.model.lifts.items():
-        assert x.source is not None
+        (source,) = x.sources
         assert x.capacity is None
-        n = occupancy[x.source.id]
+        n = occupancy[source.id]
         if n > 0:
             assert x.occupancy == n
             carriers = n
         elif n == 0:
             assert x.occupancy is None
-            carriers = s.rules.lifts[x.lift_type].occupancy.p50
+            carriers = CARRIER_PERSONS[x.lift_type]
         else:
             msg = f"unreachable: published occupancy {n}"
             raise ValueError(msg)
@@ -1561,12 +1756,13 @@ def _with_lift_beside(*, s: Session, doc: dict[str, Json], mid: NDArray[np.float
     lifts[lift_id] = {
         "name": None,
         "placeholder": False,
-        "source": None,
+        "sources": [],
         "type": "chairlift",
         "bottom": node_id,
         "top": top_id,
         "capacity": None,
         "occupancy": None,
+        "rides_down": None,
     }
     counters["node"], counters["lift"] = (
         int(json_num(value=counters["node"], where="node")) + 1,
@@ -1763,7 +1959,7 @@ def test_proposals_survive_an_edit_that_touches_nothing_they_attach_to(hochzeige
     out = call(
         session=s,
         method="edit",
-        args={"object_id": sid, "name": "Kept", "difficulty": None, "capacity": None},
+        args={"object_id": sid, "name": "Kept", "difficulty": None, "capacity": None, "rides_down": None},
         buf=None,
     )
     assert "state" in out
@@ -1772,6 +1968,23 @@ def test_proposals_survive_an_edit_that_touches_nothing_they_attach_to(hochzeige
     out = call(session=s, method="place_lift", args={"a": a, "b": b, "type": "chairlift"}, buf=None)
     assert "state" in out
     assert [p.id for p in s.proposals] == ["p1", "p2", "p3"]
+
+
+def test_an_accept_leaves_open_proposals_on_the_nodes_its_crossing_merged_theirs_into(hochzeiger: Session) -> None:
+    """Regression: an accept's crossing merged a design node into another, and the later proposals kept naming it.
+
+    Accepting one of them then built a lift on a node the design no longer held, a crash; they follow the node it was
+    merged into, and one naming a node removed without a successor closes with the proposals built on it.
+    """
+    s = hochzeiger
+    bottom, top = _held_proposals(s=s)
+    other = min(set(s.model.nodes) - {bottom, top})
+    after = replace(s.model, nodes=frozen_map(d={k: n for k, n in s.model.nodes.items() if k != bottom}))
+    kept = still_open(proposals=s.proposals, renames={bottom: other}, after=after, accepted={})
+    assert [p.id for p in kept] == ["p1", "p2", "p3"]
+    assert (kept[0].lifts[0].bottom, kept[0].lifts[0].top) == (other, top)
+    lost = still_open(proposals=s.proposals, renames={}, after=after, accepted={})
+    assert [p.id for p in lost] == ["p3"]
 
 
 def test_an_edit_that_discards_proposals_asks_first_and_undo_brings_them_back(hochzeiger: Session) -> None:
@@ -1885,7 +2098,7 @@ def test_a_saved_design_rebuilds_on_an_empty_map_with_its_names_and_counters_and
     call(
         session=s,
         method="edit",
-        args={"object_id": lid, "name": "Saved lift", "difficulty": None, "capacity": 1234},
+        args={"object_id": lid, "name": "Saved lift", "difficulty": None, "capacity": 1234, "rides_down": None},
         buf=None,
     )
     before = state(s=s)
@@ -1928,7 +2141,10 @@ def test_a_set_capacity_is_sent_unchanged_and_an_estimate_in_whole_hundreds(hoch
     s = hochzeiger
     lid = min(s.model.lifts)
     call(
-        session=s, method="edit", args={"object_id": lid, "name": "Set", "difficulty": None, "capacity": 1234}, buf=None
+        session=s,
+        method="edit",
+        args={"object_id": lid, "name": "Set", "difficulty": None, "capacity": 1234, "rides_down": None},
+        buf=None,
     )
     lifts = {x["id"].text: x for x in state(s=s)["lifts"]}
     assert lifts[lid]["stats"]["capacity"].num == 1234
@@ -1950,9 +2166,9 @@ def test_an_imported_run_keeps_its_mapped_vertices_as_its_source_line(hochzeiger
         for f in features
         if f["properties"]["kind"] == "run"
     }
-    real = [x for x in hochzeiger.model.slopes.values() if x.source is not None]
+    real = [x for x in hochzeiger.model.slopes.values() if x.sources]
     assert real
-    assert all(np.ascontiguousarray(x.source.line).tobytes() in mapped for x in real if x.source is not None)
+    assert all(np.ascontiguousarray(src.line).tobytes() in mapped for x in real for src in x.sources)
     assert all(skied_as_mapped(slope=x, rules=hochzeiger.rules) for x in real)
 
 
@@ -1969,3 +2185,100 @@ def test_a_slopes_segments_between_its_chain_nodes_add_up_to_the_slope(fresh: "C
         assert sum(g.m.length for g in info.segments) == pytest.approx(info.m.length, rel=1e-12)
         assert sum(g.m.drop for g in info.segments) == pytest.approx(info.m.drop, abs=1e-9)
         assert {g["class"].value for g in x["segments"]} <= {"blue", "red", "black"}
+
+
+def _place(*, lonlat: tuple[float, float]) -> tuple[float, float]:
+    """A position as the state message writes it."""
+    return round(lonlat[0], COORD_DECIMALS), round(lonlat[1], COORD_DECIMALS)
+
+
+def _directed_walks(*, s: Session) -> set[tuple[tuple[float, float], tuple[float, float]]]:
+    """Every way a walk of the state leads, as the positions it leads from and to."""
+    out: set[tuple[tuple[float, float], tuple[float, float]]] = set()
+    for x in state(s=s)["hub_links"]:
+        a = _place(lonlat=(x["a_lonlat"][0].num, x["a_lonlat"][1].num))
+        b = _place(lonlat=(x["b_lonlat"][0].num, x["b_lonlat"][1].num))
+        out.add((a, b))
+        both = x["both_ways"].value is True
+        if both:
+            out.add((b, a))
+        elif not both:
+            pass  # a walk downhill only leads one way
+        else:
+            assert_never(both)
+    return out
+
+
+def _fresh_links(*, s: Session) -> set[tuple[str, str, bool]]:
+    """The walks a graph built from scratch on the session's design holds, by their node ids."""
+    g = build_graph(model=s.model, window=s.win(), rules=s.rules)
+    return {(g.node_ids[a], g.node_ids[b], both) for a, b, both in g.hub_links}
+
+
+def _state_links(*, s: Session) -> set[tuple[str, str, bool]]:
+    return {(x["a"].text, x["b"].text, x["both_ways"].value is True) for x in state(s=s)["hub_links"]}
+
+
+def test_walks_follow_a_dragged_node_at_once(hochzeiger: Session) -> None:
+    """Walks are never edited: every move builds them anew, so each one ends where its nodes stand now."""
+    s = hochzeiger
+    stations = {n for x in s.model.lifts.values() for n in (x.bottom, x.top)}
+    walked = sorted({x[k].text for x in state(s=s)["hub_links"] for k in ("a", "b")} & stations)
+    assert walked
+    step = 0.6 * s.rules.hubs.merge_m / METRES_PER_DEG  # off its place, onto no other node
+    for node_id in walked:
+        old = s.model.nodes[node_id]
+        to = [old.lon + step / math.cos(math.radians(old.lat)), old.lat]
+        out = call(session=s, method="move_node", args={"node_id": node_id, "to": to}, buf=None)
+        moved = "state" in out and node_id in s.model.nodes
+        if moved:
+            assert _state_links(s=s) == _fresh_links(s=s)
+            places = {_place(lonlat=(n.lon, n.lat)) for n in s.model.nodes.values()}
+            assert {end for walk in _directed_walks(s=s) for end in walk} <= places
+            assert _place(lonlat=(old.lon, old.lat)) not in places
+            return
+        elif not moved:
+            pass  # a station that cannot move there stays, and the next one is dragged
+        else:
+            assert_never(moved)
+    pytest.fail("no lift station with a walk could be dragged")
+
+
+def test_walks_come_with_a_placed_lift_at_once(hochzeiger: Session) -> None:
+    """A lift placed where a real one stood gets that lift's walks to the slopes around its stations at once."""
+    s = hochzeiger
+    eps = s.rules.hubs.level_eps_m
+    users = Counter(n for x in s.model.lifts.values() for n in (x.bottom, x.top))
+    before = _directed_walks(s=s)
+    heights = {_place(lonlat=(n.lon, n.lat)): n.z for n in s.model.nodes.values()}
+    station_places = {_place(lonlat=(s.model.nodes[n].lon, s.model.nodes[n].lat)) for n in users}
+    alone = [x for x in sorted(s.model.lifts.values(), key=lambda x: x.id) if users[x.bottom] == users[x.top] == 1]
+    for lift in alone:
+        bottom, top = s.model.nodes[lift.bottom], s.model.nodes[lift.top]
+        own = {_place(lonlat=(bottom.lon, bottom.lat)), _place(lonlat=(top.lon, top.lat))}
+        # The rule walks between its stations and slope nodes: the other end no station, no way climbing.
+        walked = {
+            (a, b)
+            for a, b in before
+            if {a, b} & own and not ({a, b} - own) & station_places and heights[b] <= heights[a] + eps
+        }
+        deleted = bool(walked) and "state" in call(
+            session=s, method="delete_object", args={"object_id": lift.id}, buf=None
+        )
+        placed = deleted and "state" in call(
+            session=s,
+            method="place_lift",
+            args={"a": [bottom.lon, bottom.lat], "b": [top.lon, top.lat], "type": lift.lift_type.value},
+            buf=None,
+        )
+        if placed:
+            assert walked <= _directed_walks(s=s)
+            assert _state_links(s=s) == _fresh_links(s=s)
+            return
+        elif deleted:
+            call(session=s, method="undo", args={}, buf=None)
+        elif not deleted:
+            pass  # a lift without such walks stays as it is
+        else:
+            assert_never(deleted)
+    pytest.fail("no real lift with walks to the slopes around it could be placed again")

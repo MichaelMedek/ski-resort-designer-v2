@@ -1,21 +1,34 @@
 # Copyright (c) 2026 Michael Medek
-"""Earthwork: the excavation a piste needs beyond its class's cut limit (the original app's belt model).
+"""Earthwork: the excavation beyond the cut limit (the original app's belt model), and the graded surface drawn.
 
 A level piste whose centreline stays on the terrain cuts its inner edge and fills its outer edge by c W / 200; where the
-terrain allows less than the class's narrowest piste, building that piste cuts deeper than the limit.
+terrain allows less than the class's narrowest piste, building that piste cuts deeper than the limit. Drawn, the belt's
+cut and fill banks run out at the norm bank slope until they meet the terrain, as the ski simulator draws every piste
+and station platform; the drawing judges nothing.
 """
 
-from collections.abc import Sequence
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from functools import partial
 
 import numpy as np
 from numpy.typing import NDArray
 
-from skicore.constants import PERCENT, STEEP_SHORT_M, WIDTH_BAND, WidthBand
-from skicore.geo import F64
+from skicore.constants import (
+    BANK_BATCH_STEPS,
+    BANK_SLOPE,
+    PERCENT,
+    STEEP_SHORT_M,
+    TOE_PRECISION_M,
+    WIDTH_BAND,
+    WidthBand,
+)
+from skicore.geo import F64, TINY, LocalFrame, frame_for
 from skicore.kinds import RunClass
-from skicore.polyline import LineMeasure
+from skicore.polyline import LineMeasure, drape
 from skicore.rules import Rules
+from skicore.terrain import DemWindow
 from skicore.width import HALVES, cut_limit, slope_width
 
 
@@ -145,9 +158,6 @@ def longest_unrealistic(*, m: LineMeasure, run_class: RunClass, rules: Rules) ->
         m: The measured line.
         run_class: The class the line is a run of.
         rules: The planner rules.
-
-    Returns:
-        The length of the longest run of consecutive segments whose both ends are unrealistic.
     """
     bad = _unrealistic(m=m, run_class=run_class, rules=rules)
     on = bad[1:] & bad[:-1]
@@ -165,3 +175,180 @@ def buildable(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
     no piste is built across.
     """
     return longest_unrealistic(m=m, run_class=run_class, rules=rules) <= STEEP_SHORT_M
+
+
+# --- the graded surface the ski simulator draws ---------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Rays:
+    """Banks to search: where each starts on the edge of a level belt, the way it runs out and the belt's height."""
+
+    start: F64  # (k, 2) in the frame, m
+    out: F64  # (k, 2) unit directions
+    level: F64  # (k,) m
+
+    def take(self, *, rows: NDArray[np.intp]) -> "Rays":
+        """The rays of the given rows."""
+        return Rays(start=self.start[rows], out=self.out[rows], level=self.level[rows])
+
+
+def _across(*, xy: F64) -> tuple[F64, F64]:
+    """The unit tangent and left normal at each vertex, the tangent bisecting the segments in and out of it.
+
+    Bisected normals of neighbouring vertices never cross on the line, so the graded rows close without a gap.
+    """
+    d = np.diff(xy, axis=0)
+    u = d / np.maximum(np.hypot(d[:, 0], d[:, 1]), TINY)[:, None]
+    t = np.vstack((u[:1], u[:-1] + u[1:], u[-1:]))
+    t /= np.maximum(np.hypot(t[:, 0], t[:, 1]), TINY)[:, None]
+    return t, np.column_stack((-t[:, 1], t[:, 0]))
+
+
+def _beyond(*, window: DemWindow, frame: LocalFrame, rays: Rays, rise: F64, u: F64) -> F64:
+    """How far the terrain lies beyond each bank at its distances u out from its start, m; NaN on unknown terrain.
+
+    Args:
+        window: The loaded terrain.
+        frame: The local frame of the points.
+        rays: The banks.
+        rise: Each bank's rise per metre, its sign telling a cut from a fill.
+        u: (k, j) distances out per bank, m.
+    """
+    pts = rays.start[:, None, :] + rays.out[:, None, :] * u[:, :, None]
+    terrain = drape(frame=frame, window=window, xy=pts.reshape(-1, 2)).reshape(u.shape)
+    return np.asarray(np.sign(rise[:, None]) * (terrain - rays.level[:, None]) - BANK_SLOPE * u)
+
+
+def _meeting(*, g: F64, step: float, done: int) -> tuple[NDArray[np.bool_], F64, NDArray[np.bool_]]:
+    """Which banks meet the terrain or its end within a batch, how far out they were last beyond it, and where it.
+
+    A bank that met the terrain itself meets it within one step beyond that distance, m; one that met the end of the
+    loaded terrain ends there.
+
+    Args:
+        g: Per bank how far the terrain lies beyond it at the batch's samples, the last sample before them first.
+        step: The distance between two samples, m.
+        done: The samples searched before the batch.
+    """
+    ends = ~(g[:, 1:] > 0)
+    j = np.argmax(ends, axis=1)
+    met = np.isfinite(g[np.arange(len(g)), j + 1])
+    return np.asarray(ends.any(axis=1), dtype=np.bool_), np.asarray(step * (done + j), dtype=np.float64), met
+
+
+def _toe(*, beyond_at: Callable[[F64], F64], below: F64, step: float) -> F64:
+    """Where each bank meets the terrain within the step beyond its last distance below it, to the rows' precision.
+
+    The meeting is bisected, the bank starting on the terrain's far side and ending on or under it.
+
+    Args:
+        beyond_at: How far the terrain lies beyond each bank at (k, 1) distances out, m.
+        below: The last distance out at which each bank has not met the terrain, m.
+        step: The distance between two samples, m.
+    """
+    lo, hi = below.copy(), below + step
+    for _ in range(math.ceil(math.log2(step / TOE_PRECISION_M))):
+        mid = (lo + hi) / 2
+        beyond = beyond_at(mid[:, None])[:, 0] > 0
+        lo, hi = np.where(beyond, mid, lo), np.where(beyond, hi, mid)
+    return np.asarray((lo + hi) / 2)
+
+
+def bank_reach(*, window: DemWindow, frame: LocalFrame, rays: Rays, fills: bool, step: float) -> tuple[F64, F64]:
+    """Per ray, how far the bank from the edge of a level belt runs out until it meets the terrain, and its rise.
+
+    A bank rises at the norm slope where the terrain at its start lies above the belt (a cut) and, on a belt that fills,
+    falls at it where the terrain lies below (a fill); it ends where it first meets the terrain, or at its last sample
+    on known terrain where the loaded terrain ends first, so no bank reaches beyond the loaded terrain.
+
+    Args:
+        window: The loaded terrain.
+        frame: The local frame of the points.
+        rays: The banks' starts, directions and belt heights.
+        fills: Whether the belt fills up to itself where the terrain lies below it.
+        step: The distance between two samples, m.
+
+    Returns:
+        The run-out of each bank from its start, m, and its rise per metre: the norm slope for a cut, its negative for a
+        fill, 0 for no bank.
+    """
+    ground = drape(frame=frame, window=window, xy=rays.start)
+    rise = np.zeros(len(ground))
+    rise[ground > rays.level] = BANK_SLOPE
+    rise[(ground < rays.level) & fills] = -BANK_SLOPE
+    reach = np.zeros(len(ground))
+    met = np.zeros(len(ground), dtype=np.bool_)
+    lead = np.abs(ground - rays.level)
+    todo = np.flatnonzero(rise != 0)
+    done = 0
+    while todo.size > 0:
+        u = step * np.arange(done + 1, done + BANK_BATCH_STEPS + 1, dtype=np.float64)
+        beyond = _beyond(
+            window=window, frame=frame, rays=rays.take(rows=todo), rise=rise[todo], u=np.tile(u, (todo.size, 1))
+        )
+        hit, below, on_terrain = _meeting(g=np.column_stack((lead[todo], beyond)), step=step, done=done)
+        reach[todo[hit]] = below[hit]
+        met[todo[hit]] = on_terrain[hit]
+        lead[todo] = beyond[:, -1]
+        todo = todo[~hit]
+        done += BANK_BATCH_STEPS
+    found = np.flatnonzero(met)
+    beyond_at = partial(_beyond, window=window, frame=frame, rays=rays.take(rows=found), rise=rise[found])
+    reach[found] = _toe(beyond_at=lambda u: beyond_at(u=u), below=reach[found], step=step)
+    return reach, rise
+
+
+def _belt_rays(*, xy: F64, z: F64, half: F64) -> tuple[Rays, F64, F64]:
+    """The banks of a belt: one out from each edge at every vertex, then out along the line from both ends' edges.
+
+    Returns:
+        The rays, left edges first, then right edges, then the left and right edges of the start and the end; and the
+        left and right edges.
+    """
+    tangent, normal = _across(xy=xy)
+    left, right = xy + half[:, None] * normal, xy - half[:, None] * normal
+    ends = [0, -1]
+    rays = Rays(
+        start=np.vstack((left, right, left[ends], right[ends])),
+        out=np.vstack((normal, -normal, -tangent[:1], tangent[-1:], -tangent[:1], tangent[-1:])),
+        level=np.concatenate((z, z, z[ends], z[ends])),
+    )
+    return rays, left, right
+
+
+def graded_rows(*, window: DemWindow, line: F64, half: F64, fills: bool, step: float) -> F64:
+    """The graded surface of a belt level across its line: per vertex its two edges and the toes of its banks.
+
+    The belt lies level across at the line's height over its half width either side; from each edge, and from the
+    edges of both ends along the line, a bank at the norm slope runs out to the terrain (bank_reach); an edge on
+    unknown terrain has none.
+
+    Args:
+        window: The loaded terrain.
+        line: The belt's centre line, (n, 3) lon, lat, z with n >= 2.
+        half: The half width at each vertex, m.
+        fills: Whether the belt fills up to itself where the terrain lies below; a cut under a rope only digs.
+        step: The distance between two samples of a bank, m.
+
+    Returns:
+        (n + 2, 4, 3) rows of lon, lat, z: the start's end bank, one row per vertex, the end's end bank; each row its
+        left toe, left edge, right edge and right toe, looking along the line; an end row's edges are its banks' toes.
+    """
+    frame = frame_for(lonlat=line[:, :2])
+    z = line[:, 2]
+    rays, left, right = _belt_rays(xy=frame.xy_of(lonlat=line), z=z, half=half)
+    reach, rise = bank_reach(window=window, frame=frame, rays=rays, fills=fills, step=step)
+    toes = np.column_stack((frame.lonlat_of(xy=rays.start + reach[:, None] * rays.out), rays.level + rise * reach))
+    edges = [np.column_stack((frame.lonlat_of(xy=edge), z)) for edge in (left, right)]
+    return _assembled(toes=toes, edges=edges)
+
+
+def _assembled(*, toes: F64, edges: list[F64]) -> F64:
+    """The rows of graded_rows from the toes of every bank in the order of _belt_rays and the left and right edges."""
+    n = len(edges[0])
+    side_l, side_r, end_l, end_r = toes[:n], toes[n : 2 * n], toes[2 * n : 2 * n + 2], toes[2 * n + 2 :]
+    body = np.stack((side_l, *edges, side_r), axis=1)
+    first = np.stack((side_l[0], end_l[0], end_r[0], side_r[0]))
+    last = np.stack((side_l[-1], end_l[1], end_r[1], side_r[-1]))
+    return np.concatenate((first[None], body, last[None]))

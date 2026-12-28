@@ -177,6 +177,8 @@ def _ctx(
             entries={},
             grown={},
             connectors={},
+            pistes={},
+            braids={},
             served_before=runs_serve(pg=pg, frame=frame, model=model, rules=rules),
             anchors=anchors,
             networks=networks,
@@ -211,9 +213,6 @@ def design_black(*, model: Model, window: DemWindow, rules: Rules, cache: Derive
         window: The terrain window.
         rules: The planner rules.
         cache: The session's derivation cache, which holds every slope's measure.
-
-    Returns:
-        The ids of the black runs.
     """
     classes = design_classes(model=model, window=window, rules=rules, cache=cache)
     return frozenset(s for s, c in classes.items() if is_black(run_class=c))

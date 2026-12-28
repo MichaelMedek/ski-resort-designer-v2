@@ -16,7 +16,18 @@ from scipy.spatial import cKDTree
 
 from skicore.constants import COORD_STEP_M
 from skicore.errors import ContractError
-from skicore.geo import F64, Arr, LocalFrame, frame_for, line_shares, lon_scale, orient, project_onto_segments
+from skicore.geo import (
+    F64,
+    Arr,
+    LocalFrame,
+    ball_pairs,
+    frame_for,
+    line_shares,
+    lon_scale,
+    orient,
+    pair_distance,
+    project_onto_segments,
+)
 from skicore.model import Model, Slope
 from skicore.polyline import cumulative_length
 from skicore.terrain import DemWindow, elevation
@@ -103,6 +114,14 @@ class Runs:
         lo, hi = values[self.seg_v[seg]], values[self.seg_v[seg] + 1]
         return np.asarray(np.where((t == 1)[:, None], hi, lo + t[:, None] * (hi - lo)))
 
+    def key_span(self, *, within: float) -> float:
+        """A length longer than any run plus twice the distance given: keys run * span + arc of two runs never meet.
+
+        Args:
+            within: The farthest a key is compared beyond its run, m.
+        """
+        return float(np.max(self.length, initial=0.0)) + 2.0 * within + 1.0
+
     def at_break(self, *, run: Ints, arc: F64) -> Arr:
         """Whether each place lies at a chain node of its run, within the coordinate step the data resolves.
 
@@ -112,7 +131,7 @@ class Runs:
             run: The run of each place.
             arc: Its arc length.
         """
-        span = float(np.max(self.length, initial=0.0)) + 2.0 * COORD_STEP_M + 1.0  # one run's keys never reach the next
+        span = self.key_span(within=COORD_STEP_M)
         keys = np.concatenate(([-np.inf], np.sort(self.brk_run * span + self.arc[self.brk_vertex]), [np.inf]))
         q = run * span + arc
         i = np.searchsorted(keys, q)
@@ -203,6 +222,7 @@ class Search:
     runs: Runs
     frame: LocalFrame
     pad: float
+    nodes: F64  # (n, 2) the nodes' lon/lat
 
 
 def search_of(*, runs: Runs, nodes: F64) -> Search:
@@ -223,7 +243,7 @@ def search_of(*, runs: Runs, nodes: F64) -> Search:
     else:
         msg = "unreachable: a point count is never negative"
         raise ValueError(msg)
-    return Search(runs=runs, frame=frame, pad=frame_pad(frame=frame, lonlat=every))
+    return Search(runs=runs, frame=frame, pad=frame_pad(frame=frame, lonlat=every), nodes=nodes)
 
 
 def _segment_samples(*, search: Search, spacing: float) -> tuple[F64, Ints]:
@@ -235,9 +255,6 @@ def _segment_samples(*, search: Search, spacing: float) -> tuple[F64, Ints]:
     Args:
         search: The runs and their frame.
         spacing: The longest piece, m.
-
-    Returns:
-        The samples' frame coordinates and segments.
     """
     runs, frame = search.runs, search.frame
     a = frame.xy_of(lonlat=runs.lonlat[runs.seg_v])
@@ -258,9 +275,6 @@ def _distinct_pairs(*, point: Ints, seg: Ints, n_seg: int) -> tuple[Ints, Ints]:
         point: The point of each pair.
         seg: The segment of each pair.
         n_seg: The number of segments.
-
-    Returns:
-        The point and the segment of each distinct pair.
     """
     key = np.unique(point.astype(np.int64) * n_seg + seg.astype(np.int64))
     return (key // n_seg).astype(np.intp), (key % n_seg).astype(np.intp)
@@ -331,6 +345,30 @@ def nearest_places(*, search: Search, near: Near, stops: NDArray[np.int64]) -> t
 
 
 @dataclass(frozen=True, eq=False)
+class NodeStops:
+    """Every node beside a run's interior as a stop of it: the node and its nearest place on the run."""
+
+    node: Ints
+    on: Places
+
+
+def node_stops(*, search: Search, merge_m: float) -> NodeStops:
+    """Every node's stop on each run within the merge distance that it is no chain node of, at its nearest place.
+
+    Owner rule: runs that meet join only by a shared node; a node within the merge distance of a run is a stop of it.
+
+    Args:
+        search: The runs, the nodes and their frame.
+        merge_m: The learned merge distance, m.
+    """
+    runs = search.runs
+    chain = runs.brk_node.astype(np.int64) * len(runs.ids) + runs.brk_run
+    near = near_segments(search=search, points=search.nodes, radius=merge_m)
+    node, on, _ = nearest_places(search=search, near=near, stops=chain)
+    return NodeStops(node=node, on=on)
+
+
+@dataclass(frozen=True, eq=False)
 class Crossings:
     """Where two runs cross on the ground between their chain nodes: the place on each run."""
 
@@ -374,24 +412,92 @@ def _meetings(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, Ints, F64, F64
     return g[meet], h[meet], np.clip(t[meet], 0.0, 1.0), np.clip(u[meet], 0.0, 1.0)
 
 
-def crossings(*, search: Search, spacing: float) -> Crossings:
-    """Every place where two runs meet between their chain nodes, once per place.
+def _collinear_cover(*, a: tuple[F64, F64], b: tuple[F64, F64]) -> tuple[Arr, F64, F64]:
+    """Per segment pair whether both lie on one line, and the shares of the first that the second covers there.
 
-    A meeting at a chain node of either run is that node: the runs share it or the node is a stop of the other run (no
-    walk joins two run nodes), so only meetings between the chain nodes of both runs make a crossing.
+    The same exact zero orientation that leaves a collinear overlap out of the meetings finds it, so two lines carried
+    or led along the same vertices coincide exactly there.
 
     Args:
-        search: The runs and their frame.
+        a: The first segments' start and end points, (n, 2) each.
+        b: The second segments' start and end points.
+    """
+    (a0, a1), (b0, b1) = a, b
+    r = a1 - a0
+    rr = np.einsum("ij,ij->i", r, r)
+    line = (orient(p=b0, q=b1, r=a0) == 0) & (orient(p=b0, q=b1, r=a1) == 0) & (rr > 0)
+    s0, s1 = (np.einsum("ij,ij->i", p - a0, r) / np.where(line, rr, 1.0) for p in (b0, b1))
+    return line, np.clip(np.minimum(s0, s1), 0.0, 1.0), np.clip(np.maximum(s0, s1), 0.0, 1.0)
+
+
+def _overlaps(*, search: Search, g: Ints, h: Ints) -> tuple[Ints, F64, F64]:
+    """Where a segment pair lies on one line and overlaps: its run pair and the overlap's arc span on the first run.
+
+    Returns:
+        The pair key (first run * number of runs + second run), and the overlap's lowest and highest arc length.
+    """
+    runs = search.runs
+    xy = search.frame.xy_of(lonlat=runs.lonlat)
+    line, lo, hi = _collinear_cover(
+        a=(xy[runs.seg_v[g]], xy[runs.seg_v[g] + 1]), b=(xy[runs.seg_v[h]], xy[runs.seg_v[h] + 1])
+    )
+    keep = line & (hi > lo)
+    g, h = g[keep], h[keep]
+    arc = runs.arc[:, None]
+    return (
+        np.asarray(runs.seg_run[g] * len(runs.ids) + runs.seg_run[h], dtype=np.intp),
+        runs.along(values=arc, seg=g, t=lo[keep])[:, 0],
+        runs.along(values=arc, seg=g, t=hi[keep])[:, 0],
+    )
+
+
+def _continued(*, runs: Runs, together: tuple[Ints, F64, F64], on_a: Places, on_b: Places) -> Arr:
+    """Per meeting whether its two runs coincide right above it along the first: it continues a meeting above.
+
+    Args:
+        runs: The runs.
+        together: Every overlap's pair key and arc span on the first run.
+        on_a: Each meeting's place on the first run.
+        on_b: Its place on the second run.
+    """
+    pair, lo, hi = together
+    span = runs.key_span(within=COORD_STEP_M)
+    start = pair * span + lo
+    order = np.argsort(start, kind="stable")
+    # The farthest an overlap of the pair reaches among those starting above the meeting: one pair's keys stay apart.
+    keys = np.concatenate(([-np.inf], start[order]))
+    reach = np.concatenate(([-np.inf], np.maximum.accumulate((pair * span + hi)[order])))
+    q = (on_a.run * len(runs.ids) + on_b.run) * span + on_a.arc
+    i = np.searchsorted(keys, q - COORD_STEP_M) - 1
+    return np.asarray(q <= reach[i] + COORD_STEP_M)
+
+
+def crossings(*, search: Search, spacing: float, stops: NodeStops, merge_m: float) -> Crossings:
+    """Every place where two runs meet between their chain nodes and beside no node joining both, once per place.
+
+    A meeting at a chain node of either run is that node, and so is one within the merge distance of a node that is a
+    chain node or a stop of each run but not a node both hold, as a node closer than it is the same node: no second node
+    arises beside it, so no later landing moves a station or an end onto one. A stretch where two lines coincide is one
+    place where they meet, at its upper end along the first run: the touches along it and at its lower end continue
+    that meeting, so no node splits the piste the two share.
+
+    Args:
+        search: The runs, the nodes and their frame.
         spacing: The sample spacing of the segment search, m.
+        stops: The nodes beside the runs' interiors.
+        merge_m: The learned merge distance, m.
 
     Returns:
         The crossings, ordered by run pair and place.
     """
     runs = search.runs
     g, h = _segment_pairs(search=search, spacing=spacing)
+    together = _overlaps(search=search, g=g, h=h)
     g, h, t, u = _meetings(search=search, g=g, h=h)
     on_a, on_b = _places(runs=runs, seg=g, t=t), _places(runs=runs, seg=h, t=u)
     inner = ~runs.at_break(run=on_a.run, arc=on_a.arc) & ~runs.at_break(run=on_b.run, arc=on_b.arc)
+    inner &= ~_beside_node(search=search, places=(on_a, on_b), stops=stops, merge_m=merge_m)
+    inner &= ~_continued(runs=runs, together=together, on_a=on_a, on_b=on_b)
     order = np.flatnonzero(inner)[np.lexsort((on_b.arc[inner], on_a.arc[inner], on_b.run[inner], on_a.run[inner]))]
     on_a, on_b = on_a.take(keep=order), on_b.take(keep=order)
     # One place shows once: a meeting at a vertex appears in both segments beside it, and the coordinates resolve no
@@ -404,6 +510,30 @@ def crossings(*, search: Search, spacing: float) -> Crossings:
         & (np.abs(np.diff(on_b.arc)) <= COORD_STEP_M)
     )
     return Crossings(on_a=on_a.take(keep=~same), on_b=on_b.take(keep=~same))
+
+
+def _beside_node(*, search: Search, places: tuple[Places, Places], stops: NodeStops, merge_m: float) -> Arr:
+    """Per meeting whether a node within the merge distance of it, measured at their latitude, joins both runs there.
+
+    A node lies on a run as one of its chain nodes or as a stop beside its interior; one both runs hold as a chain node
+    joins them already, and no landing moves it along either, so a meeting beside it is a meeting of its own.
+    """
+    on_a, on_b = places
+    runs, frame = search.runs, search.frame
+    n_runs = len(runs.ids)
+    chain = runs.brk_node.astype(np.int64) * n_runs + runs.brk_run
+    joined = np.concatenate((chain, stops.node.astype(np.int64) * n_runs + stops.on.run))
+    rows, cols = ball_pairs(
+        tree=cKDTree(frame.xy_of(lonlat=search.nodes)), points=frame.xy_of(lonlat=on_a.lonlat), r=merge_m * search.pad
+    )
+    near = pair_distance(a=on_a.lonlat[rows], b=search.nodes[cols]) <= merge_m
+    rows, cols = rows[near], cols[near].astype(np.int64)
+    key_a, key_b = cols * n_runs + on_a.run[rows], cols * n_runs + on_b.run[rows]
+    shared = np.isin(key_a, chain) & np.isin(key_b, chain)
+    both = np.isin(key_a, joined) & np.isin(key_b, joined) & ~shared
+    out = np.zeros(on_a.run.size, dtype=np.bool_)
+    out[rows[both]] = True
+    return out
 
 
 def terrain_height(*, window: DemWindow, lonlat: F64, what: str) -> F64:

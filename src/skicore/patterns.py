@@ -41,9 +41,6 @@ def ground_known(*, window: DemWindow, lonlat: F64, radius: float) -> bool:
         window: The loaded DEM window.
         lonlat: The point (lon, lat).
         radius: The radius, m.
-
-    Returns:
-        Whether the whole neighbourhood has terrain.
     """
     return bool(np.all(np.isfinite(_disc(window=window, lonlat=lonlat, radius=radius))))
 
@@ -81,9 +78,6 @@ def is_summit(*, window: DemWindow, lonlat: F64, z: float, rules: Rules) -> bool
         lonlat: The top (lon, lat).
         z: The top's height, m.
         rules: The network scales.
-
-    Returns:
-        Whether the top is a summit station.
     """
     ground = ground_within(window=window, lonlat=lonlat, radius=rules.hubs.link_m)
     return bool(np.max(ground) <= z + rules.hubs.level_eps_m)
@@ -97,9 +91,6 @@ def is_valley(*, window: DemWindow, lonlat: F64, z: float, rules: Rules) -> bool
         lonlat: The bottom (lon, lat).
         z: The bottom's height, m.
         rules: The network scales.
-
-    Returns:
-        Whether the bottom is a valley-floor station.
     """
     ground = ground_within(window=window, lonlat=lonlat, radius=rules.hubs.link_m)
     return bool(np.min(ground) >= z - rules.hubs.level_eps_m)
@@ -121,9 +112,6 @@ def non_black_edges(*, graph: SkiGraph, black: frozenset[str]) -> Arr:
     Args:
         graph: The network graph.
         black: The ids of the black runs.
-
-    Returns:
-        Per edge whether that skier uses it.
     """
     out = [
         k in {EdgeKind.LIFT, EdgeKind.WALK} or (k == EdgeKind.SLOPE and e not in black)
@@ -157,9 +145,6 @@ def reached(*, adj: Adjacency, sources: Ints) -> Arr:
     Args:
         adj: The adjacency.
         sources: The source node indices.
-
-    Returns:
-        Per node whether it is reached.
     """
     if not sources.size:
         none: Arr = np.zeros(adj.shape[0], dtype=np.bool_)

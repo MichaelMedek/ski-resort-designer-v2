@@ -94,9 +94,8 @@ def _projected(*, points: F64, a: F64, b: F64, reach: F64, by_point: bool) -> tu
 def line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
     """Each loose line's least distance to the core's lines: 0 where they cross, else from a vertex to a segment.
 
-    A segment nearer a point than a known bound has its middle within the bound plus half its length, so only those
-    are projected, each direction bounded by the nearest vertex; lines can cross between vertices, so segments whose
-    middles lie within their two half lengths are tested for a crossing too.
+    Only segments whose middle lies within a known bound plus half their length are projected; since lines can cross
+    between vertices, segments whose middles lie within their two half lengths are tested for a crossing too.
     """
     la, lb, lowner = line_segments(lines=loose)
     ca, cb, _ = line_segments(lines=own)
@@ -207,7 +206,7 @@ def _homes(*, model: Model, areas: Collection[AreaData], tol: float) -> dict[str
         for x in importable(area=a).lifts:
             holders.setdefault(lift_identity(lift=x), set()).add(a.id)
     _, lifts = unique_features(areas=list(areas))
-    real = [(x.id, source) for x in model.lifts.values() if (source := x.source) is not None]
+    real = [(x.id, source) for x in model.lifts.values() for source in x.sources]
     match = match_sources(
         stored={Kind.SLOPE: [], Kind.LIFT: [source for _, source in real]},
         fresh=source_lines(runs=[], lifts=lifts),

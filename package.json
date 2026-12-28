@@ -1,0 +1,8 @@
+{
+    "name": "ski-resort-designer",
+    "private": true,
+    "type": "module",
+    "scripts": {
+        "preview": "node tests/web/preview.mjs"
+    }
+}

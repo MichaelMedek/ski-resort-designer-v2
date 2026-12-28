@@ -98,9 +98,6 @@ def ensure_cached() -> Path:
     """Stream the published file once in 8 KB chunks.
 
     It only appears under its name once complete, so an existing file is the complete file and is never fetched again.
-
-    Returns:
-        The path of the complete cached file.
     """
     path = cache_path()
     cached = path.exists()
@@ -322,9 +319,6 @@ def _codes(*, data: bytes) -> list[int]:
 
     Args:
         data: One compressed strip.
-
-    Returns:
-        Every code up to and including the end code.
 
     Raises:
         ContractError: The strip ends early or overflows the 12-bit table.

@@ -3,11 +3,23 @@ MapLibre map: OpenTopoMap base, the always-on 3D terrain served from the planner
 It draws only geometry the worker returned and terrain only where the loaded terrain holds data; outside it the map shows nothing.
 */
 import * as maplibregl from "../vendor/maplibre-gl/maplibre-gl.mjs";
-import { hubLinkFeatures, lineFeature, nodeFeatures, pointFeatures, ribbonWidth, slopeSegments } from "./state.mjs";
+import {
+  hubLinkFeatures,
+  lineFeature,
+  nodeFeatures,
+  pointFeatures,
+  rimRotation,
+  ribbonWidth,
+  slopeRibbon,
+  slopeSegments,
+  stationDotFeatures,
+} from "./state.mjs";
 import { COLOUR_HEX } from "./planner.mjs";
 import { COVERAGE, sampledBox, terrainEdges } from "./eurodem.mjs";
-import { TERRAIN_MAXZOOM, TILE_PX } from "./drape.mjs";
-import { itemAt, unreachable } from "./strict.mjs";
+import { SKI_TERRAIN_MAXZOOM, TERRAIN_MAXZOOM, TILE_PX } from "./drape.mjs";
+import { itemAt, present, unreachable } from "./strict.mjs";
+import { LANDSCAPE_MAXZOOM } from "./landscape.mjs";
+import { pisteEdges } from "./ski.mjs";
 
 /**
  * @typedef {import("./protocol.mjs").Box} Box
@@ -32,8 +44,11 @@ import { itemAt, unreachable } from "./strict.mjs";
 export const LIFT_COLOUR = "#7b3fe4";
 export const ACCENT = "#116149";
 const INK = "#15251d";
+const rect = (/** @type {string} */ id) => present(document.querySelector(id), id).getBoundingClientRect();
 // The tile path of a raster source; a plain string, since the braces are MapLibre's placeholders.
 const TILE_XYZ = "/{z}/{x}/{y}";
+// The version of a terrain tile URL of the ski scene's graded terrain starts with this letter, the planner's own terrain with v.
+const GRADED_PREFIX = "g";
 // The trailing z/x/y parts of a tile URL.
 const TILE_PARTS = 3;
 const TOPO_SUBDOMAINS = ["a", "b", "c"];
@@ -44,6 +59,10 @@ const PROPOSAL_DASH = 1.5;
 const SKETCH_GAP = 1.5;
 const NODE_RADIUS_PX = 5.5;
 const SELECTED_NODE_RADIUS_PX = 11;
+// CHOICE drawing: a node where several lifts' stations stand shows larger, a dot per station at its rim towards its own lift.
+const HUB_NODE_RADIUS_PX = 9;
+const STATION_DOT_RADIUS_PX = 3.5;
+const STATION_DOT_IMAGE = "station-dot";
 const NODE_STROKE_PX = 1.5;
 const SELECTED_NODE_STROKE_PX = 3;
 const SKETCH_POINT_RADIUS_PX = 9;
@@ -65,7 +84,11 @@ const hitRadius = () => {
   }
 };
 /** @type {import("./state.mjs").Collection<never>} */
-const EMPTY = { type: "FeatureCollection", features: [] };
+export const EMPTY = { type: "FeatureCollection", features: [] };
+
+// The ski scene's tiles of forests and lakes come through the landscape:// protocol, into the scene's own source and layer, which it lays on the snow under its pistes; the map draws no landscape of its own, as its topographic tiles show forests, lakes and roads.
+const LANDSCAPE_SCHEME = "landscape://";
+const SCENE_LANDSCAPE = "ski-landscape";
 
 /** @type {maplibregl.StyleSpecification} */
 const STYLE = {
@@ -81,21 +104,39 @@ const STYLE = {
   layers: [{ id: "topo", type: "raster", source: "topo" }],
 };
 
-// The slopes source changes feature by feature, so its segments carry their own id, and an edge carries its key for its hover state.
+// The slopes source changes slope by slope, so each ribbon carries its slope's id, and an edge carries its key for its hover state.
 /** @type {Readonly<Record<string, {promoteId?: string}>>} */
 const GEOJSON_SOURCES = {
   "terrain-edges": { promoteId: "key" },
   "hub-links": {},
   "proposal-slopes": {},
   selection: {},
-  slopes: { promoteId: "fid" },
+  slopes: { promoteId: "id" },
   nodes: {},
+  "station-dots": {},
   sketch: {},
   "sketch-points": {},
 };
 // An edge of the loaded terrain is a line that shows only under the mouse, so nothing is drawn beyond the terrain otherwise; its width is the target a click hits it in, besides the hit radius.
 const EDGE_PX = 6;
 const HOVERED_EDGE_OPACITY = 0.85;
+
+/**
+ * A station dot as an image: a lift-coloured disc with a white rim.
+ * @returns {ImageData} the image
+ */
+const stationDotImage = () => {
+  const side = Math.ceil(2 * (STATION_DOT_RADIUS_PX + NODE_STROKE_PX));
+  const context = present(new OffscreenCanvas(side, side).getContext("2d"), "the station dot's canvas");
+  context.beginPath();
+  context.arc(side / 2, side / 2, STATION_DOT_RADIUS_PX, 0, 2 * Math.PI);
+  context.fillStyle = LIFT_COLOUR;
+  context.fill();
+  context.lineWidth = NODE_STROKE_PX;
+  context.strokeStyle = "#ffffff";
+  context.stroke();
+  return context.getImageData(0, 0, side, side);
+};
 
 /** @type {maplibregl.FilterSpecification} */
 const STATIONS_AND_SELECTED = ["any", ["get", "station"], ["get", "selected"]];
@@ -128,14 +169,20 @@ const LAYERS = [
     type: "line",
     source: "selection",
     layout: { "line-join": "round", "line-cap": "round" },
-    paint: { "line-color": "#ffffff", "line-width": ribbonWidth(SELECTION_HALO_PX) },
+    paint: {
+      "line-color": "#ffffff",
+      "line-width": ribbonWidth(SELECTION_HALO_PX),
+    },
   },
   {
+    // Each slope is one translucent ribbon, which covers every point of the slope once, so its colour is the same all along it; its antialiased outline keeps a narrow slope in sight from afar.
     id: "slopes",
-    type: "line",
+    type: "fill",
     source: "slopes",
-    layout: { "line-join": "round", "line-cap": "round" },
-    paint: { "line-color": ["get", "colour"], "line-width": ribbonWidth(0), "line-opacity": 0.85 },
+    paint: {
+      "fill-color": ["get", "colour"],
+      "fill-opacity": 0.85,
+    },
   },
   {
     id: "proposal-slopes",
@@ -152,7 +199,11 @@ const LAYERS = [
     id: "sketch",
     type: "line",
     source: "sketch",
-    paint: { "line-color": INK, "line-width": 2.5, "line-dasharray": [2, SKETCH_GAP] },
+    paint: {
+      "line-color": INK,
+      "line-width": 2.5,
+      "line-dasharray": [2, SKETCH_GAP],
+    },
   },
   {
     id: "nodes",
@@ -160,10 +211,34 @@ const LAYERS = [
     source: "nodes",
     filter: STATIONS_AND_SELECTED,
     paint: {
-      "circle-radius": ["case", ["get", "selected"], SELECTED_NODE_RADIUS_PX, NODE_RADIUS_PX],
+      "circle-radius": [
+        "case",
+        ["get", "selected"],
+        SELECTED_NODE_RADIUS_PX,
+        ["get", "hub"],
+        HUB_NODE_RADIUS_PX,
+        NODE_RADIUS_PX,
+      ],
       "circle-color": ["case", ["get", "selected"], ACCENT, ["get", "station"], LIFT_COLOUR, "#ffffff"],
       "circle-stroke-color": ["case", ["get", "selected"], "#ffffff", INK],
       "circle-stroke-width": ["case", ["get", "selected"], SELECTED_NODE_STROKE_PX, NODE_STROKE_PX],
+      // A node lies flat on the map, as its station dots do, so in a pitched view every dot stays on its rim.
+      "circle-pitch-alignment": "map",
+    },
+  },
+  {
+    id: "station-dots",
+    type: "symbol",
+    source: "station-dots",
+    layout: {
+      "icon-image": STATION_DOT_IMAGE,
+      "icon-allow-overlap": true,
+      "icon-ignore-placement": true,
+      "icon-rotation-alignment": "map",
+      "icon-pitch-alignment": "map",
+      // Each dot stands at its node, turned towards where its lift's line leaves the node and pushed out to the rim of the node's circle, so it keeps to the rim at every zoom.
+      "icon-rotate": rimRotation(),
+      "icon-offset": [0, -HUB_NODE_RADIUS_PX],
     },
   },
   {
@@ -178,6 +253,18 @@ const LAYERS = [
     },
   },
 ];
+// The map's own 2D layers, bottom up: the topographic map, then the runs, walks, proposals, sketches, nodes and terrain edges.
+export const MAP_LAYER_IDS = Object.freeze([...STYLE.layers, ...LAYERS].map((layer) => layer.id));
+
+/**
+ * A slope's ribbon on the map, between its edges mitred at each point as the ski scene drapes its pistes, so neighbouring stretches share their edges.
+ * @param {import("./protocol.mjs").Slope} slope - the slope
+ * @returns {import("./state.mjs").RibbonFeature} the ribbon
+ */
+const ribbonOf = (slope) => {
+  const { features } = pisteEdges([{ coords: slope.coords, width: slope.width }], 0);
+  return slopeRibbon(slope, [itemAt(features, 0).geometry.coordinates, itemAt(features, 1).geometry.coordinates]);
+};
 
 /**
  * The key of an edge of the loaded terrain: its side, rectangle and line, since a side can end the terrain along several stretches.
@@ -191,7 +278,7 @@ const edgeKey = (edge) => `${edge.side}:${JSON.stringify(edge.rect)}:${JSON.stri
  * @param {string} id - the source id
  * @returns {maplibregl.GeoJSONSource} the source
  */
-const geojsonSource = (map, id) => {
+export const geojsonSource = (map, id) => {
   const source = map.getSource(id);
   if (!(source instanceof maplibregl.GeoJSONSource)) {
     throw new TypeError(`map source ${id} is not a GeoJSON source`);
@@ -233,18 +320,19 @@ const sourceLoaded = async (map, id) =>
   });
 
 /**
- * The map's raster source of the topo tiles.
+ * One of the map's raster sources: the topo tiles, the ski scene's landscape, or the raster-dem source of the terrain mesh.
  * @param {maplibregl.Map} map - the map
+ * @param {string} id - the source id
  * @returns {maplibregl.RasterTileSource} the source
  */
-const topoSource = (map) => {
-  const source = map.getSource("topo");
+const rasterSource = (map, id) => {
+  const source = map.getSource(id);
   if (!(source instanceof maplibregl.RasterTileSource)) {
-    throw new TypeError("map source topo is not a raster source");
+    throw new TypeError(`map source ${id} is not a raster source`);
   } else if (source instanceof maplibregl.RasterTileSource) {
     return source;
   } else {
-    throw new Error("unreachable: the topo source is a raster source or not");
+    throw new Error("unreachable: a map source is a raster source or not");
   }
 };
 
@@ -265,13 +353,15 @@ const tileOf = (url) => {
 };
 
 /**
- * Serve terrain tiles through the eurodem:// protocol.
- * @param {(z: number, x: number, y: number) => Promise<ImageBitmap>} terrainTile - renders one terrarium tile
+ * Serve terrain tiles through the eurodem:// protocol, graded with the planner's earthwork where the URL's version starts with g.
+ * @param {(z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>} terrainTile - renders one terrarium tile
  */
 const addTerrainProtocol = (terrainTile) => {
   maplibregl.addProtocol("eurodem", async (parameters) => {
     const { z, x, y } = tileOf(parameters.url);
-    return { data: await terrainTile(z, x, y) };
+    return {
+      data: await terrainTile(z, x, y, parameters.url.startsWith(`eurodem://${GRADED_PREFIX}`)),
+    };
   });
 };
 
@@ -337,7 +427,31 @@ const addTopoProtocol = (drape) => {
         return { data: await fetchTopo(tile, abortController.signal) };
       }
       case "masked": {
-        return { data: await maskTile(await fetchTopo(tile, abortController.signal), found.mask) };
+        return {
+          data: await maskTile(await fetchTopo(tile, abortController.signal), found.mask),
+        };
+      }
+      default: {
+        throw unreachable(found);
+      }
+    }
+  });
+};
+
+/**
+ * Serve the ski scene's tiles of forests and lakes through the landscape:// protocol, which the terrain worker draws on the loaded terrain only; a tile that shows nothing has no image.
+ * @param {(z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>} landscapeTile - draws one landscape tile
+ */
+const addLandscapeProtocol = (landscapeTile) => {
+  maplibregl.addProtocol("landscape", async (parameters) => {
+    const { z, x, y } = tileOf(parameters.url);
+    const found = await landscapeTile(z, x, y);
+    switch (found.kind) {
+      case "none": {
+        return { data: new ArrayBuffer(0) };
+      }
+      case "image": {
+        return { data: found.image };
       }
       default: {
         throw unreachable(found);
@@ -350,12 +464,14 @@ const addTopoProtocol = (drape) => {
  * Create the map, wait for its style and add the sources and layers.
  * @param {object} options - the map's environment
  * @param {HTMLElement} options.container - the map element
- * @param {(z: number, x: number, y: number) => Promise<ImageBitmap>} options.terrainTile - renders one terrarium tile
+ * @param {(z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>} options.terrainTile - renders one terrarium tile, graded with the planner's earthwork or not
  * @param {(z: number, x: number, y: number) => Promise<Drape>} options.drape - the drape of one topo tile on the current terrain
+ * @param {(z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>} options.landscapeTile - draws one tile of the ski scene's landscape on the current terrain
  */
-export const createMap = async ({ container, terrainTile, drape }) => {
+export const createMap = async ({ container, terrainTile, drape, landscapeTile }) => {
   addTerrainProtocol(terrainTile);
   addTopoProtocol(drape);
+  addLandscapeProtocol(landscapeTile);
   const map = new maplibregl.Map({
     container,
     style: STYLE,
@@ -376,12 +492,19 @@ export const createMap = async ({ container, terrainTile, drape }) => {
   for (const [id, promoted] of Object.entries(GEOJSON_SOURCES)) {
     map.addSource(id, { type: "geojson", data: EMPTY, ...promoted });
   }
+  map.addImage(STATION_DOT_IMAGE, stationDotImage());
   for (const layer of LAYERS) {
     map.addLayer(layer);
   }
   // What the sources show, so a render resends only the sources whose inputs changed.
   const drawn = {
     terrainVersion: 0,
+    // The version of the ski scene's landscape tiles.
+    landscapeVersion: 0,
+    // The sampled box of the mesh's terrain, null for none, and whether the ski scene grades it.
+    /** @type {Box | null} */
+    terrainBox: null,
+    isGraded: false,
     /** @type {NodeCollection} */
     nodes: EMPTY,
     /** @type {import("./protocol.mjs").State | null} */
@@ -424,49 +547,45 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     track(geojsonSource(map, id).setData(data));
   };
   /**
-   * The drawn segments of each slope and the inputs they were drawn from, so a new state resends only the slopes it changed.
-   * @type {Map<string, {key: string, fids: string[]}>}
+   * The inputs each drawn slope's ribbon was drawn from, by slope id, so a new state resends only the slopes it changed.
+   * @type {Map<string, string>}
    */
   const drawnSlopes = new Map();
   /**
-   * List the segments of a slope that is new or changed for removal and addition, and record them as drawn; an unchanged slope keeps its segments.
+   * List a slope that is new or changed for removal and its ribbon for addition, and record it as drawn; an unchanged slope keeps its ribbon.
    * @param {import("./protocol.mjs").Slope} slope - a slope of the new state
-   * @param {string[]} remove - the segment ids to remove, which this extends
-   * @param {import("./state.mjs").SegmentCollection["features"]} add - the segments to add, which this extends
+   * @param {string[]} remove - the slope ids to remove, which this extends
+   * @param {import("./state.mjs").RibbonFeature[]} add - the ribbons to add, which this extends
    */
   const redrawSlope = (slope, remove, add) => {
     const key = JSON.stringify([slope.class, slope.coords, slope.width]);
     const before = drawnSlopes.get(slope.id);
-    if (before !== undefined && before.key === key) {
-      // An unchanged slope keeps its segments.
-    } else if (before === undefined || before.key !== key) {
-      if (before !== undefined) {
-        remove.push(...before.fids);
-      } else if (before === undefined) {
-        // The other case leaves everything as it is.
-      } else {
-        throw new Error("unreachable: the condition holds or not");
-      }
-      const { features } = slopeSegments([slope], {});
-      add.push(...features);
-      drawnSlopes.set(slope.id, { key, fids: features.map((feature) => feature.properties.fid) });
+    if (before === key) {
+      // An unchanged slope keeps its ribbon.
+    } else if (before === undefined) {
+      add.push(ribbonOf(slope));
+      drawnSlopes.set(slope.id, key);
+    } else if (typeof before === "string") {
+      remove.push(slope.id);
+      add.push(ribbonOf(slope));
+      drawnSlopes.set(slope.id, key);
     } else {
-      throw new Error("unreachable: a slope is drawn unchanged or not");
+      throw unreachable(before);
     }
   };
   /**
-   * Send the slopes source only the segments of the slopes that are new, changed or gone: a full resend of every segment costs the main thread most of a state change.
+   * Send the slopes source only the ribbons of the slopes that are new, changed or gone: a full resend of every ribbon costs the main thread most of a state change.
    * @param {import("./protocol.mjs").Slope[]} slopes - the slopes of the new state
    */
   const updateSlopes = (slopes) => {
     /** @type {string[]} */
     const remove = [];
-    /** @type {import("./state.mjs").SegmentCollection["features"]} */
+    /** @type {import("./state.mjs").RibbonFeature[]} */
     const add = [];
     const kept = new Set(slopes.map((slope) => slope.id));
     const gone = [...drawnSlopes].filter(([drawnId]) => !kept.has(drawnId));
-    for (const [id, before] of gone) {
-      remove.push(...before.fids);
+    for (const [id] of gone) {
+      remove.push(id);
       drawnSlopes.delete(id);
     }
     for (const slope of slopes) {
@@ -487,11 +606,12 @@ export const createMap = async ({ container, terrainTile, drape }) => {
    * @param {ReadonlySet<string>} selectedNodes - the selected nodes
    */
   const drawNodes = (state, selectedNodes) => {
-    drawn.nodes = nodeFeatures(state.nodes);
+    drawn.nodes = nodeFeatures(state);
     for (const feature of drawn.nodes.features) {
       feature.properties.selected = selectedNodes.has(feature.properties.id);
     }
     update("nodes", drawn.nodes);
+    update("station-dots", stationDotFeatures(state, HUB_NODE_RADIUS_PX));
     drawn.isPreviewed = false;
   };
   /**
@@ -576,11 +696,28 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     }
   };
   /**
-   * Show the terrain of the mosaic whose sampled box is given, or none; new version strings reload every terrain and topo tile.
-   * @param {Box | null} box - the sampled box of the mosaic's bounding rectangle, null for no terrain
+   * The terrain tile URL of the mesh at its current version and its deepest tiles: graded and deeper in the ski scene.
+   * @returns {{url: string, maxzoom: number}} the URL template and the zoom
    */
-  const showMesh = (box) => {
-    drawn.terrainVersion += 1;
+  const demTiles = () => {
+    if (drawn.isGraded) {
+      return {
+        url: `eurodem://${GRADED_PREFIX}${String(drawn.terrainVersion)}${TILE_XYZ}`,
+        maxzoom: SKI_TERRAIN_MAXZOOM,
+      };
+    } else if (!drawn.isGraded) {
+      return {
+        url: `eurodem://v${String(drawn.terrainVersion)}${TILE_XYZ}`,
+        maxzoom: TERRAIN_MAXZOOM,
+      };
+    } else {
+      throw unreachable(drawn.isGraded);
+    }
+  };
+  /**
+   * Show the mesh of the terrain's box, or none, at the current version: the ski scene's graded terrain from deeper tiles, so its earthwork shows.
+   */
+  const showDem = () => {
     if (map.getSource("dem") !== undefined) {
       map.setTerrain(null);
       map.removeSource("dem");
@@ -589,15 +726,15 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     } else {
       throw new Error("unreachable: the condition holds or not");
     }
-    topoSource(map).setTiles([`topo://v${String(drawn.terrainVersion)}${TILE_XYZ}`]);
+    const box = drawn.terrainBox;
     if (box === null) {
       // No terrain: the map shows no mesh.
     } else if (typeof box === "object") {
       map.addSource("dem", {
         type: "raster-dem",
-        tiles: [`eurodem://v${String(drawn.terrainVersion)}${TILE_XYZ}`],
+        tiles: [demTiles().url],
         tileSize: 256,
-        maxzoom: TERRAIN_MAXZOOM,
+        maxzoom: demTiles().maxzoom,
         encoding: "terrarium",
         bounds: [box.west, box.south, box.east, box.north],
       });
@@ -605,6 +742,62 @@ export const createMap = async ({ container, terrainTile, drape }) => {
     } else {
       throw unreachable(box);
     }
+  };
+  /**
+   * The URL of the ski scene's landscape tiles at a new version, so every tile is drawn anew.
+   * @returns {string} the URL template
+   */
+  const landscapeTiles = () => {
+    drawn.landscapeVersion += 1;
+    return `${LANDSCAPE_SCHEME}v${String(drawn.landscapeVersion)}${TILE_XYZ}`;
+  };
+  /**
+   * Draw the ski scene's landscape tiles anew: the terrain or the landscape the terrain worker holds changed.
+   */
+  const redrawLandscape = () => {
+    rasterSource(map, SCENE_LANDSCAPE).setTiles([landscapeTiles()]);
+  };
+  /**
+   * Show the terrain of the mosaic whose sampled box is given, or none; new version strings reload every terrain and topo tile.
+   * @param {Box | null} box - the sampled box of the mosaic's bounding rectangle, null for no terrain
+   */
+  const showMesh = (box) => {
+    drawn.terrainVersion += 1;
+    drawn.terrainBox = box;
+    rasterSource(map, "topo").setTiles([`topo://v${String(drawn.terrainVersion)}${TILE_XYZ}`]);
+    // The ski scene's landscape lies on the terrain, so its tiles are drawn anew too while the scene shows.
+    if (map.getSource(SCENE_LANDSCAPE) !== undefined) {
+      redrawLandscape();
+    } else if (map.getSource(SCENE_LANDSCAPE) === undefined) {
+      // The ski scene is not shown, so no landscape is drawn.
+    } else {
+      throw new Error("unreachable: the ski scene's landscape is shown or not");
+    }
+    showDem();
+  };
+
+  /**
+   * The padding of the part of the map the menu and the tool card leave free: a hidden card measures zero and pads nothing; a menu across most of the width is the phone layout, with the menu over the top and the card over the bottom.
+   * @returns {{top: number, bottom: number, left: number, right: number}} the padding, px
+   */
+  const freePadding = () => {
+    const [menu, card] = [rect("#sidebar"), rect("#panel")];
+    const [shown, across] = [Math.sign(card.width), 2 * menu.width > container.clientWidth];
+    const padding = { top: 0, bottom: 0, left: 0, right: 0 };
+    if (across) {
+      Object.assign(padding, {
+        top: menu.bottom,
+        bottom: shown * (container.clientHeight - card.top),
+      });
+    } else if (!across) {
+      Object.assign(padding, {
+        left: menu.right,
+        right: shown * (container.clientWidth - card.left),
+      });
+    } else {
+      throw new Error("unreachable: the menu lies across the map or beside it");
+    }
+    return padding;
   };
 
   return {
@@ -626,6 +819,44 @@ export const createMap = async ({ container, terrainTile, drape }) => {
       drawEdges([]);
     },
     edgeAt,
+    /**
+     * Lay the ski scene's landscape on its snow, under the scene's layer that is named: the forests and lakes of the landscape the terrain worker holds, none before it has loaded it.
+     * @param {string} before - the scene's layer the landscape lies under
+     */
+    showSceneLandscape(before) {
+      map.addSource(SCENE_LANDSCAPE, {
+        type: "raster",
+        tiles: [landscapeTiles()],
+        tileSize: TILE_PX,
+        // Deeper than the scene's terrain tiles: the mesh's texture is drawn at the camera's zoom, and a shore or a forest's edge drawn from a coarser tile smears into a blur.
+        maxzoom: LANDSCAPE_MAXZOOM,
+      });
+      map.addLayer({ id: SCENE_LANDSCAPE, type: "raster", source: SCENE_LANDSCAPE }, before);
+    },
+    redrawLandscape,
+    /**
+     * Remove the ski scene's landscape, as the scene draws nothing outside its mode.
+     */
+    hideSceneLandscape() {
+      map.removeLayer(SCENE_LANDSCAPE);
+      map.removeSource(SCENE_LANDSCAPE);
+    },
+    /**
+     * Grade the mesh with the planner's earthwork the terrain worker holds, for the ski scene, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay.
+     * @param {boolean} isGraded - whether the mesh is graded
+     */
+    gradeTerrain(isGraded) {
+      const isRegraded = isGraded && drawn.isGraded;
+      drawn.terrainVersion += 1;
+      drawn.isGraded = isGraded;
+      if (isRegraded) {
+        rasterSource(map, "dem").setTiles([demTiles().url]);
+      } else if (!isRegraded) {
+        showDem();
+      } else {
+        throw unreachable(isRegraded);
+      }
+    },
     /**
      * The cursor over the map: a pointer over a highlighted edge of the loaded terrain, otherwise the map's grab hand.
      * @param {{isDragging: boolean}} state - whether the map is being dragged
@@ -707,9 +938,15 @@ export const createMap = async ({ container, terrainTile, drape }) => {
           isStale: isNewState || currentProposal !== drawn.currentProposal,
           draw: () => {
             const proposalSlopes = state.proposals.flatMap(
-              (proposal, index) => slopeSegments(proposal.slopes, { current: index === currentProposal }).features,
+              (proposal, index) =>
+                slopeSegments(proposal.slopes, {
+                  current: index === currentProposal,
+                }).features,
             );
-            update("proposal-slopes", { type: "FeatureCollection", features: proposalSlopes });
+            update("proposal-slopes", {
+              type: "FeatureCollection",
+              features: proposalSlopes,
+            });
           },
         },
       ];
@@ -792,19 +1029,27 @@ export const createMap = async ({ container, terrainTile, drape }) => {
         throw new Error("unreachable: the sketch is drawn or not");
       }
     },
-    hit,
     /**
-     * Fly the camera to a box.
+     * The sketch's line carried straight on to the mouse while the tool waits for the next click; the next drawn sketch replaces it.
+     * @param {LonLat[]} points - the sketch's points, then the mouse position
+     */
+    previewSketch(points) {
+      // The previewed line is no sketch of the app, so the next sketch is drawn whatever it holds.
+      drawn.sketch = "";
+      update("sketch", lineFeature(points));
+    },
+    hit,
+    freePadding,
+    /**
+     * Fly the camera to a box inside the part of the map the menu and the tool card leave free.
      * @param {Box} bounds - the box
      */
     flyTo(bounds) {
-      map.fitBounds(
-        [
-          [bounds.west, bounds.south],
-          [bounds.east, bounds.north],
-        ],
-        { padding: { top: 60, bottom: 60, left: 380, right: 420 }, pitch: 55, duration: 1200 },
-      );
+      map.fitBounds([bounds.west, bounds.south, bounds.east, bounds.north], {
+        padding: freePadding(),
+        pitch: 55,
+        duration: 1200,
+      });
     },
   };
 };

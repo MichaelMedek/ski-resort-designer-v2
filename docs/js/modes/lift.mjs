@@ -1,5 +1,5 @@
-// 🎿 💺 🚡 🚠 🚞: two clicks in any order send one place_lift request with the active type.
-import { lngLatOf } from "./common.mjs";
+// 🎿 💺 🚡 🚠: two clicks in any order send one place_lift request with the active type; between them a straight line follows the mouse from the first station.
+import { followPointer, lngLatOf } from "./common.mjs";
 
 /**
  * @type {import("../main.mjs").ModeHandlers}
@@ -25,4 +25,5 @@ export const liftMode = {
       throw new Error("unreachable: the lift has its first station or not");
     }
   },
+  mousemove: followPointer,
 };

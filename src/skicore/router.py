@@ -149,9 +149,6 @@ def grade_penalty(*, g: F64, run: RunRules, rules: Rules) -> F64:
         g: Along-grades in percent (positive downhill).
         run: The class's run rules.
         rules: The planner rules.
-
-    Returns:
-        The grade penalty per grade.
     """
     cal = rules.calibration
     t, cap = run.target, run.cap100
@@ -174,9 +171,6 @@ def cross_penalty(*, c: F64, run: RunRules) -> F64:
     Args:
         c: Cross-slopes in percent.
         run: The class's run rules.
-
-    Returns:
-        The cross-slope penalty per cross-slope.
     """
     excess: F64 = np.maximum(0.0, (c - run.cross_ok) / (run.cross_max - run.cross_ok))
     return np.asarray(excess**2)
@@ -243,9 +237,6 @@ def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
     Args:
         sketch_xy: The sketch, (n, 2) local metres.
         rules: The planner rules.
-
-    Returns:
-        Whether the sketch can be routed.
     """
     step = rules.calibration.grid_route_m
     length = cumulative_length(xy=sketch_xy).item(-1)
@@ -513,9 +504,8 @@ def _grown_limit(*, limit: float, past: bool) -> float:
 def _solve(*, cor: Corridor, weights: F64, known: Ints | None, rate: float, factor: float) -> _Solved | None:
     """The cheapest path for one grade weight, its cost per edge the class's fixed part plus the weighted grade part.
 
-    The search is A*: the consistent potential `rate` times the straight distance to the end keeps every cheapest path,
-    and states settle in cost order, so a bound of at least the cheapest cost settles every state of the cheapest path
-    at its exact cost and predecessor.
+    A* with the consistent potential `rate` times the straight distance to the end: states settle in cost order, so a
+    bound of at least the cheapest cost settles the cheapest path exactly.
 
     Args:
         cor: The corridor.
@@ -607,9 +597,6 @@ def routed_run(*, m: LineMeasure, run_class: RunClass, sketch_xy: F64, rules: Ru
         run_class: The class the line was routed as.
         sketch_xy: The sketch, (n, 2) local metres.
         rules: The planner rules.
-
-    Returns:
-        The routed run with its label and sketch deviation.
     """
     return RoutedRun(
         routed_as=run_class,
@@ -634,9 +621,6 @@ def admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
         m: The finished, measured line.
         run_class: The class the line is a run of.
         rules: The planner rules.
-
-    Returns:
-        Whether the line is a run of the class.
     """
     return _descends(m=m) and m.steep300 <= rules.runs[run_class].cap300
 
@@ -652,9 +636,6 @@ def generated_admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules, ent
         run_class: The class the line is a run of.
         rules: The planner rules.
         entry_head: The head a skier enters the line with, m.
-
-    Returns:
-        Whether the line is a generated run of the class.
     """
     return (
         admitted(m=m, run_class=run_class, rules=rules)
@@ -680,9 +661,8 @@ def _admits(*, m: LineMeasure, run_class: RunClass, rules: Rules, glide: bool) -
 def potential_rate(*, cor: Corridor, terms: F64) -> float:
     """The A* potential's cost per metre of straight distance to the end: the least cost per metre of any move.
 
-    An edge costs its move's base and class terms plus a turn and a grade part, neither ever negative, so no edge of
-    any escalation costs less per metre than its move's base and terms; a move gets at most its length nearer the end,
-    so the potential this rate gives is consistent: no reduced cost is negative and every cheapest path stays cheapest.
+    No edge costs less per metre than its move's base and class terms, as turn and grade parts are never negative, and a
+    move gets at most its length nearer the end, so the potential is consistent.
 
     Args:
         cor: The corridor.
@@ -788,9 +768,6 @@ def orient_sketch(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64) -> F6
         window: The loaded DEM window.
         frame: The local metric frame.
         sketch_xy: The sketch, (n, 2) local metres.
-
-    Returns:
-        The sketch running from its higher to its lower end.
     """
     lon, lat = frame.to_lonlat(x=sketch_xy[[0, -1], 0], y=sketch_xy[[0, -1], 1])
     z = elevation(window=window, lon=lon, lat=lat)

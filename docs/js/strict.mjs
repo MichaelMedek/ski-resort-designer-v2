@@ -59,6 +59,27 @@ export const numberAt = (array, index) => {
 export const unreachable = (value) => new Error(`unreachable: ${JSON.stringify(value)}`);
 
 /**
+ * The value a cache holds for a key, made and kept on the first ask.
+ * @template K, V
+ * @param {{get: (key: K) => V | undefined, set: (key: K, value: V) => unknown}} cache - the cache, a Map or a WeakMap
+ * @param {K} key - the key
+ * @param {() => V} make - makes the value
+ * @returns {V} the value
+ */
+export const memo = (cache, key, make) => {
+  const kept = cache.get(key);
+  if (kept === undefined) {
+    const made = make();
+    cache.set(key, made);
+    return made;
+  } else if (kept !== undefined) {
+    return kept;
+  } else {
+    throw unreachable(kept);
+  }
+};
+
+/**
  * The message of a thrown value, as a worker's error reply carries it.
  * @param {unknown} thrown - the thrown value
  */

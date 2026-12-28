@@ -1,0 +1,1191 @@
+// The ski simulator's geometry and motion: distances along a line, the piste poles, the skier on the snow, the lifts it may board and the carriers it rides.
+import {
+  CORDUROY,
+  LIP,
+  MOST_BOARDINGS,
+  boardAt,
+  boardingsNear,
+  carrierPlaces,
+  carrierPlacesNear,
+  clearSight,
+  corduroyMesh,
+  cumulative,
+  drawnLine,
+  guestPose,
+  hangOf,
+  hasArrived,
+  housingFit,
+  lipMesh,
+  metresBetween,
+  pointAt,
+  poleOnSnow,
+  polesOf,
+  ribbonOf,
+  ribbonTop,
+  ridePlace,
+  runAt,
+  skiLift,
+  skiOn,
+  valueAt,
+} from "../../../docs/js/ski.mjs";
+import { KEY_CONTROL, SPEEDS, boardLength, signBoards } from "../../../docs/js/skier.mjs";
+import {
+  HALL_M,
+  HOOD,
+  BULL_WHEEL_MESH,
+  KNEE_BEND_DEG,
+  LATTICE_DROP_M,
+  LATTICE_HEAD_MESH,
+  LIFT_LOOK,
+  SIGNPOST_M,
+  SKIER_CARRY_MESH,
+  carrierMeshes,
+  chairOf,
+  hallOf,
+  latticeBodyOf,
+  nameFacesOf,
+  TOWER_HEADS,
+  signpostMesh,
+  towerClearance,
+  tramWaitM,
+} from "../../../docs/js/meshes.mjs";
+import { boundedHeights, gradedHeights, gradingOf } from "../../../docs/js/drape.mjs";
+import { mosaicRange } from "../../../docs/js/eurodem.mjs";
+import { COLOUR_HEX, LIFT_TYPES } from "../../../docs/js/planner.mjs";
+import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG } from "../../../docs/js/state.mjs";
+import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+// One thousandth of a degree of latitude, in metres on MapLibre's sphere.
+const MILLIDEGREE_M = EARTH_CIRCUMFERENCE_M / 360 / 1000;
+const TOLERANCE_M = 1e-6;
+
+/** @type {import("../../../docs/js/protocol.mjs").LonLatZ[]} */
+const NORTHWARDS = [
+  [10, 47, 2000],
+  [10, 47.001, 1900],
+  [10, 47.002, 1700],
+];
+
+await test("a line adds up its segments and is read linearly between its vertices, heading along its segment and held at its ends", () => {
+  const along = cumulative(NORTHWARDS);
+  assert.equal(along.length, NORTHWARDS.length);
+  assert.equal(itemAt(along, 0), 0);
+  assert.ok(Math.abs(itemAt(along, 1) - MILLIDEGREE_M) < TOLERANCE_M);
+  assert.ok(Math.abs(itemAt(along, 2) - 2 * MILLIDEGREE_M) < TOLERANCE_M);
+  const middle = pointAt(NORTHWARDS, along, 1.5 * MILLIDEGREE_M);
+  assert.ok(Math.abs(itemAt(middle.at, 1) - 47.0015) < 1e-9);
+  assert.ok(Math.abs(itemAt(middle.at, 2) - 1800) < 1e-6);
+  assert.ok(Math.abs(middle.heading) < 1e-9);
+  assert.deepEqual(pointAt(NORTHWARDS, along, -1).at, itemAt(NORTHWARDS, 0));
+  assert.deepEqual(pointAt(NORTHWARDS, along, 10 * MILLIDEGREE_M).at, itemAt(NORTHWARDS, -1));
+  assert.ok(Math.abs(valueAt([10, 30, 50], along, 0.5 * MILLIDEGREE_M) - 20) < 1e-9);
+});
+
+await test("a point stands on the uppermost of the piste ribbons drawn over it, and on none beside them", () => {
+  // A second run beside the first, 5 m east and 50 m higher, its ribbon wide enough to cover the first run's line.
+  const lonM = MILLIDEGREE_M * 1000 * Math.cos(47 * RAD_PER_DEG);
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ[]} */
+  const beside = NORTHWARDS.map(([lon, lat, z]) => [lon + 5 / lonM, lat, z + 50]);
+  const ribbons = [ribbonOf(NORTHWARDS, 20), ribbonOf(beside, 20)];
+  const middle = pointAt(NORTHWARDS, cumulative(NORTHWARDS), 1.5 * MILLIDEGREE_M).at;
+  assert.ok(Math.abs(ribbonTop(ribbons, middle) - 1850) < 1e-6);
+  assert.ok(Math.abs(ribbonTop([itemAt(ribbons, 0)], middle) - 1800) < 1e-6);
+  assert.equal(ribbonTop(ribbons, [10 + 100 / lonM, 47.0015, 0]), -Infinity);
+});
+
+await test("a run's corduroy runs along its line, feathers out at its edges and with distance, takes the sun across its ribs, and an overlapping run never stacks its own on it", () => {
+  // A straight level run northwards 30 m wide, the guest on its line 50 m from its top, the sun low in the east or the south.
+  const line = drawnLine({
+    coords: NORTHWARDS,
+    along: cumulative(NORTHWARDS),
+    width: [30, 30, 30],
+  });
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */
+  const at = [10, 47 + 50 / (MILLIDEGREE_M * 1000), 0];
+  const low = Math.SQRT1_2;
+  const around = { at, snow: () => 0, sun: [low, 0, low] };
+  const mesh = corduroyMesh([line], around);
+  const positions = [...mesh.positions.value];
+  const uv = [...mesh.texCoords.value];
+  const corners = Array.from({ length: positions.length / 3 }, (_unused, k) => ({
+    east: Math.round(itemAt(positions, 3 * k) * 1000),
+    north: itemAt(positions, 3 * k + 1),
+    across: itemAt(uv, 2 * k),
+    row: itemAt(uv, 2 * k + 1),
+  }));
+  assert.ok(corners.length > 0);
+  // Every corner the same distance across the run reads the same place of the texture, wherever it lies along the run.
+  const byEast = Map.groupBy(corners, ({ east }) => east);
+  assert.ok(byEast.size > 1);
+  for (const group of byEast.values()) {
+    assert.ok(group.every(({ across }) => Math.abs(across - itemAt(group, 0).across) < 1e-6));
+  }
+  // Nothing shows at the run's edges or beyond the fade distance, and its ribs show inside it.
+  const halfWidth = 15;
+  assert.ok(corners.every(({ east, row }) => row === 1 || Math.abs(east / 1000) < halfWidth - 1e-3));
+  assert.ok(corners.every(({ east, north, row }) => row === 1 || Math.hypot(east / 1000, north) < CORDUROY.toM));
+  const strongest = Math.min(...corners.map(({ row }) => row));
+  assert.ok(strongest < 1);
+  // The sun falling across the ribs shows them more strongly than the sun along them, which leaves the shade's share.
+  const along = corduroyMesh([line], { ...around, sun: [0, low, low] });
+  const alongStrongest = Math.min(...[...along.texCoords.value].filter((_value, k) => k % 2 === 1));
+  assert.ok(Math.abs(1 - alongStrongest - CORDUROY.shadeKeep) < 1e-6);
+  assert.ok(1 - strongest > 1 - alongStrongest);
+  assert.equal(corduroyMesh([line, line], around).positions.value.length, mesh.positions.value.length);
+  // The drawn line keeps the run's ends.
+  assert.deepEqual(itemAt(line.coords, 0), itemAt(NORTHWARDS, 0));
+  assert.deepEqual(itemAt(line.coords, -1), itemAt(NORTHWARDS, -1));
+});
+
+// Both edges of a slope free of every other slope's belt from its start to far beyond its end, m.
+const WHOLE_EDGES = Object.freeze({
+  left: [/** @type {[number, number]} */ ([0, 1e6])],
+  right: [/** @type {[number, number]} */ ([0, 1e6])],
+});
+
+await test("a merged piste carries markers only on the stretches of its edges the planner finds on no other slope", () => {
+  const slope = {
+    coords: NORTHWARDS,
+    along: cumulative(NORTHWARDS),
+    width: [30, 30, 30],
+    class: /** @type {const} */ ("red"),
+    name: "Test Run",
+  };
+  const all = polesOf(slope, WHOLE_EDGES);
+  // Another slope runs along its left edge from 40 m to 160 m, and its right edge lies on no other slope.
+  const merged = polesOf(slope, {
+    left: [
+      [0, 40],
+      [160, 1e6],
+    ],
+    right: [[0, 1e6]],
+  });
+  const along = (/** @type {import("../../../docs/js/ski.mjs").Pole} */ pole) =>
+    Math.hypot(...metresBetween(itemAt(NORTHWARDS, 0), pole.from));
+  const lefts = merged.filter((pole) => pole.edge === "left");
+  assert.ok(lefts.length > 0);
+  assert.ok(
+    lefts.every((pole) => along(pole) < 45 || along(pole) > 155),
+    "no marker inside the merged piste",
+  );
+  assert.equal(
+    merged.filter((pole) => pole.edge === "right").length,
+    all.filter((pole) => pole.edge === "right").length,
+    "every marker of the free edge stands",
+  );
+  assert.ok(lefts.length < all.filter((pole) => pole.edge === "left").length);
+  assert.deepEqual(polesOf(slope, { left: [], right: [] }), [], "a piste wholly inside others carries none");
+});
+
+await test("piste poles stand in pairs, one at each edge of the slope's width, in the slope's colour", () => {
+  const slope = {
+    coords: NORTHWARDS,
+    along: cumulative(NORTHWARDS),
+    width: [30, 30, 30],
+    class: /** @type {const} */ ("red"),
+    name: "Test Run",
+  };
+  const poles = polesOf(slope, WHOLE_EDGES);
+  assert.equal(poles.length % 2, 0);
+  const [left, right] = poles;
+  if (left === undefined || right === undefined) {
+    throw new Error("a slope has its first pair of poles");
+  } else if (typeof left === "object") {
+    const lonM = MILLIDEGREE_M * 1000 * Math.cos(47 * RAD_PER_DEG);
+    const gap = (itemAt(right.from, 0) - itemAt(left.from, 0)) * lonM;
+    assert.ok(Math.abs(gap - 30) < 1e-3);
+    assert.deepEqual(left.colour, [209, 36, 47]);
+  } else {
+    throw new Error("unreachable: a pole is an object");
+  }
+});
+
+// The planner's glide constants as ski_signs sends them.
+/** @type {import("../../../docs/js/protocol.mjs").SkiGlide} */
+const GLIDE = {
+  gravity: 9.81,
+  friction: 0.06,
+  drag: 0.0066,
+  tuck: 0.0035935,
+  push: 1.4,
+};
+// The mean speed of skiers on alpine slopes, m/s, a start speed of the tests.
+const MEAN_MS = 12.36;
+// A metre north in degrees of latitude.
+const NORTH_DEG = 1 / (MILLIDEGREE_M * 1000);
+
+/**
+ * Snow that falls northwards at a slope, none of it east-west.
+ * @param {number} deg - the slope, degrees, 0 for level snow
+ * @returns {(at: import("../../../docs/js/protocol.mjs").LonLatZ) => number} the snow's height at a point
+ */
+const fallingNorth = (deg) => (at) => 2000 - (at[1] - 47) * MILLIDEGREE_M * 1000 * Math.tan(deg * RAD_PER_DEG);
+
+/**
+ * A guest skiing from the test point on some snow for some time with some controls held and no new press of forward.
+ * @param {{heading: number, velocity: number}} start - its heading, degrees, and speed, m/s
+ * @param {{steer: number, forward: boolean, brake: boolean, dt: number, deg: number}} run - the controls, the simulated seconds and the snow's fall northwards, degrees
+ * @returns {import("../../../docs/js/ski.mjs").Skiing} the guest after the time
+ */
+const skied = ({ heading, velocity }, { steer, forward, brake, dt, deg }) =>
+  skiOn(
+    { at: [10, 47, 2000], heading, velocity },
+    {
+      asked: { steer, forward, brake, kicks: 0 },
+      dt,
+      glide: GLIDE,
+      snow: fallingNorth(deg),
+    },
+  );
+
+await test("left and right only turn the skier's heading: standing it turns on the spot, moving it never leaves its heading", () => {
+  const turned = skied({ heading: 0, velocity: 0 }, { steer: 1, forward: false, brake: false, dt: 1, deg: 0 });
+  assert.ok(Math.abs(turned.heading - 90) < 1e-9);
+  assert.deepEqual(turned.at.slice(0, 2), [10, 47]);
+  const left = skied({ heading: 0, velocity: 0 }, { steer: -1, forward: false, brake: false, dt: 0.5, deg: 0 });
+  assert.ok(Math.abs(left.heading + 45) < 1e-9);
+  // A skier running straight north down the fall line turning left for a short step moves along its new heading, never sideways.
+  const step = skied({ heading: 0, velocity: 10 }, { steer: -1, forward: false, brake: false, dt: 0.05, deg: 20 });
+  const [east, north] = [(step.at[0] - 10) * Math.cos(47 * RAD_PER_DEG), step.at[1] - 47];
+  assert.ok(Math.abs(Math.atan2(east, north) / RAD_PER_DEG - step.heading) < 1e-6);
+  assert.ok(step.heading < 0);
+});
+
+await test("the skier never turns on its own: with no control it keeps its heading downhill, across the slope and uphill", () => {
+  for (const heading of [0, 37, 90, 180, -120]) {
+    const after = skied({ heading, velocity: 5 }, { steer: 0, forward: false, brake: false, dt: 20, deg: 25 });
+    assert.equal(after.heading, heading);
+  }
+});
+
+await test("gravity speeds the skier up downhill to where friction and drag balance it, a tuck runs faster, and uphill it stops rather than climbs", () => {
+  const [sin, cos] = [Math.sin(25 * RAD_PER_DEG), Math.cos(25 * RAD_PER_DEG)];
+  const top = Math.sqrt((2 * GLIDE.gravity * (sin - GLIDE.friction * cos)) / GLIDE.drag);
+  const upright = skied({ heading: 0, velocity: 0 }, { steer: 0, forward: false, brake: false, dt: 240, deg: 25 });
+  assert.ok(Math.abs(upright.velocity - top) < 0.01 * top);
+  const tucked = skied({ heading: 0, velocity: 0 }, { steer: 0, forward: true, brake: false, dt: 240, deg: 25 });
+  assert.ok(tucked.velocity > upright.velocity);
+  const uphill = skied({ heading: 180, velocity: 8 }, { steer: 0, forward: false, brake: false, dt: 20, deg: 10 });
+  assert.equal(uphill.velocity, 0);
+  assert.ok(uphill.at[1] < 47);
+  // Standing on snow too gentle to glide on, the skier stays where it stands.
+  const standing = skied({ heading: 0, velocity: 0 }, { steer: 0, forward: false, brake: false, dt: 10, deg: 2 });
+  assert.deepEqual(standing.at.slice(0, 2), [10, 47]);
+});
+
+await test("a tuck runs to the top speed where gravity balances friction and drag: about 80 km/h on a typical blue, 120 km/h on a typical red or black", () => {
+  const kmhPerMS = 3.6;
+  // The learned typical grades of blue and of red or black, percent, that the planner fitted the tuck's drag to.
+  for (const { grade, top } of [
+    { grade: 15.58, top: 80 },
+    { grade: 26.1, top: 120 },
+  ]) {
+    const deg = Math.atan(grade / 100) / RAD_PER_DEG;
+    const tucked = skied({ heading: 0, velocity: MEAN_MS }, { steer: 0, forward: true, brake: false, dt: 240, deg });
+    const [sin, cos] = [Math.sin(deg * RAD_PER_DEG), Math.cos(deg * RAD_PER_DEG)];
+    const balance = Math.sqrt((2 * GLIDE.gravity * (sin - GLIDE.friction * cos)) / GLIDE.tuck);
+    assert.ok(Math.abs(tucked.velocity - balance) < 0.01 * balance);
+    assert.ok(Math.abs(tucked.velocity * kmhPerMS - top) < 5);
+    // Let go, the skier slows to where its upright drag balances gravity.
+    const relaxed = skiOn(tucked, {
+      asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+      dt: 240,
+      glide: GLIDE,
+      snow: fallingNorth(deg),
+    });
+    const upright = Math.sqrt((2 * GLIDE.gravity * (sin - GLIDE.friction * cos)) / GLIDE.drag);
+    assert.ok(Math.abs(relaxed.velocity - upright) < 0.01 * upright);
+  }
+});
+
+await test("the brake stops the skier on the steepest piste and holds it there", () => {
+  const stopped = skied({ heading: 0, velocity: MEAN_MS }, { steer: 0, forward: false, brake: true, dt: 6, deg: 35 });
+  assert.equal(stopped.velocity, 0);
+  const held = skiOn(stopped, {
+    asked: { steer: 0, forward: false, brake: true, kicks: 0 },
+    dt: 5,
+    glide: GLIDE,
+    snow: fallingNorth(35),
+  });
+  assert.deepEqual(held.at, stopped.at);
+});
+
+await test("each press of forward kicks the skier on only up to the planner's poling speed, and holding it only tucks", () => {
+  const held = skied({ heading: 0, velocity: 0 }, { steer: 0, forward: true, brake: false, dt: 30, deg: 0 });
+  assert.equal(held.velocity, 0);
+  const kick = (/** @type {number} */ velocity, /** @type {number} */ kicks) =>
+    skiOn(
+      { at: [10, 47, 2000], heading: 0, velocity },
+      {
+        asked: { steer: 0, forward: true, brake: false, kicks },
+        dt: 0.01,
+        glide: GLIDE,
+        snow: fallingNorth(0),
+      },
+    );
+  const once = kick(0, 1);
+  assert.ok(once.velocity > 0 && once.velocity <= GLIDE.push);
+  assert.ok(once.at[1] > 47);
+  assert.ok(kick(0, 5).velocity <= GLIDE.push);
+  // Above the poling speed a press adds nothing: only gravity speeds a skier up beyond it.
+  const fast = kick(10, 3);
+  assert.ok(fast.velocity <= 10);
+});
+
+// Regression: the paused speed 0 passes no simulated time, and a press of forward then still kicked the frozen guest on.
+await test("where no simulated time passes, paused, the skier stays exactly as it is whatever the controls ask", () => {
+  /** @type {import("../../../docs/js/ski.mjs").Skiing} */
+  const skier = { at: [10, 47, 2000], heading: 30, velocity: 8 };
+  const paused = skiOn(skier, {
+    asked: { steer: 1, forward: true, brake: true, kicks: 3 },
+    dt: 0,
+    glide: GLIDE,
+    snow: fallingNorth(20),
+  });
+  assert.deepEqual(paused, skier);
+});
+
+// Regression: snow drawn ahead of the skier but not behind it made its grade infinite and its next point NaN, which crashed the app while the scene's tiles reloaded.
+/**
+ * A skier running north down snow of 20 degrees drawn only north or only south of the test point, after half a second.
+ * @param {boolean} drawnNorth - whether the snow is drawn north of the point, else south of it
+ * @returns {import("../../../docs/js/ski.mjs").Skiing} the skier after the time
+ */
+const skiedHalfDrawn = (drawnNorth) =>
+  skiOn(
+    { at: [10, 47, 2000], heading: 0, velocity: 10 },
+    {
+      asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+      dt: 0.5,
+      glide: GLIDE,
+      snow: (at) => {
+        // The map refuses a point that is not a number, as MapLibre's LngLat does.
+        assert.ok(Number.isFinite(at[0]) && Number.isFinite(at[1]));
+        const isDrawn = at[1] >= 47 === drawnNorth;
+        if (isDrawn) {
+          return fallingNorth(20)(at);
+        } else if (!isDrawn) {
+          return -Infinity;
+        } else {
+          throw new Error("unreachable: a point lies on the drawn side or not");
+        }
+      },
+    },
+  );
+
+await test("a skier with snow drawn on one side of it only stops where it stands", () => {
+  const ahead = skiedHalfDrawn(true);
+  const behind = skiedHalfDrawn(false);
+  assert.deepEqual(ahead.at, [10, 47, 2000]);
+  assert.equal(ahead.velocity, 0);
+  assert.deepEqual(behind.at, [10, 47, 2000]);
+  assert.equal(behind.velocity, 0);
+});
+
+// Regression: with no ground loaded under the skier its grade was NaN and the map was asked for the snow at a NaN point, which crashed the app at the Silvrettabahn's valley station.
+await test("a skier never moves where no snow is drawn, waiting where it stands until its ground is drawn", () => {
+  const none = skiOn(
+    { at: [10, 47, 2000], heading: 0, velocity: 10 },
+    {
+      asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+      dt: 1,
+      glide: GLIDE,
+      snow: (at) => {
+        // The map refuses a point that is not a number, as MapLibre's LngLat does.
+        assert.ok(Number.isFinite(at[0]) && Number.isFinite(at[1]));
+        return -Infinity;
+      },
+    },
+  );
+  assert.deepEqual(none.at, [10, 47, 2000]);
+  assert.equal(none.velocity, 0);
+});
+
+await test("a pole's foot stands on the snow as drawn, its top and its plate as high above it as above the slope's line", () => {
+  const pole = itemAt(
+    polesOf(
+      {
+        coords: NORTHWARDS,
+        along: cumulative(NORTHWARDS),
+        width: [30, 30, 30],
+        class: "red",
+        name: "1",
+      },
+      WHOLE_EDGES,
+    ),
+    0,
+  );
+  const onSnow = poleOnSnow(pole, () => 1234);
+  assert.equal(onSnow.from[2], 1234);
+  assert.ok(Math.abs(onSnow.to[2] - onSnow.from[2] - (pole.to[2] - pole.from[2])) < 1e-9);
+  assert.ok(Math.abs(onSnow.plate[2] - onSnow.from[2] - (pole.plate[2] - pole.from[2])) < 1e-9);
+});
+
+/**
+ * A way of a test node north of the test point: a run, a ride up or a ride down.
+ * @param {import("../../../docs/js/protocol.mjs").SkiWay["kind"]} kind - its kind
+ * @param {string} id - its object
+ * @param {number} north - metres north of the test point at its start
+ * @returns {import("../../../docs/js/protocol.mjs").SkiWay} the way
+ */
+const wayAt = (kind, id, north) => ({
+  kind,
+  id,
+  to: id,
+  coords: [
+    [10, 47 + north * NORTH_DEG, 2000],
+    [10, 47 + (north + 100) * NORTH_DEG, 1950],
+  ],
+  width: [30, 30],
+});
+
+await test("only the rides out of the stations within the reach are offered for boarding, closest first and one per number key", () => {
+  const nodes = Object.fromEntries(
+    Array.from({ length: 30 }, (_unused, k) => {
+      const way = wayAt(itemAt(["lift", "lift_down", "slope"], k % 3), `w${String(k)}`, 10 * (30 - k));
+      return [`n${String(k)}`, { at: itemAt(way.coords, 0), ways: [way] }];
+    }),
+  );
+  const offered = boardingsNear(nodes, { at: [10, 47, 2000], reach: 95 });
+  assert.ok(offered.every(({ way }) => way.kind !== "slope"));
+  assert.ok(offered.every(({ distance }) => distance <= 95));
+  assert.deepEqual(
+    offered.map(({ distance }) => distance),
+    offered.map(({ distance }) => distance).toSorted((a, b) => a - b),
+  );
+  assert.equal(offered.length, 6);
+  assert.equal(boardingsNear(nodes, { at: [10, 47, 2000], reach: 1000 }).length, MOST_BOARDINGS);
+  assert.deepEqual(boardingsNear(nodes, { at: [10, 47, 2000], reach: 5 }), []);
+});
+
+await test("the run under the guest is the slope whose width holds it; off the pistes there is none", () => {
+  const run = wayAt("slope", "s", 0);
+  assert.equal(runAt([run], [10, 47 + 50 * NORTH_DEG, 0]), run);
+  assert.equal(runAt([run], [10 + 10 * NORTH_DEG, 47 + 50 * NORTH_DEG, 0]), run);
+  assert.equal(runAt([run], [10 + 40 * NORTH_DEG, 47 + 50 * NORTH_DEG, 0]), null);
+});
+
+/**
+ * A straight chairlift northwards, its rope sampled every 2 m as the planner samples it, its carriers as many as the planner counts.
+ * @param {number} lengthM - its length
+ * @param {number} count - the planner's carrier count
+ * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
+ */
+const straightLift = (lengthM, count) => {
+  const along = Array.from({ length: lengthM / 2 + 1 }, (_unused, k) => 2 * k);
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ[]} */
+  const cable = along.map((s) => [10, 47 + s / (MILLIDEGREE_M * 1000), 1500 + s / 4]);
+  return /** @type {import("../../../docs/js/ski.mjs").SkiLift} */ (
+    /** @type {unknown} */ ({
+      id: "up",
+      type: "chairlift",
+      cable,
+      along,
+      ground: along.map((s) => 1490 + s / 4),
+      seats: 6,
+      speed: 5,
+      station_speed: 1,
+      carrier_count: count,
+      gauge: 5,
+      plan: { back: 5, front: 16, half: 5, top: 8 },
+      station_height: 5,
+      exit_towers: [],
+      exit_along: [],
+      pylon_holds: [],
+      exit_holds: [],
+      boxes: [24, 24],
+    })
+  );
+};
+
+/**
+ * A carrier place as text, to compare sets of places.
+ * @param {import("../../../docs/js/ski.mjs").CarrierPlace} place - the place
+ * @returns {string} its strand and metres along the line
+ */
+const placeKey = (place) => `${String(place.strand)}:${place.s.toFixed(6)}`;
+
+/**
+ * Carrier places as sorted text.
+ * @param {import("../../../docs/js/ski.mjs").CarrierPlace[]} places - the places
+ * @returns {string[]} their keys in order
+ */
+const placeKeys = (places) => places.map((place) => placeKey(place)).toSorted((a, b) => a.localeCompare(b));
+
+await test("a detachable lift's carriers slow to 1 m/s through its housings and run at the line speed between them", () => {
+  const lift = straightLift(2000, 101);
+  const speeds = carrierPlaces(lift, 100).map((place, k) => ({
+    s: place.s,
+    speed: Math.abs(itemAt(carrierPlaces(lift, 100.01), k).s - place.s) / 0.01,
+  }));
+  const inside = speeds.filter(({ s }) => s > 0.5 && s < 9);
+  const between = speeds.filter(({ s }) => s > 50 && s < 1950);
+  assert.ok(inside.length > 0 && inside.every(({ speed }) => Math.abs(speed - 1) < 1e-6));
+  assert.ok(between.every(({ speed }) => Math.abs(speed - lift.speed) < 1e-6));
+  // The planner's carriers go round the loop evenly in time, so on the line they all stand equally far apart.
+  const line = carrierPlaces(lift, 100)
+    .filter(({ s, strand }) => strand === 1 && s > 50 && s < 1950)
+    .map(({ s }) => s)
+    .toSorted((a, b) => a - b);
+  assert.equal(carrierPlaces(lift, 100).length, 101);
+  const gaps = line.slice(1).map((s, k) => s - itemAt(line, k));
+  assert.ok(gaps.every((gap) => Math.abs(gap - itemAt(gaps, 0)) < 1e-6));
+});
+
+await test("a shuttle's two cabins stand in their stations for the dwell, then one rides up while the other comes down", () => {
+  const tram = {
+    ...straightLift(1000, 0),
+    type: /** @type {const} */ ("aerial_tram"),
+    carrier_count: null,
+    dwell: 40,
+  };
+  assert.deepEqual(
+    carrierPlaces(tram, 20).map(({ s }) => s),
+    [0, 1000],
+  );
+  assert.ok(Math.abs(itemAt(carrierPlaces(tram, 50), 0).s - 50) < 1e-9);
+  // A guest boarding at once rides the cabin standing there once its dwell is over, and steps off at the top.
+  const ride = boardAt(tram, { down: false, clock: 20 });
+  assert.equal(ride.departs, 40);
+  assert.equal(ridePlace(ride, 30).s, 0);
+  assert.equal(hasArrived(ride, 239), false);
+  assert.equal(hasArrived(ride, 240), true);
+  // Riding down, the guest rides the other cabin from the top.
+  const down = boardAt(tram, { down: true, clock: 20 });
+  assert.deepEqual(ridePlace(down, 60), { s: 900, strand: -1 });
+});
+
+/**
+ * Check a shuttle boarding: the guest rides the next cabin to dock at its station, on whichever track, from its dock to the other station, and no cabin leaves the station before it.
+ * @param {import("../../../docs/js/ski.mjs").SkiLift} tram - a 1000 m shuttle of a 40 s dwell and a 200 s ride
+ * @param {{down: boolean, clock: number}} boarding - whether the guest rides down, and when it boards, simulated seconds
+ */
+const expectNextCabin = (tram, { down, clock }) => {
+  const [dwell, up, length] = [40, 200, 1000];
+  // Whether a cabin on a track stands at a station at a time.
+  const docked = (/** @type {number} */ t, /** @type {number} */ strand, /** @type {number} */ station) =>
+    carrierPlaces(tram, t).some((place) => place.strand === strand && Math.abs(place.s - station) < 1e-6);
+  const ride = boardAt(tram, { down, clock });
+  const station = Number(down) * length;
+  // Each station sees a cabin leave every half round, so a guest never waits longer than that.
+  assert.ok(ride.departs >= clock && ride.departs - clock <= dwell + up);
+  // The guest's cabin stands at its station from when it docks, or from the boarding if it stands there already, until it leaves with the guest, who waits there on its platform.
+  const docks = Math.max(ride.departs - dwell, clock);
+  assert.ok([docks, (docks + ride.departs) / 2, ride.departs].every((t) => docked(t, ride.strand, station)));
+  assert.ok([clock, docks, ride.departs].every((t) => ridePlace(ride, t).s === station));
+  // The guest stays in its own cabin all the way and arrives at the other station with it.
+  const own = (/** @type {number} */ t) => carrierPlaces(tram, t).filter((place) => place.strand === ride.strand);
+  assert.ok(
+    [ride.departs + 1, ride.departs + up / 2, ride.departs + up - 1].every((t) =>
+      own(t).some((place) => Math.abs(place.s - ridePlace(ride, t).s) < 1e-6),
+    ),
+  );
+  assert.ok(docked(ride.departs + up, ride.strand, length - station));
+  assert.equal(hasArrived(ride, ride.departs + up), true);
+  // No cabin, on either track, leaves the guest's station before the guest's own cabin does.
+  const steps = Array.from({ length: 101 }, (_unused, j) => clock + ((ride.departs - clock) * j) / 100);
+  const leaves = (/** @type {number} */ j, /** @type {number} */ strand) =>
+    docked(itemAt(steps, j), strand, station) && !docked(itemAt(steps, j + 1), strand, station);
+  assert.ok(steps.slice(0, -2).every((_t, j) => !leaves(j, 1) && !leaves(j, -1)));
+};
+
+await test("a guest boarding a shuttle at either station at any time rides the next cabin docking there, on whichever track it docks", () => {
+  const tram = {
+    ...straightLift(1000, 0),
+    type: /** @type {const} */ ("aerial_tram"),
+    carrier_count: null,
+    dwell: 40,
+  };
+  // Spread over many rounds, landing on and around the instants cabins dock and leave.
+  for (const k of Array.from({ length: 300 }, (_unused, j) => j)) {
+    const clock = (k * 37.3) % 2000;
+    expectNextCabin(tram, { down: false, clock });
+    expectNextCabin(tram, { down: true, clock });
+  }
+});
+
+await test("a guest boarding a chairlift rides the next chair through the bottom station up to the top", () => {
+  const lift = straightLift(2000, 101);
+  const ride = boardAt(lift, { down: false, clock: 7.3 });
+  assert.ok(ride.departs >= 7.3);
+  const chair = carrierPlaces(lift, ride.departs + 60).find(
+    (place) => place.strand === 1 && Math.abs(place.s - ridePlace(ride, ride.departs + 60).s) < 1e-6,
+  );
+  assert.ok(chair !== undefined);
+  assert.equal(ridePlace(ride, ride.departs - 1).s, 0);
+});
+
+await test("the carriers near a point are exactly those of all the planner's carriers on the rope within reach", () => {
+  const lift = straightLift(2000, 101);
+  const clock = 123.4;
+  const all = placeKeys(carrierPlaces(lift, clock));
+  // A reach over the whole line places every carrier, each where carrierPlaces puts it.
+  const far = { at: itemAt(lift.cable, 0), reach: 10_000 };
+  assert.deepEqual(placeKeys(carrierPlacesNear(lift, clock, far)), all);
+  // A reach round the middle places the carriers there and no other.
+  const near = { at: itemAt(lift.cable, 500), reach: 300 };
+  const placed = carrierPlacesNear(lift, clock, near);
+  const inReach = carrierPlaces(lift, clock).filter((place) => Math.abs(place.s - 1000) <= 300);
+  assert.ok(inReach.length > 0);
+  assert.ok(inReach.every((place) => placed.some((other) => placeKey(other) === placeKey(place))));
+  assert.ok(placed.every((place) => Math.abs(place.s - 1000) <= 302 && all.includes(placeKey(place))));
+});
+
+await test("the markers stand in pairs at each step, the right one looking downhill orange-topped, and a plate shows the run's name alone", () => {
+  const poles = polesOf(
+    {
+      coords: NORTHWARDS,
+      along: cumulative(NORTHWARDS),
+      width: [30, 30, 30],
+      class: "blue",
+      name: "7",
+    },
+    WHOLE_EDGES,
+  );
+  const plates = poles.filter((pole) => pole.hasPlate);
+  assert.ok(plates.length > 2);
+  assert.ok(poles.some((pole) => !pole.hasPlate));
+  assert.deepEqual(
+    poles.map((pole) => pole.edge),
+    Array.from({ length: poles.length / 2 }, () => ["left", "right"]).flat(),
+  );
+  // A run named by a number shows that number alone.
+  for (const plate of plates) {
+    assert.deepEqual(
+      Object.keys(plate).toSorted((a, b) => a.localeCompare(b)),
+      ["colour", "edge", "from", "hasPlate", "key", "name", "plate", "runClass", "to"],
+    );
+    assert.equal(plate.name, "7");
+    assert.equal(plate.key, "blue|7");
+  }
+});
+
+/**
+ * The points of a mesh, each [x, y, z].
+ * @param {import("../../../docs/js/meshes.mjs").Mesh} mesh - the mesh
+ * @returns {number[][]} its points
+ */
+const meshPoints = (mesh) => {
+  const value = [...mesh.positions.value];
+  return Array.from({ length: value.length / 3 }, (_unused, k) => [
+    itemAt(value, 3 * k),
+    itemAt(value, 3 * k + 1),
+    itemAt(value, 3 * k + 2),
+  ]);
+};
+
+/**
+ * How far a lattice tower's legs stand out from its axis at a height of its body, at their outer side.
+ * @param {number[][]} points - the body's points
+ * @param {number} z - the height, m
+ * @returns {number} metres
+ */
+const legsHalfAt = (points, z) =>
+  Math.max(
+    ...points.filter((point) => Math.abs(itemAt(point, 2) - z) < 0.2).map((point) => Math.abs(itemAt(point, 0))),
+  );
+
+await test("an aerial tram's towers are steel lattice towers, bays stretched to the planner's height under a girder at the rope, their legs splaying wide towards their foot, every other lift's round columns", () => {
+  assert.deepEqual(Object.fromEntries(LIFT_TYPES.map((type) => [type, LIFT_LOOK[type].tower])), {
+    surface_lift: "column",
+    chairlift: "column",
+    gondola: "column",
+    aerial_tram: "lattice",
+  });
+  const heights = Array.from({ length: 39 }, (_unused, k) => 5 + 2.5 * k);
+  for (const height of heights) {
+    const body = latticeBodyOf(height);
+    const points = meshPoints(body.mesh);
+    const top = Math.max(...points.map((point) => itemAt(point, 2)));
+    // The body reaches up to its girder at the planner's height, every bay keeping nearly its own proportions.
+    assert.ok(Math.abs(top * body.stretch - height) < 0.2 * body.stretch);
+    assert.ok(body.stretch >= 2 / 3 && body.stretch <= 3 / 2);
+    // Its four legs spread out from the top down to the foot, never closing in on the way, each on its footing.
+    const levels = Array.from({ length: body.bays + 1 }, (_unused, k) => legsHalfAt(points, (k * top) / body.bays));
+    assert.ok(levels.slice(1).every((half, k) => half <= itemAt(levels, k) + TOLERANCE_M));
+    assert.ok(itemAt(levels, 0) > itemAt(levels, -1));
+    assert.ok(meshPoints(body.footings).every((point) => Math.abs(itemAt(point, 0)) <= itemAt(levels, 0) + 0.5));
+  }
+  // A tall tower's legs splay out to a foot at least a fifth of its height wide.
+  const tall = heights.filter((height) => height >= 25);
+  for (const height of tall) {
+    const points = meshPoints(latticeBodyOf(height).mesh);
+    assert.ok(2 * legsHalfAt(points, 0) >= height / 5, `a ${String(height)} m tower`);
+  }
+  // The track ropes rest on the girder's saddles at the rope, the legs reaching up to the girder's underside.
+  const head = meshPoints(LATTICE_HEAD_MESH).map((point) => itemAt(point, 2));
+  assert.ok(Math.abs(Math.max(...head)) < TOLERANCE_M);
+  assert.ok(Math.abs(Math.min(...head) + LATTICE_DROP_M) < TOLERANCE_M);
+});
+
+await test("a tram cabin hanging its station height below its track rope passes its lattice tower's legs with room to spare, down to its bottom", () => {
+  // The planner's track gauge and station height of an aerial tram, m: its two ropes stand this far apart, the tower between them, and its cabins hang this far below them.
+  const [tramGauge, hang] = [10, 10];
+  const cabin = LIFT_LOOK.aerial_tram.carrier(150, hang).body;
+  assert.ok(towerClearance("aerial_tram", cabin, tramGauge) > 1);
+  // However tall the tower, its legs stand no wider than that down to the cabin's bottom; they splay out only further down.
+  const across = Math.max(...meshPoints(cabin).map((point) => Math.abs(itemAt(point, 0))));
+  for (const height of [20, 30, 45, 60, 80]) {
+    const points = meshPoints(latticeBodyOf(height - LATTICE_DROP_M).mesh);
+    const top = Math.max(...points.map((point) => itemAt(point, 2)));
+    const passed = points.filter((point) => itemAt(point, 2) >= top - (hang - LATTICE_DROP_M));
+    assert.ok(
+      Math.max(...passed.map((point) => Math.abs(itemAt(point, 0)))) < tramGauge / 2 - across,
+      `a ${String(height)} m tower`,
+    );
+  }
+});
+
+await test("no carrier of any lift with towers passes a tower's column, however many it seats", () => {
+  // The regression: an 8-seat chair overlapped the column of a 5 m chairlift gauge.
+  assert.ok(towerClearance("chairlift", chairOf(8, "raised", 3), 5) < 0);
+  for (const type of LIFT_TYPES) {
+    for (const seats of Array.from({ length: 12 }, (_unused, k) => k + 1)) {
+      for (const typeGauge of [0, 5]) {
+        const lift = skiLift(
+          /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (
+            /** @type {unknown} */ ({
+              type,
+              pylons: [[10, 47, 1500, 1510]],
+              stats: { gauge: typeGauge },
+            })
+          ),
+          /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ seats })),
+        );
+        assert.ok(lift.gauge >= typeGauge);
+        for (const mesh of carrierMeshes(type, seats)) {
+          assert.ok(towerClearance(type, mesh, lift.gauge) > 0, `${type} of ${String(seats)} seats`);
+        }
+      }
+    }
+  }
+});
+
+await test("a hood stands on its concrete pillar and its round exit-side pillar from the snow, its underside under the rope at boarding height and clear of the highest snow under its plan", () => {
+  // A chairlift station facing north up snow that rises 30 % northwards.
+  const snow = (/** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */ at) =>
+    1500 + (at[1] - 47) * MILLIDEGREE_M * 1000 * 0.3;
+  /** @type {import("../../../docs/js/ski.mjs").Station} */
+  const station = {
+    key: "l-0",
+    name: "Test",
+    at: [10, 47, 1500],
+    heading: 0,
+    type: "chairlift",
+    gauge: 5,
+    plan: { back: 5, front: 16, half: 5, top: 8 },
+    box: 24,
+    hang: 5,
+    rope: 1505,
+  };
+  const { floor, height, pillar, column } = housingFit(station, snow);
+  for (const leg of [pillar, column]) {
+    assert.ok(Math.abs(leg.at[2] - snow(leg.at)) < TOLERANCE_M);
+    assert.ok(Math.abs(leg.at[2] + leg.length - floor) < TOLERANCE_M);
+  }
+  assert.ok(floor >= snow([10, 47 + 16 / (MILLIDEGREE_M * 1000), 0]) + HOOD.aboveSnow - TOLERANCE_M);
+  assert.equal(height, HOOD.tall);
+});
+
+await test("the speed slider's stops are the simulation speeds only, slowest first: the pause, then real time and faster", () => {
+  assert.equal(itemAt(SPEEDS, 0), 0);
+  assert.equal(itemAt(SPEEDS, 1), 1);
+  assert.ok(SPEEDS.slice(1).every((speed, k) => speed > itemAt(SPEEDS, k)));
+});
+
+await test("every control has its letter and its arrow key, and no key has two controls", () => {
+  const codes = Object.keys(KEY_CONTROL);
+  assert.equal(new Set(codes).size, codes.length);
+  /** @type {Record<string, [string, string]>} */
+  const expected = {
+    left: ["KeyA", "ArrowLeft"],
+    right: ["KeyD", "ArrowRight"],
+    forward: ["KeyW", "ArrowUp"],
+    brake: ["KeyS", "ArrowDown"],
+  };
+  for (const [control, keys] of Object.entries(expected)) {
+    assert.deepEqual(
+      codes.filter((code) => KEY_CONTROL[code] === control),
+      keys,
+    );
+  }
+  assert.equal(codes.length, Object.values(expected).flat().length);
+});
+
+/**
+ * The corners of a textured mesh that show, in metres around its origin, with their texture row.
+ * @param {import("../../../docs/js/meshes.mjs").TexturedMesh} mesh - the mesh
+ * @returns {{east: number, north: number, up: number, row: number}[]} the corners whose row is not the clear last one
+ */
+const shownCorners = (mesh) => {
+  const [positions, uv] = [[...mesh.positions.value], [...mesh.texCoords.value]];
+  return Array.from({ length: positions.length / 3 }, (_unused, k) => ({
+    east: itemAt(positions, 3 * k),
+    north: itemAt(positions, 3 * k + 1),
+    up: itemAt(positions, 3 * k + 2),
+    row: itemAt(uv, 2 * k + 1),
+  })).filter(({ row }) => row < 1);
+};
+
+await test("a run's snow lip rises just outside both its edges near the guest and gives way inside a wider run over it", () => {
+  // A straight level run northwards 30 m wide, the guest on its line 50 m from its top.
+  const line = drawnLine({
+    coords: NORTHWARDS,
+    along: cumulative(NORTHWARDS),
+    width: [30, 30, 30],
+  });
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */
+  const at = [10, 47 + 50 / (MILLIDEGREE_M * 1000), 0];
+  const corners = shownCorners(lipMesh([line], { at, snow: () => 0 }));
+  assert.ok(corners.length > 0);
+  const outer = 15 + LIP.crestM + LIP.featherM;
+  assert.ok(corners.every(({ east }) => Math.abs(east) > 15 - 1e-3 && Math.abs(east) < outer + 1e-3));
+  assert.ok(corners.every(({ east, north }) => Math.hypot(east, north) < CORDUROY.toM));
+  assert.ok(Math.abs(Math.max(...corners.map(({ up }) => up)) - CORDUROY.upM - LIP.riseM) < 0.02);
+  // A run 60 m wide on the same line covers the narrow run's lips, which leaves only its own beyond 30 m.
+  const wide = drawnLine({
+    coords: NORTHWARDS,
+    along: cumulative(NORTHWARDS),
+    width: [60, 60, 60],
+  });
+  assert.ok(shownCorners(lipMesh([wide, line], { at, snow: () => 0 })).every(({ east }) => Math.abs(east) > 30 - 1e-3));
+});
+
+/**
+ * A name's width at the signpost font in a test, px: the same font for every board, so a longer name needs a longer board.
+ * @param {string} text - the name
+ * @returns {number} px
+ */
+const measure = (text) => 100 * text.length;
+
+await test("every board of a signpost is as long as its longest name needs at the one font, and never shorter than a board", () => {
+  /** @type {import("../../../docs/js/skier.mjs").Board[]} */
+  const boards = [
+    { side: 1, row: 0, colour: "#f2c500", text: "A", ink: "#111111" },
+    {
+      side: -1,
+      row: 0,
+      colour: "#f2c500",
+      text: "PARDATSCHGRATBAHN",
+      ink: "#111111",
+    },
+  ];
+  const length = boardLength(boards, measure);
+  assert.ok(length > SIGNPOST_M.length);
+  assert.equal(boardLength([itemAt(boards, 1)], measure), length);
+  assert.equal(boardLength([itemAt(boards, 0)], measure), SIGNPOST_M.length);
+});
+
+await test("the skier's stance bends the knees by at least 30 degrees when running straight", () => {
+  assert.ok(KNEE_BEND_DEG >= 30);
+});
+
+/**
+ * A lift that has only a name and a type, all a board's text reads of it.
+ * @param {string} name - its name
+ * @param {import("../../../docs/js/planner.mjs").LiftType} type - its type
+ * @returns {import("../../../docs/js/protocol.mjs").Lift} the lift
+ */
+const namedLift = (name, type) =>
+  /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (/** @type {unknown} */ ({ name, type }));
+
+/**
+ * A slope that has only a name and a class, all a board reads of it.
+ * @param {string} name - its name
+ * @param {string} runClass - its difficulty
+ * @returns {import("../../../docs/js/protocol.mjs").Slope} the slope
+ */
+const namedRun = (name, runClass) =>
+  /** @type {import("../../../docs/js/protocol.mjs").Slope} */ (/** @type {unknown} */ ({ name, class: runClass }));
+
+await test("each side of a sign is topped by the board of the run it branches onto in its colour, then lists its lifts with their icons, or its other runs, both sides from the same top row down", () => {
+  const objects = {
+    slopes: new Map([
+      ["s", namedRun("Talabfahrt", "red")],
+      ["x", namedRun("Velillabfahrt", "blue")],
+      ["y", namedRun("Fimbatal", "black")],
+      ["z", namedRun("Idalpabfahrt", "red")],
+    ]),
+    lifts: new Map([
+      ["a", namedLift("Idalp", "gondola")],
+      ["b", namedLift("Velill", "chairlift")],
+      ["c", namedLift("Palinkopf", "aerial_tram")],
+    ]),
+  };
+  // The planner lists each side's runs left to right: the left side branches onto its last, the right side onto its first, the runs next to the post.
+  const boards = signBoards(objects, {
+    at: [10, 47, 2000],
+    heading: 0,
+    left: { lifts: ["b", "a"], runs: ["z", "x"] },
+    right: { lifts: [], runs: ["s", "y"] },
+  });
+  assert.deepEqual(
+    boards.map(({ side, row, text, colour, ink }) => [side, row, text, colour, ink]),
+    [
+      [-1, 0, "VELILLABFAHRT", COLOUR_HEX.blue, "#ffffff"],
+      [-1, 1, "💺 VELILL", "#f2c500", COLOUR_HEX.black],
+      [-1, 2, "🚡 IDALP", "#f2c500", COLOUR_HEX.black],
+      [1, 0, "TALABFAHRT", COLOUR_HEX.red, "#ffffff"],
+      [1, 1, "FIMBATAL", COLOUR_HEX.black, "#ffffff"],
+    ],
+  );
+  const mesh = signpostMesh(boards, SIGNPOST_M.length);
+  const z = [...mesh.positions.value].filter((_value, k) => k % 3 === 2);
+  assert.ok(Math.max(...z) <= SIGNPOST_M.raise + SIGNPOST_M.post + SIGNPOST_M.cap);
+  // The post reaches into the snow, so it never floats on a slope.
+  assert.ok(Math.min(...z) < 0);
+  // The lowest of six boards a side, its run's and five lifts', stands clear of the snow by the signpost's raise.
+  assert.ok(SIGNPOST_M.raise + SIGNPOST_M.top - 5 * SIGNPOST_M.row - SIGNPOST_M.halfZ >= SIGNPOST_M.raise);
+});
+
+/**
+ * A ride on a lift of a type whose carrier leaves the guest's station at 10 s.
+ * @param {import("../../../docs/js/planner.mjs").LiftType} type - the lift's type
+ * @returns {{lift: {type: import("../../../docs/js/planner.mjs").LiftType}, departs: number}} the ride
+ */
+const rideOf = (type) => ({ lift: { type }, departs: 10 });
+
+await test("a guest takes its skis off and holds them upright for a gondola or a tram, from boarding to stepping off, and keeps them on for a chairlift or a surface lift", () => {
+  // The guest is seen waiting at 5 s and riding at 15 s.
+  assert.equal(guestPose(null, 0), "skis");
+  assert.deepEqual(
+    Object.fromEntries(LIFT_TYPES.map((type) => [type, [guestPose(rideOf(type), 5), guestPose(rideOf(type), 15)]])),
+    {
+      surface_lift: ["skis", "skis"],
+      chairlift: ["skis", "seated"],
+      gondola: ["carrying", "carrying"],
+      aerial_tram: ["carrying", "carrying"],
+    },
+  );
+  // The guest holding its skis stands on its boots, and its pair of skis stands upright beside it on their tails, tips up.
+  const points = meshPoints(SKIER_CARRY_MESH);
+  assert.ok(Math.abs(Math.min(...points.map((point) => itemAt(point, 2)))) < TOLERANCE_M);
+  const skis = points.filter((point) => itemAt(point, 0) > 0.4 && itemAt(point, 0) < 0.6 && itemAt(point, 2) < 0.5);
+  assert.ok(skis.length > 0);
+  assert.ok(Math.max(...points.map((point) => itemAt(point, 2))) >= 1.65);
+});
+
+await test("a tram's hall has no floor plate: its cabin docks with its bottom on the hall's snow and the guest waits on the snow just behind it", () => {
+  // The planner's tram hall, station height and track gauge, m.
+  const plan = { back: 9, front: 8, half: 9, top: 24.4 };
+  const [hang, gauge] = [10, 10];
+  const { hall, footing } = hallOf(plan);
+  // The hall stands on the snow, its columns' round feet set into their plinths, and its concrete holds only its back wall and its columns' feet, none under a berth.
+  assert.ok(Math.min(...meshPoints(hall).map((point) => itemAt(point, 2))) >= -HALL_M.column);
+  const berths = meshPoints(footing).filter(
+    (point) => Math.abs(Math.abs(itemAt(point, 0)) - gauge / 2) < 2 && Math.abs(itemAt(point, 1)) < plan.front,
+  );
+  assert.deepEqual(berths, []);
+  // A tram's cabin hangs its station height below the rope, its bottom at its carrier's point on the snow.
+  const tram = /** @type {import("../../../docs/js/ski.mjs").SkiLift} */ (
+    /** @type {unknown} */ ({ type: "aerial_tram", station_height: hang })
+  );
+  assert.equal(hangOf(tram), hang);
+  const cabin = meshPoints(LIFT_LOOK.aerial_tram.carrier(150, hang).body);
+  assert.ok(Math.abs(Math.min(...cabin.map((point) => itemAt(point, 2)))) < TOLERANCE_M);
+  assert.ok(Math.abs(Math.max(...cabin.map((point) => itemAt(point, 2))) - hang) < 0.5);
+  // The guest waits just behind the cabin's back, inside the hall's back wall.
+  const back = -Math.min(...cabin.map((point) => itemAt(point, 1)));
+  assert.ok(tramWaitM(150) > back && tramWaitM(150) < back + 1);
+  assert.ok(tramWaitM(150) < plan.back - HALL_M.wall);
+});
+
+await test("a station's name is written on both sides of a hood, on both sides and the back of a hall, and nowhere on a bull wheel", () => {
+  const plan = { back: 6, front: 14, half: 2.5, top: 8 };
+  assert.equal(nameFacesOf("housing", plan).length, 2);
+  assert.equal(nameFacesOf("hall", plan).length, 3);
+  assert.equal(nameFacesOf("wheel", plan).length, 0);
+  const faces = [nameFacesOf("housing", plan), nameFacesOf("hall", plan)].flat();
+  for (const face of faces) {
+    assert.ok(face.width > 0 && face.width <= (plan.back + plan.front) / 2 + 1e-9);
+    assert.ok(face.height > 0);
+    // A reader facing the face reads to its right: up crossed with the outward normal.
+    const nx = itemAt(face.normal, 0);
+    const ny = itemAt(face.normal, 1);
+    assert.deepEqual(face.reads, [-ny + 0, nx + 0, 0]);
+  }
+});
+
+await test("a surface lift's bull wheel lies level: its rim stays within its own thickness of the hub's height", () => {
+  const value = [...BULL_WHEEL_MESH.positions.value];
+  const points = Array.from({ length: value.length / 3 }, (_unused, k) => [
+    itemAt(value, 3 * k),
+    itemAt(value, 3 * k + 1),
+    itemAt(value, 3 * k + 2),
+  ]);
+  const radius = Math.max(...points.map(([x = 0, y = 0]) => Math.hypot(x, y)));
+  const rim = points.filter(([x = 0, y = 0]) => Math.hypot(x, y) > radius - TOLERANCE_M);
+  const heights = rim.map((point) => itemAt(point, 2));
+  assert.ok(rim.length > 0);
+  assert.ok(Math.max(...heights) - Math.min(...heights) < radius / 4);
+  assert.ok(Math.abs(Math.max(...heights) + Math.min(...heights)) < TOLERANCE_M);
+});
+
+await test("each lift to board shows its distance to its own station, which may stand moved along its line from the shared node", () => {
+  // Regression (Ischgl, Pardatschgrat top): both lifts of a shared node showed the guest's distance to the node, though the Pardatschgratbahn's own station stands 35 m along its line.
+  const own = wayAt("lift_down", "moved", 35);
+  const node = { at: itemAt(wayAt("lift_down", "here", 0).coords, 0), ways: [wayAt("lift_down", "here", 0), own] };
+  const offered = boardingsNear({ n: node }, { at: [10, 47 - 18 * NORTH_DEG, 2000], reach: 40 });
+  assert.deepEqual(
+    offered.map(({ way }) => way.id),
+    ["here", "moved"],
+  );
+  assert.ok(Math.abs(itemAt(offered, 0).distance - 18) < 0.01);
+  assert.ok(Math.abs(itemAt(offered, 1).distance - 53) < 0.01, "the moved station's own distance");
+  assert.deepEqual(itemAt(offered, 1).at, itemAt(own.coords, 0));
+});
+
+/**
+ * A station's room on the test point's meridian: a box across and along its line due north, from the ground to its roof.
+ * @param {number} north - metres north of the test point
+ * @param {[number, number]} z - its lowest and highest height, m
+ * @returns {import("../../../docs/js/ski.mjs").Room} the room
+ */
+const roomAt = (north, z) => ({
+  at: [10, 47 + north * NORTH_DEG, 2000],
+  reach: 10,
+  top: z[1] - 2000,
+  heading: 0,
+  box: { x: [-5, 5], y: [-5, 5], z },
+});
+
+await test("a chase camera a station would hide its subject from comes nearer along its sight line, never over the station", () => {
+  // Regression: a camera inside a station's room climbed over its roof and looked straight down at the snow.
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */
+  const subject = [10, 47, 2001];
+  /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */
+  const camera = [10, 47 + 30 * NORTH_DEG, 2004];
+  const sight = { subject, camera, nearest: 3 };
+  assert.deepEqual(clearSight([], sight), camera);
+  assert.deepEqual(clearSight([roomAt(60, [2000, 2010])], sight), camera, "a station behind the camera");
+  const near = clearSight([roomAt(20, [2000, 2010])], sight);
+  const [, north] = metresBetween(subject, near);
+  // The box's near wall stands 15 m north; the camera stands half a metre short of it, on the sight line.
+  assert.ok(Math.abs(north - 14.5) < 0.01, `the camera stands ${String(north)} m out`);
+  assert.ok(Math.abs(itemAt(near, 2) - (2001 + (3 * north) / 30)) < 0.01, "on the sight line, no higher");
+  assert.deepEqual(clearSight([roomAt(20, [1990, 1995])], sight), camera, "a station below the sight line");
+  assert.deepEqual(clearSight([roomAt(0, [2000, 2010])], sight), camera, "the subject's own station");
+  const pressed = clearSight([roomAt(5.5, [2000, 2010])], sight);
+  const reach = Math.hypot(...metresBetween(subject, pressed), itemAt(pressed, 2) - 2001);
+  assert.ok(Math.abs(reach - 3) < 0.01, "never nearer than the camera's nearest distance");
+});
+
+await test("a station's name stands in one band as tall on a hall as on a hood", () => {
+  // Regression: a hall's band was 3.5 m tall, so its name stood four times as large as a hood's.
+  const plan = { back: 9, front: 8, half: 9, top: 24 };
+  const heights = [...nameFacesOf("housing", plan), ...nameFacesOf("hall", plan)].map((face) => face.height);
+  assert.ok(heights.every((height) => Math.abs(height - (HOOD.windowFrom - HOOD.stripeTo)) < TOLERANCE_M));
+});
+
+await test("a support head holds its rope from below, a compression head from above and a combined head both ways, the column reaching its crossarm", () => {
+  const heights = (/** @type {import("../../../docs/js/protocol.mjs").TowerHold} */ hold) =>
+    meshPoints(TOWER_HEADS[hold].mesh).map((point) => itemAt(point, 2));
+  assert.ok(Math.max(...heights("support")) <= TOLERANCE_M);
+  assert.ok(Math.min(...heights("compression")) >= -TOLERANCE_M);
+  assert.ok(Math.min(...heights("combined")) < 0 && Math.max(...heights("combined")) > 0);
+  assert.ok(TOWER_HEADS.support.drop > 0, "a support column ends below the rope");
+  assert.ok(TOWER_HEADS.compression.drop < 0 && TOWER_HEADS.combined.drop < 0, "a compression column rises past it");
+});
+
+/**
+ * The graded rows of a straight piece due north along x = 0 on a terrain rising north, level across, each row [east toe, east edge, west edge, west toe] with banks out to the terrain, its first and last row its end banks.
+ * @param {{from: number, to: number, level: number, half: number}} piece - where it starts and ends north of the test point, its belt's height and half width, m
+ * @param {(north: number) => number} terrain - the terrain's height at a distance north
+ * @param {number} reach - how far its end bank at its north end runs on, m
+ * @returns {[number, number, number][][]} the rows
+ */
+const northRows = ({ from, to, level, half }, terrain, reach) => {
+  const lonM = MILLIDEGREE_M * 1000 * Math.cos(47 * RAD_PER_DEG);
+  const at = (/** @type {number} */ east, /** @type {number} */ north, /** @type {number} */ z) =>
+    /** @type {[number, number, number]} */ ([10 + east / lonM, 47 + north * NORTH_DEG, z]);
+  const row = (/** @type {number} */ north) => {
+    const side = (terrain(north) - level) / (2 / 3);
+    return [
+      at(half + side, north, terrain(north)),
+      at(half, north, level),
+      at(-half, north, level),
+      at(-half - side, north, terrain(north)),
+    ];
+  };
+  const top = level + (2 / 3) * reach;
+  return [
+    row(from),
+    row(from),
+    row(to),
+    [at(half, to + reach, top), at(half, to + reach, top), at(-half, to + reach, top), at(-half, to + reach, top)],
+  ];
+};
+
+await test("a station platform's cut bank only digs: it never fills the notch its rope leaves through below the terrain", () => {
+  // Regression (Ischgl, Velilleckbahn bottom): the platform's front cut bank, graded against the terrain, filled the notch over the carved surface by up to 3 m, so the chairs leaving the station ran in the snow.
+  const rise = 0.3;
+  const terrainNorth = (/** @type {number} */ north) => 2000 + rise * north;
+  const heightAt = (/** @type {number} */ _lon, /** @type {number} */ lat) => terrainNorth((lat - 47) / NORTH_DEG);
+  const level = 1995;
+  const reach = (terrainNorth(0) - level) / (2 / 3 - rise);
+  const platform = {
+    kind: "bottom_platform",
+    id: "p",
+    rows: northRows({ from: -10, to: 0, level, half: 5 }, terrainNorth, reach),
+  };
+  const notch = { kind: "notch", id: "n", rows: northRows({ from: 0, to: 40, level, half: 5 }, terrainNorth, 0) };
+  const tile = {
+    z: 15,
+    x: Math.floor(((10 + 180) / 360) * 2 ** 15),
+    y: Math.floor(((1 - Math.asinh(Math.tan(47 * RAD_PER_DEG)) / Math.PI) / 2) * 2 ** 15),
+  };
+  const heights = gradedHeights(
+    tile,
+    heightAt,
+    gradingOf(/** @type {import("../../../docs/js/drape.mjs").GradedPiece[]} */ ([platform, notch])),
+  );
+  const pixelAt = (/** @type {number} */ north) => {
+    const scale = 256 * 2 ** 15;
+    const column = Math.floor(((10 + 180) / 360) * scale) - tile.x * 256;
+    const row =
+      Math.floor(((1 - Math.asinh(Math.tan((47 + north * NORTH_DEG) * RAD_PER_DEG)) / Math.PI) / 2) * scale) -
+      tile.y * 256;
+    return row * 256 + column;
+  };
+  assert.ok(Math.abs(numberAt(heights, pixelAt(5)) - level) < 0.05, "the notch's floor 5 m out holds");
+  assert.ok(Math.abs(numberAt(heights, pixelAt(10)) - level) < 0.05, "the notch's floor 10 m out holds");
+  assert.ok(Math.abs(numberAt(heights, pixelAt(-5)) - level) < 0.05, "the platform holds");
+});
+
+await test("a coarse tile holds the lowest and the highest terrain under it, so its range bounds every finer tile", () => {
+  // Regression: MapLibre bounded the tiles round a ski camera low in a valley by a coarse tile whose samples all lay above the valley's floor, and culled them, so the ground vanished two tiles from the guest.
+  const tile = { z: 10, x: 540, y: 360 };
+  const heights = new Float64Array(256 * 256).fill(1400);
+  heights[5] = NaN;
+  const bounded = boundedHeights(tile, heights, {
+    low: { at: [10, 47], height: 1340 },
+    high: { at: [10, 47], height: 2900 },
+  });
+  const finite = [...bounded].filter((height) => Number.isFinite(height));
+  assert.equal(Math.min(...finite), 1340);
+  assert.equal(Math.max(...finite), 2900);
+  // Every other sample keeps its height, and a tile under no terrain keeps all.
+  assert.equal(finite.filter((height) => height === 1400).length, finite.length - 2);
+  const none = boundedHeights(tile, heights, {
+    low: { at: [10, 47], height: Infinity },
+    high: { at: [10, 47], height: -Infinity },
+  });
+  assert.deepEqual([...none], [...heights]);
+});
+
+await test("the mosaic's range under a box is the lowest and the highest cell its elevation is read from there", () => {
+  const rect = /** @type {import("../../../docs/js/eurodem.mjs").MosaicRect} */ (
+    /** @type {unknown} */ ({
+      meta: { row0: 1000, col0: 2000, rows: 3, cols: 3 },
+      values: Float32Array.from([1500, 1510, 1520, 1490, NaN, 1530, 1480, 1600, 1540]),
+    })
+  );
+  const { low, high } = mosaicRange([rect], { west: -90, south: -60, east: 90, north: 80 });
+  assert.equal(low.height, 1480);
+  assert.equal(high.height, 1600);
+  const outside = mosaicRange([rect], { west: 179, south: 80, east: 179.5, north: 80.5 });
+  assert.equal(outside.low.height, Infinity);
+  assert.equal(outside.high.height, -Infinity);
+});

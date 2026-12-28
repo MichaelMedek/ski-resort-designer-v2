@@ -16,7 +16,7 @@ from test_propose import hand_ctx
 from skicore.constants import COORD_STEP_M
 from skicore.errors import ContractError
 from skicore.geo import pair_distance
-from skicore.junctions import Crossings, crossings, runs_of, search_of
+from skicore.junctions import Crossings, crossings, node_stops, runs_of, search_of
 from skicore.kinds import GENERATABLE, SiteMeasure, StationRole
 from skicore.landing import shared_crossings
 from skicore.loading import AreaLoad, import_areas
@@ -156,7 +156,9 @@ def test_slopes_that_cross_share_one_node_there_and_stay_one_slope_each(rules_te
     )
     found = _crossings(model=before, rules=s.rules)
     assert found.on_a.run.size > 0
-    after = shared_crossings(model=before, window=s.win(), spacing=s.rules.calibration.grid_route_m)
+    after = shared_crossings(
+        model=before, window=s.win(), spacing=s.rules.calibration.grid_route_m, merge_m=s.rules.hubs.merge_m
+    )
     assert {k: x.name for k, x in after.slopes.items()} == {k: x.name for k, x in before.slopes.items()}
     assert _crossings(model=after, rules=s.rules).on_a.run.size == 0
     assert _crossings(model=s.model, rules=s.rules).on_a.run.size == 0  # the session holds the shared nodes
@@ -175,7 +177,14 @@ def _ids(*, model: Model) -> tuple[str, ...]:
 def _crossings(*, model: Model, rules: Rules) -> Crossings:
     ids = sorted(model.nodes)
     runs = runs_of(model=model, index={n: k for k, n in enumerate(ids)})
-    return crossings(search=search_of(runs=runs, nodes=model.lonlats(ids=ids)), spacing=rules.calibration.grid_route_m)
+    search = search_of(runs=runs, nodes=model.lonlats(ids=ids))
+    merge_m = rules.hubs.merge_m
+    return crossings(
+        search=search,
+        spacing=rules.calibration.grid_route_m,
+        stops=node_stops(search=search, merge_m=merge_m),
+        merge_m=merge_m,
+    )
 
 
 def test_a_crossing_on_a_vertex_reuses_it_and_no_chain_segment_has_zero_length(rules_text: str) -> None:

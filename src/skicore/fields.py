@@ -120,9 +120,6 @@ def lasso_fits(*, lasso_xy: F64, rules: Rules) -> bool:
     Args:
         lasso_xy: Lasso vertices in the frame.
         rules: The planner rules.
-
-    Returns:
-        Whether the lasso can be planned.
     """
     step = rules.calibration.grid_plan_m
     span: F64 = np.maximum.reduce(lasso_xy, axis=0) - np.minimum.reduce(lasso_xy, axis=0)
@@ -346,9 +343,6 @@ def run_field(*, pg: PlanGrid, sources: NDArray[np.intp], run_class: RunClass, r
         run_class: The run class whose graph is searched.
         reverse: True for the cost to ski from each cell into the sources (new top); False for the cost from the
             sources down to it (new valley station).
-
-    Returns:
-        The field with its predecessors and reached sources.
     """
     forward, backward = pg.ski[run_class]
     if reverse:  # searches from the sources against the skiing direction
@@ -376,9 +370,6 @@ def local_maxima(*, grid: F64, radius: int) -> Arr:
     Args:
         grid: Values per grid cell, -inf where there is none.
         radius: The disc radius in cells, at least one.
-
-    Returns:
-        Per grid cell whether it is the kept cell of a local maximum.
     """
     offsets: NDArray[np.intp] = np.mgrid[-radius : radius + 1, -radius : radius + 1]
     footprint: NDArray[np.bool_] = offsets[0] ** 2 + offsets[1] ** 2 <= radius * radius
@@ -398,9 +389,6 @@ def skiable_cells(*, pg: PlanGrid, fields: Iterable[RunField]) -> Arr:
     Args:
         pg: The planning grid.
         fields: The run fields of every admitted class in both directions from the network's sources.
-
-    Returns:
-        Per active cell whether it is skiable.
     """
     out = np.zeros(pg.n, dtype=np.bool_)
     for f in fields:
@@ -415,9 +403,6 @@ def cells_near(*, pg: PlanGrid, xy: F64, radius: float) -> Arr:
         pg: The planning grid.
         xy: Points as (x, y) rows in metres.
         radius: The distance, m.
-
-    Returns:
-        Per active cell whether it is near a point.
     """
     near = np.zeros(pg.n, dtype=np.bool_)
     near[ball_pairs(tree=pg.centres, points=xy, r=radius)[1]] = True
@@ -434,9 +419,6 @@ def in_strip(*, cells_xy: F64, runs_xy: list[F64], radius: float) -> Arr:
         cells_xy: The points (x, y), m.
         runs_xy: Each run's vertices (x, y), m, in order.
         radius: The distance, m.
-
-    Returns:
-        Per point whether it lies in the strip of a run.
     """
     out = np.zeros(len(cells_xy), dtype=np.bool_)
     for xy in runs_xy:

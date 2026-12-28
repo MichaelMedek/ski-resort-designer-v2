@@ -6,7 +6,7 @@ Requests {id, method, args, buf} answer {id, result} or {id, error}; progress is
 // Requests whose terrain buffer the planner keeps as its window, so route workers receive the same window.
 export const WITH_BUFFER = new Set(["load_areas", "set_dem", "load_project"]);
 // Requests that read the design without changing it answer without a state.
-export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"]);
+export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan", "ski_signs"]);
 
 /**
  * A geographic bounding box in degrees.
@@ -104,8 +104,16 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number} inclination - average inclination in percent
  * @property {number} n_pylons - number of pylons
  * @property {number} ride_time - ride time in seconds
- * @property {number} capacity - persons per hour
- * @property {number | null} cabin - persons per cabin, null for a type without cabins
+ * @property {number} capacity - persons per hour, exactly what its carriers deliver
+ * @property {number} persons - persons per chair, cabin or hanger
+ * @property {number} gauge - the track gauge of its type, the least distance the simulator draws between its uphill and downhill rope, m
+ * @property {number | null} carrier_spacing - metres between carriers along the line, null for an aerial tram, which shuttles two cabins
+ */
+/**
+ * The whole capacities ✏️ Edit may set on a circulating lift, its type's least to greatest, persons per hour.
+ * @typedef {object} CapacityRange
+ * @property {number} least - the least
+ * @property {number} greatest - the greatest
  */
 /**
  * A lift of the design.
@@ -115,6 +123,9 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string | null} source_id - alpinfans id of a real lift
  * @property {import("./planner.mjs").LiftType} type - lift type
  * @property {"set" | "carriers" | "type"} capacity_basis - where its capacity comes from: set (published or edited), estimated from its carriers, or its type's median
+ * @property {boolean} rides_down - whether riders also ride it down: as set with Edit, else as its type does
+ * @property {boolean} can_ride_down - whether its riding down can be set: false for a surface lift, which never rides down
+ * @property {CapacityRange | null} capacity_range - the capacities ✏️ Edit may set, null for an aerial tram, whose capacity follows from its length
  * @property {string} bottom - bottom station node id
  * @property {string} top - top station node id
  * @property {LonLatZ[]} cable - the cable line
@@ -142,11 +153,10 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {object} ProposalLift
  * @property {string} id - proposal object id
  * @property {import("./planner.mjs").LiftType} type - lift type
- * @property {LonLatZ[]} cable - the cable line
- * @property {Pylon[]} pylons - the pylons
- * @property {{length: number, rise: number, n_pylons: number, capacity: number, cabin: number | null}} stats - statistics
+ * @property {LonLatZ[]} cable - the cable line, straight between its stations until the proposal is accepted
+ * @property {{length: number, rise: number, capacity: number, cabin: number | null}} stats - statistics
  * @property {LiftNote[]} notes - typical-band comparisons
- * @property {LiftNote[]} warnings - extreme-band comparisons and pylon fallbacks
+ * @property {LiftNote[]} warnings - extreme-band comparisons
  */
 /**
  * An extension proposal.
@@ -176,7 +186,6 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {Readonly<Record<string, number>>} km_by_class - slope km per run class
  * @property {number} total_drop - summed drop
  * @property {number} total_slope_length - summed slope length
- * @property {number} greatest_descent - largest single drop
  * @property {Readonly<Record<string, number>>} lifts_by_type - number of lifts per type
  * @property {number} total_lift_length - summed lift length
  * @property {number} total_rise - summed rise
@@ -287,6 +296,47 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{routes: Routes}} RoutesReply
  */
 /**
+ * One way a guest leaves a node: a run stretch, a lift ride up or the ride down of a lift that runs both ways.
+ * @typedef {object} SkiWay
+ * @property {"slope" | "lift" | "lift_down"} kind - what the way is: a run, a ride up, or the ride down of a lift that runs both ways
+ * @property {string} id - the slope or lift id
+ * @property {string} to - the node it arrives at
+ * @property {LonLatZ[]} coords - its line in the direction of travel
+ * @property {number[]} width - the piste width at each point of its line, 0 on a ride
+ */
+/**
+ * One side of a junction's sign: the nearest distinct lifts its runs lead to without riding a lift, nearest first, and its runs, left to right.
+ * @typedef {{lifts: string[], runs: string[]}} SkiSide
+ */
+/**
+ * A junction's sign where its slopes part: its foot in the fork, the heading of the skier reading it, degrees, and its left and right side.
+ * @typedef {{at: LonLatZ, heading: number, left: SkiSide, right: SkiSide}} SkiSign
+ */
+/**
+ * How a tower's head holds its rope by the rope's bend over it: under it where the rope bends down, over it, as a compression tower, where it bends up, and both ways where it runs straight on.
+ * @typedef {"support" | "compression" | "combined"} TowerHold
+ */
+/**
+ * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers seats; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; its count of circulating carriers (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; its rope's height above a station's platform, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
+ * @typedef {{cable: LonLatZ[], along: number[], ground: number[], seats: number, speed: number, station_speed: number, speed_change: [number, number], carrier_count: number | null, dwell: number | null, plan: StationPlan, station_height: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
+ */
+/**
+ * The plan of a lift's stations, which the simulator draws each station over and the planner's earthwork levels: how far it reaches behind the line's end and along the line, its half width and its roof's height above its platform, m.
+ * @typedef {{back: number, front: number, half: number, top: number}} StationPlan
+ */
+/**
+ * The constants the guest skis the terrain by: gravity, m/s², the ski–snow friction, the air drag's decay of the energy head per metre, upright and in a tuck, 1/m, the cruising speed skiers brake to and the speed the guest poles up to on the flat, m/s.
+ * @typedef {{gravity: number, friction: number, drag: number, tuck: number, push: number}} SkiGlide
+ */
+/**
+ * Where a slope's piste markers stand: per edge, looking downhill, the stretches along its line, each [from, to] in metres from its start as its vertices' distances measure them, that lie on no other slope's belt.
+ * @typedef {{left: [number, number][], right: [number, number][]}} SkiMarkers
+ */
+/**
+ * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, station platform and notch under a rope leaving a station, and per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt, where its piste markers stand.
+ * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], markers: Readonly<Record<string, SkiMarkers>>}} SkiSigns
+ */
+/**
  * The reply of a save.
  * @typedef {{project_json: string}} SaveReply
  */
@@ -335,6 +385,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {StateReply} name_objects - rename every object holding a placeholder after its place
  * @property {DiscardReply} discard_proposals - discard proposals
  * @property {RoutesReply} route_plan - plan a route
+ * @property {SkiSigns} ski_signs - the guest's ways out of every node and the lifts each leads to next
  * @property {StateReply} confirm_edit - apply the edit the user confirmed, with the reply of that edit
  * @property {StateReply} undo - undo
  * @property {SaveReply} save - save the design

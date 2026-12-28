@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components, dijkstra
 
-from skicore.constants import COORD_STEP_M
+from skicore.constants import COORD_STEP_M, WALK_DOWN_COST, WALK_UP_COST
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, Arr
 from skicore.graph import EdgeKind, SkiGraph, adjacency
@@ -75,15 +75,27 @@ class _Costs:
     drop: NDArray[np.int64]
 
 
+def walk_cost(*, length: F64, drop: F64) -> F64:
+    """The metres skied a walk weighs: each metre walked downhill as WALK_DOWN_COST of them, uphill as WALK_UP_COST.
+
+    Args:
+        length: Each walk's length, m.
+        drop: How far each walk descends from its start to its end, m; a level walk counts as downhill.
+    """
+    return np.asarray(length * np.where(drop >= 0, WALK_DOWN_COST, WALK_UP_COST), dtype=np.float64)
+
+
 def _costs(*, graph: SkiGraph) -> _Costs:
-    """The whole-number costs of every edge of a graph."""
+    """The whole-number costs of every edge of a graph, a walk's distance weighed by its walk cost."""
     flags: NDArray[np.bool_] = np.asarray([_FLAGS[k] for k in graph.edge_kind], dtype=np.bool_).reshape(-1, 4)
     is_slope, ride, down, walk = flags[:, 0], flags[:, 1], flags[:, 2], flags[:, 3]
-    on_foot_or_skis = is_slope | walk
+    travel = np.select(
+        [is_slope, walk], [graph.edge_length, walk_cost(length=graph.edge_length, drop=graph.edge_drop)], default=0.0
+    )
     return _Costs(
         rides=ride.astype(np.int64),
         down=down.astype(np.int64),
-        travel=np.rint(np.where(on_foot_or_skis, graph.edge_length, 0.0) / COORD_STEP_M).astype(np.int64),
+        travel=np.rint(travel / COORD_STEP_M).astype(np.int64),
         drop=np.rint(np.where(is_slope, np.abs(graph.edge_drop), 0.0) / COORD_STEP_M).astype(np.int64),
     )
 
@@ -202,9 +214,8 @@ def _staying(
 ) -> Path | None:
     """The least route that stays on its slopes: the least route itself where it does, else the remembering search.
 
-    Each least route that rejoins a slope farther down names the edge it left that slope by, and the search remembers
-    from then on whether a route has left by it, until the least route rejoins none; the edges hold for every cap and
-    order, so `left` gathers them across the searches of one query.
+    Each least route that rejoins a slope farther down names the edge it left by, which the search remembers until the
+    least route rejoins none; the edges hold for every cap and order, so `left` gathers them per query.
     """
     start, end = ends
     path = _best(graph=graph, on=usable, order=order, start=start, end=end)
@@ -266,9 +277,8 @@ class _Label:
 def _remembering(*, walk: _Walk, ends: tuple[int, int]) -> Path | None:
     """The least route that rejoins no slope farther down than where it left it by a remembered edge, or None.
 
-    A label-setting search over the nodes and what a route remembers (W Irnich and Desaulniers 2005): labels leave in
-    the order of their costs, and a label is dropped where one taken before at its node remembers no more, since every
-    way on from it is open to the earlier one too.
+    A label-setting search over nodes and remembered edges (W Irnich and Desaulniers 2005): labels leave in cost order,
+    and one is dropped where an earlier label at its node remembers no more.
     """
     start, end = ends
     seq = itertools.count()

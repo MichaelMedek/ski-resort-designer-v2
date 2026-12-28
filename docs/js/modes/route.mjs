@@ -1,6 +1,7 @@
-// 🧭 Route planner: a start node and an end node send one route_plan request.
-import { nodeAt } from "./common.mjs";
-import { unreachable } from "../strict.mjs";
+// 🧭 Route planner: a start node and an end node send one route_plan request; between them a straight line follows the mouse from the start.
+import { followFrom, nodeAt } from "./common.mjs";
+import { present, unreachable } from "../strict.mjs";
+import { nodeById } from "../state.mjs";
 
 /**
  * Pick a node as the start, or as the end once a start is picked, which plans the routes.
@@ -33,6 +34,30 @@ const pickEnd = (app, node) => {
 };
 
 /**
+ * Where the line to the mouse starts: at the start node while the end is still to be clicked, nowhere before the start and once the end is chosen.
+ * @param {import("../main.mjs").App} app - the app
+ * @returns {import("../protocol.mjs").LonLat[]} the start node's position, or none
+ */
+const waitingStart = (app) => {
+  const [start] = app.routeEnds;
+  const isWaiting = start !== undefined && app.routeEnds.length === 1;
+  if (isWaiting) {
+    const node = nodeById(present(app.state, "the state")).get(start);
+    if (node === undefined) {
+      throw new Error(`the route start ${start} is no node of the design`);
+    } else if (node !== undefined) {
+      return [[node.lon, node.lat]];
+    } else {
+      throw new Error("unreachable: the start is a node or not");
+    }
+  } else if (!isWaiting) {
+    return [];
+  } else {
+    throw new Error("unreachable: the route waits for its end or not");
+  }
+};
+
+/**
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const routeMode = {
@@ -51,4 +76,5 @@ export const routeMode = {
       throw unreachable(node);
     }
   },
+  mousemove: followFrom(waitingStart),
 };

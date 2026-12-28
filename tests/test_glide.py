@@ -6,15 +6,14 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from backtest import CONNECT_CASES, call, session_for
+from backtest import CONNECT_CASES, call, connect_session, tops_and_lasso
 from conftest import J, load_area, load_window, loaded_session
 from conftest import call as call_api
-from sets import area_json, area_window, index
 
 from skicore.api import Session
 from skicore.constants import GLIDE_FRICTION, GRAVITY_M_S2, KMH_PER_M_S, METRES_PER_DEG
 from skicore.derive import derive, measure_slope, new_cache, skied_as_mapped
-from skicore.geo import F64, LocalFrame
+from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import (
     AT_REST,
     CRUISE_HEAD_M,
@@ -126,7 +125,7 @@ def _slope(*, sid: str, nodes: tuple[str, str], n: int) -> Slope:
         id=sid,
         name=None,
         placeholder=False,
-        source=None,
+        sources=(),
         nodes=nodes,
         breaks=(0, n - 1),
         coords=_straight(n=n),  # the glide reads the measures given; the line only needs real segments
@@ -196,12 +195,13 @@ def _valley() -> tuple[Model, dict[str, LineMeasure]]:
                 id="l1",
                 name=None,
                 placeholder=False,
-                source=None,
+                sources=(),
                 lift_type=LiftType.CHAIRLIFT,
                 bottom="C",
                 top="A",
                 capacity=None,
                 occupancy=None,
+                rides_down=None,
             )
         },
         deleted=[],
@@ -239,7 +239,7 @@ def _steep_with_stop() -> tuple[Model, dict[str, LineMeasure]]:
         id="s1",
         name=None,
         placeholder=False,
-        source=None,
+        sources=(),
         nodes=("A", "C"),
         breaks=(0, 20),
         coords=coords,
@@ -395,29 +395,9 @@ def test_a_sketch_a_skier_must_push_down_is_built_with_how_far_it_needs_pushing(
 def _joined_arlberg_kappl(*, rules_text: str) -> tuple[Session, bool]:
     """The second must-join pair connected with every proposal accepted, and whether its two tops are joined."""
     case = CONNECT_CASES[1]
-    rows = [
-        max((r for r in index() if r.name == name and (r.n_lifts > 0 or r.km > 0)), key=lambda r: r.km)
-        for name, _ in case.ends
-    ]
-    box = (
-        min(r.bbox[0] for r in rows),
-        min(r.bbox[1] for r in rows),
-        max(r.bbox[2] for r in rows),
-        max(r.bbox[3] for r in rows),
-    )
-    s = session_for(rules_text=rules_text, areas=[area_json(area_id=r.id) for r in rows], win=area_window(boxes=(box,)))
-    tops = [
-        next(x.top for x in s.model.lifts.values() if x.source is not None and x.name == lift_name)
-        for _, lift_name in case.ends
-    ]
-    ll = np.asarray([s.model.nodes[t].lonlat for t in tops], dtype=np.float64)
-    lo, hi = ll.min(axis=0) - case.pad_deg, ll.max(axis=0) + case.pad_deg
-    out = call(
-        s=s,
-        method="connect",
-        args={"lasso": [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]]},
-        buf=None,
-    )
+    s = connect_session(rules_text=rules_text, case=case)
+    tops, lasso = tops_and_lasso(s=s, case=case)
+    out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
     assert "state" in out, out
     props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
     ids = [json_str(value=json_obj(value=p, where="proposal")["id"], where="id") for p in props]
@@ -439,7 +419,7 @@ def test_the_arlberg_kappl_join_holds_no_run_a_skier_has_to_push(rules_text: str
         k: measure_slope(slope=v, window=s.win(), rules=s.rules, cache=s.cache) for k, v in s.model.slopes.items()
     }
     heads = entry_heads(model=s.model, graph=s.der().graph, measures=measures, memo=new_glide_memo())
-    proposed = [x for x in s.model.slopes.values() if x.source is None]
+    proposed = [x for x in s.model.slopes.values() if not x.sources]
     assert proposed
     for x in proposed:
         entry = node_head(heads=heads, node=x.nodes[0])
@@ -506,6 +486,21 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
     assert {k: v.push for k, v in s.der().slopes.items()} == {k: v.push for k, v in fresh.slopes.items()}
 
 
+def _beside_its_middle(*, slope: Slope, by: float) -> Slope:
+    """The slope with one more vertex square to the segment in its middle, between two vertices on its mapped line."""
+    k = len(slope.coords) // 2
+    frame = frame_for(lonlat=slope.coords[:, :2])
+    a, c = frame.xy_of(lonlat=slope.coords[k : k + 2, :2])
+    square = np.asarray([c[1] - a[1], a[0] - c[0]]) / np.hypot(c[0] - a[0], c[1] - a[1])
+    beside = frame.lonlat_of(xy=((a + c) / 2 + by * square)[None, :])
+    mid = np.concatenate((beside[0], [(slope.coords[k, 2] + slope.coords[k + 1, 2]) / 2]))
+    return replace(
+        slope,
+        breaks=tuple(j + int(j > k) for j in slope.breaks),
+        coords=np.vstack((slope.coords[: k + 1], mid, slope.coords[k + 1 :])),
+    )
+
+
 def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its_mapped_line_never(
     hochzeiger: Session,
 ) -> None:
@@ -513,6 +508,8 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
 
     The real slope that needs the most pushing is shown as mapped; the same slope with one more vertex beyond the
     same-object tolerance beside its line, which keeps its source, is no longer on its mapped line and needs pushing.
+    Regression: a vertex beside the mapped line within the end tolerance counted as a stretch carried on to a station
+    even between two vertices on the mapped line.
     """
     s = hochzeiger
     ms = {k: v.m for k, v in s.der().slopes.items()}
@@ -530,23 +527,10 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
     sid = max(pushes, key=lambda k: pushes[k])
     assert pushes[sid] > s.rules.hubs.level_eps_m
     x = s.model.slopes[sid]
-    tol = same_object_tol(rules=s.rules)
     assert skied_as_mapped(slope=x, rules=s.rules)
     assert s.der().slopes[sid].push is None
-    # Twice the same-object tolerance north of the middle of its first segment.
-    mid = (x.coords[0] + x.coords[1]) / 2 + np.asarray([0.0, 2.0 * tol / METRES_PER_DEG, 0.0])
     b = Builder.of(model=s.model)
-    b.slopes[sid] = Slope(
-        id=x.id,
-        name=x.name,
-        placeholder=False,
-        source=x.source,
-        nodes=x.nodes,
-        breaks=(0, *(k + 1 for k in x.breaks[1:])),
-        coords=np.vstack((x.coords[:1], mid, x.coords[1:])),
-        sketch=x.sketch,
-        difficulty=x.difficulty,
-    )
+    b.slopes[sid] = _beside_its_middle(slope=x, by=2.0 * same_object_tol(rules=s.rules))
     edited = b.done()
     assert not skied_as_mapped(slope=edited.slopes[sid], rules=s.rules)
     d = derive(model=edited, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
@@ -623,7 +607,7 @@ def test_a_real_slope_without_a_vertex_between_its_ends_is_mapped_only_while_its
         id="s1",
         name="Real",
         placeholder=False,
-        source=Source(id="r1", line=mapped),
+        sources=(Source(id="r1", line=mapped),),
         nodes=("A", "B"),
         breaks=(0, 1),
         coords=np.column_stack((mapped, np.zeros(2))),
@@ -634,3 +618,32 @@ def test_a_real_slope_without_a_vertex_between_its_ends_is_mapped_only_while_its
     far = mapped + np.asarray([[0.0, 0.0], [0.0, 2.0 * end_tol / METRES_PER_DEG]])
     moved = replace(base, coords=np.column_stack((far, np.zeros(2))))
     assert not moved.on_mapped_line(tol=tol, end_tol=end_tol)
+
+
+def test_only_a_stretch_beyond_a_mapped_end_counts_as_carried_on_to_a_station() -> None:
+    """Regression: any vertex within the end tolerance of the mapped line counted as carried on, mid-line too.
+
+    A leg carried straight on beyond the mapped end keeps the slope on its mapped line; the same distance beside the
+    middle of the line, between two vertices on it, is an edit.
+    """
+    lat = 47.0
+    east = 1.0 / (METRES_PER_DEG * math.cos(math.radians(lat)))  # one metre east, in degrees
+    mapped = np.column_stack((10.0 + np.linspace(0.0, 200.0, 5) * east, np.full(5, lat)))
+    tol, end_tol = 18.0, 60.0
+    leg = np.asarray([[10.0 + 225.0 * east, lat], [10.0 + 250.0 * east, lat]])
+    carried = np.vstack((mapped, leg))
+    base = Slope(
+        id="s1",
+        name="Real",
+        placeholder=False,
+        sources=(Source(id="r1", line=mapped),),
+        nodes=("A", "B"),
+        breaks=(0, len(carried) - 1),
+        coords=np.column_stack((carried, np.zeros(len(carried)))),
+        sketch=carried,
+        difficulty=None,
+    )
+    assert base.on_mapped_line(tol=tol, end_tol=end_tol)
+    beside = carried + np.asarray([0.0, 2.0 * tol / METRES_PER_DEG]) * (np.arange(len(carried)) == 2)[:, None]
+    edited = replace(base, coords=np.column_stack((beside, np.zeros(len(carried)))))
+    assert not edited.on_mapped_line(tol=tol, end_tol=end_tol)

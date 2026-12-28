@@ -11,7 +11,7 @@ from typing import TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import LiftCapacity, lift_capacity
+from skicore.capacity import CapacityRange, LiftCapacity, capacity_range, carrier_spacing, lift_capacity
 from skicore.classify import classify
 from skicore.cores import CoreGroup, core_groups
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
@@ -31,13 +31,14 @@ from skicore.glide import (
 )
 from skicore.graph import Core, SkiGraph, build_graph, core
 from skicore.kinds import Outcome, Reach, RunClass, Stage
-from skicore.lifts import LiftGeometry, LiftLine, build, range_notes
+from skicore.lifts import NO_COVERS, LiftGeometry, LiftLine, build, build_over, layout_warnings, range_notes
 from skicore.loading import mapped_end_tol, same_object_tol
 from skicore.model import Builder, Lift, Model, Slope
 from skicore.places import ObjectNames
 from skicore.polyline import LineMeasure, measure, sub_measure
 from skicore.progress import Progress
 from skicore.rules import Rules
+from skicore.stations import station_covers, station_levels, station_shifts, stepped_ends
 from skicore.terrain import DemWindow
 from skicore.width import run_widths
 
@@ -124,10 +125,14 @@ class LiftInfo:
 
     geo: LiftGeometry
     capacity: LiftCapacity
+    speed: float  # m/s, the horizontal line speed v = L / T
+    carrier_spacing: float | None  # m between carriers along the line; None for a shuttle of two cabins
+    capacity_range: CapacityRange | None  # the capacities an edit may set; None for a shuttle, which has none
     notes: list[dict[str, str]]
     warnings: list[dict[str, str]]
     reach: Reach | None  # None while no core area exists to judge by
     name: str
+    levels: tuple[float, float]  # the bottom and top station platform's level, m
 
     @property
     def in_core(self) -> bool | None:
@@ -199,11 +204,15 @@ def slope_class(*, slope: Slope, m: LineMeasure, rules: Rules) -> RunClass:
 
 def _lift_key(*, lift: Lift, model: Model) -> tuple[str, bytes]:
     ends = np.vstack([model.nodes[lift.bottom].lonlat, model.nodes[lift.top].lonlat])
-    return lift.lift_type.value + ":" + lift.origin.value, ends.tobytes()
+    return _line_lift_key(lift=lift, ends=ends, covers=NO_COVERS)
+
+
+def _line_lift_key(*, lift: Lift, ends: F64, covers: F64) -> tuple[str, bytes]:
+    return lift.lift_type.value + ":" + lift.origin.value, ends.tobytes() + covers.tobytes()
 
 
 def lift_geometry(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache) -> LiftGeometry:
-    """The lift as built from its stations; a stored lift always has a geometry (a real lift is never refused)."""
+    """The lift as built between its nodes; a stored lift always has a geometry (a real lift is never refused)."""
     return memoized(
         table=cache.lifts,
         key=_lift_key(lift=lift, model=model),
@@ -231,14 +240,129 @@ def _built_lift(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) ->
         assert_never(geo)
 
 
-def _prune(*, cache: DeriveCache, model: Model) -> None:
+def _prune(*, cache: DeriveCache, model: Model, lift_keys: set[tuple[str, bytes]]) -> None:
     keep_m = {_slope_key(slope=s) for s in model.slopes.values()}
-    keep_l = {_lift_key(lift=x, model=model) for x in model.lifts.values()}
+    keep_l = {_lift_key(lift=x, model=model) for x in model.lifts.values()} | lift_keys
     for k in [k for k in cache.measures if k not in keep_m]:
         del cache.measures[k]
     for k2 in [k for k in cache.lifts if k not in keep_l]:
         del cache.lifts[k2]
     prune_glides(memo=cache.glides)
+
+
+@dataclass(frozen=True, eq=False)
+class _Stood:
+    """Every lift built where its stations stand, their platform levels, and the cache keys of those builds."""
+
+    geos: dict[str, LiftGeometry]
+    levels: dict[str, tuple[float, float]]
+    keys: set[tuple[str, bytes]]
+
+
+@dataclass(frozen=True, eq=False)
+class _Builds:
+    """What rebuilding a lift where its stations stand needs, and the cache keys of the builds made so far."""
+
+    window: DemWindow
+    rules: Rules
+    cache: DeriveCache
+    keys: set[tuple[str, bytes]]
+
+
+def _stood(
+    *, model: Model, base: dict[str, LiftGeometry], window: DemWindow, rules: Rules, cache: DeriveCache
+) -> _Stood:
+    """Every lift built from its stations moved into its line clear of the others, its cable clearing their tops.
+
+    Args:
+        model: The design model.
+        base: Every lift built between its nodes.
+        window: The loaded terrain window.
+        rules: The learned rules.
+        cache: The session's derivation cache.
+    """
+    if not base:
+        return _Stood(geos={}, levels={}, keys=set())
+    elif base:
+        shifts = station_shifts(geos=base)
+        builds = _Builds(window=window, rules=rules, cache=cache, keys=set())
+        stepped = {
+            k: _rebuilt(
+                lift=model.lifts[k],
+                geo=g,
+                line=np.vstack(stepped_ends(geo=g, shifts=(shifts[k, False], shifts[k, True]))),
+                covers=NO_COVERS,
+                builds=builds,
+            )
+            for k, g in base.items()
+        }
+        levels = station_levels(geos=stepped)
+        covers = station_covers(geos=stepped, levels=levels)
+        geos = {
+            k: _rebuilt(
+                lift=model.lifts[k],
+                geo=g,
+                line=np.vstack([g.bottom[:2], g.top[:2]]),
+                covers=covers[k],
+                builds=builds,
+            )
+            for k, g in stepped.items()
+        }
+        return _Stood(geos=geos, levels=levels, keys=builds.keys)
+    else:
+        msg = "unreachable: the design has lifts or none"
+        raise ValueError(msg)
+
+
+def _rebuilt(*, lift: Lift, geo: LiftGeometry, line: F64, covers: F64, builds: _Builds) -> LiftGeometry:
+    """A lift rebuilt between other ends (lon, lat) or over other stations, memoised.
+
+    One whose new line no layout holds keeps its line between its nodes, so a station that cannot step back never
+    refuses a valid design.
+    """
+    moved = not np.array_equal(line, np.vstack([geo.bottom[:2], geo.top[:2]])) or covers.size > 0
+    if not moved:
+        return geo
+    elif moved:
+        key = _line_lift_key(lift=lift, ends=line, covers=covers)
+        builds.keys.add(key)
+        return memoized(
+            table=builds.cache.lifts,
+            key=key,
+            make=lambda: _kept_or_built(lift=lift, geo=geo, line=line, covers=covers, builds=builds),
+        )
+    else:
+        assert_never(moved)
+
+
+def _kept_or_built(*, lift: Lift, geo: LiftGeometry, line: F64, covers: F64, builds: _Builds) -> LiftGeometry:
+    built = build_over(
+        line=LiftLine(a=line[0], b=line[1], lift_type=lift.lift_type, origin=lift.origin),
+        covers=covers,
+        window=builds.window,
+        rules=builds.rules,
+    )
+    if built.kind == Outcome.REFUSED:
+        return geo
+    elif built.kind == Outcome.DONE:
+        return _same_way(built=built.value, line=line, geo=geo)
+    else:
+        assert_never(built)
+
+
+def _same_way(*, built: LiftGeometry, line: F64, geo: LiftGeometry) -> LiftGeometry:
+    """The rebuilt lift where it still runs from the line's first end, else the lift as it was.
+
+    A moved station stands on other terrain, so two stations level within the noise could swap roles in the rebuild;
+    the lift's bottom and top stay those of its nodes.
+    """
+    kept = bool(np.array_equal(built.bottom[:2], line[0]))
+    if kept:
+        return built
+    elif not kept:
+        return geo
+    else:
+        assert_never(kept)
 
 
 @dataclass(frozen=True, eq=False)
@@ -409,13 +533,28 @@ def _slope_info(*, slope: Slope, m: LineMeasure, run_class: RunClass, net: _Netw
     )
 
 
-def _lift_info(*, lift: Lift, g: LiftGeometry, net: _Network, rules: Rules, name: str) -> LiftInfo:
-    notes, warnings = range_notes(geo=g, rules=rules)
+def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: str) -> LiftInfo:
+    g = stood.geos[lift.id]
+    notes, ranges = range_notes(geo=g, rules=rules)
+    warnings = ranges + layout_warnings(geo=g)
     capacity = lift_capacity(
         lift_type=lift.lift_type, capacity=lift.capacity, occupancy=lift.occupancy, ride=g.ride_time, rules=rules
     )
+    speed = g.length / g.ride_time
+    spacing = carrier_spacing(
+        lift_type=lift.lift_type, capacity=capacity.capacity, occupancy=lift.occupancy, speed=speed
+    )
     return LiftInfo(
-        geo=g, capacity=capacity, notes=notes, warnings=warnings, reach=net.reach(u=lift.bottom, v=lift.top), name=name
+        geo=g,
+        capacity=capacity,
+        speed=speed,
+        carrier_spacing=spacing,
+        capacity_range=capacity_range(lift_type=lift.lift_type, rules=rules),
+        notes=notes,
+        warnings=warnings,
+        reach=net.reach(u=lift.bottom, v=lift.top),
+        name=name,
+        levels=stood.levels[lift.id],
     )
 
 
@@ -450,7 +589,13 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     slopes = list(model.slopes.values())
     measures = _measures(slopes=slopes, window=window, rules=rules, cache=cache, progress=progress)
     classes = {s.id: slope_class(slope=s, m=measures[s.id], rules=rules) for s in slopes}
-    geos = _geometries(model=model, window=window, rules=rules, cache=cache, progress=progress)
+    stood = _stood(
+        model=model,
+        base=_geometries(model=model, window=window, rules=rules, cache=cache, progress=progress),
+        window=window,
+        rules=rules,
+        cache=cache,
+    )
     graph = build_graph(model=model, window=window, rules=rules)
     the_core = core(graph=graph, model=model)
     widths = run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs)
@@ -473,11 +618,19 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     net = _Network(graph=graph, core=the_core, widths=widths, pushes=pushes, earthworks=earthworks, segments=segments)
     slope_info = {s.id: _slope_info(slope=s, m=measures[s.id], run_class=classes[s.id], net=net) for s in slopes}
     lift_info = {
-        x.id: _lift_info(lift=x, g=geos[x.id], net=net, rules=rules, name=own_name(name=x.name, object_id=x.id))
+        x.id: _lift_info(
+            lift=x,
+            stood=stood,
+            net=net,
+            rules=rules,
+            name=own_name(name=x.name, object_id=x.id),
+        )
         for x in model.lifts.values()
     }
-    _prune(cache=cache, model=model)
-    groups = core_groups(model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in geos.items()})
+    _prune(cache=cache, model=model, lift_keys=stood.keys)
+    groups = core_groups(
+        model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in stood.geos.items()}
+    )
     return Derived(graph=graph, core=the_core, cores=groups, slopes=slope_info, lifts=lift_info)
 
 

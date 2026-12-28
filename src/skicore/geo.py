@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Michael Medek
 """Local metric frame, bearings and polygon tests (vectorised)."""
 
+import hashlib
 import itertools
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TypeAliasType, cast
+from typing import Final, TypeAliasType, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -23,6 +24,22 @@ Arr = TypeAliasType("Arr", NDArray[np.bool_])
 TINY: float = 1e-12
 # The longest stretch float rounding leaves where two lines only touch at one point, m: a point, not a stretch.
 _POINT_M: float = 1e-6
+# CHOICE architecture: the bytes of the content digest that keys the memos of pure line geometry, far beyond any
+# count of lines one session compares.
+_KEY_BYTES: Final = 16
+
+
+def content_key(*, arrays: tuple[F64, ...]) -> bytes:
+    """A digest of arrays' sizes and float values, equal for equal content whatever arrays hold it.
+
+    Args:
+        arrays: The arrays, in a fixed order.
+    """
+    h = hashlib.blake2b(digest_size=_KEY_BYTES)
+    for a in arrays:
+        h.update(a.size.to_bytes(_KEY_BYTES))
+        h.update(np.ascontiguousarray(a, dtype=np.float64))
+    return h.digest()
 
 
 def lon_scale(*, lat: F64) -> F64:
@@ -30,9 +47,6 @@ def lon_scale(*, lat: F64) -> F64:
 
     Args:
         lat: Latitudes in degrees.
-
-    Returns:
-        The metres per degree of longitude.
     """
     return np.asarray(METRES_PER_DEG * np.cos(np.radians(lat)), dtype=np.float64)
 
@@ -55,9 +69,6 @@ class LocalFrame:
         Args:
             x: East coordinates in metres.
             y: North coordinates in metres.
-
-        Returns:
-            The longitudes and latitudes in degrees.
         """
         return self.lon0 + np.asarray(x) / self.kx, self.lat0 + np.asarray(y) / METRES_PER_DEG
 
@@ -89,9 +100,6 @@ def frame_for(*, lonlat: F64) -> LocalFrame:
 
     Args:
         lonlat: Points as (lon, lat) rows in degrees.
-
-    Returns:
-        The frame centred on their bounding box.
     """
     lo: F64 = np.minimum.reduce(lonlat, axis=0)
     hi: F64 = np.maximum.reduce(lonlat, axis=0)
@@ -139,9 +147,6 @@ def points_in_polygon(*, points_xy: F64, polygon_xy: F64) -> Arr:
     Args:
         points_xy: Points as (x, y) rows.
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether each point lies inside the polygon.
     """
     px, py = points_xy[:, 0][:, None], points_xy[:, 1][:, None]
     ax, ay = polygon_xy[:, 0][None, :], polygon_xy[:, 1][None, :]
@@ -208,9 +213,6 @@ def segments_cross(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
         a1: End points of the segments a, (..., 2).
         b0: Start points of the segments b, (..., 2).
         b1: End points of the segments b, (..., 2).
-
-    Returns:
-        The crossing booleans.
     """
     d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
     d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
@@ -243,9 +245,6 @@ def crossing_pairs(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[NDArray[np.in
         a1: End points of the segments a, (m, 2).
         b0: Start points of the segments b, (n, 2).
         b1: End points of the segments b, (n, 2).
-
-    Returns:
-        The indices into a and into b of the crossing pairs.
     """
     # Each pair holds the four orientations and their two products at once: six values per segment b.
     blocks = row_blocks(rows=a0.shape[0], values_per_row=6 * max(b0.shape[0], 1))
@@ -303,9 +302,6 @@ def polyline_inside_polygon(*, line_xy: F64, polygon_xy: F64) -> bool:
     Args:
         line_xy: Polyline vertices as (x, y) rows, at least one.
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether the polyline lies strictly inside.
     """
     edges0, edges1 = polygon_xy, np.roll(polygon_xy, -1, axis=0)
     return (
@@ -322,9 +318,6 @@ def segment_inside_polygon(*, a: F64, b: F64, polygon_xy: F64) -> bool:
         a: Segment start (x, y).
         b: Segment end (x, y).
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether the segment lies strictly inside.
     """
     return polyline_inside_polygon(line_xy=np.vstack((a, b)), polygon_xy=polygon_xy)
 
@@ -338,9 +331,6 @@ def polygon_mask(*, polygon_xy: F64, x: F64, y: F64) -> Arr:
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
         x: Cell-centre x coordinates, (nx,).
         y: Cell-centre y coordinates, (ny,).
-
-    Returns:
-        The (ny, nx) inside mask.
     """
     ax, ay = polygon_xy[:, 0], polygon_xy[:, 1]
     bx, by = np.roll(ax, -1), np.roll(ay, -1)
@@ -378,9 +368,6 @@ def ball_pairs(*, tree: cKDTree, points: F64, r: float | F64) -> tuple[NDArray[n
         tree: The tree of the points searched.
         points: The query points, (n, 2).
         r: The radius, one for all or one per query point.
-
-    Returns:
-        The query point and the tree point of each pair.
     """
     near = cast("list[list[int]]", list(tree.query_ball_point(points, r=r, return_sorted=True)))
     counts = np.asarray([len(x) for x in near], dtype=np.intp)
@@ -400,12 +387,13 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
     Returns:
         The distance, the position along the segment as a share of it, and the segment length.
     """
-    ab = b - a
-    len2: F64 = np.maximum(np.add.reduce(ab * ab, axis=-1), TINY)  # a zero-length segment projects onto its one point
-    along: F64 = np.add.reduce((points_xy - a) * ab, axis=-1)
-    t: F64 = np.clip(along / len2, 0.0, 1.0)
-    proj = a + t[..., None] * ab
-    d = np.hypot(points_xy[..., 0] - proj[..., 0], points_xy[..., 1] - proj[..., 1])
+    # One array per coordinate rather than interleaved pairs: the same arithmetic in a fraction of the memory passes.
+    px, py = points_xy[..., 0], points_xy[..., 1]
+    ax, ay = a[..., 0], a[..., 1]
+    abx, aby = b[..., 0] - ax, b[..., 1] - ay
+    len2: F64 = np.maximum(abx * abx + aby * aby, TINY)  # a zero-length segment projects onto its one point
+    t: F64 = np.clip(((px - ax) * abx + (py - ay) * aby) / len2, 0.0, 1.0)
+    d: F64 = np.hypot(px - (ax + t * abx), py - (ay + t * aby))
     return d, t, np.sqrt(len2)
 
 

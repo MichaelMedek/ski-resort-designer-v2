@@ -47,9 +47,6 @@ def to_cell(*, lon: F64, lat: F64) -> tuple[F64, F64]:
     Args:
         lon: Longitudes in degrees.
         lat: Latitudes in degrees.
-
-    Returns:
-        The fractional column and row of each point.
     """
     col = (ARCSEC_PER_DEG * np.asarray(lon) - DEM_TIE_X_ARCSEC) / DEM_CELL_ARCSEC
     row = (DEM_TIE_Y_ARCSEC - ARCSEC_PER_DEG * np.asarray(lat)) / DEM_CELL_ARCSEC
@@ -57,11 +54,7 @@ def to_cell(*, lon: F64, lat: F64) -> tuple[F64, F64]:
 
 
 def coverage() -> Bounds:
-    """The DEM coverage.
-
-    Returns:
-        The bounds of the whole published grid.
-    """
+    """The DEM coverage."""
     w = DEM_TIE_X_ARCSEC / ARCSEC_PER_DEG
     n = DEM_TIE_Y_ARCSEC / ARCSEC_PER_DEG
     return Bounds(
@@ -302,7 +295,14 @@ def _bilinear(*, window: DemWindow, u: F64, v: F64) -> F64:
             r.values, (v[held] - r.row0, u[held] - r.col0), output=np.float64, order=1, prefilter=False
         )
         pending &= ~held
-    out[pending] = _mosaic_bilinear(window=window, u=u[pending], v=v[pending])
+    # Most points lie inside one rectangle, so the mosaic lookup runs only for those that straddle two.
+    straddles = bool(pending.any())
+    if straddles:
+        out[pending] = _mosaic_bilinear(window=window, u=u[pending], v=v[pending])
+    elif not straddles:
+        pass  # every point was interpolated inside one rectangle
+    else:
+        assert_never(straddles)
     return out
 
 

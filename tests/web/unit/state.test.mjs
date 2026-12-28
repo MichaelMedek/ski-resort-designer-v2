@@ -6,7 +6,9 @@ import {
   extremaOf,
   hubLinkFeatures,
   kmByColour,
+  liftLine,
   liftWarningSentence,
+  nodeById,
   noteSentence,
   fmtM,
   fmtCut,
@@ -16,10 +18,13 @@ import {
   refusalSentence,
   routeBestFor,
   routeLegText,
+  routeLines,
   routeRgba,
   searchIndex,
+  slopeRibbon,
   slopeSegments,
   slopeWarnings,
+  stationDotFeatures,
   union,
 } from "../../../docs/js/state.mjs";
 import { BOOT_STAGES, GROW_STAGES, LASSO_STAGES, LOAD_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
@@ -132,7 +137,9 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     no_valid_extension: {},
     proposal_depends: {},
     nothing_to_undo: {},
-    invalid_capacity: {},
+    invalid_capacity: { capacity: 5000, least: 700, greatest: 4200 },
+    never_rides_down: {},
+    tram_capacity: { capacity: 1200 },
     line_profile: {},
     nothing_to_connect: {},
     no_lift_fits: {},
@@ -149,6 +156,11 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     assert.ok(refusalSentence({ reason, detail }).length > 0);
   }
   assert.equal(refusalSentence({ reason: "no_valid_extension", detail: {} }), "No valid extension in this area");
+  // A refused capacity names the range its lift's type allows.
+  assert.match(
+    refusalSentence({ reason: "invalid_capacity", detail: details.invalid_capacity }),
+    / from 700 to 4200, /u,
+  );
   assert.match(
     refusalSentence({ reason: "no_feasible_class", detail: details.no_feasible_class }),
     /the least steep 300 m section found is 30\.4 %, cap 20\.0 %\.$/u,
@@ -304,6 +316,117 @@ await test("walk connections are drawn from their own end coordinates", () => {
   assert.equal(itemAt(features, 0).properties.both, false);
 });
 
+await test("a slope is one ribbon, the polygon between its left and its right edge, in its colour", () => {
+  const ribbon = slopeRibbon({ id: "s1", class: "blue" }, [
+    [
+      [10, 47.0001, 2000],
+      [10.001, 47.0001, 1990],
+    ],
+    [
+      [10, 46.9999, 2000],
+      [10.001, 46.9999, 1990],
+    ],
+  ]);
+  assert.deepEqual(ribbon.properties, { id: "s1", colour: "#1f6feb" });
+  assert.deepEqual(ribbon.geometry.coordinates, [
+    [
+      [10, 47.0001],
+      [10.001, 47.0001],
+      [10.001, 46.9999],
+      [10, 46.9999],
+      [10, 47.0001],
+    ],
+  ]);
+});
+
+// Metres per degree of latitude, and of longitude at 47 N.
+const M_PER_LAT = 40_075_016.686 / 360;
+const M_PER_LON = M_PER_LAT * Math.cos((47 * Math.PI) / 180);
+
+/**
+ * A node of a test state.
+ * @param {string} id - its id
+ * @param {number} lon - its longitude
+ * @param {number} lat - its latitude
+ */
+const planNode = (id, lon, lat) => ({ id, lon, lat, z: 1000, degree: 1, is_station: true });
+
+/**
+ * A lift of a test state, with only what the map's lift lines and station dots read.
+ * @param {string} id - its id
+ * @param {[string, string]} ends - its bottom and top node
+ * @param {[number, number][]} stations - its bottom and top station, lon and lat
+ */
+const dotLift = (id, [bottom, top], stations) => ({
+  id,
+  bottom,
+  top,
+  cable: stations.map(([lon, lat], k) => /** @type {[number, number, number]} */ ([lon, lat, 1000 + 100 * k])),
+});
+
+// A node three lifts share: one whose station stands on it, running east; one whose station the planner moved 30 m forward into its line, running north; and one whose station it moved 10 m aside, east, its line running north.
+const HUB_STATE = /** @type {import("../../../docs/js/protocol.mjs").State} */ (
+  /** @type {unknown} */ ({
+    nodes: [
+      planNode("n1", 10, 47),
+      planNode("n2", 10.01, 47),
+      planNode("n3", 10, 47.01),
+      planNode("n4", 10.0002, 47.01),
+    ],
+    lifts: [
+      dotLift(
+        "east",
+        ["n1", "n2"],
+        [
+          [10, 47],
+          [10.01, 47],
+        ],
+      ),
+      dotLift(
+        "forward",
+        ["n1", "n3"],
+        [
+          [10, 47 + 30 / M_PER_LAT],
+          [10, 47.01],
+        ],
+      ),
+      dotLift(
+        "aside",
+        ["n1", "n4"],
+        [
+          [10 + 10 / M_PER_LON, 47],
+          [10 + 10 / M_PER_LON, 47.01],
+        ],
+      ),
+    ],
+  })
+);
+
+await test("a lift's line on the map runs on from a station the planner moved to its node, level at the rope's height, and starts at a station on its node", () => {
+  const nodes = nodeById(HUB_STATE);
+  const [east, forward] = HUB_STATE.lifts;
+  assert.ok(east !== undefined && forward !== undefined);
+  assert.deepEqual(liftLine(east, nodes), east.cable);
+  assert.deepEqual(liftLine(forward, nodes), [[10, 47, 1000], ...forward.cable]);
+});
+
+await test("a shared node shows one dot per station at its rim where its lift's line leaves it, at every zoom", () => {
+  const dots = stationDotFeatures(HUB_STATE, 9).features;
+  assert.equal(dots.length, 3, "the three stations of the shared node, none at the lifts' other ends");
+  for (const dot of dots) {
+    assert.deepEqual(dot.geometry.coordinates, [10, 47], "every dot stands at its node and is pushed out to the rim");
+  }
+  const [east, forward, aside] = dots.map((dot) => dot.properties);
+  assert.ok(east !== undefined && forward !== undefined && aside !== undefined);
+  for (const zoom of [10, 14, 18, 22]) {
+    assert.ok(Math.abs(Number(east[`rim${String(zoom)}`]) - 90) < 1e-6, "east along its line from its node");
+    assert.ok(Math.abs(Number(forward[`rim${String(zoom)}`])) < 1e-6, "north along its line through its moved station");
+  }
+  // Zoomed out the rim lies some 470 m out, where the line north of the station 10 m east crosses it; zoomed in it lies a few centimetres out, on the way from the node to the station.
+  assert.ok(Math.abs(Number(aside["rim10"]) - (Math.asin(10 / 469) * 180) / Math.PI) < 0.1);
+  assert.ok(Math.abs(Number(aside["rim22"]) - 90) < 1e-6);
+});
+
 /**
  * A slope of a test state, with only what a route leg reads.
  * @param {string} id - its id
@@ -334,7 +457,7 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
   );
   assert.equal(routeLegText({ kind: "lift", id: "l1" }, state), "🚡 Silvrettabahn");
   assert.equal(routeLegText({ kind: "lift_down", id: "l1" }, state), "🚡 Silvrettabahn (down)");
-  // Two adjacent slopes of one name stay two parts, each after its own difficulty's dot.
+  // Two adjacent slopes of one name stay two parts, each after its own difficulty's dot; a walk is never named.
   assert.equal(
     routeLegText(
       {
@@ -347,7 +470,7 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
       },
       state,
     ),
-    "⛷️ 🔵 Talabfahrt · 🔴 Talabfahrt · 🚶 Walk",
+    "⛷️ 🔵 Talabfahrt · 🔴 Talabfahrt",
   );
   // A leg of more slopes than it names ends in an ellipsis.
   assert.equal(
@@ -364,6 +487,24 @@ await test("a route leg reads as a lift by its type's icon and name, or as its f
       state,
     ),
     "⛷️ 🔵 Talabfahrt · 🔴 Talabfahrt · ⚫ Velillscharte …",
+  );
+  // Regression: a leg of walks alone read "⛷️ 🚶 Walk"; walks are internal, so such a leg is not listed at all.
+  assert.deepEqual(
+    routeLines(
+      [
+        { kind: "lift", id: "l1" },
+        { kind: "ski", parts: [{ kind: "walk", id: "" }] },
+        {
+          kind: "ski",
+          parts: [
+            { kind: "walk", id: "" },
+            { kind: "slope", id: "s1" },
+          ],
+        },
+      ],
+      state,
+    ),
+    ["🚡 Silvrettabahn", "⛷️ 🔵 Talabfahrt"],
   );
   // A leg naming an object the state does not hold is a broken contract.
   assert.throws(() => routeLegText({ kind: "lift", id: "gone" }, state));

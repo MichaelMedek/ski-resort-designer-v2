@@ -69,8 +69,8 @@ import { itemAt, unreachable } from "./strict.mjs";
  * @typedef {{id: string, fid: string, colour: string, k: number, current?: boolean}} SegmentProperties
  */
 /**
- * The properties of a node: its id, whether it is a station and whether it is selected.
- * @typedef {{id: string, station: boolean, selected?: boolean}} NodeProperties
+ * The properties of a node: its id, whether it is a station, whether several lifts' stations share it and whether it is selected.
+ * @typedef {{id: string, station: boolean, hub: boolean, selected?: boolean}} NodeProperties
  */
 /**
  * The slope segments of the map.
@@ -81,11 +81,11 @@ import { itemAt, unreachable } from "./strict.mjs";
  * @typedef {Collection<Feature<NodeProperties, PointGeometry>>} NodeCollection
  */
 
-// The zoom levels of the width stops: every second level from 10 to 22.
+// The zoom levels of the stops of what the map draws by zoom, a ribbon's width and a station dot's place on its node's rim: every second level from 10 to 22.
 const FIRST_STOP = 10;
 const LAST_STOP = 22;
 const STOP_STEP = 2;
-const WIDTH_STOPS = Array.from(
+const ZOOM_STOPS = Array.from(
   { length: (LAST_STOP - FIRST_STOP) / STOP_STEP + 1 },
   (_unused, index) => FIRST_STOP + STOP_STEP * index,
 );
@@ -94,10 +94,18 @@ const MIN_LINE_PX = 1.5;
 const ZOOM_BASE = 2;
 
 // WGS84 equator, the scale of MapLibre's web-mercator world.
-const EARTH_CIRCUMFERENCE_M = 40_075_016.686;
+export const EARTH_CIRCUMFERENCE_M = 40_075_016.686;
 // MapLibre's world width in pixels at zoom 0.
 const WORLD_PX = 512;
-const DEGREES_PER_HALF_TURN = 180;
+// Half a turn in degrees, and the radians of a degree.
+export const DEGREES_PER_HALF_TURN = 180;
+export const RAD_PER_DEG = Math.PI / DEGREES_PER_HALF_TURN;
+// The metres of a degree of latitude on MapLibre's sphere, the one scale every map distance is measured in.
+export const METRES_PER_DEGREE = EARTH_CIRCUMFERENCE_M / (2 * DEGREES_PER_HALF_TURN);
+// Milliseconds in a second.
+export const MS_PER_S = 1000;
+// Three coordinates per point of a line or a mesh.
+export const XYZ = 3;
 // Index row fields.
 const ROW_NAME = 1;
 
@@ -124,7 +132,7 @@ export const liftTypeName = (type) => lookup(LIFT_NAME, type, "lift type");
 
 // --- numbers --------------------------------------------------------------------------------------------------------
 
-const METRES_PER_KM = 1000;
+export const METRES_PER_KM = 1000;
 const SECONDS_PER_MINUTE = 60;
 
 /**
@@ -245,7 +253,11 @@ export const REFUSALS = Object.freeze({
   no_valid_extension: () => "No valid extension in this area",
   proposal_depends: () => "This proposal builds on another one; accept that one first.",
   nothing_to_undo: () => "Nothing to undo.",
-  invalid_capacity: () => "The name is saved; a capacity is a whole positive number of persons per hour.",
+  invalid_capacity: (detail) =>
+    `The name is saved; this lift's capacity is a whole number of persons per hour from ${String(numberOf(detail, "least"))} to ${String(numberOf(detail, "greatest"))}, the least and greatest of its type.`,
+  never_rides_down: () => "The name is saved; a surface lift tows its riders uphill on the snow and never rides down.",
+  tram_capacity: () =>
+    "The name is saved; an aerial tram's capacity follows from its length, so it has no capacity to set.",
   design_changed: () => "The design changed while you were asked, so the edit was not applied; repeat it.",
   drop_not_followed: () => "No slope at this node can follow it to where it was dropped, so it is not connected there.",
 });
@@ -258,9 +270,24 @@ export const refusalSentence = (refused) => lookup(REFUSALS, refused.reason, "re
 
 // Typical band (p10-p90) and extreme band (p1-p99) comparisons with real lifts of the same type.
 const COMPARE = Object.freeze({
-  length: { high: "longer than", low: "shorter than", bigHigh: "large", bigLow: "small" },
-  inclination: { high: "steeper than", low: "flatter than", bigHigh: "steep", bigLow: "gentle" },
-  vertical: { high: "more vertical rise than", low: "less vertical rise than", bigHigh: "big", bigLow: "small" },
+  length: {
+    high: "longer than",
+    low: "shorter than",
+    bigHigh: "large",
+    bigLow: "small",
+  },
+  inclination: {
+    high: "steeper than",
+    low: "flatter than",
+    bigHigh: "steep",
+    bigLow: "gentle",
+  },
+  vertical: {
+    high: "more vertical rise than",
+    low: "less vertical rise than",
+    bigHigh: "big",
+    bigLow: "small",
+  },
 });
 
 /**
@@ -336,12 +363,14 @@ export const liftWarningSentence = (warning, type) => {
 };
 
 /**
- * Where a lift's capacity comes from, as its panel names it: a set one, published for a real lift or set by you with ✏️ Edit (a real lift's published and edited capacity look alike in the state), one estimated from its carriers, or the typical one of its type.
- * @type {Readonly<Record<string, (lift: Readonly<{source_id: string | null}>) => string>>}
+ * Where a lift's capacity comes from, as its panel names it: a set one, published for a real lift or set by you with ✏️ Edit (a real lift's published and edited capacity look alike in the state, while an aerial tram's is only ever published), one estimated from its carriers, or the typical one of its type.
+ * @type {Readonly<Record<string, (lift: Readonly<{source_id: string | null, capacity_range: object | null}>) => string>>}
  */
 const CAPACITY_BASIS = Object.freeze({
   set: (lift) => {
-    if (lift.source_id === null) {
+    if (lift.capacity_range === null) {
+      return "as published";
+    } else if (lift.source_id === null) {
       return "set by you";
     } else if (typeof lift.source_id === "string") {
       return "published or set";
@@ -355,7 +384,7 @@ const CAPACITY_BASIS = Object.freeze({
 
 /**
  * The basis of a lift's capacity as its panel names it.
- * @param {Readonly<{source_id: string | null, capacity_basis: string}>} lift - the lift
+ * @param {Readonly<{source_id: string | null, capacity_basis: string, capacity_range: object | null}>} lift - the lift
  */
 export const capacityBasis = (lift) => lookup(CAPACITY_BASIS, lift.capacity_basis, "capacity basis")(lift);
 
@@ -451,6 +480,21 @@ export const findObject = (state, id) => {
 };
 
 /**
+ * The line of a slope or lift as the map draws it: a slope's line, a lift's cable.
+ * @param {NonNullable<ReturnType<typeof findObject>>} found - the object and its kind
+ * @returns {import("./protocol.mjs").LonLatZ[]} the line
+ */
+export const lineOf = (found) => {
+  if (found.kind === "slope") {
+    return found.obj.coords;
+  } else if (found.kind === "lift") {
+    return found.obj.cable;
+  } else {
+    throw new Error("unreachable: an object is a slope or a lift");
+  }
+};
+
+/**
  * The nodes by id.
  * @param {import("./protocol.mjs").State} state - the planner state
  * @returns {Map<string, import("./protocol.mjs").PlanNode>} each node under its id
@@ -502,8 +546,7 @@ export const liftsByType = (byType) => {
  * Pixels per metre at zoom 0 and the given latitude.
  * @param {number} lat - latitude in degrees
  */
-export const pxPerMetreZ0 = (lat) =>
-  WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.cos((lat * Math.PI) / DEGREES_PER_HALF_TURN));
+export const pxPerMetreZ0 = (lat) => WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.cos(lat * RAD_PER_DEG));
 
 /**
  * One feature per segment, so each segment carries its own real width.
@@ -528,12 +571,41 @@ export const slopeSegments = (slopes, extra) => {
           k: width * pxPerMetreZ0((start[1] + end[1]) / 2),
           ...extra,
         },
-        geometry: { type: "LineString", coordinates: [start.slice(0, 2), end.slice(0, 2)] },
+        geometry: {
+          type: "LineString",
+          coordinates: [start.slice(0, 2), end.slice(0, 2)],
+        },
       });
     }
   }
   return { type: "FeatureCollection", features };
 };
+
+/**
+ * A slope's ribbon on the map: one polygon, carrying the slope's id and colour.
+ * @typedef {Feature<{id: string, colour: string}, {type: "Polygon", coordinates: number[][][]}>} RibbonFeature
+ */
+/**
+ * An edge of a ribbon: its points from the slope's first point to its last, each lon and lat first.
+ * @typedef {ReadonlyArray<ReadonlyArray<number>>} RibbonEdge
+ */
+
+/**
+ * A slope as one ribbon: the polygon between its left and its right edge, so a translucent ribbon covers every point of the slope once and its colour is the same all along it, however its width changes and its line bends.
+ * @param {Pick<import("./protocol.mjs").Slope, "id" | "class">} slope - the slope
+ * @param {[RibbonEdge, RibbonEdge]} edges - its left and its right edge
+ * @returns {RibbonFeature} the ribbon
+ */
+export const slopeRibbon = (slope, [left, right]) => ({
+  type: "Feature",
+  properties: { id: slope.id, colour: COLOUR_HEX[colourOf(slope.class)] },
+  geometry: {
+    type: "Polygon",
+    coordinates: [
+      [...left, ...right.toReversed(), itemAt(left, 0)].map((point) => [itemAt(point, 0), itemAt(point, 1)]),
+    ],
+  },
+});
 
 /**
  * Walk connections; an end may be an attachment point inside a run, so links carry their own end coordinates.
@@ -545,7 +617,10 @@ export const hubLinkFeatures = (state) => ({
   features: state.hub_links.map((link) => ({
     type: "Feature",
     properties: { both: link.both_ways },
-    geometry: { type: "LineString", coordinates: [link.a_lonlat, link.b_lonlat] },
+    geometry: {
+      type: "LineString",
+      coordinates: [link.a_lonlat, link.b_lonlat],
+    },
   })),
 });
 
@@ -566,22 +641,209 @@ export const ribbonWidth = (halo) => {
    * @returns {[number, Expression]} the zoom and the width there
    */
   const stop = (zoom) => [zoom, ["+", halo, ["max", MIN_LINE_PX, ["*", ["get", "k"], ZOOM_BASE ** zoom]]]];
-  return ["interpolate", ["exponential", ZOOM_BASE], ["zoom"], ...WIDTH_STOPS.flatMap((zoom) => stop(zoom))];
+  return ["interpolate", ["exponential", ZOOM_BASE], ["zoom"], ...ZOOM_STOPS.flatMap((zoom) => stop(zoom))];
 };
 
 /**
- * The nodes as points.
- * @param {readonly import("./protocol.mjs").PlanNode[]} nodes - the nodes
+ * The nodes where several lifts' stations stand.
+ * @param {readonly import("./protocol.mjs").Lift[]} lifts - the lifts
+ * @returns {Set<string>} their ids
+ */
+const hubNodes = (lifts) => {
+  const ends = lifts.flatMap((lift) => [lift.bottom, lift.top]);
+  return new Set(ends.filter((node, k) => ends.indexOf(node) !== k));
+};
+
+/**
+ * The nodes as points, a node where several lifts' stations stand marked as a hub.
+ * @param {import("./protocol.mjs").State} state - the planner state
  * @returns {NodeCollection} the points
  */
-export const nodeFeatures = (nodes) => ({
-  type: "FeatureCollection",
-  features: nodes.map((node) => ({
-    type: "Feature",
-    properties: { id: node.id, station: node.is_station },
-    geometry: { type: "Point", coordinates: [node.lon, node.lat] },
-  })),
-});
+export const nodeFeatures = (state) => {
+  const hubs = hubNodes(state.lifts);
+  return {
+    type: "FeatureCollection",
+    features: state.nodes.map((node) => ({
+      type: "Feature",
+      properties: {
+        id: node.id,
+        station: node.is_station,
+        hub: hubs.has(node.id),
+      },
+      geometry: { type: "Point", coordinates: [node.lon, node.lat] },
+    })),
+  };
+};
+
+/**
+ * A lift's end as the map draws it: the node it ends at, its station's point at the cable's end there, and the cable's other end.
+ * @typedef {{node: import("./protocol.mjs").PlanNode, station: import("./protocol.mjs").LonLatZ, far: import("./protocol.mjs").LonLatZ}} LiftEnd
+ */
+
+/**
+ * A node of the drawn state by its id; a lift names only nodes of its own state.
+ * @param {ReadonlyMap<string, import("./protocol.mjs").PlanNode>} nodes - the nodes by id
+ * @param {string} id - the node id
+ * @returns {import("./protocol.mjs").PlanNode} the node
+ */
+const nodeOf = (nodes, id) => {
+  const node = nodes.get(id);
+  if (node === undefined) {
+    throw new Error(`a lift ends at the unknown node ${id}`);
+  } else if (typeof node === "object") {
+    return node;
+  } else {
+    throw unreachable(node);
+  }
+};
+
+/**
+ * A lift's bottom and top end.
+ * @param {Pick<import("./protocol.mjs").Lift, "bottom" | "top" | "cable">} lift - the lift
+ * @param {ReadonlyMap<string, import("./protocol.mjs").PlanNode>} nodes - the nodes by id
+ * @returns {[LiftEnd, LiftEnd]} its ends
+ */
+const liftEnds = (lift, nodes) => {
+  const [first, last] = [itemAt(lift.cable, 0), itemAt(lift.cable, -1)];
+  return [
+    { node: nodeOf(nodes, lift.bottom), station: first, far: last },
+    { node: nodeOf(nodes, lift.top), station: last, far: first },
+  ];
+};
+
+/**
+ * The stretch the map's line of a lift runs from its node to its station at one end: none where the station stands on the node, else the node at the rope's height there, so the line runs level into the node.
+ * @param {LiftEnd} end - the end
+ * @returns {import("./protocol.mjs").LonLatZ[]} the node's point, or none
+ */
+const toNode = ({ node, station }) => {
+  const isOnNode = node.lon === station[0] && node.lat === station[1];
+  if (isOnNode) {
+    return [];
+  } else if (!isOnNode) {
+    return [[node.lon, node.lat, station[2]]];
+  } else {
+    throw unreachable(isOnNode);
+  }
+};
+
+/**
+ * A lift's line as the map draws it: its cable, carried on from each station the planner moved off its node to that node, so every lift line meets its node and, at a node several lifts share, its station's dot on the node's rim.
+ * @param {Pick<import("./protocol.mjs").Lift, "bottom" | "top" | "cable">} lift - the lift
+ * @param {ReadonlyMap<string, import("./protocol.mjs").PlanNode>} nodes - the nodes by id
+ * @returns {import("./protocol.mjs").LonLatZ[]} the line from bottom to top
+ */
+export const liftLine = (lift, nodes) => {
+  const [bottom, top] = liftEnds(lift, nodes);
+  return [...toNode(bottom), ...lift.cable, ...toNode(top)];
+};
+
+/**
+ * A point in metres east and north of a node, on the plane at the node's latitude.
+ * @param {import("./protocol.mjs").PlanNode} node - the node
+ * @param {readonly number[]} point - lon and lat
+ * @returns {[number, number]} metres east and north
+ */
+const metresFrom = (node, point) => [
+  (itemAt(point, 0) - node.lon) * METRES_PER_DEGREE * Math.cos(node.lat * RAD_PER_DEG),
+  (itemAt(point, 1) - node.lat) * METRES_PER_DEGREE,
+];
+
+/**
+ * The compass bearing of a point east and north of the origin.
+ * @param {readonly [number, number]} point - metres east and north
+ * @returns {number} degrees clockwise from north
+ */
+const bearingOf = ([east, north]) => Math.atan2(east, north) / RAD_PER_DEG;
+
+/**
+ * The bearing from a lift end's node to where the map's line of the lift crosses a circle round the node: the line runs from the node to its station and straight on to its other station, as a lift's cable runs straight between its stations; a lift that ends inside the circle points at its other station.
+ * @param {LiftEnd} end - the lift's end
+ * @param {number} radius - the circle's radius, m
+ * @returns {number} degrees clockwise from north
+ */
+const crossingBearing = (end, radius) => {
+  const station = metresFrom(end.node, end.station);
+  const far = metresFrom(end.node, end.far);
+  if (Math.hypot(...station) >= radius) {
+    // The stretch from the node to its station crosses the circle.
+    return bearingOf(station);
+  } else if (Math.hypot(...far) < radius) {
+    return bearingOf(far);
+  } else if (Math.hypot(...far) >= radius) {
+    // The cable from the station inside the circle crosses it: the far root of |station + t (far - station)| = radius.
+    const [dx, dy] = [far[0] - station[0], far[1] - station[1]];
+    const [a, b, c] = [dx * dx + dy * dy, station[0] * dx + station[1] * dy, Math.hypot(...station) ** 2 - radius ** 2];
+    const t = (-b + Math.sqrt(b * b - a * c)) / a;
+    return bearingOf([station[0] + t * dx, station[1] + t * dy]);
+  } else {
+    throw new Error("unreachable: a lift's line crosses the circle on its way to its station, beyond it or not at all");
+  }
+};
+
+/**
+ * The name of a station dot's bearing property at a zoom stop.
+ * @param {number} zoom - the zoom stop
+ * @returns {string} the property name
+ */
+const rimProperty = (zoom) => `rim${String(zoom)}`;
+
+/**
+ * The bearing properties of a station dot, one per zoom stop: where its lift's line crosses the rim of its node, the rim a fixed number of pixels round the node, so that many metres fewer at each deeper zoom; each bearing is unwrapped onto the one before, so the map turns the dot the short way between two stops.
+ * @param {LiftEnd} end - the lift's end at the node
+ * @param {number} rimPx - the rim's radius, px
+ * @returns {Record<string, number>} the bearing at each stop, degrees, by its property name
+ */
+const rimBearings = (end, rimPx) => {
+  const bearings = ZOOM_STOPS.map((zoom) =>
+    crossingBearing(end, rimPx / (pxPerMetreZ0(end.node.lat) * ZOOM_BASE ** zoom)),
+  );
+  const unwrapped = bearings.reduce(
+    (/** @type {number[]} */ done, bearing) => {
+      const before = itemAt(done, -1);
+      const turn = 2 * DEGREES_PER_HALF_TURN;
+      return [...done, bearing - turn * Math.round((bearing - before) / turn)];
+    },
+    [itemAt(bearings, 0)],
+  );
+  return Object.fromEntries(ZOOM_STOPS.map((zoom, k) => [rimProperty(zoom), itemAt(unwrapped, k + 1)]));
+};
+
+/**
+ * The bearing stop of one zoom level of the station dots.
+ * @param {number} zoom - the zoom level
+ * @returns {[number, Expression]} the zoom and a dot's bearing there
+ */
+const rimStop = (zoom) => [zoom, ["get", rimProperty(zoom)]];
+
+/**
+ * The icon-rotate expression of the station dots: each dot's bearing at the zoom stops, interpolated between them.
+ * @returns {Expression} the expression
+ */
+export const rimRotation = () => ["interpolate", ["linear"], ["zoom"], ...ZOOM_STOPS.flatMap((zoom) => rimStop(zoom))];
+
+/**
+ * One dot per station at a node several lifts share, on the node's rim where its lift's line leaves it: the planner moves the stations of a shared node apart, forward along their lines or aside, and the map draws the node larger, each lift's line carried on to it, so every dot shows which lift leaves where and its line meets it at every zoom. Each dot stands at its node, turned by its bearing and pushed out to the rim.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {number} rimPx - the radius of a shared node's circle, px
+ * @returns {Collection<Feature<Record<string, number>, PointGeometry>>} the dots
+ */
+export const stationDotFeatures = (state, rimPx) => {
+  const hubs = hubNodes(state.lifts);
+  const nodes = nodeById(state);
+  return {
+    type: "FeatureCollection",
+    features: state.lifts.flatMap((lift) =>
+      liftEnds(lift, nodes)
+        .filter((end) => hubs.has(end.node.id))
+        .map((end) => ({
+          type: "Feature",
+          properties: rimBearings(end, rimPx),
+          geometry: { type: "Point", coordinates: [end.node.lon, end.node.lat] },
+        })),
+    ),
+  };
+};
 
 /**
  * A polyline as one line feature, or none while it has fewer than two points.
@@ -594,7 +856,13 @@ export const lineFeature = (points) => {
   if (isLine) {
     return {
       type: "FeatureCollection",
-      features: [{ type: "Feature", properties: {}, geometry: { type: "LineString", coordinates: points } }],
+      features: [
+        {
+          type: "Feature",
+          properties: {},
+          geometry: { type: "LineString", coordinates: points },
+        },
+      ],
     };
   } else if (isPoint) {
     return { type: "FeatureCollection", features: [] };
@@ -624,7 +892,12 @@ export const pointFeatures = (points) => ({
  * @param {readonly [number, number, number, number]} bbox - the array form
  * @returns {import("./protocol.mjs").Box} the box
  */
-export const bboxOf = ([west, south, east, north]) => ({ west, south, east, north });
+export const bboxOf = ([west, south, east, north]) => ({
+  west,
+  south,
+  east,
+  north,
+});
 
 /**
  * Whether one box lies inside another, edges included.
@@ -731,7 +1004,9 @@ export const lineBoxes = (lines) => lines.map((line) => union(line.map(([lon, la
 const RED_AT = 1;
 const GREEN_AT = 3;
 const BLUE_AT = 5;
-const HEX = 16;
+export const HEX = 16;
+// The largest value of a colour channel.
+export const CHANNEL_MAX = 255;
 
 /**
  * The channels of a #rrggbb colour.
@@ -785,34 +1060,36 @@ const legObject = (objects, id) => {
 };
 
 /**
- * The text of one part of a ski leg: a slope after its difficulty's dot, or a walk.
- * @param {import("./protocol.mjs").RoutePart} part - the part
+ * The text of one slope of a ski leg, after its difficulty's dot.
+ * @param {import("./protocol.mjs").RoutePart} part - the slope part
  * @param {import("./protocol.mjs").State} state - the planner state
  * @returns {string} its text
  */
-const partText = (part, state) => {
-  if (part.kind === "slope") {
-    const slope = legObject(state.slopes, part.id);
-    return `${COLOUR_EMOJI[colourOf(slope.class)]} ${slope.name}`;
-  } else if (part.kind === "walk") {
-    return "🚶 Walk";
-  } else {
-    throw unreachable(part.kind);
-  }
+const slopeText = (part, state) => {
+  const slope = legObject(state.slopes, part.id);
+  return `${COLOUR_EMOJI[colourOf(slope.class)]} ${slope.name}`;
 };
 
 /**
- * The text of a ski leg: its first slopes and walks, then "…" when it has more.
- * @param {import("./protocol.mjs").RoutePart[]} parts - its parts, at least one
+ * The slope parts of a ski leg: walks are the planner's own links and never listed.
+ * @param {import("./protocol.mjs").RoutePart[]} parts - its parts
+ * @returns {import("./protocol.mjs").RoutePart[]} its slopes in order
+ */
+const slopePartsOf = (parts) => parts.filter((part) => part.kind === "slope");
+
+/**
+ * The text of a ski leg: its first slopes, then "…" when it has more.
+ * @param {import("./protocol.mjs").RoutePart[]} parts - its parts, at least one slope
  * @param {import("./protocol.mjs").State} state - the planner state
  * @returns {string} its text
  */
 const skiLegText = (parts, state) => {
-  const named = `⛷️ ${parts
+  const slopes = slopePartsOf(parts);
+  const named = `⛷️ ${slopes
     .slice(0, ROUTE_PREVIEW)
-    .map((part) => partText(part, state))
+    .map((part) => slopeText(part, state))
     .join(" · ")}`;
-  const hasMore = parts.length > ROUTE_PREVIEW;
+  const hasMore = slopes.length > ROUTE_PREVIEW;
   const isWhole = !hasMore;
   if (hasMore) {
     return `${named} …`;
@@ -841,7 +1118,7 @@ const rideText = (kind, lift) => {
 };
 
 /**
- * The line of a route leg in the route planner: a lift ride its type's icon and name, marked when ridden downhill; the slopes and walks between two rides their first names, each slope after its difficulty's dot.
+ * The line of a route leg in the route planner: a lift ride its type's icon and name, marked when ridden downhill; the slopes between two rides their first names, each after its difficulty's dot.
  * @param {import("./protocol.mjs").RouteLeg} leg - the leg
  * @param {import("./protocol.mjs").State} state - the planner state
  * @returns {string} its text
@@ -855,3 +1132,18 @@ export const routeLegText = (leg, state) => {
     throw unreachable(leg.kind);
   }
 };
+
+/**
+ * Whether the route planner lists a leg: every lift ride, and every ski leg holding a slope; a leg of walks alone is not listed.
+ * @param {import("./protocol.mjs").RouteLeg} leg - the leg
+ * @returns {boolean} true when it is listed
+ */
+const isListed = (leg) => leg.kind !== "ski" || slopePartsOf(leg.parts).length > 0;
+
+/**
+ * The lines of a route in the route planner, one per listed leg in order.
+ * @param {readonly import("./protocol.mjs").RouteLeg[]} legs - the route's legs
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {string[]} the lines
+ */
+export const routeLines = (legs, state) => legs.filter((leg) => isListed(leg)).map((leg) => routeLegText(leg, state));

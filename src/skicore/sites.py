@@ -1,9 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """The ground a lift station stands on, measured alike on real stations and on proposed ones.
 
-A site is the terrain within the link distance, rock the ground steeper than any real run crosses. A proposed station
-whose site is steeper, rises higher or holds more rock than every real station of its role, or is not loaded, is not
-buildable; within that support the commonness of its site ranks it.
+A site is the terrain within the link distance, rock the ground steeper than any real run crosses; a site beyond every
+real station of its role, or not loaded, is not buildable, and within that support commonness ranks it.
 """
 
 from dataclasses import dataclass
@@ -143,9 +142,6 @@ def site_feasible(*, sites: Sites, role: StationRole, rules: Rules) -> NDArray[n
         sites: The sites.
         role: Whether they are tops or bottoms.
         rules: The learned site tables.
-
-    Returns:
-        Per station whether it may stand there.
     """
     ok = np.ones(sites.steepest.shape, dtype=np.bool_)
     for measure, q in rules.sites.tables[role].items():
@@ -160,9 +156,6 @@ def site_log_commonness(*, sites: Sites, role: StationRole, rules: Rules) -> F64
         sites: Feasible sites.
         role: Whether they are tops or bottoms.
         rules: The learned site tables.
-
-    Returns:
-        ln of the site commonness per station.
     """
     tables = rules.sites.tables[role]
     total = np.zeros(sites.steepest.shape, dtype=np.float64)

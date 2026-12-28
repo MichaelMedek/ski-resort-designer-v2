@@ -4,8 +4,7 @@
     "type": "module",
     "scripts": {
         "test": "node --test unit/*.test.mjs",
-        "e2e": "playwright test",
-        "preview": "node preview.mjs"
+        "e2e": "playwright test"
     },
     "devDependencies": {
         "@eslint/js": "10.0.1",

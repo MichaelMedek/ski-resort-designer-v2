@@ -88,9 +88,9 @@ from skicore.kinds import (
     StationRole,
     profile_key,
 )
-from skicore.lifts import lower_first, profile_sag
+from skicore.lifts import bottom_first, profile_sag
 from skicore.loading import AreaLoad, Identity, identity, import_areas, lift_stations, mapped_uphill
-from skicore.model import Lift, Model, Source, empty_model
+from skicore.model import Lift, Model, empty_model
 from skicore.patterns import (
     edge_adjacency,
     is_summit,
@@ -480,17 +480,17 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
     )
 
 
-def _oriented_stations(*, lift: RealLift, window: DemWindow) -> tuple[Identity, F64, F64]:
-    """A real lift's identity and its two stations with their heights, the lower one first as import orients them."""
+def _oriented_stations(*, lift: RealLift, window: DemWindow, eps: float) -> tuple[Identity, F64, F64]:
+    """A real lift's identity and its two stations with their heights, the bottom first as import orients them."""
     st = lift_stations(lift=lift)
     z = elevation(window=window, lon=st[:, 0], lat=st[:, 1])
-    if not lower_first(z=z):
+    mapped_first = bottom_first(z=z, eps=eps)
+    if not mapped_first:
         st, z = st[::-1], z[::-1]
-    elif lower_first(z=z):
+    elif mapped_first:
         pass  # the other case leaves everything as it is
     else:
-        msg = "unreachable: the condition holds or not"
-        raise ValueError(msg)
+        assert_never(mapped_first)
     return identity(kind=Kind.LIFT, source_id=lift.source_id, line=np.vstack(lift.parts)), st, z
 
 
@@ -503,7 +503,7 @@ def sample_area(*, area_id: str, a: AreaData, steps: Steps, level_eps_m: float) 
     endpoints = pieces.endpoints
     lifts: list[LearnLift] = []
     for lift in a.lifts:
-        key, st, z = _oriented_stations(lift=lift, window=window)
+        key, st, z = _oriented_stations(lift=lift, window=window, eps=level_eps_m)
         xy = frame.xy_of(lonlat=st)
         endpoints += _ends(key=key, xy=xy, z=z, is_lift=True)
         lifts.append(_learn_lift(key=key, lift=lift, terrain=terrain, xy=xy, z=z))
@@ -700,7 +700,6 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
         incl = [100.0 * x.rise / x.length for x in ls]
         vert = [x.rise for x in ls]
         cap = [x.capacity for x in ls if x.capacity > 0]
-        occ = [x.occupancy for x in ls if x.occupancy > 0]
         # The summaries are read off the same table the commonness ranks by, so the two never drift apart.
         tab = {
             k: _table(values=v, what=f"lift {t.value} {k}")
@@ -712,7 +711,6 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
             "overshoot_max": pct(values=[x.overshoot for x in ls], q=95),
             "counter_max": pct(values=[x.counter for x in ls], q=95),
             "capacity": _p5(values=cap),
-            "occupancy": {k: pct(values=occ, q=q) for k, q in (("p10", 10), ("p50", 50), ("p90", 90))},
             "speed": pct(values=mean_speeds(lifts=ls), q=50),
             "n": len(ls),
             "share": _share_of(share=share, lift_type=t),
@@ -887,13 +885,14 @@ def _lift_key(*, lift: Lift) -> Identity:
     Raises:
         ValueError: The lift has no source; every lift of an imported domain is real.
     """
-    if lift.source is None:
+    real = len(lift.sources) == 1
+    if not real:
         msg = f"unreachable: the imported lift {lift.id} has no source"
         raise ValueError(msg)
-    elif isinstance(lift.source, Source):
-        return identity(kind=Kind.LIFT, source_id=lift.source.id, line=lift.source.line)
+    elif real:
+        return identity(kind=Kind.LIFT, source_id=lift.sources[0].id, line=lift.sources[0].line)
     else:
-        assert_never(lift.source)
+        assert_never(real)
 
 
 def domain_patterns(*, area_id: str, rules: Rules) -> DomainPatterns:
@@ -1174,7 +1173,9 @@ def _run_grades(*, a: AreaData, window: DemWindow, frame: LocalFrame) -> F64:
     return np.concatenate(out)
 
 
-def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, StationRole], tuple[F64, float]]:
+def _stations_of(
+    *, a: AreaData, window: DemWindow, level_eps_m: float
+) -> dict[tuple[Identity, StationRole], tuple[F64, float]]:
     """Each generatable real lift's two stations, oriented as import orients them, by lift identity and role.
 
     Returns:
@@ -1182,13 +1183,13 @@ def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, Stat
     """
     out: dict[tuple[Identity, StationRole], tuple[F64, float]] = {}
     for lift in (x for x in a.lifts if x.lift_type in GENERATABLE):
-        key, st, z = _oriented_stations(lift=lift, window=window)
+        key, st, z = _oriented_stations(lift=lift, window=window, eps=level_eps_m)
         out[key, StationRole.BOTTOM] = (st[0, :], z.item(0))
         out[key, StationRole.TOP] = (st[1, :], z.item(1))
     return out
 
 
-def site_rules(*, rows: tuple[IndexRow, ...], link_m: float) -> dict[str, Json]:
+def site_rules(*, rows: tuple[IndexRow, ...], link_m: float, level_eps_m: float) -> dict[str, Json]:
     """The ground real stations stand on: the rock grade beyond every real run, and each site measure per role.
 
     Every generatable real lift's stations count once, however many learning domains hold the lift.
@@ -1196,6 +1197,7 @@ def site_rules(*, rows: tuple[IndexRow, ...], link_m: float) -> dict[str, Json]:
     Args:
         rows: The learning domains.
         link_m: The learned link distance, the site radius.
+        level_eps_m: The terrain's height noise, which orients a level lift as mapped.
     """
     every = np.concatenate(
         [
@@ -1213,7 +1215,7 @@ def site_rules(*, rows: tuple[IndexRow, ...], link_m: float) -> dict[str, Json]:
     for row in rows:
         a = area(area_id=row.id)
         window = area_window(boxes=(a.bbox,))
-        here = _stations_of(a=a, window=window)
+        here = _stations_of(a=a, window=window, level_eps_m=level_eps_m)
         for role in StationRole:
             keys = sorted(k for k in here if k[1] == role and k not in seen)
             seen.update(keys)
@@ -1669,7 +1671,7 @@ def learn_tables() -> Learned:
     merge_m = json_num(value=hubs["merge_m"], where="merge_m")
     link_m = json_num(value=hubs["link_m"], where="link_m")
     rules["commonness"] = commonness_rules(lifts=lifts)
-    rules["sites"] = site_rules(rows=rows, link_m=link_m)
+    rules["sites"] = site_rules(rows=rows, link_m=link_m, level_eps_m=level_eps_m)
     complete = Completion(
         runs=runs,
         rules_dict=rules,

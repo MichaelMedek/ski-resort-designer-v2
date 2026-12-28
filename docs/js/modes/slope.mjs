@@ -1,11 +1,12 @@
-// ⛷️ Slope: clicks add sketch points, a double-click finishes and sends one route_slope request.
-import { addPoint, sketchClick } from "./common.mjs";
+// ⛷️ Slope: clicks add sketch points, a straight line follows the mouse from the last one, and a double-click finishes and sends one route_slope request.
+import { addPoint, followPointer, sketchClick } from "./common.mjs";
 
 /**
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const slopeMode = {
   click: sketchClick,
+  mousemove: followPointer,
   /**
    * A double-click adds the last point and builds the slope.
    * @param {import("../main.mjs").App} app - the app

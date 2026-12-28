@@ -156,9 +156,8 @@ def design_belts(
 def shared_with(*, run: tuple[F64, F64], other: tuple[F64, F64], gauge: PisteGauge) -> Braid | None:
     """The first braid of a run with one other run that is one piste, measured along either line, as a braid of the run.
 
-    A short run inside a longer one's belt overlaps it for less than the short window along its own line yet longer
-    along the other's, so the braid is taken along the run and, where it holds none, along the other line, its first
-    and last contact carried onto the run as their feet on it.
+    A short run inside a longer one's belt overlaps it for less than the short window along its own line but longer
+    along the other's, so the braid is also taken along the other line and carried onto the run by its feet.
     """
     near = overlaps(run=run, other=other)
     own = _shared_along(run=run, other=other, near=near, gauge=gauge)
@@ -210,9 +209,8 @@ def _shared_along(
 ) -> Braid | None:
     """The first braid of a run with one other run that is one piste along the run: belts overlapping beyond the window.
 
-    Belts overlap where the centrelines lie closer than the sum of the built half-widths. Overlaps parted for less than
-    the short window and around no hill are one braid, its length the sum of the overlaps from the first contact to the
-    last, also where it reaches a junction (a run end within the merge distance of the other line): one piste there.
+    Belts overlap where centrelines lie closer than the sum of the half-widths; overlaps parted for less than the short
+    window and around no hill are one braid, also where it reaches a junction.
     """
     line, other_line = run[0], other[0]
     arc = cumulative_length(xy=line)
@@ -290,9 +288,8 @@ def _first_shared(
 def overlaps(*, run: tuple[F64, F64], other: tuple[F64, F64]) -> tuple[F64, F64, F64]:
     """Each stretch along a run on which its belt overlaps the other's, and the distances of its ends to the other line.
 
-    The gap between the centrelines less both half-widths is taken at the run's vertices and at the feet on the run of
-    the other's vertices, and a stretch ends where the gap crosses zero between two of them, so neither line's vertex
-    spacing cuts a stretch short.
+    The gap between the centrelines less both half-widths is taken at the vertices of both lines, so neither line's
+    vertex spacing cuts a stretch short; a stretch ends where the gap crosses zero.
 
     Returns:
         The first and the last arc length of each stretch, and the distance of the run's start and end, m.
