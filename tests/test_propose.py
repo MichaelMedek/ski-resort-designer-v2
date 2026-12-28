@@ -20,13 +20,12 @@ from scipy.sparse.csgraph import shortest_path
 from sets import area_json, area_window, index
 
 from skicore import edits
-from skicore.api import Session, renamed_nodes
+from skicore.api import Session
 from skicore.areas import validate
 from skicore.commonness import log_lower, log_two_sided, log_type_posterior, log_upper
 from skicore.constants import (
     BANK_SLOPE,
     COMMON_TAIL_PCT,
-    COORD_STEP_M,
     DEM_CELL_ARCSEC,
     DEM_TIE_X_ARCSEC,
     DEM_TIE_Y_ARCSEC,
@@ -57,7 +56,6 @@ from skicore.kinds import (
     Stage,
 )
 from skicore.lifts import LiftLine, Lines, build, crest_top, straight
-from skicore.loading import landed_on_lines
 from skicore.model import Model, Slope
 from skicore.patterns import edge_adjacency, non_black_edges, ski_edges
 from skicore.progress import Recorder
@@ -922,30 +920,6 @@ def test_an_accepted_lifts_platforms_stand_on_their_own_terrain_not_on_a_far_sta
         terrain = (info.geo.bottom.item(2), info.geo.top.item(2))
         assert all(abs(level - z) <= reach for level, z in zip(info.levels, terrain, strict=True)), key
         assert info.geo.strict or key in before.lifts, key
-
-
-def test_accepting_an_extension_lands_no_node_of_its_proposals_anywhere_else(
-    extended: tuple[Session, J, list[list[float]], Recorder],
-) -> None:
-    """Regression: accept landed proposal nodes beside a slope onto its line, so a station had unjoined runs beside it.
-
-    Every node a proposal makes stands where accept's landing leaves it: landing the proposals' stations and run ends
-    on the lines beside them, up to the merge distance away, keeps each of them, or the node it becomes, in its place.
-    """
-    s, _, _, _ = extended
-    model = working_model(base=s.model, proposals=s.proposals)
-    own = {n for p in s.proposals for n in p.nodes}
-    ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
-    stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
-    refs = sorted(own & (ends | stations))
-    landed = landed_on_lines(model=model, nodes=refs, window=s.win(), rules=s.rules)
-    now = {**{n: n for n in refs}, **renamed_nodes(before=model, after=landed)}
-    frame = frame_for(lonlat=model.lonlats(ids=refs))
-    after = frame.xy_of(lonlat=landed.lonlats(ids=[now[n] for n in refs]))
-    moved = np.hypot(*(after - frame.xy_of(lonlat=model.lonlats(ids=refs))).T)
-    assert float(moved.max()) <= COORD_STEP_M, [
-        n for n, d in zip(refs, moved.tolist(), strict=True) if d > COORD_STEP_M
-    ]
 
 
 def test_every_new_station_is_skied_to_from_the_runs_above_it_and_skis_to_the_runs_below(

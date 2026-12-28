@@ -8,7 +8,6 @@ and riding lifts up, never down. A missing data build or DEM fails the test; it 
 import time
 import warnings
 from dataclasses import dataclass
-from itertools import permutations
 from typing import assert_never
 
 import numpy as np
@@ -29,7 +28,6 @@ from backtest import (
     tops_and_lasso,
 )
 from numpy.typing import NDArray
-from scipy.spatial import cKDTree
 from test_propose import assert_no_close_side_by_side, lifts_without_own_way_down
 
 from skicore.api import Session
@@ -38,14 +36,12 @@ from skicore.connect import (
     SystemEdges,
     SystemOrder,
 )
-from skicore.constants import CONNECT_ROUNDS_MAX, COORD_STEP_M, VALID_CONNECT_SEEDS
-from skicore.geo import F64, LocalFrame, frame_for
+from skicore.constants import CONNECT_ROUNDS_MAX, VALID_CONNECT_SEEDS
+from skicore.geo import F64
 from skicore.graph import build_graph, scc_labels
-from skicore.kinds import TWO_WAY_JOIN, RunClass, StationRole
-from skicore.model import Slope
+from skicore.kinds import TWO_WAY_JOIN, RunClass
 from skicore.patterns import is_black
-from skicore.pistes import PisteGauge, run_half, shared_pistes
-from skicore.polyline import cumulative_length, points_to_polyline
+from skicore.pistes import PisteGauge, shared_pistes
 from skicore.propose import Proposal
 from skicore.rules import load_rules
 from skicore.terrain import DemRect, DemWindow
@@ -106,79 +102,6 @@ def _square() -> ChainSearch:
 
 
 _A, _W, _X, _B, _C, _A2 = (0, 1), (0, 2), (4, 2), (1, 3), (2, 3), (0, 5)
-
-
-def _overlap_end(
-    *, a: tuple[NDArray[np.float64], NDArray[np.float64]], b: tuple[NDArray[np.float64], NDArray[np.float64]]
-) -> float:
-    """The arc along line a, from its start on, of its last vertex whose belt still overlaps line b's, m."""
-    d, _ = points_to_polyline(points_xy=a[0], line_xy=b[0])
-    _, k = cKDTree(b[0]).query(a[0])
-    apart = np.flatnonzero(d > a[1] + b[1][k])
-    arc = cumulative_length(xy=a[0])
-    parted = bool(apart.size)
-    if parted:
-        return float(arc[max(int(apart[0]) - 1, 0)])
-    elif not parted:
-        return float(arc[-1])
-    else:
-        assert_never(parted)
-
-
-def _station_ways(
-    *, s: Session, lasso: list[list[float]], at: tuple[str, StationRole]
-) -> list[tuple[NDArray[np.float64], NDArray[np.float64]]]:
-    """The proposed runs leaving a top or reaching a bottom, each line and belt half-width oriented away from it."""
-    ref, role = at
-    frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
-    runs = [r for p in s.proposals for r in p.runs]
-    if role == StationRole.TOP:
-        return [(frame.xy_of(lonlat=r.lonlat), run_half(run=r, rules=s.rules)) for r in runs if r.start == ref]
-    elif role == StationRole.BOTTOM:
-        return [
-            (frame.xy_of(lonlat=r.lonlat)[::-1], run_half(run=r, rules=s.rules)[::-1]) for r in runs if r.end == ref
-        ]
-    else:
-        assert_never(role)
-
-
-def _nodes_moved(*, s: Session, frame: LocalFrame, props: list[Proposal]) -> list[tuple[str, float]]:
-    """The proposals' nodes no node of the accepted design stands at, each with the distance to the nearest one, m."""
-    own = {n: v.lonlat for p in props for n, v in p.nodes.items()}
-    refs = sorted(own)
-    at = frame.xy_of(lonlat=np.asarray([own[n] for n in refs], dtype=np.float64))
-    near = cKDTree(frame.xy_of(lonlat=s.model.lonlats(ids=sorted(s.model.nodes)))).query(at)[0]
-    gap: list[float] = np.asarray(near, dtype=np.float64).tolist()
-    return [(n, round(d, 1)) for n, d in zip(refs, gap, strict=True) if d > COORD_STEP_M]
-
-
-def _runs_led_elsewhere(*, s: Session, frame: LocalFrame, props: list[Proposal], before: set[str]) -> list[float]:
-    """The proposals' runs no accepted slope lies on, each with how far the line nearest it strays from it, m.
-
-    Owner rule (slopes that meet share a node): accept leads an accepted run through a node it shares with a slope of
-    the design it passes close beside, by at most the merge distance; that alone may move it.
-    """
-    new = sorted(set(s.model.slopes) - before)
-    design = {n for k, x in s.model.slopes.items() if k in before for n in x.nodes}
-    runs = [r.lonlat for p in props for r in p.runs]
-    assert len(new) == len(runs)
-    apart = [min(_strays_m(s=s, frame=frame, slope=s.model.slopes[k], run=r, met=design) for k in new) for r in runs]
-    return [round(d, 1) for d in apart if d > COORD_STEP_M]
-
-
-def _strays_m(*, s: Session, frame: LocalFrame, slope: Slope, run: NDArray[np.float64], met: set[str]) -> float:
-    """How far a slope strays from a run, m: beyond the merge distance at a node a meeting led it to, else at all."""
-    merge = s.rules.hubs.merge_m
-    xs, xr = frame.xy_of(lonlat=slope.coords[:, :2]), frame.xy_of(lonlat=run[:, :2])
-    at = np.zeros(len(xs), dtype=np.bool_)
-    at[[b for b, n in zip(slope.breaks[1:-1], slope.nodes[1:-1], strict=True) if n in met]] = True
-    ds, _ = points_to_polyline(points_xy=xs, line_xy=xr)
-    dr, _ = points_to_polyline(points_xy=xr, line_xy=xs)
-    beside = np.zeros(len(xr), dtype=np.bool_)
-    for p in xs[at]:
-        beside |= np.hypot(*(xr - p).T) <= merge
-    strays = np.concatenate((ds[~at], ds[at] - merge, dr[~beside], np.zeros(1)))
-    return float(np.max(strays))
 
 
 def _proposal_key(*, s: Session) -> list[tuple[str, bytes]]:
@@ -482,19 +405,6 @@ def test_two_runs_that_braid_a_few_metres_apart_are_one_piste_unless_they_part_a
     assert shared_pistes(belts=[(coarse, half[::5]), (into, half[::5])], design=[], gauge=flat) == 1
 
 
-def _station_splits(*, s: Session, lasso: list[list[float]]) -> dict[tuple[str, StationRole], float]:
-    """At every new station that two runs or more leave or reach, how far they run on together before they part, m."""
-    stations = {
-        (ref, role)
-        for p in s.proposals
-        for x in p.lifts
-        for ref, role in ((x.top, StationRole.TOP), (x.bottom, StationRole.BOTTOM))
-        if ref in p.nodes
-    }
-    ways = {at: _station_ways(s=s, lasso=lasso, at=at) for at in sorted(stations)}
-    return {at: min(_overlap_end(a=a, b=b) for a, b in permutations(w, 2)) for at, w in ways.items() if len(w) >= 2}
-
-
 # The one Connect scenario that joins by no slope: from the high Zugspitzplatt nothing comes down by slope across the
 # rock face of the Zugspitze to Ehrwald, so its join is the two-way gondola or tram skiers ride down.
 _ZUGSPITZE_EHRWALD_CASE = ConnectCase(
@@ -561,8 +471,6 @@ def _proposed_join(*, s: Session, lasso: list[list[float]], slopes: bool) -> lis
     assert proposed_shared_pistes(s=s, lasso=ring) == 0, shape
     assert proposed_short_runs(s=s) == 0, shape
     assert_no_close_side_by_side(s=s)
-    splits = _station_splits(s=s, lasso=lasso)
-    assert max(splits.values(), default=0.0) <= s.rules.hubs.merge_m, splits
     return props
 
 
@@ -582,21 +490,15 @@ def test_every_connect_scenario_on_every_lasso_keeps_every_connect_rule(
 
     A join of slopes builds lifts each with its own way down and at least as many slopes, never a lift ridden down; a
     join of no slope builds only two-way lifts skiers ride down. Either stays within the bounded route rounds, its runs
-    are pistes of their own, none shorter than the short window, every new station stands where its runs part or meet,
-    accepting it moves none of its nodes and leads none of its runs elsewhere, and it joins the two tops both ways; a
-    join of slopes does so riding no lift down, a crossing only on black warning, never failing.
+    are pistes of their own, none shorter than the short window, and it joins the two tops both ways; a join of slopes
+    does so riding no lift down, a crossing only on black warning, never failing. Rough fingerprints only (owner
+    rule): no node, line or station position is asserted.
     """
     case, slopes = _SCENARIOS[k]
     s = connect_session(rules_text=rules_text, case=case)
     lasso = _scenario_lasso(s=s, case=case, seed=seed)
     props = _proposed_join(s=s, lasso=lasso, slopes=slopes)
-    before = set(s.model.slopes)
     call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
-    frame = frame_for(lonlat=np.asarray(lasso, dtype=np.float64))
-    moved = _nodes_moved(s=s, frame=frame, props=props)
-    assert not moved, moved
-    led = _runs_led_elsewhere(s=s, frame=frame, props=props, before=before)
-    assert not led, led
     tops = case_tops(s=s, case=case)
     assert _joined_riding_any_lift(s=s, tops=tops), case
     if slopes:

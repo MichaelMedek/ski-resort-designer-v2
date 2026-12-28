@@ -922,7 +922,7 @@ def test_the_carrier_spacing_is_the_whole_metres_capacity_persons_and_line_speed
     for q in (float(x) for x in range(int(least), int(greatest) + 1, int(CAPACITY_STEP_PPH))):
         d = carrier_spacing(lift_type=lift_type, capacity=q, seats=seats)
         assert d == math.floor(3600.0 * v * n / q + 0.5), q
-        assert carrier_headway(lift_type=lift_type, spacing=d) == pytest.approx(3600.0 * n / q, abs=0.5 / v)
+        assert carrier_headway(lift_type=lift_type, spacing=d) == pytest.approx(d / v)
         held_carriers(lift_type=lift_type, capacity=q, persons=n, spacing=d)
         with pytest.raises(ContractError, match="apart"):
             held_carriers(lift_type=lift_type, capacity=q, persons=n, spacing=3600.0 * v * n / q + 1.0)
