@@ -3921,6 +3921,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
      */
     water: async () => landscape.water(),
     wayName: (/** @type {SkiWay} */ way) => wayName(sim, way),
+    liftType: (/** @type {SkiWay} */ way) => known(sim.lifts, way.id).type,
     /**
      * Start at a node of the state the signs were computed for; the simulator hangs every lift's carriers on the planner's densely sampled rope.
      * @param {State} state - the planner state

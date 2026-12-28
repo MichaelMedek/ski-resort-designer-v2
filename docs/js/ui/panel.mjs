@@ -735,7 +735,7 @@ const liftView = (app, lift, busy) => {
   const badge = h("span", { class: "badge lift" }, liftLabel(lift.type));
   const warnings = [...liftWarnings(lift), ...objectWarnings(lift)];
   return [
-    header("🚡 Lift", badge, app),
+    header(`${lookup(LIFT_EMOJI, lift.type, "lift type")} Lift`, badge, app),
     nameOrEdit(app, { kind: "lift", obj: lift }, busy),
     table([
       ["Bottom / top elevation", `${fmtM(stationZ(nodes, lift.bottom))} / ${fmtM(stationZ(nodes, lift.top))}`],
@@ -1029,7 +1029,11 @@ const skierStatus = (skier) => {
     }
     case "riding": {
       return [
-        h("p", { class: "info" }, `🚡 Riding ${skier.wayName(phase.way)} ${lookup(RIDE_WAY, phase.way.kind, "ride")}`),
+        h(
+          "p",
+          { class: "info" },
+          `${lookup(LIFT_EMOJI, skier.liftType(phase.way), "lift type")} Riding ${skier.wayName(phase.way)} ${lookup(RIDE_WAY, phase.way.kind, "ride")}`,
+        ),
         skier.countdown(),
       ];
     }

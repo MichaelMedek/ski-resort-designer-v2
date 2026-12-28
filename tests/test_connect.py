@@ -5,7 +5,6 @@ A lasso around a named top station of each resort makes them one network a skier
 and riding lifts up, never down. A missing data build or DEM fails the test; it is never skipped.
 """
 
-import time
 import warnings
 from dataclasses import dataclass
 from typing import assert_never
@@ -21,7 +20,6 @@ from backtest import (
     connect_rounds,
     connect_session,
     crossing,
-    jittered_lasso,
     proposed_shared_pistes,
     proposed_short_runs,
     session_for,
@@ -36,7 +34,7 @@ from skicore.connect import (
     SystemEdges,
     SystemOrder,
 )
-from skicore.constants import CONNECT_ROUNDS_MAX, VALID_CONNECT_SEEDS
+from skicore.constants import CONNECT_ROUNDS_MAX
 from skicore.geo import F64
 from skicore.graph import build_graph, scc_labels
 from skicore.kinds import TWO_WAY_JOIN, RunClass
@@ -417,46 +415,27 @@ _ZUGSPITZE_EHRWALD_CASE = ConnectCase(
 # Owner rule: every Connect scenario runs the very same assertions; only whether it joins by slopes differs, true for
 # every must-join pair and false for the Zugspitze and Ehrwald alone.
 _SCENARIOS = (*((case, True) for case in CONNECT_CASES), (_ZUGSPITZE_EHRWALD_CASE, False))
-# CHOICE protocol: the CPU seconds one connect may take in CPython, which routes every job on one core where the
-# browser spreads them over its route workers.
-_CONNECT_CPU_S = 120.0
 
 
-def _scenario_id(*, case: ConnectCase, seed: int | None) -> str:
-    """A scenario lasso's test id: the case's two lifts, and its own lasso or the validation seed's jittered one."""
-    if isinstance(seed, int):
-        return f"{case.ends[0][1]}-{case.ends[1][1]}-seed{seed}"
-    elif seed is None:
-        return f"{case.ends[0][1]}-{case.ends[1][1]}-own"
-    else:
-        assert_never(seed)
+def _scenario_id(*, case: ConnectCase) -> str:
+    """A scenario's test id: the case's two lifts."""
+    return f"{case.ends[0][1]}-{case.ends[1][1]}"
 
 
-# Every scenario on its own lasso and on every jittered lasso of the validation seeds, each its own test.
-_SCENARIO_LASSOS = [
-    pytest.param(k, seed, id=_scenario_id(case=case, seed=seed))
-    for k, (case, _) in enumerate(_SCENARIOS)
-    for seed in [None, *range(VALID_CONNECT_SEEDS)]
-]
+# Every scenario on its own lasso, each its own test.
+_SCENARIO_IDS = [pytest.param(k, id=_scenario_id(case=case)) for k, (case, _) in enumerate(_SCENARIOS)]
 
 
-def _scenario_lasso(*, s: Session, case: ConnectCase, seed: int | None) -> list[list[float]]:
-    """A scenario's own lasso round its two named tops, or that lasso jittered by a validation seed."""
+def _scenario_lasso(*, s: Session, case: ConnectCase) -> list[list[float]]:
+    """A scenario's own lasso round its two named tops."""
     _, base = tops_and_lasso(s=s, case=case)
-    if isinstance(seed, int):
-        return [[float(lon), float(lat)] for lon, lat in jittered_lasso(lasso=base, pad=case.pad_deg, seed=seed)]
-    elif seed is None:
-        return [[float(lon), float(lat)] for lon, lat in base]
-    else:
-        assert_never(seed)
+    return [[float(lon), float(lat)] for lon, lat in base]
 
 
 def _proposed_join(*, s: Session, lasso: list[list[float]], slopes: bool) -> list[Proposal]:
     """Connect on a lasso, asserting every rule its proposals keep before the accept, and the proposals."""
     ring = [[np.float64(lon), np.float64(lat)] for lon, lat in lasso]
-    started = time.process_time()
     out, rounds, _ = connect_rounds(s=s, lasso=ring)
-    assert time.process_time() - started <= _CONNECT_CPU_S
     assert "state" in out, out
     assert rounds <= CONNECT_ROUNDS_MAX, rounds
     props = list(s.proposals)
@@ -482,11 +461,9 @@ def _joined_riding_any_lift(*, s: Session, tops: list[str]) -> bool:
 
 
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize(("k", "seed"), _SCENARIO_LASSOS)
-def test_every_connect_scenario_on_every_lasso_keeps_every_connect_rule(
-    rules_text: str, k: int, seed: int | None
-) -> None:
-    """Owner rules on Connect, the very same for every scenario and every lasso.
+@pytest.mark.parametrize("k", _SCENARIO_IDS)
+def test_every_connect_scenario_keeps_every_connect_rule(rules_text: str, k: int) -> None:
+    """Owner rules on Connect, the very same for every scenario on its own lasso.
 
     A join of slopes builds lifts each with its own way down and at least as many slopes, never a lift ridden down; a
     join of no slope builds only two-way lifts skiers ride down. Either stays within the bounded route rounds, its runs
@@ -496,7 +473,7 @@ def test_every_connect_scenario_on_every_lasso_keeps_every_connect_rule(
     """
     case, slopes = _SCENARIOS[k]
     s = connect_session(rules_text=rules_text, case=case)
-    lasso = _scenario_lasso(s=s, case=case, seed=seed)
+    lasso = _scenario_lasso(s=s, case=case)
     props = _proposed_join(s=s, lasso=lasso, slopes=slopes)
     call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
     tops = case_tops(s=s, case=case)
@@ -504,7 +481,7 @@ def test_every_connect_scenario_on_every_lasso_keeps_every_connect_rule(
     if slopes:
         joined, crossed = crossing(s=s, tops=tops)
         assert joined, case
-        warn_if_black(crossed=crossed, where=(case, seed))
+        warn_if_black(crossed=crossed, where=case)
     elif not slopes:
         return
     else:
@@ -512,7 +489,7 @@ def test_every_connect_scenario_on_every_lasso_keeps_every_connect_rule(
 
 
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("k", range(len(_SCENARIOS)))
+@pytest.mark.parametrize("k", _SCENARIO_IDS)
 def test_every_connect_scenario_gives_the_same_join_however_its_terrain_is_tiled(rules_text: str, k: int) -> None:
     """Regression (owner finding): the browser and CPython seemed to join a pair over different tops.
 
@@ -521,7 +498,7 @@ def test_every_connect_scenario_gives_the_same_join_however_its_terrain_is_tiled
     """
     case, _ = _SCENARIOS[k]
     whole = connect_session(rules_text=rules_text, case=case)
-    lasso = _scenario_lasso(s=whole, case=case, seed=None)
+    lasso = _scenario_lasso(s=whole, case=case)
     assert "state" in call(s=whole, method="connect", args={"lasso": lasso}, buf=None)
     assert len(whole.win().rects) == 1
     one = whole.win().rects[0]

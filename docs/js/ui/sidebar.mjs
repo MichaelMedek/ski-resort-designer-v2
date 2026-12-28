@@ -1,5 +1,5 @@
 // The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
-import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI } from "../planner.mjs";
+import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI, lookup } from "../planner.mjs";
 import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
 import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { requireElement } from "../crash.mjs";
@@ -15,8 +15,24 @@ import { requireElement } from "../crash.mjs";
 
 const MATCH_LIMIT = 8;
 const PERCENT = 100;
-// The mark of a loose object's kind in the summary's list.
-const KIND_EMOJI = { slope: "⛷️", lift: "🚡" };
+// The mark of a loose slope in the summary's list; a loose lift shows its own type's.
+const SLOPE_EMOJI = "⛷️";
+
+/**
+ * The mark of a loose object in the summary's list: a slope's, or its lift type's own.
+ * @param {import("../protocol.mjs").LooseObject} object - the object
+ * @returns {string} the emoji
+ */
+const looseEmoji = (object) => {
+  const type = object.lift_type;
+  if (type === null) {
+    return SLOPE_EMOJI;
+  } else if (typeof type === "string") {
+    return lookup(LIFT_EMOJI, type, "lift type");
+  } else {
+    throw unreachable(type);
+  }
+};
 
 /**
  * A data attribute every element of its kind carries.
@@ -353,7 +369,7 @@ function looseDetails(title, list, where) {
     name.className = "loose-object";
     name.dataset["object"] = object.id;
     name.classList.toggle("active", object.id === picking.selectedId);
-    name.textContent = `${KIND_EMOJI[object.kind]} ${object.name}`;
+    name.textContent = `${looseEmoji(object)} ${object.name}`;
     name.disabled = !picking.canSelect;
     name.addEventListener("click", () => {
       picking.select(object.id);

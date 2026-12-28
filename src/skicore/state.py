@@ -285,11 +285,15 @@ def _flags(*, d: Derived, slopes: Collection[str], lifts: Collection[str]) -> di
 
 
 def _loose_list(*, model: Model, d: Derived, group: CoreGroup, reach: Reach) -> dict[str, object]:
-    """A core's loose objects of one kind of reach, as the summary lists them: their figures, kind, id and name."""
+    """A core's loose objects of one kind of reach, as the summary lists them: figures, kind, id, name, lift type."""
     slopes = [k for k in group.loose_slopes if d.slopes[k].reach == reach]
     lifts = [k for k in group.loose_lifts if d.lifts[k].reach == reach]
-    objects: list[dict[str, object]] = [{"kind": "slope", "id": k, "name": d.slopes[k].name} for k in slopes]
-    objects += [{"kind": "lift", "id": k, "name": d.lifts[k].name} for k in lifts]
+    objects: list[dict[str, object]] = [
+        {"kind": "slope", "id": k, "name": d.slopes[k].name, "lift_type": None} for k in slopes
+    ]
+    objects += [
+        {"kind": "lift", "id": k, "name": d.lifts[k].name, "lift_type": str(model.lifts[k].lift_type)} for k in lifts
+    ]
     return {**_figures(model=model, d=d, slopes=slopes, lifts=lifts), "objects": objects}
 
 

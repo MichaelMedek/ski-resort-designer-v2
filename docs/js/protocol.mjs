@@ -209,6 +209,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {"slope" | "lift"} kind - its kind
  * @property {string} id - its id
  * @property {string} name - its name
+ * @property {string | null} lift_type - a lift's type, none for a slope
  */
 /**
  * The loose objects of a core area of one kind of reach: their figures and list.

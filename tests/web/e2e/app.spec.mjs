@@ -23,7 +23,15 @@ import {
 import { defined, itemAt, present } from "../../../docs/js/strict.mjs";
 import { DESIGN_KEY } from "../../../docs/js/store.mjs";
 import { expect, test } from "@playwright/test";
-import { CLASS_CHOICES, LIFT_NAME, ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "../../../docs/js/planner.mjs";
+import {
+  CLASS_CHOICES,
+  LIFT_EMOJI,
+  LIFT_NAME,
+  ROUTE_FLOAT_M,
+  ROUTE_MIN_PX,
+  ROUTE_WIDTH_M,
+  lookup,
+} from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -545,7 +553,8 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   const placed = itemAt((await appState(page)).lifts, -1);
   const [nearLon, nearLat] = itemAt(placed.cable, Math.max(1, Math.round(placed.cable.length * 0.1)));
   await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
-  await expect(page.locator("#panel")).toContainText("🚡 Lift");
+  // Regression (owner): every lift showed the gondola's 🚡; a lift's panel shows its own type's emoji.
+  await expect(page.locator("#panel")).toContainText(`${lookup(LIFT_EMOJI, placed.type, "lift type")} Lift`);
   const selected = await page.evaluate(
     () =>
       /** @type {typeof globalThis & HarnessGlobals} */

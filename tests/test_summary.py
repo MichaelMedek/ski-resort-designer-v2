@@ -91,6 +91,16 @@ def test_the_summary_splits_two_resorts_into_their_named_cores_that_add_up_to_th
     outside = [k for k, v in s.der().slopes.items() if v.in_core is False]
     outside += [k for k, v in s.der().lifts.items() if v.in_core is False]
     assert sorted(listed) == sorted(outside)
+    # Regression (owner): every loose lift showed the gondola's mark; each carries its own type, a slope none.
+    objects = [
+        json_obj(value=o, where="o")
+        for lo in loose
+        for key in ("disconnected", "dead_ends")
+        for o in json_arr(value=json_obj(value=lo[key], where=key)["objects"], where="o")
+    ]
+    types = {k: str(x.lift_type) for k, x in s.model.lifts.items()}
+    assert all(o["lift_type"] == types[str(o["id"])] for o in objects if o["kind"] == "lift")
+    assert all(o["lift_type"] is None for o in objects if o["kind"] == "slope")
     # Flumserberg lies west and Pizol east of 9.35 degrees east: each core's loose objects lie on its own side.
     for group, west in zip(s.der().cores, (True, False), strict=True):
         lon = [float(s.model.slopes[k].coords[:, 0].mean()) for k in group.loose_slopes]
