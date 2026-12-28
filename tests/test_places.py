@@ -153,11 +153,18 @@ def _placed_lift_name(*, s: Session, top: list[float]) -> str:
 def test_a_renamed_object_never_names_a_new_one(hochzeiger: Session) -> None:
     # Regression: the places were read from the design's editable names, so a name the user typed became a place
     # that later objects were named after; only the points of the place layer are places.
-    lift = next(x for x in sorted(hochzeiger.model.lifts.values(), key=lambda x: x.id) if x.source is not None)
+    lift = next(x for x in sorted(hochzeiger.model.lifts.values(), key=lambda x: x.id) if x.sources)
     out = call(
         session=hochzeiger,
         method="edit",
-        args={"object_id": lift.id, "name": "Zauberalmbahn", "difficulty": None, "capacity": None},
+        args={
+            "object_id": lift.id,
+            "name": "Zauberalmbahn",
+            "difficulty": None,
+            "capacity": None,
+            "seats": None,
+            "rides_down": False,
+        },
         buf=None,
     )
     assert "state" in out
@@ -212,7 +219,7 @@ def test_no_resort_name_ever_names_a_generated_object(hochzeiger: Session) -> No
         )
         assert "state" in out
     new = [str(x.name) for k, x in hochzeiger.model.lifts.items() if k not in named]
-    generated = [str(s.name) for s in hochzeiger.model.slopes.values() if s.source is None]
+    generated = [str(s.name) for s in hochzeiger.model.slopes.values() if not s.sources]
     assert len(new) == len(range(20))
     assert not {without_noun(name=n).casefold() for n in (*new, *generated)} & resorts
     # A real object keeps its alpinfans name whatever is named around it.
@@ -239,7 +246,14 @@ def test_a_generated_name_never_takes_a_name_the_user_set(hochzeiger: Session) -
         return out["lift_id"].text
 
     def rename(lift_id: str, name: str) -> None:
-        args: dict[str, Json] = {"object_id": lift_id, "name": name, "difficulty": None, "capacity": None}
+        args: dict[str, Json] = {
+            "object_id": lift_id,
+            "name": name,
+            "difficulty": None,
+            "capacity": None,
+            "seats": None,
+            "rides_down": False,
+        }
         assert "state" in call(session=hochzeiger, method="edit", args=args, buf=None)
 
     one, two = place(), place()
@@ -357,7 +371,14 @@ def test_the_background_naming_renames_every_placeholder_and_a_user_rename_wins(
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
     new = sorted(k for k in s.model.lifts if k not in before)
     mine = new[0]
-    args: dict[str, Json] = {"object_id": mine, "name": "Meine Bahn", "difficulty": None, "capacity": None}
+    args: dict[str, Json] = {
+        "object_id": mine,
+        "name": "Meine Bahn",
+        "difficulty": None,
+        "capacity": None,
+        "seats": None,
+        "rides_down": False,
+    }
     assert "state" in call(session=s, method="edit", args=args, buf=None)  # renamed before the names arrive
     saved_early = call(session=s, method="save", args={}, buf=None)["project_json"].text
     named = call(session=s, method="name_objects", args={}, buf=None)
@@ -420,7 +441,14 @@ def test_a_user_name_shaped_like_a_placeholder_is_never_replaced(rules_text: str
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
     mine = min(k for k in s.model.lifts if k not in before)
     shaped = "New funny bear Lift"
-    args: dict[str, Json] = {"object_id": mine, "name": shaped, "difficulty": None, "capacity": None}
+    args: dict[str, Json] = {
+        "object_id": mine,
+        "name": shaped,
+        "difficulty": None,
+        "capacity": None,
+        "seats": None,
+        "rides_down": False,
+    }
     assert "state" in call(session=s, method="edit", args=args, buf=None)
     assert not s.model.lifts[mine].placeholder
     call(session=s, method="name_objects", args={}, buf=None)
@@ -437,7 +465,14 @@ def test_a_value_edit_without_a_typed_name_keeps_the_name_the_naming_gave_meanwh
     mine = min(k for k in s.model.lifts if k not in before)
     call(session=s, method="name_objects", args={}, buf=None)
     given = s.model.lifts[mine].name
-    args: dict[str, Json] = {"object_id": mine, "name": None, "difficulty": None, "capacity": 1500}
+    args: dict[str, Json] = {
+        "object_id": mine,
+        "name": None,
+        "difficulty": None,
+        "capacity": 1500,
+        "seats": None,
+        "rides_down": False,
+    }
     assert "state" in call(session=s, method="edit", args=args, buf=None)
     assert s.model.lifts[mine].name == given
     assert s.model.lifts[mine].capacity == 1500

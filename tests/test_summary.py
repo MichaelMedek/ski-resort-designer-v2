@@ -115,13 +115,18 @@ def test_a_core_keeps_its_home_resort_name_after_a_rebuild_moves_its_lift_statio
         )
         for a in s.areas.values()
     ]
-    inputs = NameInputs(model=s.model, areas=rebuilt, index=s.index, tol=same_object_tol(rules=s.rules))
+    inputs = NameInputs(
+        model=s.model, areas=rebuilt, index=s.index, tol=same_object_tol(rules=s.rules), merge_m=s.rules.hubs.merge_m
+    )
     assert core_names(groups=s.der().cores, inputs=inputs) == ("Flumserberg", "Pizol")
 
 
 ISCHGL = "af-pin26"
 # The Samnaun valley runs into Laret and Compatsch: a skier reaches them from the core but has no lift or walk back.
-SAMNAUN_DEAD_ENDS = frozenset(
+# One piece of the Ischgl valley run ends in the village 440 m from the Silvrettabahn valley station, beyond every walk.
+# The run from Samnaun Dorf to Ravaisch starts 366 m from the Musellalift valley station, beyond every walk: it leads
+# into the core, and nothing leads to it. The Plan Run, 219 m from that station, is walked to both ways and in the core.
+ISCHGL_DEAD_ENDS = frozenset(
     {
         "Laret Run",
         "Skiweg Compatsch",
@@ -129,21 +134,26 @@ SAMNAUN_DEAD_ENDS = frozenset(
         "Munt da Chierns Run",
         "Alp Trida-Samnaun Laret",
         "Skiweg Laret-West",
+        "Mittelstation Silvrettabahn A1 - Ischgl",
+        "Samnaun Dorf \u2013 Talstation Ravaisch",
     }
 )
 
 
 @pytest.mark.slow
-def test_ischgls_samnaun_end_runs_are_dead_ends_not_disconnected(rules_text: str) -> None:
-    """Regression: the summary counted runs a skier reaches from the core but cannot leave as disconnected."""
+def test_ischgls_end_runs_are_dead_ends_not_disconnected(rules_text: str) -> None:
+    """Regression: the summary counted runs a skier reaches from the core but cannot leave as disconnected.
+
+    The runs that lead only into the core count as one-way dead ends too, never as disconnected.
+    """
     _, state = _loaded(rules_text=rules_text, ids=[ISCHGL])
     slopes = [json_obj(value=x, where="slope") for x in json_arr(value=state["slopes"], where="slopes")]
     lifts = [json_obj(value=x, where="lift") for x in json_arr(value=state["lifts"], where="lifts")]
-    assert {str(x["name"]) for x in slopes if x["reach"] == "dead_end"} == SAMNAUN_DEAD_ENDS
+    assert {str(x["name"]) for x in slopes if x["reach"] == "dead_end"} == ISCHGL_DEAD_ENDS
     assert not [x["name"] for x in [*slopes, *lifts] if x["reach"] == "disconnected"]
     summary = json_obj(value=state["summary"], where="summary")
     whole = json_obj(value=summary["whole"], where="whole")
-    assert (whole["n_disconnected"], whole["n_dead_end"]) == (0, len(SAMNAUN_DEAD_ENDS))
+    assert (whole["n_disconnected"], whole["n_dead_end"]) == (0, len(ISCHGL_DEAD_ENDS))
     loose = [
         json_obj(value=json_obj(value=c, where="c")["loose"], where="loose")
         for c in json_arr(value=summary["cores"], where="cores")
@@ -153,5 +163,5 @@ def test_ischgls_samnaun_end_runs_are_dead_ends_not_disconnected(rules_text: str
         key: {str(json_obj(value=o, where="o")["name"]) for li in v for o in json_arr(value=li["objects"], where="o")}
         for key, v in lists.items()
     }
-    assert named == {"disconnected": set(), "dead_ends": set(SAMNAUN_DEAD_ENDS)}
-    assert sum(int(str(li["n_slopes"])) for li in lists["dead_ends"]) == len(SAMNAUN_DEAD_ENDS)
+    assert named == {"disconnected": set(), "dead_ends": set(ISCHGL_DEAD_ENDS)}
+    assert sum(int(str(li["n_slopes"])) for li in lists["dead_ends"]) == len(ISCHGL_DEAD_ENDS)

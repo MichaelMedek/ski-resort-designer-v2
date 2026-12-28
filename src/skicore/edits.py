@@ -10,15 +10,23 @@ from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import published_valid
-from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
+from skicore.capacity import CapacityRange, capacity_range
+from skicore.constants import CHAIR_SEATS, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
 from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
-from skicore.kinds import RUN_CLASS_ORDER, LiftOrigin, LiftType, Outcome, RefusalReason, RunClass
+from skicore.junctions import slope_arc
+from skicore.kinds import (
+    RUN_CLASS_ORDER,
+    LiftOrigin,
+    LiftType,
+    Outcome,
+    RefusalReason,
+    RunClass,
+)
 from skicore.landing import EditResult, point_z, points_z
-from skicore.lifts import LiftGeometry, LiftLine, build, lower_first
-from skicore.model import Builder, Lift, Model, Node, Slope, stretch_of
+from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build
+from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of, successor
 from skicore.polyline import (
     LineMeasure,
     cumulative_length,
@@ -43,6 +51,7 @@ from skicore.terrain import DemWindow, elevation, gradient_at
 SKETCH_MIN_POINTS: Final = 2  # a sketch needs two distinct points
 SOLE_SEGMENT_NODES: Final = 2  # a slope of one segment has its two end nodes only
 Named = TypeVar("Named", Slope, Lift)  # an object that carries a name
+Kept = TypeVar("Kept")  # a lift's value an edit sets or keeps: its capacity, its seats or its riding down
 
 
 @dataclass(frozen=True, eq=False)
@@ -211,40 +220,40 @@ def _changed(*, before: Model, sid: str, coords: F64) -> bool:
 
 
 def assemble(*, b: Builder, base: Slope, chain: tuple[list[str], list[F64]], keep_id: bool, ctx: EditContext) -> str:
-    """Write a chain of segments as one slope; keep_id keeps the base slope's id, name and source.
+    """Write a chain of segments as one slope; keep_id keeps the base slope's id, name and sources.
 
     Args:
         b: The builder, changed in place.
         base: The slope the chain was edited from.
         chain: The chain nodes and the segments between them, each including both end vertices.
-        keep_id: Whether the slope keeps the base slope's id, name and source.
+        keep_id: Whether the slope keeps the base slope's id, name and sources.
         ctx: The terrain window, rules and derive cache the kept difficulty is judged on.
     """
     nodes, segs = chain
     coords = np.vstack([segs[0]] + [s[1:] for s in segs[1:]])
     breaks = np.concatenate([[0], np.cumsum([len(s) - 1 for s in segs])]).astype(int)
     if keep_id:
-        sid, name, placeholder, source = base.id, base.name, base.placeholder, base.source
+        sid, name, placeholder, sources = base.id, base.name, base.placeholder, base.sources
     elif not keep_id:
-        sid, name, placeholder, source = b.new_slope_id(), None, False, None
+        sid, name, placeholder, sources = b.new_slope_id(), None, False, ()
     else:
         assert_never(keep_id)
     b.slopes[sid] = Slope(
         id=sid,
         name=name,
         placeholder=placeholder,
-        source=source,
+        sources=sources,
         nodes=tuple(nodes),
         breaks=tuple(int(x) for x in breaks),
         coords=coords,
         sketch=base.sketch,
-        difficulty=_kept_difficulty(coords=coords, base=base, ctx=ctx),
+        difficulty=_kept_difficulty(coords=coords, sources=sources, base=base, ctx=ctx),
     )
     return sid
 
 
-def _kept_difficulty(*, coords: F64, base: Slope, ctx: EditContext) -> RunClass | None:
-    """A set or published difficulty while the edited line stays within it; else None, the terrain's class."""
+def _kept_difficulty(*, coords: F64, sources: tuple[Source, ...], base: Slope, ctx: EditContext) -> RunClass | None:
+    """A set or published difficulty while the edited line, with its slope's sources, stays within it; else None."""
     if base.difficulty is None:
         return None
     elif isinstance(base.difficulty, RunClass):
@@ -252,27 +261,30 @@ def _kept_difficulty(*, coords: F64, base: Slope, ctx: EditContext) -> RunClass 
         if stretch:
             return base.difficulty
         elif not stretch:
-            return _within_class(coords=coords, base=base, run_class=base.difficulty, ctx=ctx)
+            return _within_class(coords=(coords, sources), base=base, run_class=base.difficulty, ctx=ctx)
         else:
             assert_never(stretch)
     else:
         assert_never(base.difficulty)
 
 
-def _within_class(*, coords: F64, base: Slope, run_class: RunClass, ctx: EditContext) -> RunClass | None:
+def _within_class(
+    *, coords: tuple[F64, tuple[Source, ...]], base: Slope, run_class: RunClass, ctx: EditContext
+) -> RunClass | None:
     """The class while the edited line keeps within the class's cap over 300 m or is no steeper than its line was.
 
     So an edit changes the class only where the new line's terrain demands it: a mapped grade that its real line
     already exceeds holds while the edit makes the line no steeper.
 
     Args:
-        coords: The edited line.
+        coords: The edited line and the sources of its slope, whose tunnels it may pass through.
         base: The slope before the edit, with the line the class held on.
         run_class: The set or published class.
         ctx: The terrain window, rules and derive cache the lines are measured with.
     """
     rules = ctx.rules
-    now = measure_line(coords=coords, window=ctx.window, rules=rules, cache=ctx.cache).steep300
+    line, sources = coords
+    now = measure_line(coords=line, sources=sources, window=ctx.window, rules=rules, cache=ctx.cache).steep300
     was = measure_slope(slope=base, window=ctx.window, rules=rules, cache=ctx.cache).steep300
     within = now <= rules.runs[run_class].cap300 or not steeper(now=now, was=was, rules=rules)
     if within:
@@ -284,9 +296,69 @@ def _within_class(*, coords: F64, base: Slope, run_class: RunClass, ctx: EditCon
 
 
 def _assemble_pieces(*, b: Builder, base: Slope, pieces: list[tuple[list[str], list[F64]]], ctx: EditContext) -> None:
-    """Write every non-empty piece of a split chain as a slope; the first keeps the base slope's id, name and source."""
+    """Write every non-empty piece of a split chain as a slope; the first keeps the base slope's id, name, sources."""
     for i, (nodes, segs) in enumerate([piece for piece in pieces if piece[1]]):
         assemble(b=b, base=base, chain=(nodes, segs), keep_id=i == 0, ctx=ctx)
+
+
+def joined_at(*, model: Model, nodes: frozenset[str], ctx: EditContext) -> Model:
+    """The design with every unbroken chain of slope pieces through the given pass-through nodes joined into one slope.
+
+    Owner rule (nodes stand only where they matter): the chain takes the name, difficulty and id of its single longest
+    original piece, the difficulty kept on the joined line as an edit keeps one, and keeps every piece's sources in
+    skiing order; the nodes are gone. A chain stops before a piece that would lead it back to one of its own nodes.
+
+    Args:
+        model: The design.
+        nodes: Pass-through nodes, each with one slope piece arriving, one leaving and no lift station.
+        ctx: The terrain window, rules and derive cache the kept difficulty is judged on.
+    """
+    starting = {s.nodes[0]: s for s in model.slopes.values() if s.nodes[0] in nodes}
+    b = Builder.of(model=model)
+    for head in [s for s in model.slopes.values() if s.nodes[0] not in nodes]:
+        _join_chain(b=b, chain=_chain_from(head=head, starting=starting), nodes=nodes, ctx=ctx)
+    return b.done()
+
+
+def _chain_from(*, head: Slope, starting: Mapping[str, Slope]) -> list[Slope]:
+    """The unbroken chain from a slope on: each next slope starts at the pass-through node the last one ends at."""
+    chain, seen, last = [head], set(head.nodes), head
+    while last.nodes[-1] in starting and not set(starting[last.nodes[-1]].nodes[1:]) & seen:
+        last = starting[last.nodes[-1]]
+        chain.append(last)
+        seen |= set(last.nodes)
+    return chain
+
+
+def _join_chain(*, b: Builder, chain: list[Slope], nodes: frozenset[str], ctx: EditContext) -> None:
+    """Write a chain of slopes as one slope without its inner pass-through nodes; one without any stays as it is."""
+    inner = [n for s in chain for n in s.nodes[1:]][:-1]
+    joins = any(n in nodes for n in inner)
+    if joins:
+        offsets = np.cumsum([0] + [len(s.coords) - 1 for s in chain[:-1]])
+        chain_nodes = [chain[0].nodes[0], *(n for s in chain for n in s.nodes[1:])]
+        breaks = [0, *(int(o) + k for s, o in zip(chain, offsets.tolist(), strict=True) for k in s.breaks[1:])]
+        kept = [k for k, n in enumerate(chain_nodes) if k in {0, len(chain_nodes) - 1} or n not in nodes]
+        coords = np.vstack([chain[0].coords, *(s.coords[1:] for s in chain[1:])])
+        sketch = np.vstack([s.sketch for s in chain])
+        sketch = sketch[np.concatenate(([True], np.any(sketch[1:] != sketch[:-1], axis=1)))]
+        longest = max(chain, key=lambda s: float(slope_arc(slope=s)[-1]))  # the first of equals, the highest
+        for s in chain:
+            del b.slopes[s.id]  # joined, not deleted: every source lives on in the joined slope
+        sources = tuple(x for s in chain for x in s.sources)
+        b.slopes[longest.id] = replace(
+            longest,
+            sources=sources,
+            nodes=tuple(chain_nodes[k] for k in kept),
+            breaks=tuple(breaks[k] for k in kept),
+            coords=coords,
+            sketch=sketch,
+            difficulty=_kept_difficulty(coords=coords, sources=sources, base=longest, ctx=ctx),
+        )
+    elif not joins:
+        pass  # no pass-through node inside the chain: it is one slope as it stands
+    else:
+        assert_never(joins)
 
 
 def _node_at(*, b: Builder, node: str | None, lonlat: F64, z: float) -> str:
@@ -356,14 +428,17 @@ def _route_snapped(
     if loop:
         return Refusal(reason=RefusalReason.SKETCH_LOOP, detail={})
     elif not loop:
-        _snap_sketch(model=model, frame=frame, xy=xy, ends=ends)
+        snapped = {k: n for k, n in ((0, ends[0]), (-1, ends[1])) if n is not None}
+        for k, n in snapped.items():  # the sketch's ends move, in place, onto the nodes they snapped to
+            xy[k] = frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0]
         routed = route_auto(window=window, frame=frame, sketch_xy=xy, rules=rules, classes=RUN_CLASS_ORDER)
         if routed.kind == Outcome.REFUSED:
             return routed
         elif routed.kind == Outcome.DONE:
             res = routed.value
             ll = frame.lonlat_of(xy=res.xy)
-            _snap_line(model=model, ll=ll, ends=ends)
+            for k, n in snapped.items():  # and so do the routed line's
+                ll[k] = model.nodes[n].lonlat
             final = _final_run(window=window, frame=frame, lonlat=ll, run_class=res.routed_as, rules=rules)
             if final.kind == Outcome.REFUSED:
                 return final
@@ -377,28 +452,6 @@ def _route_snapped(
         assert_never(loop)
 
 
-def _snap_sketch(*, model: Model, frame: LocalFrame, xy: F64, ends: list[str | None]) -> None:
-    """Move the sketch's ends, in place, onto the nodes they snapped to."""
-    for i, n in ((0, ends[0]), (-1, ends[1])):
-        if n is not None:
-            xy[i] = frame.xy_of(lonlat=model.nodes[n].lonlat[None, :])[0]
-        elif n is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(n)
-
-
-def _snap_line(*, model: Model, ll: F64, ends: list[str | None]) -> None:
-    """Move the routed line's ends, in place, onto the nodes the sketch snapped to."""
-    for n, k in ((ends[0], 0), (ends[1], -1)):
-        if n is not None:
-            ll[k] = model.nodes[n].lonlat
-        elif n is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(n)
-
-
 def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sketch: F64) -> Done[EditResult]:
     """The finished run as a new slope between its snapped or new end nodes."""
     b = Builder.of(model=model)
@@ -408,7 +461,7 @@ def _new_slope(*, model: Model, ends: list[str | None], ll: F64, coords: F64, sk
         id=sid,
         name=None,
         placeholder=False,
-        source=None,
+        sources=(),
         nodes=(chain[0], chain[1]),
         breaks=(0, len(ll) - 1),
         coords=coords,
@@ -487,7 +540,7 @@ def _class_now(*, slope: Slope, ctx: EditContext) -> RunClass:
 
 
 def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditContext) -> Done[EditResult] | Refusal:
-    """Two clicks in either order; a click within the snap distance of a node reuses it; the lower one is the bottom.
+    """Two clicks; a click within the snap distance of a node reuses it; the first is the bottom unless clearly higher.
 
     Args:
         model: The design.
@@ -513,7 +566,13 @@ def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditCo
             if geo.kind == Outcome.REFUSED:
                 return geo
             elif geo.kind == Outcome.DONE:
-                return _new_lift(model=model, stations=((na, pa), (nb, pb)), z=z, lift_type=lift_type)
+                return _new_lift(
+                    model=model,
+                    stations=((na, pa), (nb, pb)),
+                    z=z,
+                    lift_type=lift_type,
+                    eps=rules.hubs.level_eps_m,
+                )
             else:
                 assert_never(geo)
         else:
@@ -523,30 +582,37 @@ def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditCo
 
 
 def _new_lift(
-    *, model: Model, stations: tuple[tuple[str | None, F64], tuple[str | None, F64]], z: F64, lift_type: LiftType
+    *,
+    model: Model,
+    stations: tuple[tuple[str | None, F64], tuple[str | None, F64]],
+    z: F64,
+    lift_type: LiftType,
+    eps: float,
 ) -> Done[EditResult]:
-    """A built lift as a new lift between its snapped or new station nodes, the lower one at the bottom.
+    """A built lift as a new lift between its snapped or new station nodes, oriented by the one lift rule.
 
     Args:
         model: The design.
-        stations: Each clicked station's snapped node (None for none) and its point.
+        stations: Each clicked station's snapped node (None for none) and its point, in the order clicked.
         z: The terrain elevation under each click.
         lift_type: The type of the new lift.
+        eps: The terrain's height noise, m.
     """
     bld = Builder.of(model=model)
     refs = [_node_at(b=bld, node=n, lonlat=p, z=z.item(i)) for i, (n, p) in enumerate(stations)]
-    bottom, top = _upright(nodes=bld.nodes, a=refs[0], b=refs[1])
+    bottom, top = _upright(nodes=bld.nodes, a=refs[0], b=refs[1], eps=eps)
     lid = bld.new_lift_id()
     bld.lifts[lid] = Lift(
         id=lid,
         name=None,
         placeholder=False,
-        source=None,
+        sources=(),
         lift_type=lift_type,
         bottom=bottom,
         top=top,
         capacity=None,
-        occupancy=None,
+        seats=None,
+        rides_down=False,  # a placed lift rides up only until Edit sets it to ride down (owner rule)
     )
     return Done(value=EditResult(model=bld.done(), new_id=lid, detached=()))
 
@@ -561,9 +627,9 @@ def _station_point(*, model: Model, node: str | None, click: F64) -> F64:
         assert_never(node)
 
 
-def _upright(*, nodes: Mapping[str, Node], a: str, b: str) -> tuple[str, str]:
-    """Two stations as (bottom, top): the lower one is the bottom, and equal heights keep their order."""
-    up = lower_first(z=np.asarray((nodes[a].z, nodes[b].z), dtype=np.float64))
+def _upright(*, nodes: Mapping[str, Node], a: str, b: str, eps: float) -> tuple[str, str]:
+    """Two stations as (bottom, top): the first is the bottom unless it lies higher than the second beyond the noise."""
+    up = bottom_first(z=np.asarray((nodes[a].z, nodes[b].z), dtype=np.float64), eps=eps)
     if up:
         return a, b
     elif not up:
@@ -573,7 +639,7 @@ def _upright(*, nodes: Mapping[str, Node], a: str, b: str) -> tuple[str, str]:
 
 
 def _reestimated(*, old: Lift, new: Lift, before: Mapping[str, Node], after: Mapping[str, Node]) -> Lift:
-    """A lift after an edit: its published or set capacity and occupancy hold until its type or a station moves.
+    """A lift after an edit: its published or set capacity holds until its type changes or a station moves.
 
     Args:
         old: The lift before the edit.
@@ -589,9 +655,23 @@ def _reestimated(*, old: Lift, new: Lift, before: Mapping[str, Node], after: Map
     if unchanged:
         return new
     elif not unchanged:
-        return replace(new, capacity=None, occupancy=None)
+        return replace(new, capacity=None)
     else:
         assert_never(unchanged)
+
+
+def _retyped(*, lift: Lift, lift_type: LiftType) -> Lift:
+    """A lift as another type: its published or set seats and its riding down hold until its type changes.
+
+    Then the new type's carrier size applies and it rides up only; retyped to its own type, it keeps them.
+    """
+    retyped = lift_type != lift.lift_type
+    if retyped:
+        return replace(lift, lift_type=lift_type, seats=None, rides_down=False)
+    elif not retyped:
+        return lift
+    else:
+        assert_never(retyped)
 
 
 def _same_place(*, a: Node, b: Node) -> bool:
@@ -652,7 +732,7 @@ def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: Ed
     window, rules, cache = ctx.window, ctx.rules, ctx.cache
     old = model.lifts[lift_id]
     had = lift_geometry(lift=old, model=model, window=window, rules=rules, cache=cache).solution is not None
-    new = _reestimated(old=old, new=replace(old, lift_type=lift_type), before=model.nodes, after=model.nodes)
+    new = _reestimated(old=old, new=_retyped(lift=old, lift_type=lift_type), before=model.nodes, after=model.nodes)
     refused = _rebuild_ok(lift=new, model=model, window=window, rules=rules, had_solution=had)
     if isinstance(refused, Refusal):
         return refused
@@ -674,45 +754,122 @@ def _with_name(*, obj: Named, name: str | None) -> Named:
         assert_never(name)
 
 
-def edit(
-    *, model: Model, object_id: str, name: str | None, difficulty: RunClass | None, capacity: float | None
-) -> Done[Model] | Refusal:
-    """Set an object's name, and a slope's difficulty or a lift's capacity, when given (None keeps the current value).
+@dataclass(frozen=True)
+class PropertyEdit:
+    """What one edit of an object's properties sets; each None keeps the current value."""
 
-    A set value holds until an edit changes the geometry. A capacity is a whole positive number of persons per hour;
-    any other is refused, and that refusal is the only one.
+    name: str | None
+    difficulty: RunClass | None  # a slope's
+    capacity: float | None  # a lift's, persons per hour
+    seats: int | None  # a chairlift's, persons per chair
+    rides_down: bool | None  # a lift's
+
+
+def edit(*, model: Model, object_id: str, props: PropertyEdit) -> Done[Model] | Refusal:
+    """Set an object's name, and a slope's difficulty or a lift's capacity, seats and whether it rides down.
+
+    A circulating lift's capacity is a whole number of capacity steps within its type's range and an aerial tram has
+    none to set; anything else is refused, the only refusals. Any lift of any type may be set to ride down or not. A
+    chairlift's seats are one of the chair sizes, as Edit offers them. A set value holds as the model states.
     """
     b = Builder.of(model=model)
     _known_object(model=model, object_id=object_id)
     if object_id in b.slopes:
-        slope = _with_name(obj=b.slopes[object_id], name=name)
-        if capacity is not None:
-            msg = "a slope has no capacity to set"
-            raise ContractError(msg)
-        elif difficulty is None:
-            b.slopes[object_id] = slope
-        elif isinstance(difficulty, RunClass):
-            b.slopes[object_id] = replace(slope, difficulty=difficulty)
-        else:
-            assert_never(difficulty)
+        b.slopes[object_id] = _edited_slope(slope=_with_name(obj=b.slopes[object_id], name=props.name), props=props)
     elif object_id in b.lifts:
-        lift = _with_name(obj=b.lifts[object_id], name=name)
-        if difficulty is not None:
-            msg = "a lift has no difficulty to set"
-            raise ContractError(msg)
-        elif capacity is None:
+        lift = _edited_lift(lift=_with_name(obj=b.lifts[object_id], name=props.name), props=props)
+        if isinstance(lift, Refusal):
+            return lift
+        elif isinstance(lift, Lift):
             b.lifts[object_id] = lift
-        elif published_valid(value=capacity) and float(capacity).is_integer():
-            b.lifts[object_id] = replace(lift, capacity=capacity)
-        elif not (published_valid(value=capacity) and float(capacity).is_integer()):
-            return Refusal(reason=RefusalReason.INVALID_CAPACITY, detail={"capacity": capacity})
         else:
-            msg = f"unreachable: capacity {capacity}"
-            raise ValueError(msg)
+            assert_never(lift)
     else:
         msg = f"unreachable: {object_id} is a known object"
         raise ValueError(msg)
     return Done(value=b.done())
+
+
+def _edited_slope(*, slope: Slope, props: PropertyEdit) -> Slope:
+    """A slope with the difficulty an edit sets; a capacity, seats or riding down are no slope's, a broken contract."""
+    if props.capacity is not None or props.seats is not None or props.rides_down is not None:
+        msg = "a slope has no capacity, seats or riding down to set"
+        raise ContractError(msg)
+    elif props.difficulty is None:
+        return slope
+    elif isinstance(props.difficulty, RunClass):
+        return replace(slope, difficulty=props.difficulty)
+    else:
+        assert_never(props.difficulty)
+
+
+def _edited_lift(*, lift: Lift, props: PropertyEdit) -> Lift | Refusal:
+    """A lift with the capacity, seats and riding down an edit sets, or the refusal of one no lift of its type can hold.
+
+    Seats on another type than a chairlift, or of no chair size, are a broken contract: Edit offers none.
+    """
+    capacity, seats, down = props.capacity, props.seats, props.rides_down
+    refused = _capacity_refusal(lift_type=lift.lift_type, capacity=capacity)
+    seated = seats is None or (lift.lift_type == LiftType.CHAIRLIFT and seats in CHAIR_SEATS)
+    if props.difficulty is not None:
+        msg = "a lift has no difficulty to set"
+        raise ContractError(msg)
+    elif not seated:
+        msg = f"a {lift.lift_type} takes no {seats} seats; only a chairlift seats one of {CHAIR_SEATS}"
+        raise ContractError(msg)
+    elif isinstance(refused, Refusal):
+        return refused
+    elif refused is None:
+        return replace(
+            lift,
+            capacity=_set_or_kept(value=capacity, current=lift.capacity),
+            seats=_set_or_kept(value=seats, current=lift.seats),
+            rides_down=_set_or_kept(value=down, current=lift.rides_down),
+        )
+    else:
+        assert_never(refused)
+
+
+def _capacity_refusal(*, lift_type: LiftType, capacity: float | None) -> Refusal | None:
+    """The refusal of a capacity no edit sets; None where the edit sets none or one it may.
+
+    An aerial tram's capacity follows from its length, so any is refused; a circulating lift's is a whole number of
+    capacity steps within its type's range.
+    """
+    span = capacity_range(lift_type=lift_type)
+    if capacity is None:
+        return None
+    elif span is None:
+        return Refusal(reason=RefusalReason.TRAM_CAPACITY, detail={"capacity": capacity})
+    elif isinstance(span, CapacityRange):
+        return _off_range(capacity=capacity, span=span)
+    else:
+        assert_never(span)
+
+
+def _off_range(*, capacity: float, span: CapacityRange) -> Refusal | None:
+    """The refusal of a capacity that is no whole number of steps within the range; else None."""
+    within = capacity % span.step == 0 and span.least <= capacity <= span.greatest
+    if within:
+        return None
+    elif not within:
+        return Refusal(
+            reason=RefusalReason.INVALID_CAPACITY,
+            detail={"capacity": capacity, "least": span.least, "greatest": span.greatest, "step": span.step},
+        )
+    else:
+        assert_never(within)
+
+
+def _set_or_kept(*, value: Kept | None, current: Kept) -> Kept:
+    """The value an edit sets, or the current one where it sets none."""
+    if value is None:
+        return current
+    elif value is not None:
+        return value
+    else:
+        msg = "unreachable: an edit sets a value or none"
+        raise ValueError(msg)
 
 
 def _known_object(*, model: Model, object_id: str) -> None:
@@ -842,7 +999,7 @@ def _move_to(*, model: Model, node: Node, ctx: EditContext) -> Done[EditResult] 
 
 
 def _rebuild_moved(*, b: Builder, lift: Lift, model: Model, moved_model: Model, ctx: EditContext) -> Refusal | None:
-    """Write a lift at the moved node into the builder, lower station at the bottom, and tell whether it refuses.
+    """Write a lift at the moved node into the builder, oriented by the one lift rule, and tell whether it refuses.
 
     Args:
         b: The builder of the moved design, changed in place.
@@ -853,7 +1010,7 @@ def _rebuild_moved(*, b: Builder, lift: Lift, model: Model, moved_model: Model, 
     """
     window, rules, cache = ctx.window, ctx.rules, ctx.cache
     had = lift_geometry(lift=lift, model=model, window=window, rules=rules, cache=cache).solution is not None
-    bottom, top = _upright(nodes=moved_model.nodes, a=lift.bottom, b=lift.top)
+    bottom, top = _upright(nodes=moved_model.nodes, a=lift.bottom, b=lift.top, eps=rules.hubs.level_eps_m)
     rebuilt = _reestimated(
         old=lift, new=replace(lift, bottom=bottom, top=top), before=model.nodes, after=moved_model.nodes
     )
@@ -929,7 +1086,7 @@ def _merge_slopes(*, b: Builder, group: set[str], target: str, ctx: EditContext)
         _merge_slope(
             b=b,
             slope=s,
-            chain=[_merged(node=n, group=group, target=target) for n in s.nodes],
+            chain=[successor(ref=n, renames=dict.fromkeys(group, target)) for n in s.nodes],
             ctx=ctx,
         )
         for s in through
@@ -971,17 +1128,6 @@ def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], ctx: EditContext
     return None
 
 
-def _merged(*, node: str, group: set[str], target: str) -> str:
-    """The node a chain or station passes after a merge: the target for every merged node."""
-    if node in group:
-        return target
-    elif node not in group:
-        return node
-    else:
-        msg = f"unreachable: node {node}"
-        raise ValueError(msg)
-
-
 def _merge_target(*, group: set[str]) -> str:
     """The node a merge keeps: the smallest id."""
     return min(group)
@@ -990,17 +1136,18 @@ def _merge_target(*, group: set[str]) -> str:
 def _merge_lifts(
     *, b: Builder, before: Mapping[str, Node], group: set[str], had: dict[str, bool], ctx: EditContext
 ) -> Done[Model] | Refusal:
-    """Every lift at a merged node moves to the target, lower station at the bottom, and must stay buildable.
+    """Every lift at a merged node moves to the target, oriented by the one lift rule, and must stay buildable.
 
     All are moved first, so each rebuild sees the merged model; had tells which lifts had a pylon layout before.
     """
-    target = _merge_target(group=group)
+    renames = dict.fromkeys(group, _merge_target(group=group))
     moved: list[tuple[Lift, bool]] = []
     for lift in [x for x in list(b.lifts.values()) if x.bottom in group or x.top in group]:
         bottom, top = _upright(
             nodes=b.nodes,
-            a=_merged(node=lift.bottom, group=group, target=target),
-            b=_merged(node=lift.top, group=group, target=target),
+            a=successor(ref=lift.bottom, renames=renames),
+            b=successor(ref=lift.top, renames=renames),
+            eps=ctx.rules.hubs.level_eps_m,
         )
         new = _reestimated(old=lift, new=replace(lift, bottom=bottom, top=top), before=before, after=b.nodes)
         b.lifts[lift.id] = new
@@ -1064,14 +1211,8 @@ def _merge_at(*, model: Model, node_ids: list[str], med: F64, z: float, ctx: Edi
     if isinstance(refused, Refusal):
         return refused
     elif refused is None:
-        for n in node_ids:
-            if n != target:
-                del b.nodes[n]
-            elif n == target:
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+        for n in (n for n in node_ids if n != target):  # the merged nodes leave, the target stays
+            del b.nodes[n]
         return _merge_lifts(b=b, before=model.nodes, group=group, had=had, ctx=ctx)
     else:
         assert_never(refused)

@@ -275,8 +275,8 @@ def layer_places(*, areas: Iterable[AreaData]) -> list[Place]:
 
 def held_parts(*, model: Model) -> Taken:
     """The place parts the design's names hold: its real objects', and every other object's but a placeholder's."""
-    named = [(s.name, s.source is not None) for s in model.slopes.values() if not s.placeholder]
-    named += [(x.name, x.source is not None) for x in model.lifts.values() if not x.placeholder]
+    named = [(s.name, bool(s.sources)) for s in model.slopes.values() if not s.placeholder]
+    named += [(x.name, bool(x.sources)) for x in model.lifts.values() if not x.placeholder]
     held = [(n, is_real) for n, is_real in named if n is not None]
     real = {x for n, is_real in held if is_real for x in name_parts(name=n)}
     own = {x for n, is_real in held if not is_real for x in name_parts(name=n)}

@@ -1,10 +1,11 @@
 # Copyright (c) 2026 Michael Medek
 """Local metric frame, bearings and polygon tests (vectorised)."""
 
+import hashlib
 import itertools
 from dataclasses import dataclass
 from functools import cached_property
-from typing import TypeAliasType, cast
+from typing import Final, TypeAliasType, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -23,6 +24,22 @@ Arr = TypeAliasType("Arr", NDArray[np.bool_])
 TINY: float = 1e-12
 # The longest stretch float rounding leaves where two lines only touch at one point, m: a point, not a stretch.
 _POINT_M: float = 1e-6
+# CHOICE architecture: the bytes of the content digest that keys the memos of pure line geometry, far beyond any
+# count of lines one session compares.
+_KEY_BYTES: Final = 16
+
+
+def content_key(*, arrays: tuple[F64, ...]) -> bytes:
+    """A digest of arrays' sizes and float values, equal for equal content whatever arrays hold it.
+
+    Args:
+        arrays: The arrays, in a fixed order.
+    """
+    h = hashlib.blake2b(digest_size=_KEY_BYTES)
+    for a in arrays:
+        h.update(a.size.to_bytes(_KEY_BYTES))
+        h.update(np.ascontiguousarray(a, dtype=np.float64))
+    return h.digest()
 
 
 def lon_scale(*, lat: F64) -> F64:
@@ -30,9 +47,6 @@ def lon_scale(*, lat: F64) -> F64:
 
     Args:
         lat: Latitudes in degrees.
-
-    Returns:
-        The metres per degree of longitude.
     """
     return np.asarray(METRES_PER_DEG * np.cos(np.radians(lat)), dtype=np.float64)
 
@@ -55,9 +69,6 @@ class LocalFrame:
         Args:
             x: East coordinates in metres.
             y: North coordinates in metres.
-
-        Returns:
-            The longitudes and latitudes in degrees.
         """
         return self.lon0 + np.asarray(x) / self.kx, self.lat0 + np.asarray(y) / METRES_PER_DEG
 
@@ -89,9 +100,6 @@ def frame_for(*, lonlat: F64) -> LocalFrame:
 
     Args:
         lonlat: Points as (lon, lat) rows in degrees.
-
-    Returns:
-        The frame centred on their bounding box.
     """
     lo: F64 = np.minimum.reduce(lonlat, axis=0)
     hi: F64 = np.maximum.reduce(lonlat, axis=0)
@@ -139,9 +147,6 @@ def points_in_polygon(*, points_xy: F64, polygon_xy: F64) -> Arr:
     Args:
         points_xy: Points as (x, y) rows.
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether each point lies inside the polygon.
     """
     px, py = points_xy[:, 0][:, None], points_xy[:, 1][:, None]
     ax, ay = polygon_xy[:, 0][None, :], polygon_xy[:, 1][None, :]
@@ -208,9 +213,6 @@ def segments_cross(*, a0: F64, a1: F64, b0: F64, b1: F64) -> Arr:
         a1: End points of the segments a, (..., 2).
         b0: Start points of the segments b, (..., 2).
         b1: End points of the segments b, (..., 2).
-
-    Returns:
-        The crossing booleans.
     """
     d1, d2 = orient(p=b0, q=b1, r=a0), orient(p=b0, q=b1, r=a1)
     d3, d4 = orient(p=a0, q=a1, r=b0), orient(p=a0, q=a1, r=b1)
@@ -243,9 +245,6 @@ def crossing_pairs(*, a0: F64, a1: F64, b0: F64, b1: F64) -> tuple[NDArray[np.in
         a1: End points of the segments a, (m, 2).
         b0: Start points of the segments b, (n, 2).
         b1: End points of the segments b, (n, 2).
-
-    Returns:
-        The indices into a and into b of the crossing pairs.
     """
     # Each pair holds the four orientations and their two products at once: six values per segment b.
     blocks = row_blocks(rows=a0.shape[0], values_per_row=6 * max(b0.shape[0], 1))
@@ -303,9 +302,6 @@ def polyline_inside_polygon(*, line_xy: F64, polygon_xy: F64) -> bool:
     Args:
         line_xy: Polyline vertices as (x, y) rows, at least one.
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether the polyline lies strictly inside.
     """
     edges0, edges1 = polygon_xy, np.roll(polygon_xy, -1, axis=0)
     return (
@@ -322,9 +318,6 @@ def segment_inside_polygon(*, a: F64, b: F64, polygon_xy: F64) -> bool:
         a: Segment start (x, y).
         b: Segment end (x, y).
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-
-    Returns:
-        Whether the segment lies strictly inside.
     """
     return polyline_inside_polygon(line_xy=np.vstack((a, b)), polygon_xy=polygon_xy)
 
@@ -332,27 +325,24 @@ def segment_inside_polygon(*, a: F64, b: F64, polygon_xy: F64) -> bool:
 def polygon_mask(*, polygon_xy: F64, x: F64, y: F64) -> Arr:
     """Inside mask of a regular grid with cell-centre coordinates x (nx,) and y (ny,), by scanlines.
 
-    Per row, the crossing-number test reduces to counting edge crossings left of each x (one searchsorted per row).
+    The crossing-number test counts the edge crossings of a row at or left of each x: every crossing counts from its
+    first cell on, so the crossings of all rows fall into their first cells at once and a running sum counts them.
 
     Args:
         polygon_xy: Polygon vertices as (x, y) rows, implicitly closed.
-        x: Cell-centre x coordinates, (nx,).
+        x: Cell-centre x coordinates, (nx,), ascending.
         y: Cell-centre y coordinates, (ny,).
-
-    Returns:
-        The (ny, nx) inside mask.
     """
     ax, ay = polygon_xy[:, 0], polygon_xy[:, 1]
     bx, by = np.roll(ax, -1), np.roll(ay, -1)
-    mask = np.zeros((len(y), len(x)), dtype=bool)
     straddles: Arr = (ay[None, :] > y[:, None]) != (by[None, :] > y[:, None])  # per row, the edges it crosses
-    for r in np.flatnonzero(straddles.any(axis=1)):
-        yr = y[r : r + 1]
-        straddle: Arr = straddles[r]
-        xc = np.sort(_edge_x(a=(ax[straddle], ay[straddle]), b=(bx[straddle], by[straddle]), y=yr))
-        parity: NDArray[np.intp] = np.searchsorted(xc, x, side="right") % 2
-        row: Arr = parity == 1
-        mask[r, :] = row
+    row, edge = np.nonzero(straddles)
+    xc = _edge_x(a=(ax[edge], ay[edge]), b=(bx[edge], by[edge]), y=y[row])
+    first = np.searchsorted(x, xc, side="left")  # the first cell at or right of each crossing; nx beyond the last
+    width = len(x) + 1
+    counts = np.bincount(row * width + first, minlength=len(y) * width).reshape(len(y), width)
+    parity: NDArray[np.intp] = np.cumsum(counts, axis=1)[:, :-1] % 2
+    mask: Arr = parity == 1
     return mask
 
 
@@ -378,9 +368,6 @@ def ball_pairs(*, tree: cKDTree, points: F64, r: float | F64) -> tuple[NDArray[n
         tree: The tree of the points searched.
         points: The query points, (n, 2).
         r: The radius, one for all or one per query point.
-
-    Returns:
-        The query point and the tree point of each pair.
     """
     near = cast("list[list[int]]", list(tree.query_ball_point(points, r=r, return_sorted=True)))
     counts = np.asarray([len(x) for x in near], dtype=np.intp)
@@ -389,8 +376,11 @@ def ball_pairs(*, tree: cKDTree, points: F64, r: float | F64) -> tuple[NDArray[n
     return rows, cols
 
 
-def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, F64]:
+def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64]:
     """Each point's nearest point on the segment a -> b, broadcast over the leading axes.
+
+    The floor under the squared length only keeps the share finite; a length from it would put a point beyond a
+    segment shorter than the floor's root, so a caller measuring arcs takes the segments' own lengths.
 
     Args:
         points_xy: Points, (..., 2).
@@ -398,15 +388,86 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
         b: Segment ends, (..., 2).
 
     Returns:
-        The distance, the position along the segment as a share of it, and the segment length.
+        The distance and the position along the segment as a share of it.
     """
-    ab = b - a
-    len2: F64 = np.maximum(np.add.reduce(ab * ab, axis=-1), TINY)  # a zero-length segment projects onto its one point
-    along: F64 = np.add.reduce((points_xy - a) * ab, axis=-1)
-    t: F64 = np.clip(along / len2, 0.0, 1.0)
-    proj = a + t[..., None] * ab
-    d = np.hypot(points_xy[..., 0] - proj[..., 0], points_xy[..., 1] - proj[..., 1])
-    return d, t, np.sqrt(len2)
+    # One array per coordinate rather than interleaved pairs: the same arithmetic in a fraction of the memory passes.
+    px, py = points_xy[..., 0], points_xy[..., 1]
+    ax, ay = a[..., 0], a[..., 1]
+    abx, aby = b[..., 0] - ax, b[..., 1] - ay
+    len2: F64 = np.maximum(abx * abx + aby * aby, TINY)  # a zero-length segment projects onto its one point
+    t: F64 = np.clip(((px - ax) * abx + (py - ay) * aby) / len2, 0.0, 1.0)
+    d: F64 = np.hypot(px - (ax + t * abx), py - (ay + t * aby))
+    return d, t
+
+
+# The float64 values one row of reach_intervals holds at once, its four segments and every intermediate, rounded up.
+REACH_ROW_VALUES: Final = 64
+
+
+def _empty_where(*, lo: F64, hi: F64, empty: Arr) -> tuple[F64, F64]:
+    """The intervals with every empty one as (inf, -inf), which no minimum of lower or maximum of upper ends sees."""
+    return np.where(empty, np.inf, lo), np.where(empty, -np.inf, hi)
+
+
+def _disc_interval(*, p0: F64, d: F64, c: F64, r: float) -> tuple[F64, F64]:
+    """The parameters t of the points p0 + t d within r of the point c: between the roots of |p0 + t d - c| = r."""
+    w = p0 - c
+    dd = np.sum(d * d, axis=-1)
+    half = np.sum(d * w, axis=-1)
+    disc = half * half - dd * (np.sum(w * w, axis=-1) - r * r)
+    root = np.sqrt(np.maximum(disc, 0.0))
+    return _empty_where(lo=(-half - root) / dd, hi=(-half + root) / dd, empty=disc < 0)
+
+
+def _linear_interval(*, f0: F64, df: F64, lo: F64, hi: F64) -> tuple[F64, F64]:
+    """The parameters t with lo <= f0 + t df <= hi; where f stays constant it holds everywhere or nowhere."""
+    flat = np.abs(df) < TINY
+    safe = np.where(flat, 1.0, df)
+    ta, tb = (lo - f0) / safe, (hi - f0) / safe
+    held = (f0 >= lo) & (f0 <= hi)
+    t_lo = np.where(flat, np.where(held, -np.inf, np.inf), np.minimum(ta, tb))
+    t_hi = np.where(flat, np.where(held, np.inf, -np.inf), np.maximum(ta, tb))
+    return np.asarray(t_lo, dtype=np.float64), np.asarray(t_hi, dtype=np.float64)
+
+
+def _band_interval(*, p0: F64, d: F64, q0: F64, q1: F64, r: float) -> tuple[F64, F64]:
+    """The parameters t of the points p0 + t d within r of the segment q square to it: along q and at most r aside."""
+    e = q1 - q0
+    length = np.hypot(e[:, 0], e[:, 1])
+    u, off = e / length[:, None], p0 - q0
+    a_lo, a_hi = _linear_interval(
+        f0=np.sum(off * u, axis=-1), df=np.sum(d * u, axis=-1), lo=np.zeros(len(d)), hi=length
+    )
+    c_lo, c_hi = _linear_interval(
+        f0=cross2(u=u, v=off), df=cross2(u=u, v=d), lo=np.full(len(d), -r), hi=np.full(len(d), r)
+    )
+    lo, hi = np.maximum(a_lo, c_lo), np.minimum(a_hi, c_hi)
+    return _empty_where(lo=lo, hi=hi, empty=lo > hi)
+
+
+def reach_intervals(*, p0: F64, p1: F64, q0: F64, q1: F64, r: float) -> tuple[F64, F64]:
+    """The part of each segment p within r of its segment q, as the interval of the share t along p, exact.
+
+    The points within r of a segment form a capsule, which is convex, so a line meets it in one interval: the union of
+    its meetings with the discs round q's ends and with the band along q.
+
+    Args:
+        p0: Starts of the segments p, (n, 2), m.
+        p1: Ends of the segments p, (n, 2), each apart from its start.
+        q0: Starts of the segments q, (n, 2).
+        q1: Ends of the segments q, (n, 2), each apart from its start.
+        r: The reach, m.
+
+    Returns:
+        The (n,) lower and upper shares, within [0, 1]; lower above upper where no part of p lies within reach.
+    """
+    d = p1 - p0
+    band_lo, band_hi = _band_interval(p0=p0, d=d, q0=q0, q1=q1, r=r)
+    s_lo, s_hi = _disc_interval(p0=p0, d=d, c=q0, r=r)
+    e_lo, e_hi = _disc_interval(p0=p0, d=d, c=q1, r=r)
+    lo = np.maximum(np.minimum(np.minimum(band_lo, s_lo), e_lo), 0.0)
+    hi = np.minimum(np.maximum(np.maximum(band_hi, s_hi), e_hi), 1.0)
+    return np.asarray(lo, dtype=np.float64), np.asarray(hi, dtype=np.float64)
 
 
 def _foot_interval(*, u0: F64, du: F64) -> tuple[F64, F64]:

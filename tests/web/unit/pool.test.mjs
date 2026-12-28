@@ -1,5 +1,13 @@
 // The route pool's scheduling against simulated route workers whose messages arrive late and in every order: each job is routed once and answered once, a withdrawal never duplicates a job, and the memory budget admits fewer route workers for larger terrain windows.
-import { JOBS_AHEAD, admittedPool, createJobGate, runBatch } from "../../../docs/js/pool.mjs";
+import {
+  JOBS_AHEAD,
+  admittedPool,
+  createJobGate,
+  deviceGib,
+  runBatch,
+  skiTerrainZoom,
+} from "../../../docs/js/pool.mjs";
+import { SKI_TERRAIN_ZOOMS } from "../../../docs/js/drape.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -280,6 +288,21 @@ await test("a route worker withdraws a job only before it starts, and keeps no w
   gate.withdraw(4);
   gate.arrive(4);
   assert.equal(gate.start(4), false);
+});
+
+await test("the memory budget sets the ski scene's terrain zoom: the deeper one where half the device memory holds its scene, the assumed 4 GiB device where the browser reports none", () => {
+  assert.equal(skiTerrainZoom(8), SKI_TERRAIN_ZOOMS.deep);
+  assert.equal(skiTerrainZoom(4), SKI_TERRAIN_ZOOMS.deep);
+  assert.equal(skiTerrainZoom(2), SKI_TERRAIN_ZOOMS.shallow);
+  assert.equal(skiTerrainZoom(1), SKI_TERRAIN_ZOOMS.shallow);
+  assert.equal(skiTerrainZoom(deviceGib({})), SKI_TERRAIN_ZOOMS.deep);
+  assert.equal(skiTerrainZoom(deviceGib({ deviceMemory: 2 })), SKI_TERRAIN_ZOOMS.shallow);
+  assert.throws(() => deviceGib({ deviceMemory: "8" }), TypeError);
+  const zooms = [0.25, 0.5, 1, 2, 4, 8].map((memoryGib) => skiTerrainZoom(memoryGib));
+  assert.ok(
+    zooms.every((zoom, k) => k === 0 || zoom >= Number(zooms[k - 1])),
+    zooms.join(", "),
+  );
 });
 
 await test("the memory budget admits one route worker per further core and fewer as the terrain window grows", () => {

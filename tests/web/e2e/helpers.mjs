@@ -54,14 +54,40 @@ function instrument() {
   }).observe({ type: "longtask", buffered: true });
   /** @type {("loading" | "work")[]} */
   const panels = ["loading", "work"];
+  // The operation each panel's bar showed when it was last recorded, none before the first.
+  const operations = { loading: "", work: "" };
   /**
-   * Record the value of a shown panel's progress bar when it changed.
+   * End the recorded operation of a panel's bar, once; it stays in this function, which the page runs on its own.
+   * @param {"loading" | "work"} id - the panel's id
+   */
+  const endRun = (id) => {
+    const seq = harness.harnessProgress[id];
+    if (seq.length > 0 && seq.at(-1) !== "end") {
+      seq.push("end");
+    } else if (seq.length === 0 || seq.at(-1) === "end") {
+      // Nothing recorded, or its end already.
+    } else {
+      throw new Error("unreachable: the bar's last operation is ended or not");
+    }
+  };
+  /**
+   * Record the value of a shown panel's progress bar when it changed, after the end of the operation before where the panel shows another one, which may follow it within one frame.
    * @param {HTMLElement} panel - the shown panel
    * @param {"loading" | "work"} id - the panel's id
    * @throws {TypeError} when the panel holds no progress bar
    */
   const recordBar = (panel, id) => {
     const seq = harness.harnessProgress[id];
+    const operation = String(panel.dataset["operation"]);
+    const isNewOperation = operation !== operations[id];
+    if (isNewOperation) {
+      endRun(id);
+      operations[id] = operation;
+    } else if (!isNewOperation) {
+      // The same operation goes on.
+    } else {
+      throw new Error("unreachable: the panel shows the same operation or another");
+    }
     const bar = panel.querySelector("progress");
     if (bar === null) {
       throw new TypeError(`#${id} holds no progress bar`);
@@ -84,7 +110,6 @@ function instrument() {
    */
   const record = (id) => {
     const panel = document.querySelector(`#${id}`);
-    const seq = harness.harnessProgress[id];
     const isParsed = panel instanceof HTMLElement;
     const isUnparsed = !isParsed;
     const isHiddenPanel = isParsed && panel.hidden !== false;
@@ -93,13 +118,7 @@ function instrument() {
     } else if (panel.hidden === false) {
       recordBar(panel, id);
     } else if (isHiddenPanel) {
-      if (seq.length > 0 && seq.at(-1) !== "end") {
-        seq.push("end");
-      } else if (seq.length === 0 || seq.at(-1) === "end") {
-        // The other case leaves everything as it is.
-      } else {
-        throw new Error("unreachable: the condition holds or not");
-      }
+      endRun(id);
     } else {
       throw new Error("unreachable: a parsed panel is shown or hidden");
     }
@@ -118,7 +137,7 @@ function instrument() {
  * @param {Page} page - the app page
  * @returns {Promise<number>} the number of completed actions
  */
-const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
+export const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
 
 /**
  * Wait until the app has completed `count` actions or crashed.
@@ -133,6 +152,67 @@ async function waitDone(page, count) {
         throw new TypeError("the page has no crash screen");
       } else if (crash instanceof HTMLElement) {
         return Number(document.body.dataset["done"]) >= wanted || crash.hidden === false;
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
+      }
+    },
+    count,
+    { timeout: ACTION_MS },
+  );
+}
+
+/**
+ * Wait until the ski scene has laid out the landscape of `count` entries, its first trees round the guest, or the app has crashed: the landscape counter on <body>.
+ * @param {Page} page - the app page
+ * @param {number} count - the number of landscapes to wait for
+ */
+export async function waitLandscapes(page, count) {
+  await page.waitForFunction(
+    (wanted) => {
+      const crash = document.querySelector("#crash");
+      if (!(crash instanceof HTMLElement)) {
+        throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        return Number(document.body.dataset["landscapes"]) >= wanted || crash.hidden === false;
+      } else {
+        throw new Error("unreachable: the page has a crash screen or not");
+      }
+    },
+    count,
+    { timeout: ACTION_MS },
+  );
+}
+
+/**
+ * The number of ski scenes loaded behind their loading screen, the scene counter on <body>, none before the first.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} the number of scenes loaded
+ */
+export const sceneCount = async (page) =>
+  page.evaluate(() => {
+    const shown = document.body.dataset["scenes"];
+    if (shown === undefined) {
+      return 0;
+    } else if (typeof shown === "string") {
+      return Number(shown);
+    } else {
+      throw new Error("unreachable: the scene counter is shown or not");
+    }
+  });
+
+/**
+ * Wait until the ski scene has loaded `count` scenes behind its loading screen, or the app has crashed: the scene counter on <body>.
+ * @param {Page} page - the app page
+ * @param {number} count - the number of scenes to wait for
+ */
+export async function waitScenes(page, count) {
+  await page.waitForFunction(
+    (wanted) => {
+      const crash = document.querySelector("#crash");
+      if (!(crash instanceof HTMLElement)) {
+        throw new TypeError("the page has no crash screen");
+      } else if (crash instanceof HTMLElement) {
+        return Number(document.body.dataset["scenes"]) >= wanted || crash.hidden === false;
       } else {
         throw new Error("unreachable: the page has a crash screen or not");
       }
@@ -213,8 +293,17 @@ export async function openApp(page, { overrides, hfRoot }) {
   const hf = await installRoutes(page.context(), { hfRoot, overrides });
   await page.addInitScript(instrument);
   await page.goto("./");
-  await waitDone(page, 1);
+  await booted(page);
   await expect(page.locator("#crash")).toBeHidden();
+  return { errors, dialogs, hf };
+}
+
+/**
+ * Wait until a page that started anew has booted, its kept design restored, or has crashed, and hand the tests the app's read-only handle.
+ * @param {Page} page - the app page, which started anew
+ */
+export async function booted(page) {
+  await waitDone(page, 1);
   // Booting parses the map libraries; the 200 ms budget holds from here on, while the planner works. Wait predicates must be synchronous, so the app's read-only handle is kept on the page's global object for them.
   await page.evaluate(async (specifier) => {
     const harness =
@@ -228,7 +317,6 @@ export async function openApp(page, { overrides, hfRoot }) {
       (await loading);
     harness.harnessApp = main.app;
   }, "./js/main.mjs");
-  return { errors, dialogs, hf };
 }
 
 /**
@@ -322,6 +410,60 @@ export async function searchAndLoad(page, text) {
   await page.locator("#search").fill(text);
   await act(page, async () => page.locator("#search").press("Enter"));
   await waitCameraRest(page);
+}
+
+/**
+ * The page's viewport size.
+ * @param {Page} page - the app page
+ * @returns {{ width: number, height: number }} the viewport size
+ * @throws {Error} when the page has no fixed viewport
+ */
+export const viewport = (page) => {
+  const size = page.viewportSize();
+  if (size === null) {
+    throw new Error("the page has no fixed viewport");
+  } else if (size !== null) {
+    return size;
+  } else {
+    throw new Error("unreachable: the page has a fixed viewport or not");
+  }
+};
+
+/**
+ * Close a lasso in screen space around the middle of the map, clear of the sidebar and the panel.
+ * @param {Page} page - the app page
+ */
+export async function lasso(page) {
+  const { width, height } = viewport(page);
+  const pts = [
+    { x: 0.32 * width, y: 0.2 * height },
+    { x: 0.68 * width, y: 0.2 * height },
+    { x: 0.68 * width, y: 0.85 * height },
+    { x: 0.32 * width, y: 0.85 * height },
+  ];
+  for (const point of pts.slice(0, -1)) {
+    await act(page, async () => clickAt(page, point));
+  }
+  const last = itemAt(pts, 3);
+  await act(page, async () => page.mouse.dblclick(last.x, last.y));
+}
+
+/**
+ * Move the camera without animation and wait until the map has drawn every tile of the new view.
+ * @param {Page} page - the app page
+ * @param {{ center: [number, number], zoom: number, pitch: number, bearing: number }} view - the camera
+ */
+export async function viewAndSettle(page, view) {
+  await page.evaluate(async (camera) => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    await new Promise((resolve) => {
+      map.once("idle", resolve);
+      map.jumpTo({ ...camera, padding: { top: 0, bottom: 0, left: 0, right: 0 } });
+      map.triggerRepaint();
+    });
+  }, view);
 }
 
 /**
@@ -465,59 +607,53 @@ export async function loadRow(page, row) {
  * @throws {Error} when zooming out does not bring every point onto the map canvas
  */
 async function framedCorners(page, lonLats) {
-  const viewport = page.viewportSize();
-  if (viewport === null) {
-    throw new Error("the page has no viewport size");
-  } else if (viewport !== null) {
-    const frame = {
-      left: LASSO_PADDING.left,
-      right: viewport.width - LASSO_PADDING.right,
-      top: LASSO_PADDING.top,
-      bottom: viewport.height - LASSO_PADDING.bottom,
-    };
-    const centre = { x: (frame.left + frame.right) / 2, y: (frame.top + frame.bottom) / 2 };
-    for (let step = 0; step < FRAME_STEPS; step += 1) {
-      /** @type {ScreenPoint[]} */
-      const points = [];
-      for (const [lon, lat] of lonLats) {
-        points.push(await project(page, lon, lat));
-      }
-      // How far beyond the frame the farthest point lies, as a ratio of its offset from the frame centre to the frame's half size.
-      const ratio = Math.max(
-        ...points.map((point) =>
-          Math.max(
-            Math.abs(point.x - centre.x) / ((frame.right - frame.left) / 2),
-            Math.abs(point.y - centre.y) / ((frame.bottom - frame.top) / 2),
-          ),
-        ),
-      );
-      // Done once each point lands on the map canvas itself, clear of the sidebar, the panel and the attribution.
-      const onMap = await page.evaluate((screen) => {
-        const canvas =
-          /** @type {typeof globalThis & HarnessGlobals} */
-          (globalThis).harnessApp.view.map.getCanvas();
-        return screen.every((point) => document.elementFromPoint(point.x, point.y) === canvas);
-      }, points);
-      if (onMap) {
-        return points;
-      } else if (ratio <= 1) {
-        throw new Error(`a point inside the lasso frame lies off the map canvas: ${JSON.stringify(points)}`);
-      } else if (ratio > 1) {
-        await page.evaluate((zoomOut) => {
-          const { map } =
-            /** @type {typeof globalThis & HarnessGlobals} */
-            (globalThis).harnessApp.view;
-          map.jumpTo({ zoom: map.getZoom() - zoomOut });
-        }, Math.log2(ratio));
-        await waitCameraRest(page);
-      } else {
-        throw new Error("unreachable: the points lie beyond the frame or not");
-      }
+  const size = viewport(page);
+  const frame = {
+    left: LASSO_PADDING.left,
+    right: size.width - LASSO_PADDING.right,
+    top: LASSO_PADDING.top,
+    bottom: size.height - LASSO_PADDING.bottom,
+  };
+  const centre = { x: (frame.left + frame.right) / 2, y: (frame.top + frame.bottom) / 2 };
+  for (let step = 0; step < FRAME_STEPS; step += 1) {
+    /** @type {ScreenPoint[]} */
+    const points = [];
+    for (const [lon, lat] of lonLats) {
+      points.push(await project(page, lon, lat));
     }
-    throw new Error(`${String(FRAME_STEPS)} zoom steps did not frame ${JSON.stringify(lonLats)}`);
-  } else {
-    throw new Error("unreachable: the page has a viewport size or not");
+    // How far beyond the frame the farthest point lies, as a ratio of its offset from the frame centre to the frame's half size.
+    const ratio = Math.max(
+      ...points.map((point) =>
+        Math.max(
+          Math.abs(point.x - centre.x) / ((frame.right - frame.left) / 2),
+          Math.abs(point.y - centre.y) / ((frame.bottom - frame.top) / 2),
+        ),
+      ),
+    );
+    // Done once each point lands on the map canvas itself, clear of the sidebar, the panel and the attribution.
+    const onMap = await page.evaluate((screen) => {
+      const canvas =
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.view.map.getCanvas();
+      return screen.every((point) => document.elementFromPoint(point.x, point.y) === canvas);
+    }, points);
+    if (onMap) {
+      return points;
+    } else if (ratio <= 1) {
+      throw new Error(`a point inside the lasso frame lies off the map canvas: ${JSON.stringify(points)}`);
+    } else if (ratio > 1) {
+      await page.evaluate((zoomOut) => {
+        const { map } =
+          /** @type {typeof globalThis & HarnessGlobals} */
+          (globalThis).harnessApp.view;
+        map.jumpTo({ zoom: map.getZoom() - zoomOut });
+      }, Math.log2(ratio));
+      await waitCameraRest(page);
+    } else {
+      throw new Error("unreachable: the points lie beyond the frame or not");
+    }
   }
+  throw new Error(`${String(FRAME_STEPS)} zoom steps did not frame ${JSON.stringify(lonLats)}`);
 }
 
 /**

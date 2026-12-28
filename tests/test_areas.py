@@ -10,19 +10,31 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from backtest import session_for
 from build_data import TileStats, attributes, tile_lines
 from conftest import call, load_area, load_window, loaded_session, meta_of, spare_resort_ids
+from sets import area as learning_area
 from sets import index_row
+from test_graph import SOELDEN, app_load
 
 from skicore.api import Session
-from skicore.areas import importable, validate
-from skicore.constants import METRES_PER_DEG
+from skicore.areas import RealRun, importable, operating, validate
+from skicore.constants import ALPINFANS_LIFT_TYPE, METRES_PER_DEG
 from skicore.errors import ContractError
+from skicore.geo import F64, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
+from skicore.kinds import LiftType
 from skicore.loading import lift_stations, same_object_tol, same_objects
 from skicore.model import Lift, Source
+from skicore.polyline import points_to_polyline, resample, segment_lengths
+from skicore.rules import Rules
 
 Area = dict[str, Json]
+# The pieces alpinfans maps again on the hairpin of Sölden's run 3b, by id prefix: a few metres each, lying on the
+# long line, they joined two nodes about 5 m apart there.
+SOELDEN_HAIRPIN = frozenset({"600aa6bcb8", "0f349527e6", "87b838f360", "bd1505bc16"})
+# The step the tests sample a line at to measure its farthest point from another, m: far below every merge distance.
+DENSE_M = 0.05
 
 
 def _features(*, area: Area) -> list[Json]:
@@ -170,17 +182,17 @@ def test_a_repeated_id_with_other_geometry_is_a_distinct_feature() -> None:
     assert len(validate(geojson=area).runs) == len(validate(geojson=load_area(name="hochzeiger")).runs) + 1
 
 
-def test_the_planner_designs_with_operating_lifts_and_downhill_runs() -> None:
+def test_the_planner_designs_with_operating_lifts_and_downhill_runs(rules: Rules) -> None:
     area = copy.deepcopy(load_area(name="hochzeiger"))
     _props(feat=_first(area=area, kind="lift"))["status"] = "disused"
     _props(feat=_first(area=area, kind="run"))["use"] = "nordic"
-    full, used = validate(geojson=area), importable(area=validate(geojson=area))
+    full, used = validate(geojson=area), importable(area=validate(geojson=area), merge_m=rules.hubs.merge_m)
     assert len(used.lifts) == len([x for x in full.lifts if x.status == "operating"])
     assert all(r.use == "downhill" and r.status == "operating" for r in used.runs)
 
 
 def test_a_lift_mapped_as_a_closed_loop_gets_its_farthest_vertices_as_stations() -> None:
-    """Regression: a real funicular is mapped as a loop whose first and last points coincide; it must load."""
+    """Regression: a real lift mapped as a loop whose first and last points coincide must load."""
     area = copy.deepcopy(load_area(name="hochzeiger"))
     lift = _first(area=area, kind="lift")
     line = _coords(feat=lift)
@@ -192,6 +204,19 @@ def test_a_lift_mapped_as_a_closed_loop_gets_its_farthest_vertices_as_stations()
         _point(value=line[0]),
         _point(value=line[-1]),
     }
+
+
+@pytest.mark.parametrize("af_type", sorted(k for k, t in ALPINFANS_LIFT_TYPE.items() if t == LiftType.AERIAL_TRAM))
+def test_every_alpinfans_shuttle_type_loads_and_builds_as_an_aerial_tram(rules_text: str, af_type: str) -> None:
+    """Owner rule: the planner has no rail shuttle; a real one loads as an aerial tram, a known limitation."""
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    lift = _first(area=area, kind="lift")
+    _props(feat=lift)["type"] = af_type
+    s = loaded_session(rules_text=rules_text, areas=[area], win=load_window(name="hochzeiger"))
+    lid = next(k for k, x in s.model.lifts.items() if x.source_id == _props(feat=lift)["id"])
+    assert s.model.lifts[lid].lift_type == LiftType.AERIAL_TRAM
+    assert s.der().lifts[lid].geo.lift_type == LiftType.AERIAL_TRAM
+    assert {t.value for t in LiftType} == {"surface_lift", "chairlift", "gondola", "aerial_tram"}
 
 
 def _area_of(*, aid: str, features: list[Json]) -> Area:
@@ -227,7 +252,7 @@ def test_a_distinct_run_beside_a_deleted_one_is_imported_on_every_later_load(hoc
     The deleted run is still loaded, so a distinct run lying within the same-object tolerance of it, loaded later, is
     never taken for the deleted one, on the first later load or on the next.
     """
-    slope = next(x for x in hochzeiger.model.slopes.values() if x.source is not None)
+    slope = next(x for x in hochzeiger.model.slopes.values() if len(x.sources) == 1)
     feats = [json_obj(value=f, where="feature") for f in _features(area=load_area(name="hochzeiger"))]
     feat = next(f for f in feats if _props(feat=f)["id"] == slope.source_id)
     call(session=hochzeiger, method="delete_object", args={"object_id": slope.id}, buf=None)
@@ -269,14 +294,14 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
         return "state" in out
 
     # Lazily, lift by lift, so the moves stop at the first one taken, as the loop's break did.
-    real = [x for x in hochzeiger.model.lifts.values() if x.source is not None]
+    real = [x for x in hochzeiger.model.lifts.values() if x.sources]
     moved = next((hochzeiger.model.lifts[lift.id] for lift in real if lengthened(lift=lift)), None)
     assert moved is not None
-    assert moved.source is not None
+    (source,) = moved.sources
     stations = np.vstack([hochzeiger.model.nodes[moved.bottom].lonlat, hochzeiger.model.nodes[moved.top].lonlat])
     tol = same_object_tol(rules=hochzeiger.rules)
-    assert not same_objects(stored=[moved.source], fresh=[Source(id="x", line=stations)], tol=tol)  # edited away
-    gone = next(x for x in hochzeiger.model.slopes.values() if x.source is not None)
+    assert not same_objects(stored=[source], fresh=[Source(id="x", line=stations)], tol=tol)  # edited away
+    gone = next(x for x in hochzeiger.model.slopes.values() if len(x.sources) == 1)
     call(session=hochzeiger, method="delete_object", args={"object_id": gone.id}, buf=None)
     text = call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text
     area = _rebuilt(area=load_area(name="hochzeiger"))
@@ -289,14 +314,13 @@ def test_an_edited_real_lift_and_a_deletion_keep_their_source_after_a_rebuild_ch
         buf=win.buffer(),
     )
     assert "state" in out, out.value
-    again = s.model.lifts[moved.id]
-    assert again.source is not None
-    assert again.source.id == f"v2-{moved.source.id}"
-    np.testing.assert_array_equal(again.source.line, moved.source.line)
+    (again,) = s.model.lifts[moved.id].sources
+    assert again.id == f"v2-{source.id}"
+    np.testing.assert_array_equal(again.line, source.line)
     assert [d.source.id for d in s.model.deleted] == [f"v2-{gone.source_id}"]  # it stays deleted under its new id
     # Every real object, edited or not, is matched to its own rebuilt feature.
-    assert all(x.source is None or x.source.id.startswith("v2-") for x in s.model.lifts.values())
-    assert all(x.source is None or x.source.id.startswith("v2-") for x in s.model.slopes.values())
+    assert all(src.id.startswith("v2-") for x in s.model.lifts.values() for src in x.sources)
+    assert all(src.id.startswith("v2-") for x in s.model.slopes.values() for src in x.sources)
 
 
 def test_a_polygon_lift_fails_the_data_build_and_a_polygon_run_is_the_one_skip() -> None:
@@ -343,3 +367,102 @@ def test_json_nested_beyond_the_parser_limit_is_a_contract_error() -> None:
     depth = 10_000_000
     with pytest.raises(ContractError, match="nests deeper than the parser allows"):
         load_json(text="[" * depth + "]" * depth)
+
+
+def _length(*, run: RealRun) -> float:
+    frame = frame_for(lonlat=run.lonlat)
+    return float(np.sum(segment_lengths(xy=frame.xy_of(lonlat=run.lonlat))))
+
+
+def _farthest(*, line: F64, of: F64) -> float:
+    """How far the farthest point of a lon/lat line lies from another line, sampled densely in their frame."""
+    frame = frame_for(lonlat=np.vstack((line, of)))
+    points = resample(xy=frame.xy_of(lonlat=line), step=DENSE_M)
+    return float(np.amax(points_to_polyline(points_xy=points, line_xy=frame.xy_of(lonlat=of))[0]))
+
+
+def _sources(*, session: Session) -> set[str]:
+    """The alpinfans ids of every loaded slope's sources."""
+    return {src.id for x in session.model.slopes.values() for src in x.sources}
+
+
+def _run_feature(*, like: dict[str, Json], fid: str, coordinates: list[Json]) -> dict[str, Json]:
+    """A run feature with another's attributes under its own id and line."""
+    return {
+        "type": "Feature",
+        "geometry": {"type": "LineString", "coordinates": coordinates},
+        "properties": {**_props(feat=like), "id": fid},
+    }
+
+
+def _bent(*, line: list[Json], at: int, by_m: float) -> list[Json]:
+    """The line's vertices around one, that vertex moved square to the line there by by_m."""
+    (a_lon, a_lat), (lon, lat), (b_lon, b_lat) = (_point(value=line[k]) for k in (at - 1, at, at + 1))
+    kx = METRES_PER_DEG * float(np.cos(np.radians(lat)))
+    dx, dy = (b_lon - a_lon) * kx, (b_lat - a_lat) * METRES_PER_DEG
+    norm = float(np.hypot(dx, dy))
+    moved: list[Json] = [round(lon - dy / norm * by_m / kx, 6), round(lat + dx / norm * by_m / METRES_PER_DEG, 6)]
+    return [*line[at - 2 : at], moved, *line[at + 1 : at + 3]]
+
+
+def test_a_piste_mapped_again_loads_once_and_one_reaching_beyond_the_merge_distance_loads(
+    rules_text: str, rules: Rules
+) -> None:
+    """Owner rule: a piste mapped again on a longer one, or on an equally long one listed before it, never loads.
+
+    Such a piste lies over its whole length within the merge distance of the other, and the dataset keeps it. A piece
+    on the longest run's line is left out, the same piece bent beyond the merge distance at one vertex loads, and of
+    the longest run and its twin listed before it only the twin loads.
+    """
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    feats = [json_obj(value=f, where="feature") for f in _features(area=area)]
+    used = importable(area=validate(geojson=area), merge_m=rules.hubs.merge_m)
+    longest = max(used.runs, key=lambda r: _length(run=r))
+    feat = next(f for f in feats if _props(feat=f)["id"] == longest.source_id)
+    line = _coords(feat=feat)
+    k = len(line) // 2
+    on = _run_feature(like=feat, fid="on", coordinates=line[k - 2 : k + 3])
+    bent = _run_feature(like=feat, fid="bent", coordinates=_bent(line=line, at=k, by_m=2.0 * rules.hubs.merge_m))
+    twin = _run_feature(like=feat, fid="twin", coordinates=line)
+    area["features"] = [twin, *feats, on, bent]
+    data = {r.source_id: r for r in validate(geojson=area).runs}
+    assert _farthest(line=data["on"].lonlat, of=longest.lonlat) <= rules.hubs.merge_m
+    assert _farthest(line=data["bent"].lonlat, of=longest.lonlat) > rules.hubs.merge_m
+    loaded = _sources(session=loaded_session(rules_text=rules_text, areas=[area], win=load_window(name="hochzeiger")))
+    assert {"twin", "bent"} <= loaded
+    assert not {"on", longest.source_id} & loaded
+
+
+def test_soeldens_run_3b_mapped_again_in_short_pieces_loads_once_with_only_real_junctions(
+    rules_text: str, rules: Rules
+) -> None:
+    """Regression (owner, Sölden): alpinfans maps run 3b once whole and again as short pieces lying on its line.
+
+    Each piece loaded as a slope of its own, and their ends on the long line made in-between nodes there, two of them
+    about 5 m apart at the hairpin. No piece mapped again loads, every node of the long line is a lift station or a
+    junction with another piste, and no two of them are one place. Learning reads raw data only, so the learning set
+    reads exactly the operating pistes, the pieces mapped again among them.
+    """
+    load = app_load(area_id=SOELDEN)
+    data = validate(geojson=load.areas[0])
+    named = [r for r in data.runs if r.name == "3b"]
+    long = max(named, key=lambda r: _length(run=r))
+    near = {
+        r.source_id for r in named if r is not long and _farthest(line=r.lonlat, of=long.lonlat) <= rules.hubs.merge_m
+    }
+    assert {k[:10] for k in near} >= SOELDEN_HAIRPIN  # the dataset keeps every piece as alpinfans maps it
+    s = session_for(rules_text=rules_text, areas=load.areas, win=load.window)
+    loaded = _sources(session=s)
+    assert long.source_id in loaded
+    assert not loaded & near
+    learned = {r.source_id for r in learning_area(area_id=SOELDEN).runs}
+    assert learned == {r.source_id for r in operating(area=data).runs}
+    assert near <= learned
+    assert loaded < learned
+    (slope,) = [x for x in s.model.slopes.values() if any(src.id == long.source_id for src in x.sources)]
+    stations = {n for x in s.model.lifts.values() for n in (x.bottom, x.top)}
+    others = [x for x in s.model.slopes.values() if x.id != slope.id]
+    assert all(n in stations or any(n in x.nodes for x in others) for n in slope.nodes)
+    lonlat = s.model.lonlats(ids=slope.nodes)
+    i, j = np.triu_indices(len(lonlat), k=1)
+    assert float(np.amin(pair_distance(a=lonlat[i], b=lonlat[j]))) > rules.hubs.merge_m

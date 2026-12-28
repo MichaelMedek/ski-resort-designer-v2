@@ -3,6 +3,7 @@
     "compilerOptions": {
         "lib": [
             "es2024",
+            "esnext.typedarrays",
             "webworker",
             "webworker.iterable"
         ],

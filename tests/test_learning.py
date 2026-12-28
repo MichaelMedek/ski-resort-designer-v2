@@ -1,74 +1,68 @@
 # Copyright (c) 2026 Michael Medek
-"""Learning: it measures real lifts and runs by the same rules the planner imports and builds them with."""
+"""Learning: one pass of statistics of the raw data and theory, reading no learned value and running no planner."""
 
 import importlib.util
-import math
 from dataclasses import replace
-from typing import TYPE_CHECKING, assert_never, cast
 
-import calibrate
 import numpy as np
 import pytest
-from calibrate import Calibration, r
-from conftest import ROOT, load_area, load_window, loaded_session
+from calibrate import r
+from conftest import ROOT, load_area
 from learn import (
     DomainPatterns,
     LiftContext,
+    build_rules,
     combined_lifts,
     commonness_rules,
+    learn_tables,
     learning_steps,
-    mean_speeds,
-    published_calibration,
     sample_area,
     shape_exclusion,
 )
+from learn import rules_text as published_text
+from sets import area as learning_area
+from test_graph import SOELDEN
 
 from skicore.areas import validate
 from skicore.constants import STEEP_LONG_M
-from skicore.jsonvalue import json_nums, json_obj, load_json
+from skicore.jsonvalue import json_nums, json_obj
 from skicore.kinds import GENERATABLE, Kind, RunClass
-from skicore.loading import identity
+from skicore.router import grade_penalty
 from skicore.rules import Rules
-from skicore.terrain import elevation
-
-if TYPE_CHECKING:
-    from concurrent.futures import ProcessPoolExecutor
-elif not TYPE_CHECKING:
-    pass  # the other case leaves everything as it is
-else:
-    assert_never(TYPE_CHECKING)
 
 
-def test_learning_and_import_orient_a_nearly_level_run_alike(rules_text: str, rules: Rules) -> None:
-    """Regression: learning turned round every run whose end lay above its start, import only beyond the noise."""
-    a = validate(geojson=load_area(name="hochzeiger"))
-    eps = rules.hubs.level_eps_m
-    win = load_window(name="hochzeiger")
-    level = []
-    for run in a.runs:
-        z = elevation(window=win, lon=run.lonlat[[0, -1], 0], lat=run.lonlat[[0, -1], 1])
-        if 0.0 < z.item(1) - z.item(0) <= eps:
-            level.append(run)
-        elif not (0.0 < z.item(1) - z.item(0) <= eps):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
-    assert level  # the fixture holds runs whose mapped end lies within the noise above their start
-    smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=eps)
-    start = {e.key[0]: e.xy for e in smp.endpoints if e.key[1] == 0}
-    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=win)
-    imported = {x.source.id: x.coords[0, :2] for x in s.model.slopes.values() if x.source is not None}
-    for run in level:
-        key = identity(kind=Kind.SLOPE, source_id=run.source_id, line=run.lonlat)
-        assert np.allclose(start[key], smp.frame.xy_of(lonlat=run.lonlat[:1, :])[0, :])  # learning keeps the mapped way
-        assert np.allclose(imported[run.source_id], run.lonlat[0, :])  # and so does import
+def test_learning_orients_every_run_and_lift_by_the_sign_of_its_raw_end_heights() -> None:
+    """Regression: learning oriented runs and lifts by the height noise, a value learned earlier in the same pass.
+
+    Owner rule: learning reads only raw data and theory, so every run falls from its start to its end and every lift
+    rises from its bottom to its top by their raw end heights, a tie keeping the mapped order.
+    """
+    a = learning_area(area_id=SOELDEN)
+    smp = sample_area(area_id=a.id, a=a, steps=learning_steps())
+    z = {e.key: e.z for e in smp.endpoints}
+    runs = {e.key[0] for e in smp.endpoints if not e.is_lift}
+    lifts = {e.key[0] for e in smp.endpoints if e.is_lift}
+    assert runs
+    assert lifts
+    assert all(z[k, 0] >= z[k, 1] for k in runs)
+    assert all(z[k, 0] <= z[k, 1] for k in lifts)
 
 
-def test_a_measurement_that_is_no_number_stops_learning_and_an_infinite_extreme_does_not(rules: Rules) -> None:
+@pytest.mark.slow
+@pytest.mark.timeout(14400)
+def test_learning_twice_writes_the_same_rules() -> None:
+    """Owner rule: every learned value is a statistic of the raw data and theory alone, learned anew by each pass.
+
+    No value reads another, an earlier learning run or the planner, so a second pass writes exactly the first's file.
+    """
+    first = published_text(rules=build_rules(learned=learn_tables()))
+    assert published_text(rules=build_rules(learned=learn_tables())) == first
+
+
+def test_a_measurement_that_is_no_number_stops_learning_and_an_infinite_extreme_does_not() -> None:
     """Regression: a NaN measurement was silently dropped from its commonness table instead of stopping learning."""
     a = validate(geojson=load_area(name="hochzeiger"))
-    smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m)
+    smp = sample_area(area_id=a.id, a=a, steps=learning_steps())
     lifts = [replace(x, lift_type=t) for t in GENERATABLE for x in smp.lifts if x.length > 0]
     assert commonness_rules(lifts=lifts)
     with pytest.raises(SystemExit, match="no number"):
@@ -76,10 +70,10 @@ def test_a_measurement_that_is_no_number_stops_learning_and_an_infinite_extreme_
     assert commonness_rules(lifts=[*lifts, replace(lifts[0], sag=float("inf"))])
 
 
-def test_the_joint_sample_holds_every_real_lift_of_its_type_once(rules: Rules) -> None:
+def test_the_joint_sample_holds_every_real_lift_of_its_type_once() -> None:
     """The type posterior's density is estimated on exactly the lifts the type's tables count, as (length, vertical)."""
     a = validate(geojson=load_area(name="hochzeiger"))
-    smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m)
+    smp = sample_area(area_id=a.id, a=a, steps=learning_steps())
     lifts = [replace(x, lift_type=t) for t in GENERATABLE for x in smp.lifts if x.length > 0]
     joint = json_obj(value=commonness_rules(lifts=lifts)["joint"], where="joint")
     for t in GENERATABLE:
@@ -91,24 +85,13 @@ def test_the_joint_sample_holds_every_real_lift_of_its_type_once(rules: Rules) -
         assert got == want
 
 
-def test_a_lift_type_runs_at_the_median_speed_of_its_real_lifts_with_a_published_ride_time(rules: Rules) -> None:
-    """Regression: hand-set line speeds (5 m/s for every chairlift, 10 m/s for funiculars) misjudged real ride times."""
-    a = validate(geojson=load_area(name="hochzeiger"))
-    smp = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m)
-    lifts = [x for x in smp.lifts if x.length > 0]
-    timed = [x for x in lifts if x.duration > 0]
-    assert timed  # the fixture publishes ride times
-    want = float(np.median([np.hypot(x.length, x.rise) / x.duration for x in timed]))
-    untimed = replace(timed[0], duration=0.0)  # an unpublished ride time is no speed
-    assert float(np.median(mean_speeds(lifts=[*lifts, untimed]))) == pytest.approx(want)
-
-
-def test_every_run_spanning_the_long_window_is_a_learning_run_however_gentle(rules: Rules) -> None:
+def test_every_run_spanning_the_long_window_is_a_learning_run_however_gentle() -> None:
     """Regression: hand-set drop, mean-grade and sinuosity cut-offs dropped real pistes from the learning sample."""
     a = validate(geojson=load_area(name="hochzeiger"))
-    m = sample_area(area_id=a.id, a=a, steps=learning_steps(), level_eps_m=rules.hubs.level_eps_m).runs[0].m
-    assert not shape_exclusion(m=replace(m, length=STEEP_LONG_M, drop=1.0))
-    assert shape_exclusion(m=replace(m, length=STEEP_LONG_M - 1.0))
+    m = sample_area(area_id=a.id, a=a, steps=learning_steps()).runs[0].m
+    gentle = np.linspace(1.0, 0.0, m.z.size)
+    assert not shape_exclusion(m=replace(m, s=m.s * (STEEP_LONG_M / m.length), z=gentle))
+    assert shape_exclusion(m=replace(m, s=m.s * ((STEEP_LONG_M - 1.0) / m.length), z=gentle))
 
 
 def test_a_lift_two_learning_domains_share_counts_once_with_both_contexts() -> None:
@@ -157,86 +140,21 @@ def test_the_alpinfans_query_skill_reads_zero_as_unpublished_and_rejects_a_negat
         af.published_number(-1, positive=True, what="capacity")
 
 
-def _unchanged(*, base: Calibration) -> Calibration:
-    """A completion that keeps the calibration as given: the routes of the study are stubbed."""
-    return base
+def test_the_router_weights_are_theory_values_derived_at_load_and_no_planner_run_fits(rules: Rules) -> None:
+    """Regression: a coordinate search fitted the router weights to the planner's own routes of the real runs.
 
-
-@pytest.mark.parametrize(
-    ("ceiling", "kept"),
-    [("same class", "ceiling"), ("one class harder", "ceiling"), ("far harder", "floor"), ("lost", "floor")],
-)
-def test_the_grid_study_keeps_the_step_ceiling_only_while_every_run_stays_within_one_class(
-    rules_text: str, rules: Rules, monkeypatch: pytest.MonkeyPatch, ceiling: str, kept: str
-) -> None:
-    """The routing step is the ceiling while re-routed runs keep their class at the floor within one, else the floor."""
-    low, high = rules.classify300
-    blue, red = low / 2, (low + high) / 2
-    at_ceiling = {
-        "same class": [low / 3, blue],
-        "one class harder": [red, blue],
-        "far harder": [high + 1.0, blue],
-        "lost": [math.nan, blue],
-    }[ceiling]
-    routed = iter([[blue, blue], at_ceiling])  # the floor is routed first
-
-    def evaluate(*, pool: object, rules_text: str, sample: object) -> tuple[None, list[float]]:
-        del pool, rules_text, sample
-        return None, next(routed)
-
-    monkeypatch.setattr(calibrate, "evaluate", evaluate)
-    doc = json_obj(value=load_json(text=rules_text), where="rules")
-    fit = calibrate.Fit(
-        pool=cast("ProcessPoolExecutor", None),
-        rules_dict={k: v for k, v in doc.items() if k != "calibration"},
-        complete=_unchanged,
-    )
-    step = calibrate.grid_study(fit=fit, cal=published_calibration(rules_text=rules_text), sample=[])
-    assert step == {"ceiling": r(x=calibrate.STEP_CEILING_M), "floor": r(x=calibrate.STEP_FLOOR_M)}[kept]
-
-
-def test_the_router_search_takes_a_trial_that_routes_as_close_with_a_side_gradient_more_like_real_runs(
-    rules_text: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression: the search scored the distance alone, so the side-gradient terms were weighted by nothing they did.
-
-    A trial as close to the real runs whose side gradient and earthwork come nearer to theirs is taken; one that pays
-    for that with as much distance relatively is not.
+    Owner rule: no learning step runs the planner. Every term costs one metre per metre at its bound, so the grade
+    term is continuous at level ground and at the cap, and the escalation stops after the doublings by which the grade
+    weight at the cap exceeds the other unit terms.
     """
-    doc = json_obj(value=load_json(text=rules_text), where="rules")
-    start = calibrate.Score(routed=10, median=20.0, cross=4.0, earth=50.0)
-    closer = calibrate.Score(routed=10, median=20.0, cross=2.0, earth=40.0)
-
-    def evaluate(*, pool: object, rules_text: str, sample: object) -> tuple[calibrate.Score, list[float]]:
-        del pool, sample
-        cal = json_obj(value=json_obj(value=load_json(text=rules_text), where="rules")["calibration"], where="cal")
-        w = json_obj(value=cal["router_w_cross"], where="router_w_cross")["value"]
-        e = json_obj(value=cal["router_w_earth"], where="router_w_earth")["value"]
-        trials = {
-            (r(x=2 * start_w), start_e): closer,
-            # +50 % distance for -25 % cross gap: no better overall.
-            (r(x=start_w / 2), start_e): calibrate.Score(routed=10, median=30.0, cross=3.0, earth=50.0),
-        }
-        key = (cast("float", w), cast("float", e))
-        if key in trials:
-            return trials[key], []
-        elif key not in trials:
-            return start, []
-        else:
-            msg = f"unreachable: trial {key} is listed or not"
-            raise ValueError(msg)
-
-    published = published_calibration(rules_text=rules_text)
-    start_w = cast("float", published["router_w_cross"]["value"])
-    start_e = cast("float", published["router_w_earth"]["value"])
-    monkeypatch.setattr(calibrate, "evaluate", evaluate)
-    monkeypatch.setattr(calibrate, "SEARCH_PASSES", 1)
-    fit = calibrate.Fit(
-        pool=cast("ProcessPoolExecutor", None),
-        rules_dict={k: v for k, v in doc.items() if k != "calibration"},
-        complete=_unchanged,
-    )
-    cal, best = calibrate.coordinate_search(fit=fit, cal=published, sample=[])
-    assert cal["router_w_cross"]["value"] == r(x=2 * start_w)
-    assert cal["router_w_earth"]["value"] == start_e
-    assert best == closer
+    cal = rules.calibration
+    run = rules.runs[RunClass.RED]
+    eps = 1e-9
+    g = np.asarray([-eps, eps, run.cap100 - eps, run.cap100 + eps], dtype=np.float64)
+    p = grade_penalty(g=g, run=run, rules=rules)
+    assert p.item(0) == pytest.approx(p.item(1), abs=1e-6)
+    assert p.item(2) == pytest.approx(p.item(3), abs=1e-6)
+    others = 1.0 + cal.router_w_cross + cal.router_w_sketch + cal.router_w_back
+    n = cal.escalation_count
+    assert cal.grade_above_w * 2.0 ** (n - 1) <= others < cal.grade_above_w * 2.0**n
+    assert cal.grid_route_m == cal.learn_resample_m

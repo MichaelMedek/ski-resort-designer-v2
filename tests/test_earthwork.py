@@ -1,7 +1,6 @@
 # Copyright (c) 2026 Michael Medek
 """Earthwork: the original app's belt model, ranked in routing, warned on sketches and gated on generated runs."""
 
-import json
 from typing import assert_never
 
 import numpy as np
@@ -22,10 +21,9 @@ from skicore.earthwork import (
     side_cut,
 )
 from skicore.geo import frame_for
-from skicore.jsonvalue import json_obj, load_json
 from skicore.kinds import RunClass
 from skicore.polyline import LineMeasure
-from skicore.rules import Rules
+from skicore.rules import Calibration, Rules
 from skicore.terrain import elevation
 from skicore.width import cut_limit, slope_width
 
@@ -52,10 +50,6 @@ def _line(*, s: list[float], cross: list[float]) -> LineMeasure:
         cross=np.asarray(cross, dtype=np.float64),
         bend=zeros,
         fall_bearing=zeros,
-        length=float(ss[-1]),
-        drop=0.0,
-        steep100=0.0,
-        steep300=0.0,
     )
 
 
@@ -238,18 +232,24 @@ def _side_gradients(*, rules_text: str) -> dict[int, tuple[str, float, float]]:
     return out
 
 
-def test_the_router_prefers_the_lower_side_gradient_its_learned_weights_give(rules_text: str) -> None:
+def _no_weight(_: Calibration) -> float:
+    """A cost term switched off."""
+    return 0.0
+
+
+def test_the_router_prefers_the_lower_side_gradient_its_theory_weights_give(
+    rules_text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Owner rule, regression: the side terms of the edge cost almost never moved a routed line.
 
-    Routed with the learned cross-slope and earthwork weights, traverses across the fixture's flanks that keep the
-    class they get with both terms switched off cross clearly less side gradient: less earthwork and a lower median
+    Routed with the unit cross-slope and earthwork weights of theory, traverses across the fixture's flanks that keep
+    the class they get with both terms switched off cross clearly less side gradient: less earthwork and a lower median
     cross-slope.
     """
-    doc = json_obj(value=load_json(text=rules_text), where="rules")
-    cal = json_obj(value=doc["calibration"], where="rules.calibration")
+    on = _side_gradients(rules_text=rules_text)
     for key in ("router_w_cross", "router_w_earth"):
-        json_obj(value=cal[key], where=key)["value"] = 0.0
-    on, off = _side_gradients(rules_text=rules_text), _side_gradients(rules_text=json.dumps(doc))
+        monkeypatch.setattr(Calibration, key, property(_no_weight))
+    off = _side_gradients(rules_text=rules_text)
     same = [k for k in on if k in off and on[k][0] == off[k][0]]
     assert len(same) >= SIDE_SKETCHES * 3 // 4
     le_on, le_off = (sum(x[k][1] for k in same) for x in (on, off))

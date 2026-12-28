@@ -2,15 +2,17 @@
 """Polyline geometry: resampling, draping, the steepest window, Chaikin smoothing and distances."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Final, assert_never
 
 import numpy as np
+from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from skicore.constants import PERCENT, STEEP_LONG_M, STEEP_SHORT_M
 from skicore.errors import ContractError
 from skicore.geo import F64, TINY, LocalFrame, project_onto_segments, row_blocks
-from skicore.terrain import DemWindow, along_cross, elevation, fall_bearing, gradient_at
+from skicore.terrain import DemWindow, along_cross, elevation, fall_bearing, gradient_of, gradient_ring
 
 PROJECTION_ARRAYS: Final = 8  # point-by-segment float64 values one projected point holds: offsets, projections, results
 
@@ -24,7 +26,8 @@ def segment_lengths(*, xy: F64) -> F64:
     Returns:
         The (n - 1,) segment lengths, m.
     """
-    return np.asarray(np.hypot(*np.diff(xy, axis=0).T))
+    d = xy[1:] - xy[:-1]
+    return np.asarray(np.hypot(d[:, 0], d[:, 1]))
 
 
 def cumulative_length(*, xy: F64) -> F64:
@@ -36,7 +39,10 @@ def cumulative_length(*, xy: F64) -> F64:
     Returns:
         The cumulative length per vertex, m.
     """
-    return np.concatenate([[0.0], np.cumsum(segment_lengths(xy=xy))])
+    seg = segment_lengths(xy=xy)
+    out = np.zeros(seg.size + 1, dtype=np.float64)
+    np.cumsum(seg, out=out[1:])
+    return out
 
 
 def distinct_points(*, lonlat: F64) -> F64:
@@ -53,9 +59,6 @@ def points_at(*, xy: F64, arc: F64, at: F64) -> F64:
         xy: The line's vertices, (n, columns).
         arc: Their arc lengths, increasing.
         at: The arc lengths of the points.
-
-    Returns:
-        The points.
     """
     return np.column_stack([np.interp(at, arc, xy[:, k]) for k in range(xy.shape[1])])
 
@@ -128,19 +131,21 @@ def chaikin(*, xy: F64, passes: int) -> F64:
 def points_to_polyline(*, points_xy: F64, line_xy: F64) -> tuple[F64, F64]:
     """Distance from each point to the polyline and the arc length of its nearest point on it.
 
-    The points are projected in blocks, so the point-by-segment arrays stay within the planning array bound.
+    The points are projected in blocks, so the point-by-segment arrays stay within the planning array bound. An arc
+    takes the very segment lengths the line's arc lengths sum, so it never lies beyond the line's end.
     """
+    seg = segment_lengths(xy=line_xy)
     s0 = cumulative_length(xy=line_xy)
     a, b = line_xy[None, :-1], line_xy[None, 1:]
     dist = np.empty(len(points_xy))
     arc = np.empty(len(points_xy))
     # One block holds about this many point-by-segment arrays at once: the offsets, projections and the results.
     for blk in row_blocks(rows=len(points_xy), values_per_row=PROJECTION_ARRAYS * (len(line_xy) - 1)):
-        d, t, seg_len = project_onto_segments(points_xy=points_xy[blk, None, :], a=a, b=b)
+        d, t = project_onto_segments(points_xy=points_xy[blk, None, :], a=a, b=b)
         k = np.argmin(d, axis=1)
         rows = np.arange(len(k))
         dist[blk] = d[rows, k]
-        arc[blk] = s0[k] + t[rows, k] * seg_len[0, k]
+        arc[blk] = s0[k] + t[rows, k] * seg[k]
     return dist, arc
 
 
@@ -169,10 +174,26 @@ class LineMeasure:
     cross: F64  # cross-slope per vertex, %
     bend: F64  # the terrain's curvature across the line per vertex, 1/m: negative on a crest, positive in a gully
     fall_bearing: F64  # per vertex, degrees
-    length: float
-    drop: float
-    steep100: float
-    steep300: float
+
+    @property
+    def length(self) -> float:
+        """The line's length in plan, m."""
+        return float(self.s[-1])
+
+    @property
+    def drop(self) -> float:
+        """The height its first vertex lies above its last, m."""
+        return float(self.z[0] - self.z[-1])
+
+    @cached_property
+    def steep100(self) -> float:
+        """The steepest grade over the short window, %."""
+        return steepest_window(s=self.s, z=self.z, w=STEEP_SHORT_M)
+
+    @cached_property
+    def steep300(self) -> float:
+        """The steepest grade over the long window, %."""
+        return steepest_window(s=self.s, z=self.z, w=STEEP_LONG_M)
 
 
 def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
@@ -186,29 +207,31 @@ def sub_measure(*, m: LineMeasure, start: int, end: int) -> LineMeasure:
     Returns:
         The stretch's measure, its distance along it counted from its first vertex.
     """
-    s = m.s[start : end + 1] - m.s[start]
-    z = m.z[start : end + 1]
     return LineMeasure(
         xy=m.xy[start : end + 1],
-        z=z,
-        s=s,
+        z=m.z[start : end + 1],
+        s=m.s[start : end + 1] - m.s[start],
         grade=m.grade[start:end],
         steepness=m.steepness[start : end + 1],
         cross=m.cross[start : end + 1],
         bend=m.bend[start : end + 1],
         fall_bearing=m.fall_bearing[start : end + 1],
-        length=float(s[-1]),
-        drop=float(z[0] - z[-1]),
-        steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
-        steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
     )
 
 
 def measure(*, window: DemWindow, frame: LocalFrame, xy: F64, gradient_h: float) -> LineMeasure:
-    """Measure a planar line on the terrain (NaN terrain is a contract violation for a line that must exist)."""
-    z = drape(frame=frame, window=window, xy=xy)
-    gx, gy = gradient_at(window=window, frame=frame, xy=xy, h=gradient_h)
-    bend = _bend(window=window, frame=frame, xy=xy, z=z, h=gradient_h)
+    """Measure a planar line on the terrain (NaN terrain is a contract violation for a line that must exist).
+
+    The line, its gradient ring and its two sides across are read from the terrain in one pass.
+    """
+    n, h = len(xy), gradient_h
+    across = h * _normals(xy=xy)
+    heights = drape(frame=frame, window=window, xy=np.vstack((xy, gradient_ring(xy=xy, h=h), xy + across, xy - across)))
+    z = heights[:n]
+    gx, gy = gradient_of(z=heights[n : 5 * n], h=h)
+    # The curvature across the line, the second difference over the gradient step either side: to the second order the
+    # terrain across it is z + c x / 100 + k x^2 / 2, a crest bending down to both sides (k < 0), a gully up.
+    bend = np.asarray((heights[5 * n : 6 * n] + heights[6 * n :] - 2.0 * z) / (h * h))
     known = bool(np.isfinite(z).all() and np.isfinite(gx).all() and np.isfinite(gy).all() and np.isfinite(bend).all())
     if not known:
         msg = "terrain is missing under a line that must lie on known terrain"
@@ -217,18 +240,6 @@ def measure(*, window: DemWindow, frame: LocalFrame, xy: F64, gradient_h: float)
         return _measured(xy=xy, z=z, gx=gx, gy=gy, bend=bend)
     else:
         assert_never(known)
-
-
-def _bend(*, window: DemWindow, frame: LocalFrame, xy: F64, z: F64, h: float) -> F64:
-    """The terrain's curvature across a line at each vertex: the second difference over the gradient step either side.
-
-    The same step the cross-slope is measured over, so the terrain across the line is z + c x / 100 + k x^2 / 2 to the
-    second order: a crest bends down to both sides (k < 0), a gully up, a planar sidehill not at all.
-    """
-    across = _normals(xy=xy)
-    up = drape(frame=frame, window=window, xy=xy + h * across)
-    down = drape(frame=frame, window=window, xy=xy - h * across)
-    return np.asarray((up + down - 2.0 * z) / (h * h))
 
 
 def _normals(*, xy: F64) -> F64:
@@ -254,23 +265,47 @@ def _directions(*, xy: F64) -> F64:
 def _measured(*, xy: F64, z: F64, gx: F64, gy: F64, bend: F64) -> LineMeasure:
     """The measures of a line draped on known terrain, from its elevations and terrain gradients."""
     s = cumulative_length(xy=xy)
-    ds = np.diff(s)
-    dz = np.diff(z)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        grade = np.where(ds > 0, -PERCENT * dz / ds, 0.0)
     uv = _directions(xy=xy)
     _, cross = along_cross(gx=gx, gy=gy, ux=uv[:, 0], uy=uv[:, 1])
     return LineMeasure(
         xy=xy,
         z=z,
         s=s,
-        grade=np.asarray(grade),
+        grade=_grades(s=s, z=z),
         steepness=np.asarray(PERCENT * np.hypot(gx, gy)),
         cross=cross,
         bend=bend,
         fall_bearing=fall_bearing(gx=gx, gy=gy),
-        length=float(s[-1]),
-        drop=float(z[0] - z[-1]),
-        steep100=steepest_window(s=s, z=z, w=STEEP_SHORT_M),
-        steep300=steepest_window(s=s, z=z, w=STEEP_LONG_M),
+    )
+
+
+def _grades(*, s: F64, z: F64) -> F64:
+    """The along-grade of each segment of a line, %, positive downhill; a segment without length has none."""
+    ds = np.diff(s)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        return np.asarray(np.where(ds > 0, -PERCENT * np.diff(z) / ds, 0.0))
+
+
+def on_floor(*, m: LineMeasure, inside: NDArray[np.bool_], z: F64, fall: F64) -> LineMeasure:
+    """A line's measure with its vertices inside a built floor at the floor's heights instead of the terrain's.
+
+    A floor lies level across, so it has no cross-slope or bend there, and it falls along its axis at its own grade.
+
+    Args:
+        m: The line measured on the terrain.
+        inside: Per vertex, whether it lies on the floor.
+        z: Per vertex, the floor's height, m; read only inside.
+        fall: Per vertex, the floor's fall per metre along its axis as (x, y) rows; read only inside.
+    """
+    heights = np.where(inside, z, m.z)
+    gx, gy = -fall[:, 0], -fall[:, 1]
+    return LineMeasure(
+        xy=m.xy,
+        z=heights,
+        s=m.s,
+        grade=_grades(s=m.s, z=heights),
+        steepness=np.where(inside, PERCENT * np.hypot(gx, gy), m.steepness),
+        cross=np.where(inside, 0.0, m.cross),
+        bend=np.where(inside, 0.0, m.bend),
+        fall_bearing=np.where(inside, fall_bearing(gx=gx, gy=gy), m.fall_bearing),
     )

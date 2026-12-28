@@ -94,9 +94,6 @@ def log_joint_density(*, sample: LineSample, length: F64, vertical: F64) -> F64:
         sample: The type's real lines.
         length: The lines' horizontal lengths, m, each > 0.
         vertical: Their verticals, m.
-
-    Returns:
-        ln f per line.
     """
     chol, white = sample.chol, sample.white
     n = len(white)

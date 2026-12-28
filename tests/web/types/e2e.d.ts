@@ -34,7 +34,9 @@ interface PlannerSlope {
   class: string;
   class_set: boolean;
   coords: PlannerCoord[];
-  stats: { length: number };
+  width: number[];
+  stats: { length: number; tunnel: number | null };
+  earthwork: { height: number; length: number } | null;
 }
 
 /**
@@ -47,9 +49,11 @@ interface PlannerLift {
   top: string;
   bottom: string;
   source_id: string | null;
-  capacity_basis: "set" | "carriers" | "type";
+  rides_down: boolean;
+  capacity_range: { least: number; greatest: number; step: number } | null;
+  seat_sizes: number[];
   cable: PlannerCoord[];
-  stats: { length: number; capacity: number };
+  stats: { length: number; capacity: number; persons: number; carrier_spacing: number | null; line_speed: number };
 }
 
 /**
@@ -67,6 +71,7 @@ interface PlannerProposal {
  */
 interface PlannerState {
   version: number;
+  resort_ids: string[];
   nodes: PlannerNode[];
   slopes: PlannerSlope[];
   lifts: PlannerLift[];
@@ -86,13 +91,20 @@ interface PlannerCounts {
 }
 
 /**
+ * One list of the unconnected objects nearest a connected resort: their counts and every object's kind, id and name.
+ */
+interface PlannerLooseList extends PlannerCounts {
+  objects: { kind: "slope" | "lift"; id: string; name: string }[];
+}
+
+/**
  * One connected resort of the summary: its own counts and those of the unconnected objects nearest it.
  */
 interface PlannerCore {
   id: string;
   name: string;
   figures: PlannerCounts;
-  loose: PlannerCounts;
+  loose: PlannerCounts & { disconnected: PlannerLooseList; dead_ends: PlannerLooseList };
 }
 
 /**
@@ -149,7 +161,16 @@ interface HarnessApp {
   state: PlannerState;
   routes: PlannerRoutes | null;
   proposalTool: "connect" | "extend";
-  view: { map: import("maplibre-gl").Map };
+  view: { map: import("maplibre-gl").Map; hit: (point: ScreenPoint, layers: string[]) => unknown[] };
+  skier: {
+    skier: () => { at: [number, number, number]; heading: number; velocity: number };
+    riding: () => {
+      clock: number;
+      ride: import("../../../docs/js/ski.mjs").Ride | null;
+      guest: import("../../../docs/js/ski.mjs").Along | null;
+      eye: [number, number, number] | null;
+    };
+  };
 }
 
 /**
@@ -173,4 +194,6 @@ interface HarnessGlobals {
   harnessLongTasks: LongTask[];
   harnessDialogs: LongTask[];
   harnessProgress: { loading: ProgressValue[]; work: ProgressValue[] };
+  // Installed only by a test that holds the planner's naming back: sends the held naming requests on.
+  harnessReleaseNaming: () => void;
 }

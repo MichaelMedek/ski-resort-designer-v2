@@ -184,6 +184,21 @@ def json_bool(*, value: Json, where: str) -> bool:
         assert_never(value)
 
 
+def json_opt_bool(*, value: Json, where: str) -> bool | None:
+    """Narrow to a boolean or null, a value left unset.
+
+    Args:
+        value: The parsed value.
+        where: The location named in the error.
+    """
+    if value is None:
+        return None
+    elif isinstance(value, JSON_VALUE):
+        return json_bool(value=value, where=where)
+    else:
+        assert_never(value)
+
+
 def json_opt_str(*, value: Json, where: str) -> str | None:
     """Narrow to a string or null.
 

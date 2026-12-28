@@ -79,12 +79,12 @@ class LiftType(StrEnum):
     CHAIRLIFT = "chairlift"
     GONDOLA = "gondola"
     AERIAL_TRAM = "aerial_tram"
-    FUNICULAR = "funicular"  # a straight track through the terrain, often in a tunnel: no pylons, no cable
 
 
-BIDIRECTIONAL: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM, LiftType.FUNICULAR})
-# A lift without a cable span: its track runs straight between the stations, through or on the terrain.
-TRACKED: frozenset[LiftType] = frozenset({LiftType.FUNICULAR})
+# The lift types of Connect's join where no lift with its own slope fits, which skiers also ride down (owner rule).
+TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
+# The lift types that shuttle two cabins between the stations, one up while the other comes down.
+SHUTTLES: frozenset[LiftType] = frozenset({LiftType.AERIAL_TRAM})
 # Generated lift types, in the typing order of the extension's lift rule.
 GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM)
 
@@ -103,32 +103,6 @@ class LiftMeasure(StrEnum):
 
 # Length, inclination and vertical are rare at both ends; every other measure only where it is large.
 RANGE_MEASURES: tuple[LiftMeasure, ...] = (LiftMeasure.LENGTH, LiftMeasure.INCLINATION, LiftMeasure.VERTICAL)
-
-
-class Carrier(StrEnum):
-    """How a lift type's capacity is estimated where none is set: from its carriers or as the type's median."""
-
-    INTERVAL = "interval"  # circulating carriers at a learned headway plus a boarding time per person
-    CYCLE = "cycle"  # one reversible cabin per ride plus dwell
-    MEDIAN = "median"  # the type's median published capacity: no carrier attribute predicts it
-
-
-CARRIER: dict[LiftType, Carrier] = {
-    LiftType.SURFACE_LIFT: Carrier.MEDIAN,
-    LiftType.CHAIRLIFT: Carrier.INTERVAL,
-    LiftType.GONDOLA: Carrier.INTERVAL,
-    LiftType.AERIAL_TRAM: Carrier.CYCLE,
-    LiftType.FUNICULAR: Carrier.MEDIAN,
-}
-assert set(CARRIER) == set(LiftType)
-
-
-class CapacityBasis(StrEnum):
-    """What a lift's capacity rests on, as the panel names it."""
-
-    SET = "set"  # published or set by the user
-    CARRIERS = "carriers"  # estimated from its carriers: persons per carrier and the interval between them
-    TYPE = "type"  # the median published capacity of its type
 
 
 class LiftOrigin(StrEnum):
@@ -212,6 +186,7 @@ class RefusalReason(StrEnum):
     SKETCH_TOO_LARGE = "sketch_too_large"
     DESIGN_CHANGED = "design_changed"
     DROP_NOT_FOLLOWED = "drop_not_followed"
+    TRAM_CAPACITY = "tram_capacity"
 
 
 class PlaceKind(StrEnum):
@@ -235,15 +210,17 @@ class StationRole(StrEnum):
 
 
 class SiteMeasure(StrEnum):
-    """The measures of a station's site whose learned support gates a proposed station and whose tails rank it."""
+    """The measures of a station's site whose learned support gates a proposed station and whose tails rank it.
 
-    STEEPEST = "steepest"  # the steepest grade of the ground within the link distance, %
-    RELIEF = "relief"  # the highest ground within the link distance above the station, m
-    ROCK = "rock"  # the share of that ground steeper than any real run crosses
+    The site's share of rock is no such measure: it is read at plan time against the learned rock grade alone, where
+    Connect ranks a top on a rocky crest apart, and no table of it is learned.
+    """
+
+    STEEPEST = "steepest"  # the steepest grade of the ground within the site, %
+    RELIEF = "relief"  # the highest ground within the site above the station, m
 
 
-# The steepest ground ranks where it is large and the relief at both ends (a col over a summit); rock has no tail and
-# gates, and Connect ranks a top on a rocky crest apart.
+# The steepest ground ranks where it is large and the relief at both ends (a col over a summit).
 SITE_RANKED: tuple[SiteMeasure, ...] = (SiteMeasure.STEEPEST, SiteMeasure.RELIEF)
 SITE_TWO_SIDED: frozenset[SiteMeasure] = frozenset({SiteMeasure.RELIEF})
 assert set(SITE_RANKED) >= SITE_TWO_SIDED

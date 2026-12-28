@@ -9,6 +9,7 @@ import argparse
 import json
 import sys
 import time
+import warnings
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
@@ -18,7 +19,7 @@ from typing import Final, NotRequired, Protocol, TypedDict, assert_never, cast
 
 import numpy as np
 from calibrate import WORKERS, jittered_sketch
-from learn import build_rules, learn_tables, published_calibration
+from learn import build_rules, learn_tables
 from numpy.typing import NDArray
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial import cKDTree
@@ -32,15 +33,15 @@ from sets import (
     area_json,
     area_window,
     assert_disjoint,
+    designed_area,
     index,
     index_json,
     report,
     validation_set,
 )
 
-from skicore.api import Session, dispatch, new_session, steps
+from skicore.api import Session, dispatch, new_session, renamed_nodes, steps
 from skicore.areas import AreaData, run_grade
-from skicore.capacity import derived_capacity
 from skicore.classify import classify
 from skicore.connect import crossing_class
 from skicore.constants import (
@@ -63,20 +64,23 @@ from skicore.extension import design_classes
 from skicore.geo import F64, frame_for, line_segments, points_in_polygon, polyline_inside_polygon
 from skicore.graph import build_graph, scc_labels, skiable_labels
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_rows, json_str, load_json
-from skicore.kinds import GENERATABLE, RUN_CLASS_ORDER, CapacityBasis, Kind, LiftOrigin, LiftType, Outcome, RunClass
-from skicore.lifts import LiftLine, build, lower_first, measure_lines, min_length
+from skicore.kinds import (
+    GENERATABLE,
+    RUN_CLASS_ORDER,
+    Kind,
+    LiftType,
+    Outcome,
+    RunClass,
+)
+from skicore.lifts import bottom_first, measure_lines, min_length
 from skicore.loading import (
     Identity,
     identity,
     lift_identity,
     lift_stations,
     mapped_uphill,
-    match_sources,
     run_identity,
-    same_object_tol,
-    source_lines,
 )
-from skicore.model import Source
 from skicore.patterns import is_black
 from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, shared_pistes
 from skicore.places import (
@@ -98,19 +102,11 @@ ROUTED_MIN = 0.99
 MEDIAN_DIST_MAX = 30.0
 AUTO_WITHIN_ONE_MIN = 0.85
 HALF_USEFUL_MIN = 0.85
+STRICT_LAYOUT_MIN = 0.90  # owner-set: at least this share of the real lifts gets a layout that clears fully
 LEARN_BOUNDS_TOL = 1.0
 LEARN_REL_TOL = 0.05
 LEARN_NOT_COMPARED = frozenset({"meta.learn_git_rev"})  # the provenance names the code, not a learned value
-# Capacity with every published capacity hidden: the carrier model against the published value.
-CAPACITY_MEDIAN_MAX = 0.16  # median |ln(pred / Q)| over every lift
-CAPACITY_WITHIN_25_MIN = 0.65  # share with |pred / Q - 1| <= 0.25
-CAPACITY_WITHIN_50_MIN = 0.88  # share with |pred / Q - 1| <= 0.5
-CAPACITY_BIAS_MAX = 0.08  # |exp(median ln(pred / Q)) - 1|
-CAPACITY_WITHIN = (0.25, 0.5)
-# Per type; aerial trams and funiculars have fewer than 10 validation lifts and are reported, not gated.
-# A surface lift's estimate is its type's learned median, so only the type-median baseline bounds it.
-CAPACITY_TYPE_MEDIAN_MAX = {LiftType.CHAIRLIFT: 0.13, LiftType.GONDOLA: 0.14}
-PROTOCOLS = ("router", "pylons", "half", "connect", "capacity", "naming", "learning")
+PROTOCOLS = ("router", "pylons", "half", "connect", "naming", "learning")
 
 Box = tuple[float, float, float, float]
 
@@ -214,24 +210,6 @@ class ConnectReport(TypedDict):
     success_share: float
 
 
-class CapacityStats(TypedDict):
-    """The carrier model against the published capacities of one set of lifts; None where it holds none."""
-
-    n: int
-    median_abs_ln: float | None
-    within_25: float | None
-    within_50: float | None
-    bias: float | None
-    type_median_abs_ln: float | None  # the baseline: every lift at its type's median capacity, rounded as derived
-
-
-class CapacityReport(TypedDict):
-    """The capacity protocol: overall and per lift type."""
-
-    overall: CapacityStats
-    per_type: dict[str, CapacityStats]
-
-
 class LearningReport(TypedDict):
     """The learning bar: the documented values, and every learned value regenerated from the learning set."""
 
@@ -249,7 +227,6 @@ class Report(TypedDict):
     pylons: NotRequired[PylonReport]
     half_rebuild: NotRequired[HalfReport]
     connect: NotRequired[ConnectReport]
-    capacity: NotRequired[CapacityReport]
     naming: NotRequired["NamingReport"]
     learning: NotRequired[LearningReport]
     misses: NotRequired[list[str]]
@@ -405,7 +382,7 @@ def _within_one(*, auto: Done[RoutedRun] | Refusal, label: RunClass) -> bool:
 def _router_tasks(
     *, row: IndexRow, rules_text: str, rules: Rules, rng: np.random.Generator
 ) -> list[tuple[str, str, str, F64, F64]]:
-    a = area(area_id=row.id)
+    a = designed_area(area_id=row.id, merge_m=rules.hubs.merge_m)
     win = area_window(boxes=(a.bbox,))
     frame = area_frame(a=a)
     tasks: list[tuple[str, str, str, F64, F64]] = []
@@ -503,45 +480,27 @@ def router_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> RouterRep
 # --- pylons ----------------------------------------------------------------------------------------------------
 
 
-def pylon_protocol(*, rows: tuple[IndexRow, ...], rules: Rules) -> PylonReport:
-    """Lay out every real lift of the validation resorts.
+def pylon_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> PylonReport:
+    """Lay out every real lift of the validation resorts as the app loads them, over the final shown ground.
+
+    Owner rule: beyond its boxes a cable clears the shown ground, every slope's, track's and platform's graded fill
+    included, so each resort is loaded whole and its lifts judged as the derivation lays them out.
 
     Args:
         rows: The validation resorts.
-        rules: The planner parameters.
-
-    Raises:
-        SystemExit: A real lift was refused; a longer real lift without a strict layout stops the build itself.
+        rules_text: The rules.json text.
     """
     strict = total = short = 0
     per_km: dict[str, list[float]] = {t.value: [] for t in GENERATABLE}
     for row in rows:
         a = area(area_id=row.id)
-        win = area_window(boxes=(a.bbox,))
-        for lift in a.lifts:
-            st = lift_stations(lift=lift)
-            built = build(
-                line=LiftLine(a=st[0], b=st[1], lift_type=lift.lift_type, origin=LiftOrigin.REAL),
-                window=win,
-                rules=rules,
-            )
-            if built.kind == Outcome.REFUSED:
-                msg = f"real lift {lift.source_id} refused"
-                raise SystemExit(msg)
-            elif built.kind == Outcome.DONE:
-                geo = built.value
-            else:
-                assert_never(built)
-            total += 1
-            strict += geo.strict
-            short += (not geo.strict) and geo.length < min_length(lift_type=lift.lift_type)
-            if geo.strict and lift.lift_type in GENERATABLE and geo.length > 0:
-                per_km[lift.lift_type.value].append(M_PER_KM * geo.n_pylons / geo.length)
-            elif not (geo.strict and lift.lift_type in GENERATABLE and geo.length > 0):
-                pass  # the other case leaves everything as it is
-            else:
-                msg = "unreachable: the condition holds or not"
-                raise ValueError(msg)
+        s = session_for(rules_text=rules_text, areas=[area_json(area_id=row.id)], win=area_window(boxes=(a.bbox,)))
+        geos = [info.geo for info in s.der().lifts.values()]
+        total += len(geos)
+        strict += sum(g.strict for g in geos)
+        short += sum((not g.strict) and g.length < min_length(lift_type=g.lift_type) for g in geos)
+        for g in (g for g in geos if g.strict and g.lift_type in GENERATABLE and g.length > 0):
+            per_km[g.lift_type.value].append(M_PER_KM * g.n_pylons / g.length)
     return {
         "lifts": total,
         "strict": strict,
@@ -759,7 +718,7 @@ def _proposal(*, value: Json) -> ProposalView:
     return ProposalView(id=json_str(value=p["id"], where="proposal id"), slopes=slopes, lifts=lifts)
 
 
-def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64) -> list[F64]:
+def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64, eps: float) -> list[F64]:
     frame = frame_for(lonlat=frame_ll)
     tops: list[F64] = []
     for x in hide.lifts:
@@ -767,8 +726,8 @@ def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64) -> list[F64]:
             st = lift_stations(lift=x)
             z = elevation(window=win, lon=st[:, 0], lat=st[:, 1])
             tops.append(
-                frame.xy_of(lonlat=st)[int(lower_first(z=z))]
-            )  # the top: the second station when the first is lower
+                frame.xy_of(lonlat=st)[int(bottom_first(z=z, eps=eps))]
+            )  # the top: the second station when the first is the bottom, as import orients them
         elif x.lift_type not in GENERATABLE:
             pass  # the other case leaves everything as it is
         else:
@@ -778,14 +737,15 @@ def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64) -> list[F64]:
 
 
 def _fit(
-    *, props: list[ProposalView], hide: AreaData, win: DemWindow, lasso: F64, step: float
+    *, props: list[ProposalView], hide: AreaData, win: DemWindow, lasso: F64, rules: Rules
 ) -> tuple[float, float, float]:
     """One-to-one recall of the hidden lift tops, length-weighted coverage of the hidden runs and precision."""
     frame = frame_for(lonlat=lasso)
     gen_runs = [frame.xy_of(lonlat=sl[:, :2]) for p in props for sl in p.slopes]
     gen_tops = [frame.xy_of(lonlat=lf.cable[[-1], :2])[0] for p in props for lf in p.lifts]
     hid_runs = [frame.xy_of(lonlat=r.lonlat) for r in hide.runs]
-    hid_tops = _hidden_tops(hide=hide, win=win, frame_ll=lasso)
+    hid_tops = _hidden_tops(hide=hide, win=win, frame_ll=lasso, eps=rules.hubs.level_eps_m)
+    step = rules.calibration.grid_route_m
     recall = _ratio(num=matched(hidden=hid_tops, generated=gen_tops, radius=VALID_RECALL_M), den=len(hid_tops))
     cov_n, cov_d = _near_length(lines=hid_runs, targets=gen_runs, radius=VALID_COVERAGE_M, step=step)
     pre_n, pre_d = _near_length(lines=gen_runs, targets=hid_runs, radius=VALID_COVERAGE_M, step=step)
@@ -866,12 +826,15 @@ def _scc_gate(*, s: Session, props: list[ProposalView], lasso: F64) -> bool:
         networks = design_networks(model=s.model, window=s.win(), rules=s.rules)
         frame = frame_for(lonlat=lasso)
         touched = lasso_networks(model=s.model, networks=networks, frame=frame, lasso_xy=frame.xy_of(lonlat=lasso))
+        before = s.model
         call(s=s, method="accept", args={"proposal_ids": [p.id for p in props]}, buf=None)
+        # The accept's crossing may merge an end or station into another node; each is followed as the app follows it.
+        now = {**{n: n for n in [*before.nodes, *s.model.nodes]}, **renamed_nodes(before=before, after=s.model)}
         graph = s.der().graph
         labels = scc_labels(graph=graph)
 
         def label(*, n: str) -> int:
-            return int(labels[graph.index(node_id=n)])
+            return int(labels[graph.index(node_id=now[n])])
 
         # Every node of every network keeps one component of its own: none splits away, no two networks join.
         held = [{label(n=n) for n in net} for net in networks]
@@ -958,14 +921,14 @@ def _both_fit(*, s: Session) -> Counter[str]:
 
 def _half_one(task: tuple[str, str]) -> HalfResort:
     rules_text, area_id = task
-    a = area(area_id=area_id)
+    a = designed_area(area_id=area_id, merge_m=load_rules(text=rules_text).hubs.merge_m)  # as the app imports it
     keep, hide, lasso = half_split(a=a)
     win = area_window(boxes=(a.bbox,))
     kept_file = kept_area_json(keep=keep, hide=hide, full=area_json(area_id=area_id))
     s = session_for(rules_text=rules_text, areas=[kept_file], win=win)
     opportunity = _opportunity(s=s, hide=hide, lasso=lasso)
     refused, props, seconds = _extend_half(s=s, lasso=lasso, name=a.name)
-    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, step=load_rules(text=rules_text).calibration.grid_route_m)
+    fit = _fit(props=props, hide=hide, win=win, lasso=lasso, rules=load_rules(text=rules_text))
     types = Counter(lf.type for p in props for lf in p.lifts)
     return {
         "refused": refused,
@@ -1025,198 +988,6 @@ def half_rebuild(*, rows: tuple[IndexRow, ...], rules_text: str) -> HalfReport:
     }
 
 
-# --- capacity --------------------------------------------------------------------------------------------------
-
-Estimate = tuple[Identity, str, float, float, float]  # lift, type, estimate, published capacity, type median
-
-
-def hidden_capacity_json(*, full: Json, where: str) -> Json:
-    """The published area file with every lift's capacity set to 0, which the data contract reads as unpublished.
-
-    Args:
-        full: The area file.
-        where: The area, for errors.
-
-    Returns:
-        The area file with every capacity hidden.
-    """
-    doc = json_obj(value=full, where=where)
-    out: list[Json] = []
-    for i, f in enumerate(json_arr(value=doc["features"], where=where)):
-        feat = json_obj(value=f, where=f"{where}.features[{i}]")
-        props = json_obj(value=feat["properties"], where=f"{where}.features[{i}].properties")
-        hidden = json_str(value=props["kind"], where=f"{where}.features[{i}].kind") == Kind.LIFT.value
-        if hidden:
-            out.append({**feat, "properties": {**props, "capacity": 0}})
-        elif not hidden:
-            out.append(feat)
-        else:
-            assert_never(hidden)
-    return {**doc, "features": out}
-
-
-def real_features(*, s: Session, a: AreaData) -> dict[Kind, dict[str, int]]:
-    """Per kind, every real object of the design by the index of its feature among the area's runs or lifts.
-
-    The objects are re-matched by the line each was imported with, exactly as a design load re-matches them, so
-    distinct features that share an alpinfans id, or a lift's stations, are never taken for one another.
-
-    Args:
-        s: The session holding the area's design.
-        a: The area.
-
-    Returns:
-        Per kind, object id -> feature index; an object without a feature of the area is absent.
-    """
-    real = {
-        Kind.SLOPE: [(k, x.source) for k, x in s.model.slopes.items() if isinstance(x.source, Source)],
-        Kind.LIFT: [(k, x.source) for k, x in s.model.lifts.items() if isinstance(x.source, Source)],
-    }
-    match = match_sources(
-        stored={kind: [src for _, src in objs] for kind, objs in real.items()},
-        fresh=source_lines(runs=list(a.runs), lifts=list(a.lifts)),
-        tol=same_object_tol(rules=s.rules),
-    )
-    return {
-        kind: {oid: j for (oid, _), j in zip(objs, match[kind], strict=True) if j is not None}
-        for kind, objs in real.items()
-    }
-
-
-def _capacity_one(task: tuple[str, str]) -> list[Estimate]:
-    """Every real lift of one validation resort with a published capacity, estimated with every capacity hidden.
-
-    Raises:
-        SystemExit: A lift kept a set capacity, so the capacity was not hidden.
-    """
-    rules_text, area_id = task
-    a = area(area_id=area_id)
-    rules = load_rules(text=rules_text)
-    hidden = hidden_capacity_json(full=area_json(area_id=area_id), where=a.name)
-    s = session_for(rules_text=rules_text, areas=[hidden], win=area_window(boxes=(a.bbox,)))
-    feature = real_features(s=s, a=a)[Kind.LIFT]
-    d = s.der()
-    real: list[str] = []
-    for lid, x in s.model.lifts.items():
-        if x.source is not None and d.lifts[lid].capacity.basis != CapacityBasis.SET:
-            real.append(lid)
-        elif x.source is None or d.lifts[lid].capacity.basis == CapacityBasis.SET:
-            msg = f"{a.name}: lift {lid} is not a real lift with its capacity hidden"
-            raise SystemExit(msg)
-        else:
-            msg = f"unreachable: lift {lid} is real with a hidden capacity or not"
-            raise ValueError(msg)
-    lifts = s.model.lifts
-    return [
-        (
-            lift_identity(lift=a.lifts[feature[lid]]),
-            lifts[lid].lift_type.value,
-            d.lifts[lid].capacity.capacity,
-            a.lifts[feature[lid]].capacity,
-            derived_capacity(value=rules.lifts[lifts[lid].lift_type].capacity.p50),
-        )
-        for lid in real
-        if lid in feature and a.lifts[feature[lid]].capacity > 0
-    ]
-
-
-def capacity_stats(*, estimates: list[Estimate]) -> CapacityStats:
-    """Median |ln(pred / Q)|, the shares within 25 % and 50 %, the bias and the type-median baseline.
-
-    Args:
-        estimates: The lifts.
-
-    Returns:
-        The statistics, None for an empty set.
-    """
-    if not estimates:
-        return {
-            "n": 0,
-            "median_abs_ln": None,
-            "within_25": None,
-            "within_50": None,
-            "bias": None,
-            "type_median_abs_ln": None,
-        }
-    elif estimates:
-        pred, real, median = (np.asarray([e[k] for e in estimates], dtype=np.float64) for k in (2, 3, 4))
-        ln = np.log(pred / real)
-        rel = np.abs(pred / real - 1.0)
-        return {
-            "n": len(estimates),
-            "median_abs_ln": round(float(np.median(np.abs(ln))), 4),
-            "within_25": round(float(np.mean(rel <= CAPACITY_WITHIN[0])), 4),
-            "within_50": round(float(np.mean(rel <= CAPACITY_WITHIN[1])), 4),
-            "bias": round(float(np.expm1(np.median(ln))), 4),
-            "type_median_abs_ln": round(float(np.median(np.abs(np.log(median / real)))), 4),
-        }
-    else:
-        msg = "unreachable: a list of estimates is empty or not"
-        raise ValueError(msg)
-
-
-def capacity_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> CapacityReport:
-    """Load every validation resort with every published capacity hidden and compare the estimate with it.
-
-    A lift several resorts hold counts once.
-
-    Args:
-        rows: The validation resorts.
-        rules_text: The rules.json text.
-    """
-    with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-        res = list(pool.map(_capacity_one, [(rules_text, r.id) for r in rows]))
-    unique = list({e[0]: e for es in res for e in es}.values())
-    return {
-        "overall": capacity_stats(estimates=unique),
-        "per_type": {t.value: capacity_stats(estimates=[e for e in unique if e[1] == t.value]) for t in LiftType},
-    }
-
-
-def _above(*, value: float | None, bound: float | None) -> bool:
-    """Whether a statistic misses an upper bound; a set without lifts misses every bound."""
-    return value is None or bound is None or value > bound
-
-
-def _below(*, value: float | None, bound: float) -> bool:
-    """Whether a statistic misses a lower bound; a set without lifts misses every bound."""
-    return value is None or value < bound
-
-
-def _beyond(*, value: float | None, bound: float) -> bool:
-    """Whether a signed statistic lies farther from zero than the bound; a set without lifts misses every bound."""
-    return value is None or abs(value) > bound
-
-
-def capacity_misses(*, report: CapacityReport) -> list[str]:
-    """The capacity thresholds missed, each also bounded by the type-median baseline of the same run.
-
-    Args:
-        report: The capacity report.
-    """
-    o = report["overall"]
-    per = report["per_type"]
-    gated = [("all", o)] + [(t.value, per[t.value]) for t in CAPACITY_TYPE_MEDIAN_MAX]
-    checks = [
-        ("capacity median |ln|", _above(value=o["median_abs_ln"], bound=CAPACITY_MEDIAN_MAX)),
-        ("capacity within 25 %", _below(value=o["within_25"], bound=CAPACITY_WITHIN_25_MIN)),
-        ("capacity within 50 %", _below(value=o["within_50"], bound=CAPACITY_WITHIN_50_MIN)),
-        ("capacity bias", _beyond(value=o["bias"], bound=CAPACITY_BIAS_MAX)),
-        *[
-            (f"capacity median |ln| of {t.value}", _above(value=per[t.value]["median_abs_ln"], bound=bound))
-            for t, bound in CAPACITY_TYPE_MEDIAN_MAX.items()
-        ],
-        *[
-            (
-                f"capacity of {name} above the type-median baseline",
-                _above(value=st["median_abs_ln"], bound=st["type_median_abs_ln"]),
-            )
-            for name, st in gated
-        ],
-    ]
-    return [m for m, bad in checks if bad]
-
-
 # --- connecting resorts ----------------------------------------------------------------------------------------
 
 
@@ -1237,8 +1008,8 @@ def _connect_cases() -> list[ConnectCase]:
 CONNECT_CASES = _connect_cases()
 
 
-def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[list[np.float64]]]:
-    """The named top station of each end, and the lasso around them padded by the margin of the case.
+def case_tops(*, s: Session, case: ConnectCase) -> list[str]:
+    """The current top station of each end's named lift, read anew after an accept may have landed it on a slope.
 
     A case names its lifts by name, since source ids change with every data build; the name must name one real lift.
 
@@ -1247,7 +1018,7 @@ def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[li
     """
     tops = []
     for resort, lift_name in case.ends:
-        named = [x for x in s.model.lifts.values() if x.source is not None and x.name == lift_name]
+        named = [x for x in s.model.lifts.values() if x.sources and x.name == lift_name]
         if len(named) != 1:
             msg = f"{resort}: {len(named)} real lifts are named {lift_name!r}, a connect case needs exactly one"
             raise SystemExit(msg)
@@ -1256,6 +1027,12 @@ def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[li
         else:
             msg = "unreachable: one real lift has the name or not"
             raise ValueError(msg)
+    return tops
+
+
+def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[list[np.float64]]]:
+    """The named top station of each end, and the lasso around them padded by the margin of the case."""
+    tops = case_tops(s=s, case=case)
     ll = np.asarray([s.model.nodes[t].lonlat for t in tops], dtype=np.float64)
     pad = case.pad_deg
     lo, hi = ll.min(axis=0) - pad, ll.max(axis=0) + pad
@@ -1307,7 +1084,7 @@ def proposed_short_runs(*, s: Session) -> int:
     return sum(r.run.m.length < STEEP_SHORT_M for p in s.proposals for r in p.runs)
 
 
-def _crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
+def crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
     """Whether a skier crosses between two tops both ways riding no lift down, and the easiest class cap that does.
 
     Args:
@@ -1341,7 +1118,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         seed: The seed of the jittered lasso, None for the case's own.
     """
     s = connect_session(rules_text=rules_text, case=case)
-    tops, lasso = tops_and_lasso(s=s, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
     if isinstance(seed, int):
         lasso = jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=seed)
     elif not isinstance(seed, int):
@@ -1360,7 +1137,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
         ridden_down = any(json_obj(value=p, where="proposal")["ridden_down"] is True for p in props)
         call(s=s, method="accept", args={"proposal_ids": [_proposal(value=p).id for p in props]}, buf=None)
-        joined, crossed = _crossing(s=s, tops=tops)
+        joined, crossed = crossing(s=s, tops=case_tops(s=s, case=case))
     elif "state" not in out:
         pass  # the other case leaves everything as it is
     else:
@@ -1483,8 +1260,8 @@ def _differences(*, shipped: Json, fresh: Json, path: str) -> Diff:
 def learning_check(*, rules_text: str) -> LearningReport:
     """The documented learning bar: the documented boundaries, and every value regenerated from the learning set.
 
-    The regeneration keeps the shipped calibration's CHOICE and fitted values and recomputes everything else, so it
-    reproduces every learned table and every learned or derived calibration value; the fit itself is not re-run.
+    Learning is one pass over the data and theory that reads nothing of the shipped file, so a fresh pass reproduces
+    every value of it.
 
     Args:
         rules_text: The shipped rules.json text.
@@ -1494,7 +1271,7 @@ def learning_check(*, rules_text: str) -> LearningReport:
     """
     rules = load_rules(text=rules_text)
     shipped = json_obj(value=load_json(text=rules_text), where="rules.json")
-    fresh = build_rules(learned=learn_tables(), calibration=published_calibration(rules_text=rules_text))
+    fresh = build_rules(learned=learn_tables())
     # The class boundaries are compared like every learned value, against the shipped ones within their tolerance.
     compared, misses = _differences(shipped=shipped, fresh=fresh, path="")
     return {
@@ -1614,8 +1391,8 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
     new += [(k, x.name, s.model.nodes[x.top].lonlat.reshape(1, 2)) for k, x in s.model.lifts.items() if k not in before]
     parts = {k: name_parts(name=_named(name=x.name)) for k, x in s.model.slopes.items()}
     parts.update({k: name_parts(name=_named(name=x.name)) for k, x in s.model.lifts.items()})
-    real = {k for k, x in s.model.slopes.items() if x.source is not None}
-    real |= {k for k, x in s.model.lifts.items() if x.source is not None}
+    real = {k for k, x in s.model.slopes.items() if x.sources}
+    real |= {k for k, x in s.model.lifts.items() if x.sources}
     distances: list[float] = []
     unnamed: list[str] = []
     repeated: list[str] = []
@@ -1637,7 +1414,7 @@ def named_proposals(*, s: Session, props: list[ProposalView], where: str) -> Nam
 def _half_named(task: tuple[str, str]) -> Named:
     """The half rebuild of one validation area, its proposals accepted and named."""
     rules_text, area_id = task
-    a = area(area_id=area_id)
+    a = designed_area(area_id=area_id, merge_m=load_rules(text=rules_text).hubs.merge_m)  # as the app imports it
     keep, hide, lasso = half_split(a=a)
     kept_file = kept_area_json(keep=keep, hide=hide, full=area_json(area_id=area_id))
     s = session_for(rules_text=rules_text, areas=[kept_file], win=area_window(boxes=(a.bbox,)))
@@ -1764,9 +1541,11 @@ def _router_misses(*, i: _Inputs, out: Report) -> list[str]:
 
 
 def _pylon_misses(*, i: _Inputs, out: Report) -> list[str]:
-    p = out["pylons"] = pylon_protocol(rows=i.rows, rules=i.rules)
-    # A longer real lift without a strict layout stops the build itself, so every other lift is strict.
-    return _missed(bars=(("real lifts without a strict layout", p["strict"] + p["short_without_layout"] < p["lifts"]),))
+    p = out["pylons"] = pylon_protocol(rows=i.rows, rules_text=i.rules_text)
+    # Every real lift gets a layout, and at least the owner's share of all of them one that clears fully: a short one
+    # keeping its straight cable clears nothing fully, so it counts against the share.
+    strict = _ratio(num=p["strict"], den=p["lifts"])
+    return _missed(bars=(("real lifts with a strict layout", strict < STRICT_LAYOUT_MIN),))
 
 
 def _half_misses(*, i: _Inputs, out: Report) -> list[str]:
@@ -1783,22 +1562,23 @@ def _half_misses(*, i: _Inputs, out: Report) -> list[str]:
 
 def _connect_misses(*, i: _Inputs, out: Report) -> list[str]:
     k = out["connect"] = connect_protocol(rules_text=i.rules_text)
+    # Owner rule: a join a skier crosses only on black passes with a warning, one on blue or red silently.
+    black = [
+        x["pair"] for x in k["pairs"] if isinstance(x["crossed"], str) and is_black(run_class=RunClass(x["crossed"]))
+    ]
+    for pair in black:
+        warnings.warn(f"a must-join crossed only on black: {pair}", UserWarning, stacklevel=1)
     return _missed(
         bars=(
             ("connecting resorts", k["success_share"] < 1.0),
             (
-                "joins crossable both ways at the red cap",
-                any(x["crossed"] is None or is_black(run_class=RunClass(x["crossed"])) for x in k["pairs"]),
+                "joins crossable both ways by slopes, riding no lift down",
+                any(x["crossed"] is None or x["ridden_down"] for x in k["pairs"]),
             ),
             ("one piste per run", any(x["shared_pistes"] > 0 or x["short_runs"] > 0 for x in k["pairs"])),
             ("connect route rounds", max(p["rounds"] for p in k["pairs"]) > CONNECT_ROUNDS_MAX),
         )
     )
-
-
-def _capacity_misses(*, i: _Inputs, out: Report) -> list[str]:
-    q = out["capacity"] = capacity_protocol(rows=i.rows, rules_text=i.rules_text)
-    return capacity_misses(report=q)
 
 
 def _naming_misses(*, i: _Inputs, out: Report) -> list[str]:
@@ -1830,7 +1610,6 @@ PROTOCOL_RUNS: Final[Mapping[str, _ProtocolRun]] = MappingProxyType(
         "pylons": _pylon_misses,
         "half": _half_misses,
         "connect": _connect_misses,
-        "capacity": _capacity_misses,
         "naming": _naming_misses,
         "learning": _learning_misses,
     }

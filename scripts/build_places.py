@@ -22,26 +22,31 @@ from skicore.terrain import Bounds, elevation
 from skicore.terrain_file import cache_path, read_window
 
 GEOFABRIK: Final = "https://download.geofabrik.de/"
-# The Geofabrik extracts whose polygons together hold the terrain window of every area of the dataset, the smallest
-# download that does (7.3 GB): the Alpine countries and regions, and those of the Jura, the Vosges, the Black Forest,
-# the Apennines and the Dinarides the coverage reaches.
+# The Geofabrik extracts whose polygons together hold the land of every cell of the terrain's coverage, and so the
+# terrain window of every area of the dataset, the smallest set that does: the Alpine countries and regions, those of
+# the Jura, the Vosges, the Black Forest and the Dinarides, the French regions the coverage reaches west of them and
+# Corsica, Italy whole (its regions leave out San Marino), Czechia and Slovakia at the coverage's northern and eastern
+# edges. The coverage's open sea lies in no extract and holds no landscape.
 EXTRACTS: Final = (
     "europe/austria",
     "europe/bosnia-herzegovina",
     "europe/croatia",
+    "europe/czech-republic",
     "europe/france/alsace",
+    "europe/france/bourgogne",
+    "europe/france/champagne-ardenne",
+    "europe/france/corse",
     "europe/france/franche-comte",
+    "europe/france/languedoc-roussillon",
     "europe/france/lorraine",
     "europe/france/provence-alpes-cote-d-azur",
     "europe/france/rhone-alpes",
     "europe/germany/baden-wuerttemberg",
     "europe/germany/bayern",
     "europe/hungary",
-    "europe/italy/centro",
-    "europe/italy/nord-est",
-    "europe/italy/nord-ovest",
-    "europe/italy/sud",
+    "europe/italy",
     "europe/liechtenstein",
+    "europe/slovakia",
     "europe/slovenia",
     "europe/switzerland",
 )

@@ -1,8 +1,9 @@
 /*
-The route pool's scheduling, free of workers, so node --test drives it with simulated route workers: the memory budget that admits route workers, the hand-out of a batch's route jobs with acknowledged withdrawals, and the gate a route worker passes each job through.
+The route pool's scheduling, free of workers, so node --test drives it with simulated route workers: the memory budget that admits route workers and sets how deep the ski scene's terrain tiles go, the hand-out of a batch's route jobs with acknowledged withdrawals, and the gate a route worker passes each job through.
 A job belongs to exactly one worker at a time: it is handed out once, and handed out again only after the route worker holding it confirmed that it withdrew the job before starting it; a job that started first answers with its result, so every job is routed once and answered once.
 */
-import { itemAt, unreachable } from "./strict.mjs";
+import { defined, itemAt, unreachable } from "./strict.mjs";
+import { SKI_TERRAIN_ZOOMS } from "./drape.mjs";
 
 // Route jobs queued ahead in each route worker (CHOICE architecture): while the planner computes a job of its own it handles no message, so every route worker holds jobs to start on meanwhile; an idle worker claims queued jobs that have not started, so a deep queue never leaves the tail of a batch waiting on one worker.
 export const JOBS_AHEAD = 3;
@@ -11,7 +12,9 @@ const ROUTE_WORKER_GIB = 0.6;
 const WINDOW_COPIES = 4;
 const BYTES_PER_GIB = 1_073_741_824;
 const MEMORY_SHARE = 0.5;
-export const ASSUMED_DEVICE_GIB = 4;
+const ASSUMED_DEVICE_GIB = 4;
+// The same budget holds the ski scene at its deeper terrain zoom or not: the tab's memory in the scene at that zoom (MEAS, pending: the renderer, GPU and terrain worker processes in the largest showcase resort's scene at the deeper zoom; until measured, the value that keeps a 4 GiB device deep and a 2 GiB one shallow).
+const SKI_DEEP_SCENE_GIB = 1.5;
 // The planner itself as the claimant of a job a route worker holds.
 const PLANNER = "planner";
 
@@ -56,6 +59,46 @@ const PLANNER = "planner";
  */
 
 /**
+ * The device memory the browser reports, and a 4 GiB device for one that reports none.
+ * @param {object} host - the browser's navigator
+ * @returns {number} the device memory in GiB
+ */
+export const deviceGib = (host) => {
+  if (!("deviceMemory" in host)) {
+    return ASSUMED_DEVICE_GIB;
+  } else if (typeof host.deviceMemory !== "number") {
+    throw new TypeError(`navigator.deviceMemory is ${String(host.deviceMemory)}, no number`);
+  } else if (typeof host.deviceMemory === "number") {
+    return host.deviceMemory;
+  } else {
+    throw new Error("unreachable: a browser reports its device memory or not");
+  }
+};
+
+/**
+ * The memory the app may take on a device.
+ * @param {number} memoryGib - the device memory in GiB
+ * @returns {number} the budget in GiB
+ */
+const budgetGib = (memoryGib) => MEMORY_SHARE * memoryGib;
+
+/**
+ * The zoom of the ski scene's deepest terrain tiles on a device: the deeper one where the memory budget holds its scene, else the shallower.
+ * @param {number} memoryGib - the device memory in GiB
+ * @returns {number} the zoom
+ */
+export const skiTerrainZoom = (memoryGib) => {
+  const holds = budgetGib(memoryGib) >= SKI_DEEP_SCENE_GIB;
+  if (holds) {
+    return SKI_TERRAIN_ZOOMS.deep;
+  } else if (!holds) {
+    return SKI_TERRAIN_ZOOMS.shallow;
+  } else {
+    throw unreachable(holds);
+  }
+};
+
+/**
  * The memory one route worker takes with the largest terrain window its heap held.
  * @param {number} heapBytes - the bytes of that window, 0 without one
  * @returns {number} its memory in GiB
@@ -72,7 +115,7 @@ const workerGib = (heapBytes) => ROUTE_WORKER_GIB + (WINDOW_COPIES * heapBytes) 
  * @returns {{kept: number, added: number}} how many running route workers stay, the first ones, and how many new ones start
  */
 export const admittedPool = ({ cores, memoryGib, heaps, windowBytes }) => {
-  const budget = MEMORY_SHARE * memoryGib;
+  const budget = budgetGib(memoryGib);
   const slots = Math.max(0, cores - 1);
   const used = { gib: 0, kept: 0, added: 0 };
   for (const heap of heaps) {
@@ -101,16 +144,8 @@ export const admittedPool = ({ cores, memoryGib, heaps, windowBytes }) => {
  * @param {Lane} lane - the route worker
  * @returns {QueuedJob[]} its open jobs, in the order it runs them
  */
-const queueOf = (batch, lane) => {
-  const queue = batch.queues.get(lane);
-  if (queue === undefined) {
-    throw new Error("a route worker outside the pool took part in a batch");
-  } else if (queue !== undefined) {
-    return queue;
-  } else {
-    throw unreachable(queue);
-  }
-};
+const queueOf = (batch, lane) =>
+  defined(batch.queues.get(lane), "a route worker outside the pool took part in a batch");
 
 /**
  * The open jobs of a route worker that are still its own: those no other worker claimed.

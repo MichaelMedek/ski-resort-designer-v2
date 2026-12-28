@@ -2,7 +2,7 @@
 SVG elevation profiles of the right panel: a slope coloured by local steepness, a lift with terrain, cable and pylons.
 Geometry, including the ground under a lift, comes from the worker; nothing is planned.
 */
-import { extremaOf } from "../state.mjs";
+import { METRES_PER_KM, extremaOf } from "../state.mjs";
 import { itemAt } from "../strict.mjs";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -18,7 +18,6 @@ const CHANNELS = ["red", "green", "blue"];
 const LABEL_GAP = 4;
 const TOP_BASELINE = 8;
 const DISTANCE_LIFT = 6;
-const METRES_PER_KM = 1000;
 
 /**
  * An SVG element with attributes.
@@ -102,13 +101,13 @@ const steepnessShare = (grade, steepest) => {
 };
 
 /**
- * The profile of a slope: slope.along and slope.grade are the planner's distance of each vertex and grade of each segment.
+ * The profile of a slope: slope.along, slope.heights and slope.grade are the planner's distance and height as skied of each vertex, a tunnel's floor inside one, and grade of each segment.
  * @param {import("../protocol.mjs").Slope} slope - the slope
  * @returns {SVGElement} the profile
  */
 export const slopeProfile = (slope) => {
   const d = slope.along;
-  const z = slope.coords.map((c) => c[2]);
+  const z = slope.heights;
   const height = extremaOf(z);
   const { svg, x, y } = frame(itemAt(d, -1), height.min, height.max);
   const grades = slope.grade.map((grade) => Math.abs(grade));

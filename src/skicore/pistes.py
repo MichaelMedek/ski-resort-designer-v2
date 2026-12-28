@@ -94,13 +94,18 @@ def shared_pistes(*, belts: list[tuple[F64, F64]], design: list[tuple[F64, F64]]
         The number of such pairs, of two generated runs the shorter one first.
     """
     order = sorted(range(len(belts)), key=lambda k: -cumulative_length(xy=belts[k][0]).item(-1))
-    pairs = [(belts[a], belts[b]) for i, a in enumerate(order) for b in order[:i]]
-    pairs += [(run, slope) for run in belts for slope in design]
-    return sum(
-        shared_with(run=run, other=other, gauge=gauge) is not None
-        for run, other in pairs
-        if in_reach(a=run, belts=[other]).item(0)
-    )
+    # Every belt's box is read once, and each run meets all boxes of the runs and of the design in one comparison.
+    own, slopes = belt_boxes(belts=belts), belt_boxes(belts=design)
+    near_own = [in_reach_of(a=run, boxes=own).tolist() for run in belts]
+    near_design = [in_reach_of(a=run, boxes=slopes).tolist() for run in belts]
+    pairs = [(belts[a], belts[b]) for i, a in enumerate(order) for b in order[:i] if near_own[a][b]]
+    pairs += [
+        (run, slope)
+        for run, near in zip(belts, near_design, strict=True)
+        for slope, ok in zip(design, near, strict=True)
+        if ok
+    ]
+    return sum(shared_with(run=run, other=other, gauge=gauge) is not None for run, other in pairs)
 
 
 def run_half(*, run: "GenRun", rules: Rules) -> F64:
@@ -113,23 +118,49 @@ def run_belts(*, runs: "list[GenRun]", rules: Rules, frame: LocalFrame) -> list[
     return [(frame.xy_of(lonlat=r.lonlat), run_half(run=r, rules=rules)) for r in runs]
 
 
-def in_reach(*, a: tuple[F64, F64], belts: list[tuple[F64, F64]]) -> Arr:
-    """Per belt, whether its box and a's, each grown by its widest half, meet, as two belts must to overlap."""
+@dataclass(frozen=True, eq=False)
+class BeltBoxes:
+    """Per belt the lowest and the highest corner of its line's box and its widest half-width, m."""
+
+    low: F64  # (n, 2)
+    high: F64  # (n, 2)
+    widest: F64  # (n,)
+
+
+def belt_boxes(*, belts: list[tuple[F64, F64]]) -> BeltBoxes:
+    """The boxes of belts, read once for every run compared with the same belts.
+
+    Args:
+        belts: Each belt's line and its half-width per vertex, m.
+    """
     if not belts:
-        return np.zeros(0, dtype=np.bool_)
+        return BeltBoxes(low=np.zeros((0, 2)), high=np.zeros((0, 2)), widest=np.zeros(0))
     elif belts:
         starts = np.cumsum([0, *(len(o) for o, _ in belts[:-1])])
         lines = np.concatenate([o for o, _ in belts])
         widest = np.maximum.reduceat(np.concatenate([h for _, h in belts]), starts)
-        reach = (np.max(a[1]) + widest)[:, None]
-        lo, hi = np.min(a[0], axis=0) - reach, np.max(a[0], axis=0) + reach
-        apart = np.any(np.maximum.reduceat(lines, starts) < lo, axis=1) | np.any(
-            np.minimum.reduceat(lines, starts) > hi, axis=1
-        )
-        return np.asarray(~apart, dtype=np.bool_)
+        return BeltBoxes(low=np.minimum.reduceat(lines, starts), high=np.maximum.reduceat(lines, starts), widest=widest)
     else:
         msg = "unreachable: there are belts or none"
         raise ValueError(msg)
+
+
+def in_reach(*, a: tuple[F64, F64], belts: list[tuple[F64, F64]]) -> Arr:
+    """Per belt, whether its box and a's, each grown by its widest half, meet, as two belts must to overlap."""
+    return in_reach_of(a=a, boxes=belt_boxes(belts=belts))
+
+
+def in_reach_of(*, a: tuple[F64, F64], boxes: BeltBoxes) -> Arr:
+    """Per belt of the boxes, whether its box and a's, each grown by its widest half, meet.
+
+    Args:
+        a: The run's line and its half-width per vertex, m.
+        boxes: The belts' boxes.
+    """
+    reach = (np.max(a[1]) + boxes.widest)[:, None]
+    lo, hi = np.min(a[0], axis=0) - reach, np.max(a[0], axis=0) + reach
+    apart = np.any(boxes.high < lo, axis=1) | np.any(boxes.low > hi, axis=1)
+    return np.asarray(~apart, dtype=np.bool_)
 
 
 def design_belts(
@@ -156,9 +187,8 @@ def design_belts(
 def shared_with(*, run: tuple[F64, F64], other: tuple[F64, F64], gauge: PisteGauge) -> Braid | None:
     """The first braid of a run with one other run that is one piste, measured along either line, as a braid of the run.
 
-    A short run inside a longer one's belt overlaps it for less than the short window along its own line yet longer
-    along the other's, so the braid is taken along the run and, where it holds none, along the other line, its first
-    and last contact carried onto the run as their feet on it.
+    A short run inside a longer one's belt overlaps it for less than the short window along its own line but longer
+    along the other's, so the braid is also taken along the other line and carried onto the run by its feet.
     """
     near = overlaps(run=run, other=other)
     own = _shared_along(run=run, other=other, near=near, gauge=gauge)
@@ -210,9 +240,8 @@ def _shared_along(
 ) -> Braid | None:
     """The first braid of a run with one other run that is one piste along the run: belts overlapping beyond the window.
 
-    Belts overlap where the centrelines lie closer than the sum of the built half-widths. Overlaps parted for less than
-    the short window and around no hill are one braid, its length the sum of the overlaps from the first contact to the
-    last, also where it reaches a junction (a run end within the merge distance of the other line): one piste there.
+    Belts overlap where centrelines lie closer than the sum of the half-widths; overlaps parted for less than the short
+    window and around no hill are one braid, also where it reaches a junction.
     """
     line, other_line = run[0], other[0]
     arc = cumulative_length(xy=line)
@@ -290,9 +319,8 @@ def _first_shared(
 def overlaps(*, run: tuple[F64, F64], other: tuple[F64, F64]) -> tuple[F64, F64, F64]:
     """Each stretch along a run on which its belt overlaps the other's, and the distances of its ends to the other line.
 
-    The gap between the centrelines less both half-widths is taken at the run's vertices and at the feet on the run of
-    the other's vertices, and a stretch ends where the gap crosses zero between two of them, so neither line's vertex
-    spacing cuts a stretch short.
+    The gap between the centrelines less both half-widths is taken at the vertices of both lines, so neither line's
+    vertex spacing cuts a stretch short; a stretch ends where the gap crosses zero.
 
     Returns:
         The first and the last arc length of each stretch, and the distance of the run's start and end, m.

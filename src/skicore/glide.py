@@ -67,9 +67,6 @@ def _segments(*, s: F64, z: F64) -> tuple[F64, F64, F64]:
 
     Along the slope length L the head follows dh/dl = a - beta h with a = (drop - mu ds) / L, so k = a / beta is the
     head the segment tends to and e = exp(-beta L); a segment of zero length leaves the head as it is.
-
-    Returns:
-        k, e and the slope length L per segment.
     """
     ds = np.diff(s)
     dz = np.diff(z)
@@ -225,9 +222,8 @@ def entry_heads(
 ) -> dict[str, float]:
     """The head a skier carries into each node of the design: the best over the runs that pass or end there.
 
-    A run passes every node the resort graph puts on it and carries on past each with the better head; a lift top is
-    at rest. Heads are re-walked until none grows, at most once per run of its group of runs sharing nodes: a chain
-    repeating no run is no longer, and a mapped cycle could gain every lap.
+    A run carries on past each of its nodes with the better head and a lift top is at rest; heads are re-walked until
+    none grows, at most once per run of its group, since a chain repeating no run is no longer.
 
     Args:
         model: The design.
@@ -292,15 +288,23 @@ def slope_passes(*, graph: SkiGraph, slopes: list[Slope], measures: Mapping[str,
         slopes: The runs.
         measures: Every run's line measure, by slope id.
     """
-    on: dict[str, list[tuple[float, str]]] = {s.id: [] for s in slopes}
-    edges = zip(graph.edge_kind, graph.edge_entity, graph.edge_s1.tolist(), graph.edge_v.tolist(), strict=True)
-    for entity, s1, v in ((e, s1, v) for kind, e, s1, v in edges if kind == EdgeKind.SLOPE):
-        on[entity].append((s1, graph.node_ids[v]))
+    sub = np.flatnonzero(graph.of_kind(kinds=(EdgeKind.SLOPE,)))
+    names, inverse = graph.entities
+    used = np.unique(inverse[sub])
+    run_of = {s.id: k for k, s in enumerate(slopes)}
+    run_of_name = np.zeros(len(names), dtype=np.intp)
+    run_of_name[used] = np.fromiter((run_of[names[i]] for i in used.tolist()), dtype=np.intp, count=used.size)
+    run, s1 = run_of_name[inverse[sub]], graph.edge_s1[sub]
+    node = np.asarray(graph.node_ids, dtype=np.str_)[graph.edge_v[sub]]
+    # Each run's lower ends by distance along it, then by node id, as a sort of (distance, node) pairs orders them.
+    order = np.lexsort((node, s1, run))
+    run, s1, node = run[order], s1[order], node[order]
+    bounds = np.searchsorted(run, np.arange(len(slopes) + 1)).tolist()
     out: dict[str, Passes] = {}
-    for s in slopes:
-        at = sorted(on[s.id])
-        pos = np.asarray([x for x, _ in at], dtype=np.float64)
-        out[s.id] = Passes(nodes=tuple(n for _, n in at), at=np.interp(pos, slope_arc(slope=s), measures[s.id].s))
+    for k, s in enumerate(slopes):
+        a, b = bounds[k], bounds[k + 1]
+        nodes: list[str] = node[a:b].tolist()
+        out[s.id] = Passes(nodes=tuple(nodes), at=np.interp(s1[a:b], slope_arc(slope=s), measures[s.id].s))
     return out
 
 
@@ -346,8 +350,5 @@ def can_glide(*, drop: F64, horizontal: F64, rules: Rules) -> NDArray[np.bool_]:
         drop: The height the run would descend, m.
         horizontal: The horizontal straight-line distance of its ends, m.
         rules: The planner rules.
-
-    Returns:
-        Per pair whether a gliding run is possible.
     """
     return np.asarray(drop + rules.hubs.level_eps_m + CRUISE_HEAD_M >= GLIDE_FRICTION * horizontal, dtype=np.bool_)

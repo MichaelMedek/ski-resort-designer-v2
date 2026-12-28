@@ -94,9 +94,8 @@ def _projected(*, points: F64, a: F64, b: F64, reach: F64, by_point: bool) -> tu
 def line_gaps(*, loose: list[F64], own: list[F64]) -> F64:
     """Each loose line's least distance to the core's lines: 0 where they cross, else from a vertex to a segment.
 
-    A segment nearer a point than a known bound has its middle within the bound plus half its length, so only those
-    are projected, each direction bounded by the nearest vertex; lines can cross between vertices, so segments whose
-    middles lie within their two half lengths are tested for a crossing too.
+    Only segments whose middle lies within a known bound plus half their length are projected; since lines can cross
+    between vertices, segments whose middles lie within their two half lengths are tested for a crossing too.
     """
     la, lb, lowner = line_segments(lines=loose)
     ca, cb, _ = line_segments(lines=own)
@@ -196,7 +195,7 @@ def _groups(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[s
     return tuple(groups)
 
 
-def _homes(*, model: Model, areas: Collection[AreaData], tol: float) -> dict[str, frozenset[str]]:
+def _homes(*, model: Model, areas: Collection[AreaData], tol: float, merge_m: float) -> dict[str, frozenset[str]]:
     """Per real lift, the loaded resorts that list its feature; a lift two resorts share is listed by both.
 
     A real lift is matched to its feature by the line it was imported with, so a data rebuild that moves a station or
@@ -204,10 +203,10 @@ def _homes(*, model: Model, areas: Collection[AreaData], tol: float) -> dict[str
     """
     holders: dict[Identity, set[str]] = {}
     for a in areas:
-        for x in importable(area=a).lifts:
+        for x in importable(area=a, merge_m=merge_m).lifts:
             holders.setdefault(lift_identity(lift=x), set()).add(a.id)
-    _, lifts = unique_features(areas=list(areas))
-    real = [(x.id, source) for x in model.lifts.values() if (source := x.source) is not None]
+    _, lifts = unique_features(areas=list(areas), merge_m=merge_m)
+    real = [(x.id, source) for x in model.lifts.values() for source in x.sources]
     match = match_sources(
         stored={Kind.SLOPE: [], Kind.LIFT: [source for _, source in real]},
         fresh=source_lines(runs=[], lifts=lifts),
@@ -245,6 +244,7 @@ class NameInputs:
     areas: Collection[AreaData]
     index: IndexPlaces
     tol: float  # the same-object tolerance that matches a real object to its loaded feature, m
+    merge_m: float  # the learned merge distance, which keeps a piste mapped again out of the import, m
 
 
 @dataclass
@@ -297,7 +297,7 @@ def core_names(*, groups: tuple[CoreGroup, ...], inputs: NameInputs) -> tuple[st
     A core names every home resort no earlier core holds, the one most of its lifts come from first; one with no free
     home resort, or without real lifts, takes the nearest free place to its highest lift station.
     """
-    homes = _homes(model=inputs.model, areas=inputs.areas, tol=inputs.tol)
+    homes = _homes(model=inputs.model, areas=inputs.areas, tol=inputs.tol, merge_m=inputs.merge_m)
     names = {a.id: a.name for a in inputs.areas}
     namer = _Namer(inputs=inputs, taken=Taken(real=set(), own=set()), places=None)
     out: list[str] = []

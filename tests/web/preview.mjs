@@ -1,6 +1,6 @@
 /*
 Local preview of the app on the local data build: serves docs/ and opens Chrome with the Hugging Face dataset answered from data/hf/ and DEM ranges from the cached alps_dem.tif (the dataset is built locally before upload).
-Usage: node preview.mjs (close the browser window to stop)
+Usage: npm run preview from the repo root (close the browser window to stop)
 */
 import { LOCAL_HF, TILE_PATTERN, installRoutes } from "./e2e/routes.mjs";
 import { chromium } from "@playwright/test";

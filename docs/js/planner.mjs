@@ -51,21 +51,18 @@ export const LIFT_EMOJI = Object.freeze({
   chairlift: "💺",
   gondola: "🚡",
   aerial_tram: "🚠",
-  funicular: "🚞",
 });
 export const LIFT_NAME = Object.freeze({
   surface_lift: "Surface lift",
   chairlift: "Chairlift",
   gondola: "Gondola",
   aerial_tram: "Aerial tram",
-  funicular: "Funicular",
 });
 export const LIFT_PLURAL = Object.freeze({
   surface_lift: "surface lifts",
   chairlift: "chairlifts",
   gondola: "gondolas",
   aerial_tram: "aerial trams",
-  funicular: "funiculars",
 });
 
 /**
@@ -76,7 +73,7 @@ export const LIFT_PLURAL = Object.freeze({
  * The lift types in display order.
  * @type {readonly LiftType[]}
  */
-export const LIFT_TYPES = Object.freeze(["surface_lift", "chairlift", "gondola", "aerial_tram", "funicular"]);
+export const LIFT_TYPES = Object.freeze(["surface_lift", "chairlift", "gondola", "aerial_tram"]);
 
 /**
  * The route criteria in browsing order, with their label.

@@ -42,13 +42,14 @@ import { terrainEdges } from "../../docs/js/eurodem.mjs";
  * @property {string[]} resorts - the resorts it loads, in order
  * @property {(state: PlannerState) => LonLat[]} lasso - the lasso's vertices, from the loaded state
  * @property {number} bearing - the compass bearing of its two views
+ * @property {number} zoomIn - how far its two views zoom in beyond the fit from straight above
  * @property {Step} beforeTerrain - the step after the resorts load, before the terrain over the lasso loads
  * @property {Step} beforeClose - the step with the lasso drawn up to its last vertex, before the closing double-click
  * @property {Step} afterAccept - the step after every proposal is accepted and both images are taken
  */
 
 const PORT = "8128";
-const OUT = new URL("../../documentation/images/", import.meta.url);
+const OUT = new URL("images/", new URL("../../documentation/", import.meta.url));
 const VIEW = { width: 1600, height: 1000 };
 const ISCHGL = "Ischgl/Samnaun – Silvretta Arena";
 const SCUOL = "Scuol Motta Naluns";
@@ -95,11 +96,12 @@ const PUSH_SKETCH = {
   bearing: 160,
 };
 const PUSH_WARNING = "Needs pushing";
-// A sketch down the steep flank below the Pardatschgrat: a sidehill a piste cuts deep into.
+// A sketch across the steep south-east flank just below the Piz Ot above Samnaun: a sidehill a piste cuts deep into.
+// The guide's view looks up the flank, which faces it.
 const EARTHWORK_SKETCH = {
   points: /** @type {LonLat[]} */ ([
-    [10.318, 46.99],
-    [10.316, 46.984],
+    [10.3529, 46.953],
+    [10.3482, 46.9487],
   ]),
   bearing: GUIDE_BEARING,
 };
@@ -700,7 +702,7 @@ const runShowcase = async (browser, showcase) => {
       padding: PROPOSALS_PADDING,
       pitch: SHOWCASE_PITCH,
       bearing: showcase.bearing,
-      zoomIn: SHOWCASE_ZOOM_IN,
+      zoomIn: showcase.zoomIn,
     };
     await frame(page, await proposalPoints(page), view);
     await shot(page, `${showcase.name}-proposals.jpg`);
@@ -719,7 +721,7 @@ const runShowcase = async (browser, showcase) => {
     padding: OVERVIEW_PADDING,
     pitch: SHOWCASE_PITCH,
     bearing: showcase.bearing,
-    zoomIn: SHOWCASE_ZOOM_IN,
+    zoomIn: showcase.zoomIn,
   });
   await shot(page, `${showcase.name}.jpg`);
   process.stdout.write(
@@ -957,6 +959,7 @@ const SHOWCASE = [
     resorts: [ISCHGL],
     lasso: fixedLasso(FIMBATAL),
     bearing: -20,
+    zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: edgeStep,
     beforeClose: lassoStep,
     afterAccept: noStep,
@@ -967,6 +970,7 @@ const SHOWCASE = [
     resorts: ["Flumserberg"],
     lasso: fixedLasso(FLUMSERBERG),
     bearing: -20,
+    zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,
@@ -977,6 +981,7 @@ const SHOWCASE = [
     resorts: [ISCHGL, SCUOL],
     lasso: pairLasso(pairOf(ISCHGL, SCUOL)),
     bearing: 70,
+    zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: summaryStep,
     beforeClose: noStep,
     afterAccept: routeStep,
@@ -987,6 +992,7 @@ const SHOWCASE = [
     resorts: ["Ski Arlberg", "Kappl"],
     lasso: pairLasso(pairOf("Ski Arlberg", "Kappl")),
     bearing: 0,
+    zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,
@@ -997,6 +1003,7 @@ const SHOWCASE = [
     resorts: ["See", "Serfaus Fiss Ladis"],
     lasso: pairLasso(pairOf("See", "Serfaus Fiss Ladis")),
     bearing: -20,
+    zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,
@@ -1006,8 +1013,11 @@ const SHOWCASE = [
     tool: "🤝 Connect",
     resorts: ["Gletscher-Skigebiet Zugspitze, Ski resort Zugspitze", "Skigebiet Ehrwalder Wettersteinbahnen"],
     lasso: fixedLasso(ZUGSPITZE_EHRWALD),
-    // Looking west from above the Zugspitzplatt: its top in front, the line down the rock face and Ehrwald behind.
-    bearing: -90,
+    // Looking north-north-east across the Ehrwald basin: Ehrwald in front, the line up the rock face to the crest and on
+    // down into the Zugspitzplatt behind. The join climbs some 1500 m away from the view, which lifts its far end up the
+    // picture as much as the tilt shrinks it, so this view zooms in no further than the fit.
+    bearing: 20,
+    zoomIn: 0,
     beforeTerrain: noStep,
     beforeClose: noStep,
     afterAccept: noStep,

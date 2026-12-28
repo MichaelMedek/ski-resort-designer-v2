@@ -11,7 +11,7 @@ from typing import assert_never
 
 import numpy as np
 
-from skicore.connect import MIN_NETWORKS, components, connect_networks
+from skicore.connect import MIN_NETWORKS, components, connect_networks, ride_design_pistes
 from skicore.derive import DeriveCache, measure_slope, slope_class
 from skicore.errors import Done, Refusal
 from skicore.fields import PlanGrid, lasso_fits, plan_grid
@@ -29,7 +29,9 @@ from skicore.propose import (
     build_loop,
     design_networks,
     lasso_networks,
+    on_their_nodes,
     runs_serve,
+    ways_back,
 )
 from skicore.rules import Rules
 from skicore.terrain import DemWindow
@@ -177,6 +179,8 @@ def _ctx(
             entries={},
             grown={},
             connectors={},
+            pistes={},
+            braids={},
             served_before=runs_serve(pg=pg, frame=frame, model=model, rules=rules),
             anchors=anchors,
             networks=networks,
@@ -211,9 +215,6 @@ def design_black(*, model: Model, window: DemWindow, rules: Rules, cache: Derive
         window: The terrain window.
         rules: The planner rules.
         cache: The session's derivation cache, which holds every slope's measure.
-
-    Returns:
-        The ids of the black runs.
     """
     classes = design_classes(model=model, window=window, rules=rules, cache=cache)
     return frozenset(s for s, c in classes.items() if is_black(run_class=c))
@@ -243,7 +244,7 @@ def extend(
         if not ctx.proposals:
             return Refusal(reason=empty_reason(connecting=False), detail={})
         elif ctx.proposals:
-            return Done(value=ctx.proposals)
+            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ctx.proposals)))
         else:
             msg = "unreachable: the extension proposes systems or none"
             raise ValueError(msg)
@@ -287,7 +288,8 @@ def _join(
     elif not few:
         joined = yield from connect_networks(ctx=ctx, progress=progress)
         if joined:
-            return Done(value=ctx.proposals)
+            ridden = ride_design_pistes(ctx=ctx, proposals=ctx.proposals)
+            return Done(value=ways_back(ctx=ctx, proposals=on_their_nodes(model=ctx.model, proposals=ridden)))
         elif not joined:
             return Refusal(reason=RefusalReason.NO_LIFT_FITS, detail={})
         else:

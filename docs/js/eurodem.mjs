@@ -2,7 +2,7 @@
 Reader of the published EuroDEM file alps_dem.tif: IFD check, strip tables, TIFF-LZW decoding, window crop, and the terrain mosaic of disjoint rectangles with its clickable edges.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
-import { itemAt, numberAt, unreachable } from "./strict.mjs";
+import { defined, itemAt, numberAt, unreachable } from "./strict.mjs";
 
 const probe = new Uint8Array([1, 0]);
 const isLittleEndian = new Uint16Array(probe.buffer, probe.byteOffset, 1)[0] === 1;
@@ -235,16 +235,8 @@ const TIFF_TYPES = new Map([
  * @param {IfdEntry} entry - the IFD entry
  * @returns {TiffType} its type
  */
-const tiffType = (entry) => {
-  const type = TIFF_TYPES.get(entry.type);
-  if (type === undefined) {
-    throw new Error(`DEM header uses unsupported TIFF type ${String(entry.type)}`);
-  } else if (type !== undefined) {
-    return type;
-  } else {
-    throw unreachable(type);
-  }
-};
+const tiffType = (entry) =>
+  defined(TIFF_TYPES.get(entry.type), `DEM header uses unsupported TIFF type ${String(entry.type)}`);
 
 /**
  * The IFD entries by tag of a little-endian classic TIFF.
@@ -352,16 +344,7 @@ const TIE_Y_AT = 4;
  * @param {number} tag - the tag
  * @returns {IfdEntry} its entry
  */
-const tagEntry = (tags, tag) => {
-  const entry = tags.get(tag);
-  if (entry === undefined) {
-    throw new Error(`DEM header lacks tag ${String(tag)}`);
-  } else if (entry !== undefined) {
-    return entry;
-  } else {
-    throw unreachable(entry);
-  }
-};
+const tagEntry = (tags, tag) => defined(tags.get(tag), `DEM header lacks tag ${String(tag)}`);
 
 /**
  * The header bytes, extended by one more range when a strip table lies beyond them.
@@ -1041,6 +1024,86 @@ const mosaicCell = (rects, row, column) => {
   } else {
     throw unreachable(holder);
   }
+};
+
+/**
+ * A cell of the mosaic: its centre, lon and lat, and its elevation, m; an infinite elevation for none.
+ * @typedef {{at: [number, number], height: number}} MosaicPoint
+ */
+
+/**
+ * The centre of a cell.
+ * @param {number} row - its row
+ * @param {number} column - its column
+ * @returns {[number, number]} lon and lat
+ */
+const cellCentre = (row, column) => [
+  (DEM.tieX + DEM.cellArcsec * (column + CELL_CENTRE)) / ARCSEC_PER_DEGREE,
+  (DEM.tieY - DEM.cellArcsec * (row + CELL_CENTRE)) / ARCSEC_PER_DEGREE,
+];
+
+/**
+ * A cell found so far: its row, its column and its elevation.
+ * @typedef {{row: number, column: number, height: number}} FoundCell
+ */
+
+/**
+ * The lowest and the highest cell with data of one rectangle within a span of cells, each against the lowest and highest found so far; a cell without data compares false both ways and changes nothing.
+ * @param {MosaicRect} rect - the rectangle
+ * @param {{row0: number, row1: number, col0: number, col1: number}} span - the cells, inclusive
+ * @param {{low: FoundCell, high: FoundCell}} found - the lowest and highest so far
+ * @returns {{low: FoundCell, high: FoundCell}} the lowest and highest now
+ */
+const rectExtremes = ({ meta, values }, span, found) => {
+  let { low, high } = found;
+  for (let row = Math.max(span.row0, meta.row0); row <= Math.min(span.row1, rowEnd(meta) - 1); row += 1) {
+    for (let column = Math.max(span.col0, meta.col0); column <= Math.min(span.col1, colEnd(meta) - 1); column += 1) {
+      const height = numberAt(values, (row - meta.row0) * meta.cols + column - meta.col0);
+      const isLower = height < low.height;
+      const isHigher = height > high.height;
+      if (isLower) {
+        low = { row, column, height };
+      } else if (!isLower) {
+        // The lowest so far stays.
+      } else {
+        throw unreachable(isLower);
+      }
+      if (isHigher) {
+        high = { row, column, height };
+      } else if (!isHigher) {
+        // The highest so far stays.
+      } else {
+        throw unreachable(isHigher);
+      }
+    }
+  }
+  return { low, high };
+};
+
+/**
+ * The lowest and the highest cell of the mosaic that sampleMosaic reads anywhere inside a box, each with its centre, so their elevations bound every elevation it gives there; at infinite elevations where it reads no cell with data.
+ * @param {readonly MosaicRect[]} rects - the loaded rectangles
+ * @param {import("./protocol.mjs").Box} box - the box
+ * @returns {{low: MosaicPoint, high: MosaicPoint}} the lowest and the highest cell
+ */
+export const mosaicRange = (rects, box) => {
+  const [west, north] = toCell(box.west, box.north);
+  const [east, south] = toCell(box.east, box.south);
+  // sampleMosaic reads the cell before and the cell after each sample's position in rows and columns.
+  const span = {
+    row0: Math.floor(north - CELL_CENTRE),
+    row1: Math.floor(south - CELL_CENTRE) + 1,
+    col0: Math.floor(west - CELL_CENTRE),
+    col1: Math.floor(east - CELL_CENTRE) + 1,
+  };
+  const { low, high } = rects.reduce((found, rect) => rectExtremes(rect, span, found), {
+    low: { row: span.row0, column: span.col0, height: Infinity },
+    high: { row: span.row0, column: span.col0, height: -Infinity },
+  });
+  return {
+    low: { at: cellCentre(low.row, low.column), height: low.height },
+    high: { at: cellCentre(high.row, high.column), height: high.height },
+  };
 };
 
 /**

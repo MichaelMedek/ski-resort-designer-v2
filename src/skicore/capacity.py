@@ -1,21 +1,25 @@
 # Copyright (c) 2026 Michael Medek
-"""Lift capacity from the carrier, never from the runs: a published or set capacity, else carriers per hour.
+"""Lift capacity and carrier spacing: a published or set capacity, else its type's default, never from the runs.
 
-Q = 3600 n / tau per hour; tau is a learned headway plus boarding time per person (chairlift, gondola) or a tram's
-cabin cycle; surface lifts and funiculars, which no carrier attribute predicts, take the type's median, all rounded.
+A circulating lift without a published or set capacity takes the middle of its type's design range, an aerial tram one
+cabin per ride plus dwell, both rounded. Capacity Q, persons per carrier n and line speed v fix the one free quantity,
+the carrier spacing d = v 3600 n / Q in whole metres, which the simulator runs its carriers at.
 """
 
 import math
 from dataclasses import dataclass
 from typing import assert_never
 
-import numpy as np
-
-from skicore.constants import CAPACITY_STEP_PPH
+from skicore.constants import (
+    CAPACITY_RANGE_PPH,
+    CAPACITY_STEP_PPH,
+    CARRIER_PERSONS,
+    CHAIR_SEATS,
+    LINE_SPEED_M_S,
+    TRAM_DWELL_S,
+)
 from skicore.errors import ContractError
-from skicore.geo import F64
-from skicore.kinds import CARRIER, CapacityBasis, Carrier, LiftType
-from skicore.rules import Rules
+from skicore.kinds import SHUTTLES, LiftType
 
 SECONDS_PER_HOUR = 3600.0
 
@@ -24,7 +28,7 @@ def derived_capacity(*, value: float) -> float:
     """A capacity the planner derives, as the owner states it: the nearest capacity step, halves up, at least one step.
 
     Args:
-        value: The capacity of the carrier model or the type median, persons per hour.
+        value: The capacity of a tram's cabins or the middle of a type's design range, persons per hour.
 
     Returns:
         The rounded capacity, persons per hour.
@@ -33,50 +37,84 @@ def derived_capacity(*, value: float) -> float:
 
 
 def published_valid(*, value: float) -> bool:
-    """Whether a published or set capacity or occupancy is a finite positive number.
+    """Whether a published or set capacity is a finite positive number.
 
     Args:
-        value: Persons per hour, or persons per carrier.
-
-    Returns:
-        Whether it lies in the domain.
+        value: Persons per hour.
     """
     return math.isfinite(value) and value > 0
 
 
-def interval_capacity(*, n: F64, headway_s: float, per_person_s: float) -> F64:
-    """Persons per hour of circulating carriers of n persons each, one leaving every headway plus n boarding times.
-
-    Args:
-        n: Persons per carrier, any shape.
-        headway_s: The interval's fixed part, s.
-        per_person_s: The interval's part per person, s.
-
-    Returns:
-        The capacity per carrier size.
-    """
-    out: F64 = SECONDS_PER_HOUR * n / (headway_s + per_person_s * n)
-    return out
-
-
-def cycle_capacity(*, n: F64, cycle: F64) -> F64:
-    """Persons per hour of a reversible lift: one cabin of n persons leaves uphill every cycle (ride plus dwell).
-
-    Args:
-        n: Persons per cabin.
-        cycle: Ride time plus dwell, s, of the same shape.
-    """
-    out: F64 = SECONDS_PER_HOUR * n / cycle
-    return out
-
-
 @dataclass(frozen=True)
-class LiftCapacity:
-    """A lift's capacity, its aerial-tram cabin and what it rests on."""
+class CapacityRange:
+    """The capacities a circulating lift holds: the design range in whole capacity steps, persons per hour."""
 
-    capacity: float  # persons per hour
-    cabin: int | None  # persons per aerial-tram cabin; None for every other type
-    basis: CapacityBasis
+    least: float
+    greatest: float
+    step: float
+
+
+def capacity_range(*, lift_type: LiftType) -> CapacityRange | None:
+    """The capacities a lift holds and an edit may set: its type's design range; none for a shuttle.
+
+    An aerial tram's capacity follows from its length, line speed and dwell, so no edit sets it.
+
+    Args:
+        lift_type: The lift type.
+    """
+    shuttles = lift_type in SHUTTLES
+    if shuttles:
+        return None
+    elif not shuttles:
+        least, greatest = CAPACITY_RANGE_PPH[lift_type]
+        return CapacityRange(least=least, greatest=greatest, step=CAPACITY_STEP_PPH)
+    else:
+        assert_never(shuttles)
+
+
+def default_capacity(*, lift_type: LiftType) -> float:
+    """A circulating lift's capacity where none is published or set: the middle of its type's design range, rounded.
+
+    Args:
+        lift_type: A circulating lift type.
+    """
+    least, greatest = CAPACITY_RANGE_PPH[lift_type]
+    return derived_capacity(value=(least + greatest) / 2.0)
+
+
+def published_capacity(*, lift_type: LiftType, value: float, where: str) -> float | None:
+    """The capacity a real lift starts with: a circulating lift's as it publishes it; none for an aerial tram.
+
+    A tram's published capacity is never read, as its capacity always follows from its length.
+
+    Args:
+        lift_type: The lift's type.
+        value: The published number.
+        where: The feature, for errors.
+    """
+    shuttles = lift_type in SHUTTLES
+    if shuttles:
+        return None
+    elif not shuttles:
+        return held_published(lift_type=lift_type, given=published(value=value, where=where))
+    else:
+        assert_never(shuttles)
+
+
+def held_published(*, lift_type: LiftType, given: float | None) -> float | None:
+    """A circulating lift's published capacity as it starts with it: rounded to the capacity step, held to its range.
+
+    Args:
+        lift_type: A circulating lift type.
+        given: The published capacity, None when unpublished.
+    """
+    if given is None:
+        return None
+    elif isinstance(given, float):
+        least, greatest = CAPACITY_RANGE_PPH[lift_type]
+        return min(max(derived_capacity(value=given), least), greatest)
+    else:
+        assert_never(given)
 
 
 def published(*, value: float, where: str) -> float | None:
@@ -107,102 +145,191 @@ def published(*, value: float, where: str) -> float | None:
         raise ValueError(msg)
 
 
-def carriers(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> float:
-    """Persons per carrier: the published occupancy, else the type's learned median.
+def imported_seats(*, lift_type: LiftType, occupancy: float, where: str) -> int | None:
+    """The seats a real lift's chairs hold as the import reads them, a stored fact like a set capacity.
+
+    Only a chairlift's published occupancy is read: every other type carries its type's persons whatever it
+    publishes, so it holds none.
 
     Args:
-        lift_type: The lift type.
-        occupancy: The published occupancy, or None.
-        rules: The learned rules.
+        lift_type: The lift's type.
+        occupancy: The published persons per carrier as the data writes it, 0 for unpublished.
+        where: The feature, for errors.
+    """
+    chair = lift_type == LiftType.CHAIRLIFT
+    if not chair:
+        return None
+    elif chair:
+        return _nearest_chair(occupancy=published(value=occupancy, where=where))
+    else:
+        assert_never(chair)
 
-    Returns:
-        Persons per chair, cabin or carrier.
+
+def _nearest_chair(*, occupancy: float | None) -> int | None:
+    """A chairlift's published occupancy rounded to the nearest chair size, halves up and beyond the largest to it.
+
+    None where it publishes none, so it seats its type's.
+
+    Args:
+        occupancy: The published persons per chair, or None.
     """
     if occupancy is None:
-        return rules.lifts[lift_type].occupancy.p50
+        return None
     elif isinstance(occupancy, float):
-        return occupancy
+        return min(CHAIR_SEATS, key=lambda size: (abs(size - occupancy), -size))
     else:
         assert_never(occupancy)
 
 
-def _tram_capacity(*, capacity: float | None, occupancy: float | None, ride: float, rules: Rules) -> LiftCapacity:
-    """A reversible tram: one cabin per ride plus dwell; a set capacity keeps the published cabin or the one it needs.
+def carriers(*, lift_type: LiftType, seats: int | None) -> int:
+    """The persons each carrier carries: a chairlift's published or set seats, else its type's carrier size.
 
-    Args:
-        capacity: The published or user-set capacity, or None.
-        occupancy: The published persons per cabin, or None.
-        ride: The ride time, s.
-        rules: The learned rules.
-
-    Raises:
-        ValueError: Unreachable: the cases above are exhaustive.
-    """
-    cycle = ride + rules.tram.dwell_s
-    if capacity is not None and occupancy is not None:
-        return LiftCapacity(capacity=capacity, cabin=round(occupancy), basis=CapacityBasis.SET)
-    elif capacity is not None and occupancy is None:
-        cabin = math.ceil(capacity * cycle / SECONDS_PER_HOUR)
-        return LiftCapacity(capacity=capacity, cabin=cabin, basis=CapacityBasis.SET)
-    elif capacity is None:
-        n = carriers(lift_type=LiftType.AERIAL_TRAM, occupancy=occupancy, rules=rules)
-        rate = cycle_capacity(n=np.asarray([n]), cycle=np.asarray([cycle]))
-        return LiftCapacity(capacity=derived_capacity(value=rate.item(0)), cabin=round(n), basis=CapacityBasis.CARRIERS)
-    else:
-        msg = f"unreachable: capacity {capacity}, occupancy {occupancy}"
-        raise ValueError(msg)
-
-
-def _estimate(*, lift_type: LiftType, occupancy: float | None, rules: Rules) -> LiftCapacity:
-    """A circulating lift without a set capacity: its carriers at the learned interval, or its type's median.
-
-    Args:
-        lift_type: A lift type other than the aerial tram.
-        occupancy: The published persons per carrier, or None.
-        rules: The learned rules.
-
-    Raises:
-        ContractError: An interval type has no learned interval.
-        ValueError: A carrier model outside the closed set.
-    """
-    model = CARRIER[lift_type]
-    interval = rules.lifts[lift_type].interval
-    if model == Carrier.INTERVAL and interval is not None:
-        persons = np.asarray([carriers(lift_type=lift_type, occupancy=occupancy, rules=rules)])
-        rate = interval_capacity(n=persons, headway_s=interval.headway_s, per_person_s=interval.per_person_s)
-        return LiftCapacity(capacity=derived_capacity(value=rate.item(0)), cabin=None, basis=CapacityBasis.CARRIERS)
-    elif model == Carrier.INTERVAL and interval is None:
-        msg = f"lift type {lift_type} has no learned carrier interval"
-        raise ContractError(msg)
-    elif model == Carrier.MEDIAN:
-        median = rules.lifts[lift_type].capacity.p50
-        return LiftCapacity(capacity=derived_capacity(value=median), cabin=None, basis=CapacityBasis.TYPE)
-    else:
-        msg = f"unreachable: carrier model {model} of lift type {lift_type}"
-        raise ValueError(msg)
-
-
-def lift_capacity(
-    *, lift_type: LiftType, capacity: float | None, occupancy: float | None, ride: float, rules: Rules
-) -> LiftCapacity:
-    """The lift's capacity: as published or set, else estimated from its carriers or as its type's median.
+    A gondola, a surface lift and an aerial tram always carry their type's, so they never hold seats.
 
     Args:
         lift_type: The lift type.
-        capacity: The published or user-set capacity, or None.
-        occupancy: The published persons per carrier, or None.
-        ride: The ride time, s.
-        rules: The learned rules.
+        seats: A chairlift's published or set seats per chair, or None.
 
     Returns:
-        The capacity with its tram cabin and basis.
+        Persons per chair, cabin or hanger, a whole number.
+
+    Raises:
+        ContractError: Seats on another type than a chairlift, or seats of no chair size.
     """
-    model = CARRIER[lift_type]
-    if model == Carrier.CYCLE:
-        return _tram_capacity(capacity=capacity, occupancy=occupancy, ride=ride, rules=rules)
+    chair = lift_type == LiftType.CHAIRLIFT
+    if seats is None:
+        return CARRIER_PERSONS[lift_type]
+    elif chair and seats in CHAIR_SEATS:
+        return seats
+    elif isinstance(seats, int):
+        msg = f"a {lift_type} seats no {seats} per carrier: only a chairlift seats one of {CHAIR_SEATS}"
+        raise ContractError(msg)
+    else:
+        assert_never(seats)
+
+
+def _tram_capacity(*, ride: float) -> float:
+    """A reversible tram, a real one too: one cabin per ride plus the design dwell, rounded as every derived capacity.
+
+    Args:
+        ride: The ride time, s.
+    """
+    n = carriers(lift_type=LiftType.AERIAL_TRAM, seats=None)
+    return derived_capacity(value=SECONDS_PER_HOUR * n / (ride + TRAM_DWELL_S))
+
+
+def lift_capacity(*, lift_type: LiftType, capacity: float | None, ride: float) -> float:
+    """The lift's capacity, persons per hour: as published or set, else its type's default.
+
+    An aerial tram's always follows from its ride, so a tram that holds a capacity is a broken contract.
+
+    Args:
+        lift_type: The lift type.
+        capacity: The published or user-set capacity of a circulating lift, or None; an aerial tram's is always None.
+        ride: The ride time, s.
+
+    Raises:
+        ContractError: An aerial tram that holds a capacity.
+    """
+    shuttles = lift_type in SHUTTLES
+    if shuttles and capacity is None:
+        return _tram_capacity(ride=ride)
+    elif shuttles:
+        msg = f"an aerial tram holds no capacity, as its capacity follows from its length; it holds {capacity}"
+        raise ContractError(msg)
     elif capacity is not None:
-        return LiftCapacity(capacity=capacity, cabin=None, basis=CapacityBasis.SET)
+        return capacity
     elif capacity is None:
-        return _estimate(lift_type=lift_type, occupancy=occupancy, rules=rules)
+        return default_capacity(lift_type=lift_type)
     else:
         assert_never(capacity)
+
+
+def whole_spacing(*, capacity: float, persons: int, speed: float) -> float:
+    """The spacing d = v 3600 n / Q at which carriers of n persons at the line speed v carry Q, whole metres, halves up.
+
+    Args:
+        capacity: The capacity Q, persons per hour.
+        persons: The persons per carrier n.
+        speed: The line speed v along the rope, m/s.
+
+    Raises:
+        ContractError: A capacity so large that its carriers would follow each other closer than half a metre.
+    """
+    d = float(math.floor(speed * SECONDS_PER_HOUR * persons / capacity + 0.5))
+    spaced = d >= 1.0
+    if spaced:
+        return d
+    elif not spaced:
+        msg = f"a capacity of {capacity} p/h spaces carriers of {persons} persons at {speed} m/s under half a metre"
+        raise ContractError(msg)
+    else:
+        assert_never(spaced)
+
+
+def carrier_spacing(*, lift_type: LiftType, capacity: float, seats: int | None) -> float | None:
+    """The distance between two carriers along the rope, at which the lift's carriers carry its capacity, whole metres.
+
+    An aerial tram shuttles two cabins and has none.
+
+    Args:
+        lift_type: The lift type.
+        capacity: The capacity, persons per hour.
+        seats: A chairlift's published or set seats per chair, or None.
+
+    Returns:
+        The spacing in metres, None for a shuttle.
+    """
+    shuttles = lift_type in SHUTTLES
+    if shuttles:
+        return None
+    elif not shuttles:
+        n = carriers(lift_type=lift_type, seats=seats)
+        return whole_spacing(capacity=capacity, persons=n, speed=LINE_SPEED_M_S[lift_type])
+    else:
+        assert_never(shuttles)
+
+
+def carrier_headway(*, lift_type: LiftType, spacing: float | None) -> float | None:
+    """The time between two carriers passing one point of the rope, s: the spacing over the line speed; none shuttles.
+
+    Args:
+        lift_type: The lift type.
+        spacing: The carrier spacing along the rope, m, None for a shuttle.
+    """
+    if spacing is None:
+        return None
+    elif isinstance(spacing, float):
+        return spacing / LINE_SPEED_M_S[lift_type]
+    else:
+        assert_never(spacing)
+
+
+def held_carriers(*, lift_type: LiftType, capacity: float, persons: int, spacing: float | None) -> None:
+    """Hold a lift's capacity, persons, spacing and line speed to one another, so its details never drift apart.
+
+    A circulating lift's spacing is the whole metres its capacity, persons and line speed give; a shuttle has none.
+
+    Args:
+        lift_type: The lift type.
+        capacity: The capacity it shows, persons per hour.
+        persons: The persons per carrier it shows.
+        spacing: The spacing it shows, m, None for a shuttle.
+
+    Raises:
+        ContractError: They drifted apart.
+    """
+    shuttles = lift_type in SHUTTLES
+    if shuttles:
+        held = spacing is None
+    elif not shuttles:
+        held = spacing == whole_spacing(capacity=capacity, persons=persons, speed=LINE_SPEED_M_S[lift_type])
+    else:
+        assert_never(shuttles)
+    if not held:
+        msg = f"a {lift_type} of {capacity} p/h and {persons} persons per carrier shows its carriers {spacing} m apart"
+        raise ContractError(msg)
+    elif held:
+        return
+    else:
+        assert_never(held)

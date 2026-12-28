@@ -16,13 +16,22 @@ import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from itertools import pairwise
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, TypedDict, assert_never, cast
 
 import mapbox_vector_tile
 import numpy as np
 import requests
+from build_landscape import (
+    cell_of,
+    collect,
+    coverage_cells,
+    extract_cells,
+    report_lines,
+    uncovered,
+    window_cells,
+    write_landscape,
+)
 from build_places import (
     EXTRACTS,
     PlaceLayer,
@@ -34,6 +43,7 @@ from build_places import (
     poly_file,
     read_poly,
 )
+from clip import LINE_MIN_POINTS, Point, clip
 from huggingface_hub import HfApi
 from numpy.typing import NDArray
 from pmtiles.reader import MmapSource, all_tiles
@@ -42,7 +52,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import cKDTree
 from sets import HF_DIR, ROOT, inside, report
 
-from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, importable, validate
+from skicore.areas import LIFT_FIELDS, NUMBER_FIELDS, RUN_FIELDS, AreaData, base_id, operating, validate
 from skicore.constants import (
     BUILD_FRAGMENTED_MAX,
     BUILD_LIFT_LENGTH_MIN,
@@ -52,11 +62,11 @@ from skicore.constants import (
     RETRIES,
     RETRY_BACKOFF_S,
     STITCH_TOL_M,
-    UNASSIGNED_CELL_DEG,
     UNASSIGNED_ID_PREFIX,
 )
 from skicore.geo import F64, frame_for, pair_distance
 from skicore.jsonvalue import Json, json_arr, json_num, json_nums, json_obj, json_rows, json_str, load_json
+from skicore.landscape import cell_key as grid_key
 from skicore.loading import lift_stations
 from skicore.places import sphere_xyz
 from skicore.polyline import points_to_polyline
@@ -72,9 +82,7 @@ AF_HEADERS = {"Origin": "https://explorer.alpinfans.com"}  # alpinfans answers C
 ZOOM = 14
 REQUEST_TIMEOUT_S: Final = 60.0  # CHOICE architecture: one alpinfans or HF read, or a HEAD before a download
 CHUNK_BYTES: Final = 1 << 20  # CHOICE architecture: the chunk a streamed download writes at once
-LINE_MIN_POINTS: Final = 2  # a line needs two distinct positions
 Box = tuple[float, float, float, float]  # w, s, e, n
-Point = tuple[float, float]
 # The dataset card; a backslash joins source lines, so every sentence of the published card is one physical line.
 CARD = """---
 license: odbl
@@ -88,10 +96,11 @@ tags:
 
 # alpinfans ski areas (Alps)
 
-The alpinfans data plus the extracted OpenStreetMap place names: the lift and run lines of every alpinfans ski area \
-inside the EuroDEM Alps coverage, and the named terrain points around it, one GeoJSON per area, for the Ski Resort \
-Designer v2. Built from the alpinfans skimap tiles, data version {version}, and the Geofabrik OpenStreetMap extracts \
-{extracts}, built {built} UTC.
+The alpinfans data plus the extracted OpenStreetMap place names and landscape: the lift and run lines of every \
+alpinfans ski area inside the EuroDEM Alps coverage, the named terrain points around it, one GeoJSON per area, and \
+the forest and standing water around them, one file per grid cell, for the Ski Resort Designer v2. \
+Built from the alpinfans skimap tiles, data version {version}, and the Geofabrik OpenStreetMap extracts {extracts}, \
+built {built} UTC.
 
 - `index.json`: `[id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km]` per area with a name and an operating \
 lift or confirmed downhill piste the Ski Resort Designer designs with, by downhill km.
@@ -101,13 +110,18 @@ the tiles omit one, and its `places`: \
 OpenStreetMap \
 inside the area's bounding box plus 0.05°, with its EuroDEM elevation.
 - `unassigned.json` and `unassigned/<cell>.geojson`: lifts and runs that belong to no area, by grid cell.
+- `landscape.json` and `landscape/<cell>.json`: `[cell, [w, s, e, n]]` per quarter-degree cell of the EuroDEM \
+coverage (a cell of open sea holds an empty forest and no water), and per cell `{{cell, bbox, forest, water}}`: \
+`forest` the OpenStreetMap forest and wood (`landuse=forest`, `natural=wood`) and `water` its standing water \
+(`natural=water` as a lake, reservoir or pond, or of unpublished kind), each as a base64, zlib-deflated bit mask of \
+one arc second, rows north to south, bits most significant first.
 
 An area holds every feature alpinfans assigns it, plus every unassigned operating lift and confirmed downhill piste of \
 its real network: one whose end lies within the learned merge distance of a run line or lift station of the area, \
 directly or through other such features. A feature that joins nothing stays unassigned.
 
-Attribution: data © OpenStreetMap contributors, via OpenSkiMap and alpinfans and, for the places, via Geofabrik, \
-under the ODbL; elevations © EuroGeographics (EuroDEM).
+Attribution: data © OpenStreetMap contributors, via OpenSkiMap and alpinfans and, for the places and the landscape, \
+via Geofabrik, under the ODbL; elevations © EuroGeographics (EuroDEM).
 """
 
 # The pmtiles reader is unannotated: a memory-mapped byte reader, and every tile as ((z, x, y), gzipped bytes).
@@ -219,84 +233,6 @@ def download(*, url: str, path: Path) -> None:
 
 
 # --- tiles -> clipped pieces ---------------------------------------------------------------------------------------
-
-
-def _segment(*, x0: float, y0: float, x1: float, y1: float, ext: float) -> tuple[float, float] | None:
-    """The parameter interval of a segment inside the box [0, ext]^2 (Liang-Barsky).
-
-    Returns:
-        The interval (t0, t1), or None when the segment misses the box.
-    """
-    dx, dy = x1 - x0, y1 - y0
-    span: tuple[float, float] | None = (0.0, 1.0)
-    for p, q in ((-dx, x0), (dx, ext - x0), (-dy, y0), (dy, ext - y0)):
-        span = _narrowed(span=span, p=p, q=q)
-    return span
-
-
-def _narrowed(*, span: tuple[float, float] | None, p: float, q: float) -> tuple[float, float] | None:
-    """One Liang-Barsky boundary applied to the interval; None once the segment misses the box, and from then on."""
-    if span is None or (p == 0 and q < 0):
-        return None
-    elif p == 0:
-        return span
-    elif p < 0:
-        return _nonempty(t0=max(span[0], q / p), t1=span[1])
-    elif p > 0:
-        return _nonempty(t0=span[0], t1=min(span[1], q / p))
-    else:
-        msg = f"unreachable: a direction {p} is zero, negative or positive"
-        raise ValueError(msg)
-
-
-def _nonempty(*, t0: float, t1: float) -> tuple[float, float] | None:
-    """The interval, None when it is empty."""
-    if t0 > t1:
-        return None
-    elif not t0 > t1:
-        return t0, t1
-    else:
-        msg = "unreachable: an interval is empty or not"
-        raise ValueError(msg)
-
-
-def _clip(*, pts: list[Point], ext: float) -> list[list[Point]]:
-    """Clip a polyline in tile units to the exact tile box [0, ext]^2.
-
-    Every piece is closed where the line leaves the box; the pieces too short to be a line are dropped at the end.
-    """
-    out: list[list[Point]] = []
-    cur: list[Point] = []
-    for (x0, y0), (x1, y1) in pairwise(pts):
-        span = _segment(x0=x0, y0=y0, x1=x1, y1=y1, ext=ext)
-        if span is None:
-            out.append(cur)
-            cur = []
-        elif isinstance(span, tuple):
-            t0, t1 = span
-            a = (x0 + t0 * (x1 - x0), y0 + t0 * (y1 - y0))
-            b = (x0 + t1 * (x1 - x0), y0 + t1 * (y1 - y0))
-            starts = not cur or cur[-1] != a
-            if starts:
-                out.append(cur)
-                cur = [a]
-            elif not starts:
-                pass  # the segment continues the piece where the last one ended
-            else:
-                assert_never(starts)
-            cur.append(b)
-            leaves = t1 < 1.0
-            if leaves:
-                out.append(cur)
-                cur = []
-            elif not leaves:
-                pass  # the line goes on inside the box
-            else:
-                assert_never(leaves)
-        else:
-            assert_never(span)
-    out.append(cur)
-    return [c for c in out if len(set(c)) >= LINE_MIN_POINTS]
 
 
 def _to_lonlat(*, line: list[Point], x: int, y: int, ext: float) -> list[Point]:
@@ -433,7 +369,7 @@ def _tile_features(
                     msg = "unreachable: the condition holds or not"
                     raise ValueError(msg)
                 feats[key].pieces.extend(
-                    _to_lonlat(line=piece, x=x, y=y, ext=ext) for line in lines for piece in _clip(pts=line, ext=ext)
+                    _to_lonlat(line=piece, x=x, y=y, ext=ext) for line in lines for piece in clip(pts=line, ext=ext)
                 )
             else:
                 assert_never(lines)
@@ -713,7 +649,7 @@ def cell_key(*, lonlat: list[float]) -> str:
     Args:
         lonlat: The position [lon, lat].
     """
-    return f"{math.floor(lonlat[0] / UNASSIGNED_CELL_DEG)}_{math.floor(lonlat[1] / UNASSIGNED_CELL_DEG)}"
+    return grid_key(cell=cell_of(lon=lonlat[0], lat=lonlat[1]))
 
 
 def first_point(*, feature: GeoFeature) -> list[float]:
@@ -827,7 +763,7 @@ def _network_part(*, feature: GeoFeature) -> tuple[F64, F64, bool] | None:
     """A feature's ends, reach and whether it is a run, where the planner designs with it; None for any other."""
     doc = {"type": "FeatureCollection", "id": "f", "name": "", "bbox": list(extent(features=[feature])), "places": []}
     doc["features"] = [feature]
-    a = importable(area=validate(geojson=load_json(text=json.dumps(doc))))
+    a = operating(area=validate(geojson=load_json(text=json.dumps(doc))))
     if a.runs:
         line = a.runs[0].lonlat
         return line[[0, -1]], line, True
@@ -1016,7 +952,7 @@ def searchable(*, area: AreaData) -> bool:
     Returns:
         Whether the index lists it.
     """
-    used = importable(area=area)
+    used = operating(area=area)
     return bool(area.name.strip()) and bool(used.lifts or used.runs)
 
 
@@ -1116,7 +1052,7 @@ def upload() -> None:
             repo_id=HF_AREAS_REPO,
             repo_type="dataset",
             folder_path=str(HF_DIR),
-            delete_patterns=["areas/**", "unassigned/**"],
+            delete_patterns=["areas/**", "unassigned/**", "landscape/**"],
             commit_message="Rebuild from the alpinfans skimap tiles",
         )
     else:
@@ -1289,11 +1225,12 @@ def _build_version(*, version: str) -> None:
     layer = _place_layer(cover=cover)
     PASSED.unlink(missing_ok=True)
     b = network_build(feats=feats, meta=meta, cover=cover)
-    for stale in (d for d in ("areas", "unassigned") if (HF_DIR / d).exists()):
+    for stale in (d for d in ("areas", "unassigned", "landscape") if (HF_DIR / d).exists()):
         shutil.rmtree(HF_DIR / stale)  # this build's own output, rewritten completely
     HF_DIR.mkdir(parents=True, exist_ok=True)
     w = _write_areas(b=b, meta=meta, near=near, cover=cover, layer=layer)
     cells = _write_cells(b=b)
+    landscape(index=w.index, rings=layer.rings)
     built = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     (HF_DIR / "index.json").write_text(json.dumps(w.index, ensure_ascii=False, separators=(",", ":")))
     (HF_DIR / "unassigned.json").write_text(json.dumps(cells, separators=(",", ":")))
@@ -1334,6 +1271,55 @@ def _place_layer(*, cover: Box) -> PlaceLayer:
         return layer
     else:
         msg = "unreachable: some extract is missing or none is"
+        raise ValueError(msg)
+
+
+def landscape(*, index: list[list[Json]], rings: list[F64]) -> None:
+    """Write the landscape cell of every cell of the terrain's coverage, and report them.
+
+    Args:
+        index: The index rows, [id, name, cc, lng, lat, [w, s, e, n], nLifts, downhill_km].
+        rings: The outer rings of the extracts' polygons.
+
+    Raises:
+        SystemExit: A cell holds land beyond the extracts, whose landscape it would then miss.
+    """
+    boxes = {json_str(value=r[0], where="index id"): json_nums(value=r[5], where="index bbox") for r in index}
+    wanted = coverage_cells()
+    beyond = uncovered(cells=wanted, rings=rings)
+    if beyond:
+        msg = f"landscape cells {beyond} hold land beyond the OpenStreetMap extracts {list(EXTRACTS)}"
+        raise SystemExit(msg)
+    elif not beyond:
+        jobs = [
+            (
+                extract_file(folder=OSM_DIR, region=r),
+                extract_cells(rings=read_poly(path=poly_file(folder=OSM_DIR, region=r)), wanted=wanted),
+            )
+            for r in EXTRACTS
+        ]
+        land = collect(jobs=jobs, wanted=wanted, done=lambda name: report(line=f"landscape: {name} read"))
+        reports = write_landscape(land=land, out=HF_DIR)
+        votes: defaultdict[tuple[int, int], Counter[str]] = defaultdict(Counter)
+        for r in index:
+            for c in window_cells(boxes=[boxes[json_str(value=r[0], where="index id")]]):
+                votes[c][json_str(value=r[2], where="index cc")] += 1
+        country = {c: _majority(votes=votes[c]) for c in wanted}
+        for line in report_lines(reports=reports, country=country, stats=land.stats):
+            report(line=line)
+    else:
+        msg = "unreachable: some cell reaches beyond the extracts or none does"
+        raise ValueError(msg)
+
+
+def _majority(*, votes: Counter[str]) -> str:
+    """The country most resorts touching a cell lie in, first by code on a tie; a cell no resort touches has none."""
+    if not votes:
+        return "no resort"
+    elif votes:
+        return min(votes, key=lambda cc: (-votes[cc], cc))
+    else:
+        msg = "unreachable: a cell has votes or none"
         raise ValueError(msg)
 
 

@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 from backtest import (
     half_split,
-    hidden_capacity_json,
     kept_area_json,
     main,
     matched,
@@ -26,7 +25,7 @@ from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAI
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_obj, load_json
 from skicore.loading import run_identity
-from skicore.rules import load_rules
+from skicore.rules import Rules, load_rules
 
 
 @pytest.mark.slow
@@ -63,22 +62,17 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
 @pytest.mark.parametrize(
     ("path", "value"),
     [
-        (("calibration", "grid_route_m", "value"), 0),
-        (("calibration", "grade_over_w", "value"), 0),
+        (("calibration", "learn_resample_m", "value"), 0),
+        (("calibration", "grade_flat", "value"), 0),  # it standardises the grade terms
         (("calibration", "corridor_max_m", "value"), 100),  # below the corridor minimum
-        (("calibration", "escalation_count", "value"), 2.5),
+        (("calibration", "sketch_max_m", "value"), 0),
         (("calibration", "ext_run_gap_m", "value"), 0),
         (("commonness", "run_per_lift_m"), 0),
         (("commonness", "joint", "chairlift", "length"), [1000.0, 2000.0]),  # one vertical per length
         (("commonness", "joint", "gondola"), {"length": [900.0, 1800.0], "vertical": [300.0, 600.0]}),  # not its n
         (("runs", "blue", "cap100"), 10.0),
         (("runs", "blue", "cross_max"), 13.5),
-        (("lifts", "gondola", "capacity", "p10"), 9000),
         (("lifts", "gondola", "share"), -0.1),
-        (("lifts", "chairlift", "interval", "headway_s"), 0),
-        (("lifts", "gondola", "interval", "per_person_s"), -0.5),
-        (("lifts", "gondola", "interval"), None),
-        (("lifts", "funicular", "interval"), {"headway_s": 5.0, "per_person_s": 0.5, "n": 3, "objective": "x"}),
         (("classify300",), [30.1, 30.1]),
         (("meta", "n_resorts"), 59),
         (("meta", "built_utc"), 20261221),
@@ -122,30 +116,20 @@ def test_a_ranking_tail_tied_between_its_tail_and_extreme_percentile_is_a_contra
         )
 
 
-def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity() -> None:
+def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity(rules: Rules) -> None:
     """Regression: features were kept by plain source id, which is not unique, so a hidden twin could stay loaded."""
     full = load_area(name="hochzeiger")
-    a = importable(area=validate(geojson=full))
+    a = importable(area=validate(geojson=full), merge_m=rules.hubs.merge_m)
     keep, hide, _ = half_split(a=a)
     kept = json_arr(
         value=json_obj(value=kept_area_json(keep=keep, hide=hide, full=full), where="kept")["features"],
         where="features",
     )
-    reread = importable(area=validate(geojson={**full, "features": kept}))
+    reread = importable(area=validate(geojson={**full, "features": kept}), merge_m=rules.hubs.merge_m)
     assert len(reread.lifts) == len(keep.lifts)
     assert len(reread.runs) == len(keep.runs)
     assert hide.lifts
     assert hide.runs
-
-
-def test_the_capacity_protocol_hides_every_published_capacity_and_nothing_else() -> None:
-    full = load_area(name="hochzeiger")
-    shown = validate(geojson=full)
-    hidden = validate(geojson=hidden_capacity_json(full=full, where="hochzeiger"))
-    assert any(x.capacity > 0 for x in shown.lifts)
-    assert all(x.capacity == 0 for x in hidden.lifts)
-    assert [(x.source_id, x.occupancy) for x in hidden.lifts] == [(x.source_id, x.occupancy) for x in shown.lifts]
-    assert len(hidden.runs) == len(shown.runs)
 
 
 def test_one_generated_top_recovers_at_most_one_hidden_top() -> None:

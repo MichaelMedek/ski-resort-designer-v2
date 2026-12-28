@@ -7,8 +7,8 @@ import { loadPyodide } from "../vendor/pyodide/pyodide.mjs";
 import { WITH_BUFFER } from "./protocol.mjs";
 import { checkedVendored, fetchWithRetry } from "./hf.mjs";
 import { lookup } from "./planner.mjs";
-import { ASSUMED_DEVICE_GIB, admittedPool, createJobGate, runBatch } from "./pool.mjs";
-import { messageOf, unreachable } from "./strict.mjs";
+import { admittedPool, createJobGate, deviceGib, runBatch } from "./pool.mjs";
+import { defined, messageOf, unreachable } from "./strict.mjs";
 
 const VENDOR = new URL("../vendor/", import.meta.url);
 const RULES = new URL("../rules.json", import.meta.url);
@@ -111,7 +111,7 @@ const jobGate = createJobGate();
  * @typedef {{url: string, bytes: Uint8Array<ArrayBuffer>, contentType: string}} RuntimeFile
  */
 /**
- * The runtime files the planner downloaded, held in memory for the route workers it starts: the app stores nothing persistently and downloads no file twice, so a route worker boots from these bytes, never from the network. A route worker's own list holds the files it was handed.
+ * The runtime files the planner downloaded, held in memory for the route workers it starts: the app keeps no download persistently and downloads no file twice, so a route worker boots from these bytes, never from the network. A route worker's own list holds the files it was handed.
  * @type {RuntimeFile[]}
  */
 const runtimeFiles = [];
@@ -131,15 +131,12 @@ const handover = Promise.withResolvers();
  */
 const runtimeFile = async (url, onBytes, onSlow) => {
   if (IS_ROUTE_WORKER) {
-    const file = runtimeFiles.find((held) => held.url === url);
-    if (file === undefined) {
-      throw new Error(`the planner handed the route worker no runtime file ${url}`);
-    } else if (file !== undefined) {
-      onBytes(file.bytes.byteLength);
-      return file;
-    } else {
-      throw unreachable(file);
-    }
+    const file = defined(
+      runtimeFiles.find((held) => held.url === url),
+      `the planner handed the route worker no runtime file ${url}`,
+    );
+    onBytes(file.bytes.byteLength);
+    return file;
   } else if (IS_PLANNER) {
     const { bytes, contentType } = await fetchWithRetry({ url, range: null, onBytes, onSlow });
     if (contentType === null) {
@@ -488,15 +485,9 @@ const sendTo = (member, { method, args, buf }, onReply) => {
  * @returns {(reply: MemberReply) => void} the receiver of its reply
  */
 const answered = (member, id) => {
-  const done = member.pending.get(id);
-  if (done === undefined) {
-    throw new Error(`a route worker answered the unknown request ${String(id)}`);
-  } else if (done !== undefined) {
-    member.pending.delete(id);
-    return done;
-  } else {
-    throw unreachable(done);
-  }
+  const done = defined(member.pending.get(id), `a route worker answered the unknown request ${String(id)}`);
+  member.pending.delete(id);
+  return done;
 };
 
 /**
@@ -560,22 +551,6 @@ const createMember = (bootArgs) => {
 };
 
 /**
- * The device memory the browser reports in GiB, or the assumed device where it reports none.
- * @returns {number} the device memory in GiB
- */
-const deviceGib = () => {
-  if (!("deviceMemory" in navigator)) {
-    return ASSUMED_DEVICE_GIB;
-  } else if (typeof navigator.deviceMemory !== "number") {
-    throw new TypeError(`navigator.deviceMemory is ${String(navigator.deviceMemory)}, no number`);
-  } else if (typeof navigator.deviceMemory === "number") {
-    return navigator.deviceMemory;
-  } else {
-    throw new Error("unreachable: the browser reports a device memory, none, or no number");
-  }
-};
-
-/**
  * The route pool the memory budget admits on this device with new terrain of the given bytes.
  * @param {readonly PoolMember[]} members - the running route workers
  * @param {number} windowBytes - the bytes of the new terrain, 0 without any
@@ -584,7 +559,7 @@ const deviceGib = () => {
 const admitted = (members, windowBytes) =>
   admittedPool({
     cores: navigator.hardwareConcurrency,
-    memoryGib: deviceGib(),
+    memoryGib: deviceGib(navigator),
     heaps: members.map((member) => member.heapBytes),
     windowBytes,
   });

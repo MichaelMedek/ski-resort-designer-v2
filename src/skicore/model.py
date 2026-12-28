@@ -8,8 +8,9 @@ from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
+from skicore.constants import CHAIR_SEATS
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for
+from skicore.geo import F64, Arr, frame_for
 from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass
 from skicore.polyline import points_to_polyline
 
@@ -48,14 +49,42 @@ class Source:
     line: F64  # (n, 2) lon, lat: a run's imported line, a lift's two stations bottom first
 
 
-def source_id_of(*, source: Source | None) -> str | None:
-    """The alpinfans id of a real object's source; None for an object that has none."""
-    if source is None:
+def source_id_of(*, sources: tuple[Source, ...]) -> str | None:
+    """The alpinfans id of a real object's first source, in skiing order; None for an object that has none."""
+    real = bool(sources)
+    if real:
+        return sources[0].id
+    elif not real:
         return None
-    elif isinstance(source, Source):
-        return source.id
     else:
-        assert_never(source)
+        assert_never(real)
+
+
+def _along(*, at: F64, mapped: F64, tol: tuple[float, float, float], chain: Arr) -> bool:
+    """Whether a line runs along a mapped line in order, its carried stretches beyond the mapped ends, both in metres.
+
+    Args:
+        at: The line's vertices.
+        mapped: The mapped line.
+        tol: The same-object tolerance, the tolerance of an end and that of a chain vertex between them, m.
+        chain: Per vertex between the ends whether it holds a chain node.
+    """
+    same, end_tol, node_tol = tol
+    on_gap, on_arc = points_to_polyline(points_xy=at[1:-1], line_xy=mapped)
+    carried_gap, _ = points_to_polyline(points_xy=at[1:-1], line_xy=np.vstack((at[0], mapped, at[-1])))
+    end_gap, _ = points_to_polyline(points_xy=at[[0, -1]], line_xy=mapped)
+    on = on_gap <= same
+    along = on_arc[on]
+    # In order along the mapped line within the same-object tolerance, so carried vertices that all project onto a
+    # mapped end jitter by less than it.
+    ordered = bool(np.all(np.maximum.accumulate(along) - along <= same))
+    # A carried stretch lies beyond a mapped end: before the first vertex on the mapped line or after the last.
+    seen = np.cumsum(on)
+    beyond = (seen == 0) | ((seen == int(np.sum(on))) & ~on)
+    # A meeting leads a line through a node beside it, which moves that chain vertex alone off the mapped line.
+    met = chain & (on_gap <= node_tol)
+    inner = bool(np.all(on | met | (beyond & (carried_gap <= end_tol)))) and ordered
+    return inner and bool(np.all(end_gap <= end_tol))
 
 
 @dataclass(frozen=True, eq=False)
@@ -65,7 +94,7 @@ class Slope:
     id: str
     name: str | None  # None: the generated name applies
     placeholder: bool  # whether the name is a placeholder that waits for the place rule; a set name never is one
-    source: Source | None  # None: drawn or proposed, not real
+    sources: tuple[Source, ...]  # one per feature it was imported from, in skiing order; empty: drawn or proposed
     nodes: tuple[str, ...]
     breaks: tuple[int, ...]
     coords: F64  # (n, 3) lon, lat, z
@@ -100,41 +129,46 @@ class Slope:
 
     @property
     def source_id(self) -> str | None:
-        """The alpinfans id of a real slope; None for a drawn or proposed one."""
-        return source_id_of(source=self.source)
+        """The alpinfans id of a real slope's first part; None for a drawn or proposed one."""
+        return source_id_of(sources=self.sources)
 
-    def on_mapped_line(self, *, tol: float, end_tol: float) -> bool:
+    def on_mapped_line(self, *, tol: float, end_tol: float, node_tol: float) -> bool:
         """Whether the slope is real and runs along the mapped line it was imported with, in order.
 
-        Every inner vertex lies within the same-object tolerance of the mapped line, in order along it, and each end
-        within the end tolerance, as the import clusters ends onto shared nodes. Only such a slope is skied and built as
-        mapped; an edit that re-routes a real slope's line keeps its source but not this.
+        The mapped line of a slope joined at pass-through nodes is its parts' mapped lines in skiing order. Each end
+        lies within the end tolerance of the mapped line; every inner vertex on the mapped line lies within the
+        same-object tolerance of it, in order along it, a chain vertex a meeting led off it within the node tolerance,
+        and the rest, the stretches the import carries on to a station beyond the first and the last of those, within
+        the end tolerance of the mapped line carried straight on to the two ends; an edit that re-routes a real slope
+        keeps its sources but not this.
 
         Args:
             tol: The same-object tolerance, m.
-            end_tol: The tolerance of an end, m: the merge distance it is clustered within plus the same-object one.
+            end_tol: The tolerance of an end, m: the link distance it is carried within plus the same-object one.
+            node_tol: The tolerance of a chain vertex between the ends, m.
         """
-        if self.source is None:
+        real = bool(self.sources)
+        if not real:
             return False
-        elif isinstance(self.source, Source):
-            frame = frame_for(lonlat=self.source.line)
-            gap, arc = points_to_polyline(
-                points_xy=frame.xy_of(lonlat=self.coords[:, :2]), line_xy=frame.xy_of(lonlat=self.source.line)
+        elif real:
+            line = np.vstack([s.line for s in self.sources])
+            frame = frame_for(lonlat=line)
+            chain = np.zeros(len(self.coords), dtype=np.bool_)
+            chain[list(self.breaks)] = True
+            return _along(
+                at=frame.xy_of(lonlat=self.coords[:, :2]),
+                mapped=frame.xy_of(lonlat=line),
+                tol=(tol, end_tol, node_tol),
+                chain=chain[1:-1],
             )
-            bound = np.full(gap.size, tol)
-            bound[[0, -1]] = end_tol
-            return bool(np.all(gap <= bound) and np.all(np.diff(arc[1:-1]) >= 0))
         else:
-            assert_never(self.source)
+            assert_never(real)
 
     def run_class(self, *, terrain: RunClass) -> RunClass:
         """The slope's class: its published or user-set difficulty where there is one, otherwise the terrain's.
 
         Args:
             terrain: The class its terrain gives.
-
-        Returns:
-            The class every width and route reads.
         """
         if self.difficulty is not None:
             return self.difficulty
@@ -146,40 +180,65 @@ class Slope:
 
 @dataclass(frozen=True)
 class Lift:
-    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and occupancy.
+    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and seats.
 
-    A published capacity or occupancy, or a set capacity, holds until an edit changes the lift's geometry or type.
+    A published or set capacity holds until an edit changes the lift's geometry or type, and a chairlift's published or
+    set seats and a set riding down until an edit changes its type.
     """
 
     id: str
     name: str | None  # None: the generated name applies
     placeholder: bool  # whether the name is a placeholder that waits for the place rule; a set name never is one
-    source: Source | None  # None: placed or proposed, not real
+    sources: tuple[Source, ...]  # the one feature it was imported from; empty: placed or proposed
     lift_type: LiftType
     bottom: str
     top: str
-    capacity: float | None  # published or set by the user, pph; None: estimated from its carriers
-    occupancy: float | None  # published persons per carrier; None: the type's median
+    capacity: float | None  # published or set by the user, pph; None: its type's default, a tram's from its ride
+    seats: int | None  # a chairlift's published or set seats per chair; None: its type's carrier size
+    rides_down: (
+        bool  # whether riders also ride it down: as the import's or a lasso tool's way-back check or Edit set it
+    )
+
+    def __post_init__(self) -> None:
+        """Check the identity and the seats: a real lift is imported from one feature, and only a chairlift seats."""
+        single = len(self.sources) <= 1
+        seated = self.seats is None or (self.lift_type == LiftType.CHAIRLIFT and self.seats in CHAIR_SEATS)
+        if not single:
+            msg = f"lift {self.id}: {len(self.sources)} sources, a lift is imported from one feature"
+            raise ContractError(msg)
+        elif not seated:
+            msg = (
+                f"lift {self.id}: a {self.lift_type} seats no {self.seats}; only a chairlift seats one of {CHAIR_SEATS}"
+            )
+            raise ContractError(msg)
+        elif seated:
+            return
+        else:
+            assert_never(seated)
 
     @property
     def origin(self) -> LiftOrigin:
         """REAL for an imported lift, which has a source; PLACED for every lift the user placed or accepted."""
-        if self.source is None:
+        real = bool(self.sources)
+        if not real:
             return LiftOrigin.PLACED
-        elif isinstance(self.source, Source):
+        elif real:
             return LiftOrigin.REAL
         else:
-            assert_never(self.source)
+            assert_never(real)
 
     @property
     def source_id(self) -> str | None:
         """The alpinfans id of a real lift; None for a placed or proposed one."""
-        return source_id_of(source=self.source)
+        return source_id_of(sources=self.sources)
 
 
 @dataclass(frozen=True, eq=False)
 class Deleted:
-    """A real object the user deleted: its source with the imported geometry, so it stays deleted after an id change."""
+    """A source of a real object the user deleted, with its imported line, so it stays deleted after an id change.
+
+    A deleted slope joined at pass-through nodes leaves one per part.
+    """
 
     kind: Kind  # slope or lift: only objects of one kind can match
     source: Source
@@ -227,9 +286,6 @@ def stretch_of(*, coords: F64, base: F64) -> bool:
     Args:
         coords: The line, one row per vertex.
         base: The line it may be a stretch of, with the same columns.
-
-    Returns:
-        Whether some run of consecutive rows of base equals coords exactly.
     """
     starts = np.flatnonzero(np.all(base == coords[0], axis=1))
     return any(
@@ -243,6 +299,17 @@ def frozen_map(*, d: dict[K, V]) -> Mapping[K, V]:
     Every derivation then visits the objects in the same order.
     """
     return MappingProxyType(dict(sorted(d.items())))
+
+
+def successor(*, ref: str, renames: Mapping[str, str]) -> str:
+    """The node a reference names once nodes are replaced: the node that replaced it, else itself."""
+    replaced = ref in renames
+    if replaced:
+        return renames[ref]
+    elif not replaced:
+        return ref
+    else:
+        assert_never(replaced)
 
 
 def empty_model(*, alpinfans_version: str) -> Model:
@@ -302,40 +369,29 @@ class Builder:
         return self._next(kind=Kind.LIFT)
 
     def remove_slope(self, *, slope_id: str) -> None:
-        """Remove a slope; a real one is remembered as deleted, so it stays deleted after a reload."""
+        """Remove a slope; a real one is remembered as deleted by every source, so it stays deleted after a reload."""
         s = self.slopes.pop(slope_id)
-        if s.source is not None:
-            self.deleted.append(Deleted(kind=Kind.SLOPE, source=s.source))
-        elif s.source is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(s.source)
+        self.deleted.extend(Deleted(kind=Kind.SLOPE, source=x) for x in s.sources)
 
     def remove_lift(self, *, lift_id: str) -> None:
-        """Remove a lift; a real one is remembered as deleted, so it stays deleted after a reload."""
+        """Remove a lift; a real one is remembered as deleted by its source, so it stays deleted after a reload."""
         lift = self.lifts.pop(lift_id)
-        if lift.source is not None:
-            self.deleted.append(Deleted(kind=Kind.LIFT, source=lift.source))
-        elif lift.source is None:
-            pass  # the other case leaves everything as it is
-        else:
-            assert_never(lift.source)
+        self.deleted.extend(Deleted(kind=Kind.LIFT, source=x) for x in lift.sources)
 
     def done(self) -> Model:
         """Freeze the copy into a model without unreferenced nodes; an unknown node reference is a broken contract."""
         used = {n for s in self.slopes.values() for n in s.nodes} | {
             n for x in self.lifts.values() for n in (x.bottom, x.top)
         }
-        missing = used - set(self.nodes)
+        missing = used - self.nodes.keys()
         if missing:
             msg = f"model references unknown nodes {sorted(missing)[:5]}"
             raise ContractError(msg)
         elif not missing:
-            nodes = {k: v for k, v in self.nodes.items() if k in used}  # an unreferenced node is no node
             return Model(
                 alpinfans_version=self.alpinfans_version,
                 resort_ids=tuple(self.resort_ids),
-                nodes=frozen_map(d=nodes),
+                nodes=frozen_map(d={k: v for k, v in self.nodes.items() if k in used}),  # an unreferenced node is none
                 slopes=frozen_map(d=self.slopes),
                 lifts=frozen_map(d=self.lifts),
                 deleted=tuple(self.deleted),

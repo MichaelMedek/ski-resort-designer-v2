@@ -1,8 +1,9 @@
 # Copyright (c) 2026 Michael Medek
 """Project files: only primary facts, every derived quantity recomputed on load.
 
-The facts are geometry, sketches, names, types, stations, sources and deletions. A real object's source holds its id
-and imported line, by which it is re-matched to fresh data, never by id or by the geometry an edit gave it.
+The facts are geometry, sketches, names, types, stations, sources and deletions. A real object's sources hold, per
+feature it was imported from, its id and imported line, by which it is re-matched to fresh data, never by id or by the
+geometry an edit gave it.
 """
 
 import json
@@ -13,7 +14,7 @@ import numpy as np
 
 from skicore.areas import AreaData
 from skicore.capacity import published_valid
-from skicore.constants import PROJECT_FORMAT, PROJECT_VERSION
+from skicore.constants import CHAIR_SEATS, PROJECT_FORMAT, PROJECT_VERSION
 from skicore.errors import ContractError
 from skicore.geo import F64, pair_distance
 from skicore.jsonvalue import (
@@ -32,18 +33,38 @@ from skicore.jsonvalue import (
     json_strs,
     load_json,
 )
-from skicore.kinds import Kind, LiftType, RunClass
+from skicore.kinds import SHUTTLES, Kind, LiftType, RunClass
 from skicore.loading import match_sources, renamed, same_object_tol, source_lines, unique_features
-from skicore.model import ID_PREFIX, SLOPE_MIN_NODES, Deleted, Lift, Model, Node, Slope, Source, frozen_map
+from skicore.model import (
+    ID_PREFIX,
+    SLOPE_MIN_NODES,
+    Deleted,
+    Lift,
+    Model,
+    Node,
+    Slope,
+    Source,
+    frozen_map,
+)
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation
 
 TOP_KEYS = frozenset(
-    {"format", "version", "alpinfans_version", "resort_ids", "nodes", "slopes", "lifts", "deleted_sources", "counters"}
+    {
+        "format",
+        "version",
+        "alpinfans_version",
+        "resort_ids",
+        "nodes",
+        "slopes",
+        "lifts",
+        "deleted_sources",
+        "counters",
+    }
 )
 NODE_KEYS = frozenset({"lon", "lat", "z"})
-SLOPE_KEYS = frozenset({"name", "placeholder", "source", "nodes", "coords", "sketch", "difficulty"})
-LIFT_KEYS = frozenset({"name", "placeholder", "source", "type", "bottom", "top", "capacity", "occupancy"})
+SLOPE_KEYS = frozenset({"name", "placeholder", "sources", "nodes", "coords", "sketch", "difficulty"})
+LIFT_KEYS = frozenset({"name", "placeholder", "sources", "type", "bottom", "top", "capacity", "seats", "rides_down"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
 COUNTER_KEYS = frozenset(kind.value for kind in ID_PREFIX)
@@ -59,13 +80,8 @@ def _source_doc(*, source: Source) -> dict[str, object]:
     return {"id": source.id, "line": _rows(a=source.line)}
 
 
-def _opt_source_doc(*, source: Source | None) -> dict[str, object] | None:
-    if source is None:
-        return None
-    elif isinstance(source, Source):
-        return _source_doc(source=source)
-    else:
-        assert_never(source)
+def _sources_doc(*, sources: tuple[Source, ...]) -> list[dict[str, object]]:
+    return [_source_doc(source=x) for x in sources]
 
 
 def _opt_class_doc(*, difficulty: RunClass | None) -> str | None:
@@ -89,7 +105,7 @@ def save(*, model: Model) -> str:
             k: {
                 "name": s.name,
                 "placeholder": s.placeholder,
-                "source": _opt_source_doc(source=s.source),
+                "sources": _sources_doc(sources=s.sources),
                 "nodes": list(s.nodes),
                 "coords": _rows(a=s.coords),
                 "sketch": _rows(a=s.sketch),
@@ -101,12 +117,13 @@ def save(*, model: Model) -> str:
             k: {
                 "name": x.name,
                 "placeholder": x.placeholder,
-                "source": _opt_source_doc(source=x.source),
+                "sources": _sources_doc(sources=x.sources),
                 "type": x.lift_type.value,
                 "bottom": x.bottom,
                 "top": x.top,
                 "capacity": x.capacity,
-                "occupancy": x.occupancy,
+                "seats": x.seats,
+                "rides_down": x.rides_down,
             }
             for k, x in sorted(model.lifts.items())
         },
@@ -121,7 +138,7 @@ def _at(*, where: str) -> str:
 
 
 def _opt_published(*, v: Json, where: str) -> float | None:
-    """A published or set capacity or occupancy: null or a finite positive number."""
+    """A published or set capacity: null or a finite positive number."""
     if v is None:
         return None
     elif isinstance(v, JSON_VALUE):
@@ -131,7 +148,7 @@ def _opt_published(*, v: Json, where: str) -> float | None:
 
 
 def _published(*, v: Json, where: str) -> float:
-    """A published or set capacity or occupancy that is not null: a finite positive number."""
+    """A published or set capacity that is not null: a finite positive number."""
     value = json_num(value=v, where=_at(where=where))
     valid = published_valid(value=value)
     if not valid:
@@ -151,13 +168,9 @@ def _source(*, v: Json, where: str) -> Source:
     )
 
 
-def _opt_source(*, v: Json, where: str) -> Source | None:
-    if v is None:
-        return None
-    elif isinstance(v, JSON_VALUE):
-        return _source(v=v, where=where)
-    else:
-        assert_never(v)
+def _sources(*, v: Json, where: str) -> tuple[Source, ...]:
+    """A real object's sources, one per feature it was imported from; none for a drawn, placed or proposed one."""
+    return tuple(_source(v=e, where=f"{where}[{i}]") for i, e in enumerate(json_arr(value=v, where=_at(where=where))))
 
 
 def _slope(*, sid: str, raw: Json, nodes: dict[str, Node]) -> Slope:
@@ -200,7 +213,7 @@ def _chained_slope(*, sid: str, s: dict[str, Json], coords: F64, chain: list[str
         id=sid,
         name=json_opt_str(value=s["name"], where=_at(where=f"slopes.{sid}.name")),
         placeholder=json_bool(value=s["placeholder"], where=_at(where=f"slopes.{sid}.placeholder")),
-        source=_opt_source(v=s["source"], where=f"slopes.{sid}.source"),
+        sources=_sources(v=s["sources"], where=f"slopes.{sid}.sources"),
         nodes=tuple(chain),
         breaks=tuple(breaks),
         coords=coords,
@@ -228,18 +241,51 @@ def _lift(*, lid: str, raw: Json, nodes: dict[str, Node]) -> Lift:
 def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, top: str) -> Lift:
     """A stored lift of a known type between known stations."""
     where = _at(where=f"lifts.{lid}")
-    src = _opt_source(v=x["source"], where=f"lifts.{lid}.source")
+    sources = _sources(v=x["sources"], where=f"lifts.{lid}.sources")
+    capacity = _opt_published(v=x["capacity"], where=f"lifts.{lid}.capacity")
+    _no_tram_capacity(lift_type=LiftType(lift_type), capacity=capacity, where=where)
     return Lift(
         id=lid,
         name=json_opt_str(value=x["name"], where=f"{where}.name"),
         placeholder=json_bool(value=x["placeholder"], where=f"{where}.placeholder"),
-        source=src,
+        sources=sources,
         lift_type=LiftType(lift_type),
         bottom=bottom,
         top=top,
-        capacity=_opt_published(v=x["capacity"], where=f"lifts.{lid}.capacity"),
-        occupancy=_opt_published(v=x["occupancy"], where=f"lifts.{lid}.occupancy"),
+        capacity=capacity,
+        seats=_seats(v=x["seats"], lift_type=LiftType(lift_type), where=f"{where}.seats"),
+        rides_down=json_bool(value=x["rides_down"], where=f"{where}.rides_down"),
     )
+
+
+def _seats(*, v: Json, lift_type: LiftType, where: str) -> int | None:
+    """A chairlift's published or set seats: null, or one of the chair sizes on a chairlift; else a crash."""
+    if v is None:
+        return None
+    elif isinstance(v, JSON_VALUE):
+        value = json_num(value=v, where=where)
+        seated = lift_type == LiftType.CHAIRLIFT and value in CHAIR_SEATS
+        if seated:
+            return int(value)
+        elif not seated:
+            msg = f"{where}: a {lift_type} seats no {value}; only a chairlift seats one of {CHAIR_SEATS} or null"
+            raise ContractError(msg)
+        else:
+            assert_never(seated)
+    else:
+        assert_never(v)
+
+
+def _no_tram_capacity(*, lift_type: LiftType, capacity: float | None, where: str) -> None:
+    """An aerial tram, a real one too, stores no capacity: its capacity always follows from its length."""
+    on_tram = lift_type in SHUTTLES and capacity is not None
+    if on_tram:
+        msg = f"{where}: an aerial tram's capacity follows from its length, so it stores none"
+        raise ContractError(msg)
+    elif not on_tram:
+        return
+    else:
+        assert_never(on_tram)
 
 
 def parse(*, text: str) -> Model:
@@ -352,25 +398,13 @@ def stored_lines(*, model: Model) -> list[F64]:
     Each node is a one-point line; a lift adds its current station line, as a moved or placed lift has no imported one.
     """
     nodes = [np.asarray([[n.lon, n.lat]]) for n in model.nodes.values()]
-    slopes = [
-        line for s in model.slopes.values() for line in (s.coords[:, :2], s.sketch, *_source_line(source=s.source))
-    ]
+    slopes = [line for s in model.slopes.values() for line in (s.coords[:, :2], s.sketch, *(x.line for x in s.sources))]
     lifts = [
         line
         for x in model.lifts.values()
-        for line in (model.lonlats(ids=(x.bottom, x.top)), *_source_line(source=x.source))
+        for line in (model.lonlats(ids=(x.bottom, x.top)), *(src.line for src in x.sources))
     ]
     return [*nodes, *slopes, *lifts, *(d.source.line for d in model.deleted)]
-
-
-def _source_line(*, source: Source | None) -> list[F64]:
-    """A real object's imported line, none for a drawn or proposed one."""
-    if source is None:
-        return []
-    elif isinstance(source, Source):
-        return [source.line]
-    else:
-        assert_never(source)
 
 
 def check_heights(*, model: Model, window: DemWindow) -> None:
@@ -425,14 +459,15 @@ def check_ends(*, model: Model, rules: Rules) -> None:
 def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_version: str) -> Model:
     """Refresh the source ids of real objects, live and deleted, from the fresh data by their imported lines.
 
-    A one-to-one assignment per kind keeps neighbours and edit targets from taking an identity; an unmatched object
-    keeps its stored source, stays real and unmoved, and is never imported twice, as its feature's area is loaded.
+    A one-to-one assignment per kind keeps neighbours and edit targets from taking an identity, each source of a slope
+    joined at pass-through nodes matched on its own; an unmatched source stays as stored, its object real and unmoved,
+    and is never imported twice, as its feature's area is loaded.
     """
-    runs, lifts = unique_features(areas=areas)
+    runs, lifts = unique_features(areas=areas, merge_m=rules.hubs.merge_m)
     fresh = source_lines(runs=runs, lifts=lifts)
     real: dict[Kind, list[tuple[str, Source]]] = {
-        Kind.SLOPE: [(k, s.source) for k, s in stored.slopes.items() if s.source is not None],
-        Kind.LIFT: [(k, x.source) for k, x in stored.lifts.items() if x.source is not None],
+        Kind.SLOPE: [(k, src) for k, s in stored.slopes.items() for src in s.sources],
+        Kind.LIFT: [(k, src) for k, x in stored.lifts.items() for src in x.sources],
     }
     sources = {
         kind: [src for _, src in real[kind]] + [d.source for d in stored.deleted if d.kind == kind] for kind in KINDS
@@ -445,10 +480,13 @@ def rematch(*, stored: Model, areas: list[AreaData], rules: Rules, alpinfans_ver
         for kind in KINDS
     }
     # The live sources come first per kind, in the order of real, then the deleted ones in their stored order.
-    live = {kind: {k: next(current[kind]) for k, _ in real[kind]} for kind in KINDS}
+    live: dict[Kind, dict[str, list[Source]]] = {kind: {} for kind in KINDS}
+    for kind in KINDS:
+        for k, _ in real[kind]:
+            live[kind].setdefault(k, []).append(next(current[kind]))
     deleted = tuple(Deleted(kind=d.kind, source=next(current[d.kind])) for d in stored.deleted)
-    slopes = {**stored.slopes, **{k: replace(stored.slopes[k], source=src) for k, src in live[Kind.SLOPE].items()}}
-    lifts_out = {**stored.lifts, **{k: replace(stored.lifts[k], source=src) for k, src in live[Kind.LIFT].items()}}
+    slopes = {**stored.slopes, **{k: replace(stored.slopes[k], sources=tuple(v)) for k, v in live[Kind.SLOPE].items()}}
+    lifts_out = {**stored.lifts, **{k: replace(stored.lifts[k], sources=tuple(v)) for k, v in live[Kind.LIFT].items()}}
     return Model(
         alpinfans_version=alpinfans_version,
         resort_ids=stored.resort_ids,

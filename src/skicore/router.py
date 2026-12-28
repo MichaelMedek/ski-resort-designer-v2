@@ -16,7 +16,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
 from skicore.classify import classify
-from skicore.constants import CHAIKIN_PASSES, PERCENT
+from skicore.constants import CHAIKIN_PASSES, PERCENT, ROUTER_UNIT_WEIGHT
 from skicore.earthwork import buildable, class_excess
 from skicore.errors import Done, Refusal
 from skicore.geo import F64, Arr, LocalFrame
@@ -31,7 +31,7 @@ from skicore.polyline import (
     points_to_polyline,
     resample,
 )
-from skicore.rules import Calibration, Rules, RunRules, count
+from skicore.rules import Calibration, Rules, RunRules
 from skicore.terrain import DemWindow, TerrainGrid, along_cross, elevation, grid
 
 Ints = TypeAliasType("Ints", NDArray[np.intp])
@@ -61,7 +61,6 @@ MOVES: Ints = np.asarray(
     dtype=np.intp,
 )  # (dx, dy) in cells, ordered by angle
 N_HEAD = len(MOVES)
-HEADING_SPACING_DEG = 360.0 / N_HEAD  # the mean spacing of the 16 move directions
 _MOVE_DEG: F64 = np.degrees(np.arctan2(MOVES[:, 1], MOVES[:, 0]))
 _HEADINGS: F64 = np.sort(_MOVE_DEG % 360.0)
 _WRAPPED: F64 = np.append(_HEADINGS, _HEADINGS.item(0) + 360.0)
@@ -149,9 +148,6 @@ def grade_penalty(*, g: F64, run: RunRules, rules: Rules) -> F64:
         g: Along-grades in percent (positive downhill).
         run: The class's run rules.
         rules: The planner rules.
-
-    Returns:
-        The grade penalty per grade.
     """
     cal = rules.calibration
     t, cap = run.target, run.cap100
@@ -174,9 +170,6 @@ def cross_penalty(*, c: F64, run: RunRules) -> F64:
     Args:
         c: Cross-slopes in percent.
         run: The class's run rules.
-
-    Returns:
-        The cross-slope penalty per cross-slope.
     """
     excess: F64 = np.maximum(0.0, (c - run.cross_ok) / (run.cross_max - run.cross_ok))
     return np.asarray(excess**2)
@@ -243,15 +236,12 @@ def sketch_fits(*, sketch_xy: F64, rules: Rules) -> bool:
     Args:
         sketch_xy: The sketch, (n, 2) local metres.
         rules: The planner rules.
-
-    Returns:
-        Whether the sketch can be routed.
     """
     step = rules.calibration.grid_route_m
     length = cumulative_length(xy=sketch_xy).item(-1)
     x0, y0, x1, y1 = _padded_bbox(xy=sketch_xy, width=corridor_width(length=length, rules=rules), step=step)
     box = (math.floor((x1 - x0) / step) + 1) * (math.floor((y1 - y0) / step) + 1)
-    budget = count(value=rules.calibration.route_edges_max)
+    budget = corridor_edges(length=rules.calibration.sketch_max_m, rules=rules)  # the longest real sketch's bound
     return box <= budget and corridor_edges(length=length, rules=rules) <= budget
 
 
@@ -337,11 +327,12 @@ def _move_base(*, cells: _Cells, moves: _Moves, cal: Calibration) -> F64:
 def _turn_table(*, cal: Calibration) -> tuple[Arr, F64]:
     """Per (incoming, outgoing) heading, whether the turn is allowed and its cost.
 
-    A turn is allowed while the smallest real turn it can stand for is within the learned turn limit.
+    A turn is allowed while the smallest real turn it can stand for is within the learned turn limit; its cost is the
+    turn standardised by that limit with the unit weight, so a turn at the limit costs one routing step (theory).
     """
     delta: F64 = np.abs((_MOVE_DEG[None, :] - _MOVE_DEG[:, None] + 180.0) % 360.0 - 180.0)  # [h_in, h_out]
     allowed = delta - HEADING_SLACK_DEG <= cal.max_turn_deg
-    turn = cal.router_w_turn * cal.grid_route_m * (delta / HEADING_SPACING_DEG) ** 2
+    turn = ROUTER_UNIT_WEIGHT * cal.grid_route_m * (delta / cal.max_turn_deg) ** 2
     return allowed, turn
 
 
@@ -513,9 +504,8 @@ def _grown_limit(*, limit: float, past: bool) -> float:
 def _solve(*, cor: Corridor, weights: F64, known: Ints | None, rate: float, factor: float) -> _Solved | None:
     """The cheapest path for one grade weight, its cost per edge the class's fixed part plus the weighted grade part.
 
-    The search is A*: the consistent potential `rate` times the straight distance to the end keeps every cheapest path,
-    and states settle in cost order, so a bound of at least the cheapest cost settles every state of the cheapest path
-    at its exact cost and predecessor.
+    A* with the consistent potential `rate` times the straight distance to the end: states settle in cost order, so a
+    bound of at least the cheapest cost settles the cheapest path exactly.
 
     Args:
         cor: The corridor.
@@ -607,9 +597,6 @@ def routed_run(*, m: LineMeasure, run_class: RunClass, sketch_xy: F64, rules: Ru
         run_class: The class the line was routed as.
         sketch_xy: The sketch, (n, 2) local metres.
         rules: The planner rules.
-
-    Returns:
-        The routed run with its label and sketch deviation.
     """
     return RoutedRun(
         routed_as=run_class,
@@ -634,9 +621,6 @@ def admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules) -> bool:
         m: The finished, measured line.
         run_class: The class the line is a run of.
         rules: The planner rules.
-
-    Returns:
-        Whether the line is a run of the class.
     """
     return _descends(m=m) and m.steep300 <= rules.runs[run_class].cap300
 
@@ -652,9 +636,6 @@ def generated_admitted(*, m: LineMeasure, run_class: RunClass, rules: Rules, ent
         run_class: The class the line is a run of.
         rules: The planner rules.
         entry_head: The head a skier enters the line with, m.
-
-    Returns:
-        Whether the line is a generated run of the class.
     """
     return (
         admitted(m=m, run_class=run_class, rules=rules)
@@ -680,9 +661,8 @@ def _admits(*, m: LineMeasure, run_class: RunClass, rules: Rules, glide: bool) -
 def potential_rate(*, cor: Corridor, terms: F64) -> float:
     """The A* potential's cost per metre of straight distance to the end: the least cost per metre of any move.
 
-    An edge costs its move's base and class terms plus a turn and a grade part, neither ever negative, so no edge of
-    any escalation costs less per metre than its move's base and terms; a move gets at most its length nearer the end,
-    so the potential this rate gives is consistent: no reduced cost is negative and every cheapest path stays cheapest.
+    No edge costs less per metre than its move's base and class terms, as turn and grade parts are never negative, and a
+    move gets at most its length nearer the end, so the potential is consistent.
 
     Args:
         cor: The corridor.
@@ -721,7 +701,7 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
     fixed = np.maximum(cor.base + (terms - rate * cor.toward)[cor.move], 0.0)
     known: Ints | None = None  # the escalation's previous path, costed at the new weight, bounds the next search
     weights = fixed + w_g * graded
-    for _ in range(count(value=cal.escalation_count) + 1):
+    for _ in range(cal.escalation_count + 1):
         solved = _solve(cor=cor, weights=weights, known=known, rate=rate, factor=cal.escalation_factor)
         if solved is None or (m := finish_line(window=window, frame=cor.frame, path_xy=solved.xy, rules=rules)) is None:
             return ClassRoute(run=None, path=None, best_steep300=best)
@@ -788,9 +768,6 @@ def orient_sketch(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64) -> F6
         window: The loaded DEM window.
         frame: The local metric frame.
         sketch_xy: The sketch, (n, 2) local metres.
-
-    Returns:
-        The sketch running from its higher to its lower end.
     """
     lon, lat = frame.to_lonlat(x=sketch_xy[[0, -1], 0], y=sketch_xy[[0, -1], 1])
     z = elevation(window=window, lon=lon, lat=lat)

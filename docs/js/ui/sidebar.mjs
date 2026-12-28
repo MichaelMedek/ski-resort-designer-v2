@@ -1,7 +1,7 @@
-// The sidebar: search, build-mode buttons, Undo, Save and Load, and the resort summary.
+// The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
 import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI } from "../planner.mjs";
 import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
-import { itemAt, present, unreachable } from "../strict.mjs";
+import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { requireElement } from "../crash.mjs";
 
 /**
@@ -23,16 +23,7 @@ const KIND_EMOJI = { slope: "⛷️", lift: "🚡" };
  * @param {HTMLElement} element - the element
  * @param {string} key - the data key
  */
-const dataOf = (element, key) => {
-  const value = element.dataset[key];
-  if (value === undefined) {
-    throw new Error(`a sidebar button lacks data-${key}`);
-  } else if (typeof value === "string") {
-    return value;
-  } else {
-    throw unreachable(value);
-  }
-};
+const dataOf = (element, key) => defined(element.dataset[key], `a sidebar button lacks data-${key}`);
 
 /**
  * The buttons of the sidebar that carry a data attribute.
@@ -146,7 +137,7 @@ const wireSearch = (app, root) => {
 };
 
 /**
- * Wire the mode, lift, Undo, Save and Load buttons.
+ * Wire the mode, lift, Undo, Save, Load and Clear buttons.
  * @param {App} app - the app
  * @param {HTMLElement} root - the sidebar
  */
@@ -192,6 +183,9 @@ const wireButtons = (app, root) => {
     fileInput.value = "";
     app.actions.loadProject(present(file, "the chosen file"));
   });
+  requireElement(root, "#clear", HTMLButtonElement).addEventListener("click", () => {
+    app.actions.clear();
+  });
 };
 
 /**
@@ -215,14 +209,26 @@ const linesInto = (div) => (text) => {
 };
 
 /**
- * The badge line that counts the disconnected objects and the dead ends.
+ * The badge line that counts the disconnected objects and the dead ends, naming only the kinds there are; none while there are neither.
  * @param {{n_disconnected: number, n_dead_end: number}} counts - the counts
- * @returns {HTMLParagraphElement} the line
+ * @returns {HTMLParagraphElement[]} the line, or none
  */
-const badgeLine = (counts) => {
-  const paragraph = summaryLine(`⚠️ ${counts.n_disconnected} disconnected · ${counts.n_dead_end} dead ends`);
-  paragraph.className = "badges";
-  return paragraph;
+const badgeLines = (counts) => {
+  const parts = [
+    { count: counts.n_disconnected, label: "disconnected" },
+    { count: counts.n_dead_end, label: "dead ends" },
+  ]
+    .filter(({ count }) => count > 0)
+    .map(({ count, label }) => `${String(count)} ${label}`);
+  if (parts.length === 0) {
+    return [];
+  } else if (parts.length > 0) {
+    const paragraph = summaryLine(`⚠️ ${parts.join(" · ")}`);
+    paragraph.className = "badges";
+    return [paragraph];
+  } else {
+    throw new Error("unreachable: a count is non-zero or none is");
+  }
 };
 
 /**
@@ -252,6 +258,19 @@ export const coreEntry = (core) => {
   return `${core.name} · ${String(Math.round((PERCENT * loose) / (own + loose)))} % unconnected`;
 };
 
+/**
+ * The summary's interaction state: whether an action is in flight, the chosen core id and its choice, the open loose lists and their toggle, the selected object, whether a name may select its object, and the selection.
+ * @typedef {object} Picking
+ * @property {boolean} busy - whether an action is in flight
+ * @property {string | null} core - the chosen core id
+ * @property {(id: string) => void} choose - choose a core
+ * @property {ReadonlySet<string>} open - the keys of the open loose lists
+ * @property {(key: string) => void} opened - record a loose list opened
+ * @property {(key: string) => void} closed - record a loose list closed
+ * @property {string | null} selectedId - the selected slope or lift
+ * @property {boolean} canSelect - whether a name selects its object: as on the map, only outside every tool and while no action is in flight
+ * @property {(id: string) => void} select - select a slope or lift
+ */
 /**
  * The core picker: the chosen core's name, opening the list of every core with its unconnected share, the largest first; choosing one shows its summary.
  * @param {readonly CoreSummary[]} cores - the cores
@@ -286,22 +305,60 @@ function corePicker(cores, chosen, picking) {
 }
 
 /**
- * One list of a core's loose objects, collapsed until its title is clicked: its title with their count and length, then their names.
+ * One list of a core's loose objects, collapsed until its title is clicked, and none while it holds no object: its title with their count and length, then their names, each selecting its object as a click on the map does.
  * @param {string} title - the list's title
  * @param {import("../protocol.mjs").LooseList} list - the objects and their figures
- * @param {string} key - the list's data key
+ * @param {{key: string, picking: Picking}} where - the list's data key, and the summary's interaction state
+ * @returns {HTMLDetailsElement[]} the list, or none
+ */
+function looseList(title, list, where) {
+  if (list.objects.length === 0) {
+    return [];
+  } else if (list.objects.length > 0) {
+    return [looseDetails(title, list, where)];
+  } else {
+    throw new Error("unreachable: a list holds an object or none");
+  }
+}
+
+/**
+ * One list of a core's loose objects that holds at least one, collapsed until its title is clicked.
+ * @param {string} title - the list's title
+ * @param {import("../protocol.mjs").LooseList} list - the objects and their figures
+ * @param {{key: string, picking: Picking}} where - the list's data key, and the summary's interaction state
  * @returns {HTMLDetailsElement} the list
  */
-function looseList(title, list, key) {
+function looseDetails(title, list, where) {
+  const { key, picking } = where;
   const details = document.createElement("details");
   details.className = "loose";
   details.dataset["loose"] = key;
+  details.open = picking.open.has(key);
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      picking.opened(key);
+    } else if (!details.open) {
+      picking.closed(key);
+    } else {
+      throw new Error("unreachable: a list is open or closed");
+    }
+  });
   const head = document.createElement("summary");
   head.textContent = `${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
   const names = document.createElement("ul");
   for (const object of list.objects) {
     const item = document.createElement("li");
-    item.textContent = `${KIND_EMOJI[object.kind]} ${object.name}`;
+    const name = document.createElement("button");
+    name.type = "button";
+    name.className = "loose-object";
+    name.dataset["object"] = object.id;
+    name.classList.toggle("active", object.id === picking.selectedId);
+    name.textContent = `${KIND_EMOJI[object.kind]} ${object.name}`;
+    name.disabled = !picking.canSelect;
+    name.addEventListener("click", () => {
+      picking.select(object.id);
+    });
+    item.append(name);
     names.append(item);
   }
   details.append(head, names);
@@ -309,18 +366,19 @@ function looseList(title, list, key) {
 }
 
 /**
- * One core's summary: its own figures, then the loose objects nearest it, counted and named in two collapsed lists, the disconnected ones and the dead ends.
+ * One core's summary: its own figures, then the loose objects nearest it, counted and named in two collapsed lists, the disconnected ones and the dead ends, each only while it holds an object.
  * @param {CoreSummary} core - the core
  * @param {(text: string) => void} line - appends one line
- * @param {HTMLElement} div - the element the lines go into
+ * @param {{div: HTMLElement, picking: Picking}} into - the element the lines go into, and the summary's interaction state
  */
-function coreLines(core, line, div) {
+function coreLines(core, line, into) {
+  const { div, picking } = into;
   figureLines(core.figures, line);
   const { loose } = core;
   div.append(
-    badgeLine(loose),
-    looseList("Disconnected", loose.disconnected, "disconnected"),
-    looseList("Dead ends", loose.dead_ends, "dead_ends"),
+    ...badgeLines(loose),
+    ...looseList("Disconnected", loose.disconnected, { key: "disconnected", picking }),
+    ...looseList("Dead ends", loose.dead_ends, { key: "dead_ends", picking }),
   );
 }
 
@@ -368,7 +426,7 @@ const keptCore = (state, id) => {
 /**
  * The resort summary: the chosen core area's, or the whole design's while it holds no core.
  * @param {State} state - the planner state
- * @param {{busy: boolean, core: string | null, choose: (id: string) => void}} picking - whether an action is in flight, the chosen core id, and the choice
+ * @param {Picking} picking - the summary's interaction state
  * @returns {HTMLElement} the summary
  */
 function summary(state, picking) {
@@ -387,7 +445,7 @@ function summary(state, picking) {
 /**
  * The summary of a design with objects: the chosen core area's, or the whole design's while it holds no core.
  * @param {NonNullable<State["summary"]>} totals - the design's summary
- * @param {{busy: boolean, core: string | null, choose: (id: string) => void}} picking - whether an action is in flight, the chosen core id, and the choice
+ * @param {Picking} picking - the summary's interaction state
  * @returns {HTMLElement} the summary
  */
 function summaryOf(totals, picking) {
@@ -398,10 +456,10 @@ function summaryOf(totals, picking) {
   if (hasCores) {
     const chosen = chosenCore(totals.cores, picking.core);
     div.append(corePicker(totals.cores, chosen, picking));
-    coreLines(chosen, line, div);
+    coreLines(chosen, line, { div, picking });
   } else if (hasNoCore) {
     figureLines(totals.whole, line);
-    div.append(badgeLine(totals.whole));
+    div.append(...badgeLines(totals.whole));
   } else {
     throw new Error("unreachable: a design holds a core or none");
   }
@@ -418,9 +476,7 @@ function designLines(totals, line) {
   line(
     `Elevation ${fmtM(present(totals.z_min, "the lowest node"))} – ${fmtM(present(totals.z_max, "the highest node"))}`,
   );
-  line(
-    `Slopes: ${fmtKm(totals.total_slope_length)}, ${fmtM(totals.total_drop)} drop, greatest descent ${fmtM(totals.greatest_descent)}`,
-  );
+  line(`Slopes: ${fmtKm(totals.total_slope_length)}, ${fmtM(totals.total_drop)} drop`);
   line(COLOURS.map((colour) => `${COLOUR_EMOJI[colour]} ${km[colour].toFixed(1)} km`).join("  "));
   line(`Lifts: ${fmtKm(totals.total_lift_length)}, ${fmtM(totals.total_rise)} rise`);
   line(
@@ -440,10 +496,10 @@ export const createSidebar = (app) => {
   const search = requireElement(root, "#search", HTMLInputElement);
   const box = requireElement(root, "[data-summary]", HTMLElement);
   /**
-   * The core the summary shows, null for the first.
-   * @type {{core: string | null, busy: boolean}}
+   * The core the summary shows, null for the first, whether an action is in flight, and the loose lists kept open across every render.
+   * @type {{core: string | null, busy: boolean, open: Set<string>}}
    */
-  const shown = { core: null, busy: false };
+  const shown = { core: null, busy: false, open: new Set() };
   /**
    * Show the summary of the shown core.
    */
@@ -455,6 +511,18 @@ export const createSidebar = (app) => {
         choose: (id) => {
           shown.core = id;
           showSummary();
+        },
+        open: shown.open,
+        opened: (key) => {
+          shown.open.add(key);
+        },
+        closed: (key) => {
+          shown.open.delete(key);
+        },
+        selectedId: app.selectedId,
+        canSelect: !shown.busy && app.mode === null,
+        select: (id) => {
+          app.actions.select(id);
         },
       }),
     );

@@ -17,17 +17,19 @@ from numpy.typing import NDArray
 
 from skicore import edits, extension, landing, project
 from skicore.areas import AreaData, validate
+from skicore.constants import CHAIR_SEATS
 from skicore.cores import NameInputs, core_names
 from skicore.derive import DeriveCache, Derived, derive, new_cache, own_name, renamed, with_names
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame
-from skicore.graph import EdgeKind
+from skicore.graph import EdgeKind, build_graph
 from skicore.jsonvalue import (
     Json,
     json_arr,
-    json_num,
     json_nums,
     json_obj,
+    json_opt_bool,
+    json_opt_num,
     json_opt_run_class,
     json_opt_str,
     json_rows,
@@ -35,10 +37,12 @@ from skicore.jsonvalue import (
     json_strs,
     load_json,
 )
-from skicore.junctions import slope_arc
 from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
+from skicore.lakes import water_masks
 from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
-from skicore.model import Lift, Model, Slope, empty_model, frozen_map
+from skicore.model import Lift, Model, Slope, empty_model, frozen_map, successor
+from skicore.passes import without_passes
+from skicore.patterns import no_way_back
 from skicore.placeholders import placeholders
 from skicore.places import (
     IndexPlaces,
@@ -46,12 +50,12 @@ from skicore.places import (
     index_places,
     object_names,
 )
-from skicore.polyline import points_at
 from skicore.progress import CallbackProgress, Progress
-from skicore.propose import Proposal, RouteBatch, accept, proposal_json
-from skicore.route_plan import Criterion, Route, plan, walk_leg
+from skicore.propose import Proposal, RouteBatch, accept, node_refs, proposal_json
+from skicore.route_plan import Criterion, Route, plan
 from skicore.router import class_path
 from skicore.rules import Rules, load_rules
+from skicore.ski import edge_line, ski_signs
 from skicore.state import StateMeta, ll, state_json
 from skicore.terrain import DemWindow, window_from_meta
 
@@ -110,16 +114,17 @@ class Session:
             assert_never(self.derived)
 
     def _crossed(self, *, model: Model) -> Model:
-        """The design with every station and slope end beside a slope line on it, and a shared node at every crossing.
+        """The design with every station and slope end beside a slope line on it, and a shared node where slopes meet.
 
-        Owner rules: slopes join only by a shared node, whoever drew, imported or proposed them, so what lies within the
-        merge distance of a slope line lands on it as a chain node and every slope stays one slope with its name;
-        farther apart, two slopes stay apart, as no walk joins two nodes neither of which is a station.
+        Owner rule: slopes join only by a shared node, so what lies within the merge distance of a slope line lands on
+        it as a chain node, and slopes that cross, touch or pass within it of each other share a node there.
         """
         stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
         ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
         on = landed_on_lines(model=model, nodes=sorted(stations | ends), window=self.win(), rules=self.rules)
-        return landing.shared_crossings(model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m)
+        return landing.shared_crossings(
+            model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m, merge_m=self.rules.hubs.merge_m
+        )
 
     def _derive_named(self, *, model: Model, areas: Mapping[str, AreaData]) -> tuple[Model, Derived]:
         """Name every unnamed object after its nearest place, then derive; the name is the object's from then on.
@@ -234,6 +239,7 @@ class Session:
                     areas=self.areas.values(),
                     index=self.index,
                     tol=same_object_tol(rules=self.rules),
+                    merge_m=self.rules.hubs.merge_m,
                 )
                 memo = CoreMemo(
                     derived=self.derived, areas=areas, names=core_names(groups=self.derived.cores, inputs=inputs)
@@ -359,11 +365,30 @@ class Session:
             alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
         )
         load = AreaLoad(areas=data, loaded=list(self.areas.values()))
-        model = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
+        imported = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
+        crossed = self._crossed(model=imported)
+        # Owner rule (nodes stand only where they matter): the nodes the import made where just two slope pieces pass
+        # through are joined away before the commit derives the walks, but those two lifts need for their walks.
+        made = frozenset(crossed.nodes) - frozenset(base.nodes)
+        joined = without_passes(model=crossed, made=made, ctx=self._edit_ctx(window=self.win()))
+        model = self._with_ways_back(model=joined, made=frozenset(joined.lifts) - frozenset(base.lifts))
         loaded = {**self.areas, **{a.id: a for a in data}}  # import_areas refuses a resort loaded already
         self._commit(model=model, undoable=bool(self.model.resort_ids) or bool(self.model.nodes), areas=loaded)
         self.areas = loaded  # after the commit, so its undo step keeps the areas loaded before
         return self._ok(excluded=sorted({x for a in data for x in a.excluded}))
+
+    def _with_ways_back(self, *, model: Model, made: frozenset[str]) -> Model:
+        """The design with every lift the import made set to ride down where the way-back check finds no way back.
+
+        Owner rule: decided on the design's graph once its walks are built, every imported lift alike; it is the
+        lift's riding down from then on, held until an edit changes its type.
+        """
+        window = self.win()
+        graph = build_graph(model=model, window=window, rules=self.rules)
+        black = extension.design_black(model=model, window=window, rules=self.rules, cache=self.cache)
+        down = no_way_back(graph=graph, black=black, lifts=[model.lifts[k] for k in sorted(made)])
+        checked = {k: replace(x, rides_down=k in down) for k, x in model.lifts.items() if k in made}
+        return replace(model, lifts=frozen_map(d={**model.lifts, **checked}))
 
     def set_dem(self, *, dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
         """Grow the terrain window and derive the design on it again."""
@@ -426,16 +451,15 @@ class Session:
         )
         return self._commit_model(res=res)
 
-    def edit(
-        self, *, object_id: str, name: str | None, difficulty: RunClass | None, capacity: float | None
-    ) -> Response:
-        """Set an object's name, and a slope's difficulty or a lift's capacity; None keeps the current one.
+    def edit(self, *, object_id: str, asked: edits.PropertyEdit) -> Response:
+        """Set an object's name, and a slope's difficulty or a lift's capacity, seats and riding down; None keeps each.
 
         A name comes only once typed, so a stale one never replaces the background naming's; a rename always succeeds,
-        also beside a refused capacity.
+        also beside a refused capacity or riding down.
         """
-        typed = _typed_name(name=name)
-        res = edits.edit(model=self.model, object_id=object_id, name=typed, difficulty=difficulty, capacity=capacity)
+        typed = _typed_name(name=asked.name)
+        props = replace(asked, name=typed)
+        res = edits.edit(model=self.model, object_id=object_id, props=props)
         if res.kind == Outcome.REFUSED:
             return self._renamed_despite(refused=res, object_id=object_id, name=typed)
         elif res.kind == Outcome.DONE:
@@ -444,11 +468,12 @@ class Session:
             assert_never(res)
 
     def _renamed_despite(self, *, refused: Refusal, object_id: str, name: str | None) -> Response:
-        """An invalid capacity is refused with its reason, while a typed name is set on its own all the same."""
+        """A refused capacity or riding down is refused with its reason, while a typed name is set on its own."""
         if name is None:
             return self._refused(r=refused)
         elif isinstance(name, str):
-            named = edits.edit(model=self.model, object_id=object_id, name=name, difficulty=None, capacity=None)
+            props = edits.PropertyEdit(name=name, difficulty=None, capacity=None, seats=None, rides_down=None)
+            named = edits.edit(model=self.model, object_id=object_id, props=props)
             return {**self._commit_named(res=named, object_id=object_id), **self._refused(r=refused)}
         else:
             assert_never(name)
@@ -476,13 +501,11 @@ class Session:
         """Whether an edit changed nothing of the object but its name."""
         if object_id in edited.slopes:
             return edited.slopes[object_id].difficulty == self.model.slopes[object_id].difficulty
-        elif object_id in edited.lifts:
-            return edited.lifts[object_id].capacity == self.model.lifts[object_id].capacity
-        elif object_id not in edited.lifts:
-            msg = f"unknown object {object_id}"
-            raise ContractError(msg)
+        elif object_id not in edited.slopes:  # edits.edit has checked that the object is a slope or a lift
+            after, before = edited.lifts[object_id], self.model.lifts[object_id]
+            return (after.capacity, after.seats, after.rides_down) == (before.capacity, before.seats, before.rides_down)
         else:
-            msg = f"unreachable: {object_id} is a lift or not"
+            msg = f"unreachable: {object_id} is a slope or not"
             raise ValueError(msg)
 
     def delete_object(self, *, object_id: str) -> Response:
@@ -672,23 +695,37 @@ class Session:
             assert_never(known)
 
     def accept(self, *, proposal_ids: list[str]) -> Response:
-        """Turn proposals into normal objects."""
-        res = accept(model=self.model, proposals=self.proposals, ids=list(proposal_ids), accepted=self.accepted)
-        if res.kind == Outcome.REFUSED:
-            return self._refused(r=res)
-        elif res.kind == Outcome.DONE:
-            model, mapping = res.value
-            remaining = [p for p in self.proposals if p.id not in proposal_ids]
-            # Each accepted object holds a placeholder at once; name_objects names it after this answer, never before.
-            crossed = self._crossed(model=model)
-            named = with_names(model=crossed, names=_placeholder_names(model=crossed))
-            derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
-            self._keep(model=named, derived=derived, undoable=True, proposals=remaining)
-            # Later proposals stay acceptable after their basis, on the nodes the crossing merged their nodes into.
-            self._open(proposals=remaining, accepted=followed(mapping=mapping, before=model, after=crossed))
-            return self._ok()
+        """Turn proposals into normal objects; the open ones follow the nodes the crossing merged their nodes into."""
+        known = set(proposal_ids) <= {p.id for p in self.proposals}
+        if not known:
+            msg = f"unknown proposal ids {sorted(set(proposal_ids) - {p.id for p in self.proposals})}"
+            raise ContractError(msg)
+        elif known:
+            res = accept(model=self.model, proposals=list(self.proposals), ids=proposal_ids, accepted=self.accepted)
+            if res.kind == Outcome.REFUSED:
+                return self._refused(r=res)
+            elif res.kind == Outcome.DONE:
+                return self._accepted(res=res.value, ids=frozenset(proposal_ids))
+            else:
+                assert_never(res)
         else:
-            assert_never(res)
+            assert_never(known)
+
+    def _accepted(self, *, res: tuple[Model, dict[str, str]], ids: frozenset[str]) -> Response:
+        """The accepted proposals landed on the design, their mapping followed through the crossing, then named."""
+        built, mapping = res
+        crossed = self._crossed(model=built)
+        renames = renamed_nodes(before=built, after=crossed)
+        accepted = {**mapping, **{k: renames[v] for k, v in mapping.items() if v in renames}}
+        open_props = still_open(
+            proposals=[p for p in self.proposals if p.id not in ids], renames=renames, after=crossed, accepted=accepted
+        )
+        # Each accepted object holds a placeholder at once; name_objects names it after this answer, never before.
+        named = with_names(model=crossed, names=_placeholder_names(model=crossed))
+        derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
+        self._keep(model=named, derived=derived, undoable=True, proposals=open_props)
+        self._open(proposals=open_props, accepted=accepted)
+        return self._ok()
 
     def name_objects(self) -> Response:
         """Rename every object that holds a placeholder after its nearest free place: the step after every accept."""
@@ -721,6 +758,16 @@ class Session:
             return {"routes": self._routes_json(derived=d, plans=res.value)}
         else:
             assert_never(res)
+
+    def ski_signs(self, *, water: list[Json]) -> Response:
+        """The guest's ways out of every node and the lifts each leads to next, for the ski simulator's signs.
+
+        Args:
+            water: Per landscape cell under the loaded terrain its name, its box and its water mask, as its file holds
+                them; a broken one is a broken contract.
+        """
+        masks = water_masks(docs=water)
+        return ski_signs(model=self.model, derived=self.der(), window=self.win(), rules=self.rules, masks=masks)
 
     def _routes_json(
         self, *, derived: Derived, plans: dict[RunClass, dict[Criterion, Route | None]]
@@ -902,27 +949,14 @@ def _route_json(*, model: Model, derived: Derived, route: Route, criteria: list[
     coords: list[list[float]] = []
     for e in route.edges:
         kind = g.edge_kind[e]
+        line = edge_line(model=model, derived=derived, edge=e)
+        coords += line
         if kind == EdgeKind.SLOPE:
-            s = model.slopes[g.edge_entity[e]]
-            cum = slope_arc(slope=s)
-            s0, s1 = g.edge_s0.item(e), g.edge_s1.item(e)
-            # This sub-edge's stretch from its exact ends: an attachment point lies between vertices.
-            at = np.concatenate(([s0], cum[(cum > s0) & (cum < s1)], [s1]))
-            coords += ll(a=points_at(xy=s.coords, arc=cum, at=at))
-            steps.append({"kind": "slope", "id": s.id})
+            steps.append({"kind": "slope", "id": g.edge_entity[e]})
         elif kind in {EdgeKind.LIFT, EdgeKind.LIFT_DOWN}:
-            geo = derived.lifts[g.edge_entity[e]].geo
-            if kind == EdgeKind.LIFT:
-                coords += ll(a=geo.cable)
-            elif kind == EdgeKind.LIFT_DOWN:
-                coords += ll(a=geo.cable[::-1])
-            else:
-                assert_never(kind)
             steps.append({"kind": kind.value, "id": g.edge_entity[e]})  # a ride down is shown as such
         elif kind == EdgeKind.WALK:
-            leg = ll(a=walk_leg(graph=g, edge=e))
-            coords += leg
-            steps.append({"kind": "walk", "id": "", "coords": leg})  # a walk has no object, only its two ends
+            steps.append({"kind": "walk", "id": "", "coords": line})  # a walk has no object, only its two ends
         else:
             assert_never(kind)
     return {
@@ -973,13 +1007,24 @@ class Args:
         """A run class name or null."""
         return json_opt_run_class(value=self._get(key=key), where=self._where(key=key))
 
+    def opt_bool(self, *, key: str) -> bool | None:
+        """A boolean argument or null."""
+        return json_opt_bool(value=self._get(key=key), where=self._where(key=key))
+
     def opt_number(self, *, key: str) -> float | None:
         """A number argument or null."""
-        v = self._get(key=key)
+        return json_opt_num(value=self._get(key=key), where=self._where(key=key))
+
+    def opt_seats(self, *, key: str) -> int | None:
+        """A chair's seats or null: one of the chair sizes, as Edit offers them; any other number is a crash."""
+        v = self.opt_number(key=key)
         if v is None:
             return None
-        elif isinstance(v, bool | int | float | str | list | dict):
-            return json_num(value=v, where=self._where(key=key))
+        elif v in CHAIR_SEATS:
+            return int(v)
+        elif isinstance(v, float):
+            msg = f"{self._where(key=key)}: {v} seats, expected one of {CHAIR_SEATS} or null"
+            raise ContractError(msg)
         else:
             assert_never(v)
 
@@ -1023,10 +1068,6 @@ class Args:
         else:
             assert_never(self.buf)
 
-    def opt_buffer(self) -> NDArray[np.float32] | None:
-        """The terrain buffer, where a request needs it only with terrain metadata."""
-        return self.buf
-
     def call(self, *, fn: Callable[[], R]) -> R:
         """Call the method, bound to its keyword arguments, once every argument is read: an unread one is broken.
 
@@ -1059,9 +1100,13 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
         fn=partial(
             s.edit,
             object_id=q.text(key="object_id"),
-            name=q.opt_text(key="name"),
-            difficulty=q.opt_run_class(key="difficulty"),
-            capacity=q.opt_number(key="capacity"),
+            asked=edits.PropertyEdit(
+                name=q.opt_text(key="name"),
+                difficulty=q.opt_run_class(key="difficulty"),
+                capacity=q.opt_number(key="capacity"),
+                seats=q.opt_seats(key="seats"),
+                rides_down=q.opt_bool(key="rides_down"),
+            ),
         )
     ),
     "delete_object": lambda s, q: q.call(fn=partial(s.delete_object, object_id=q.text(key="object_id"))),
@@ -1081,6 +1126,7 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
     "name_objects": lambda s, q: q.call(fn=s.name_objects),
     "discard_proposals": lambda s, q: q.call(fn=partial(s.discard_proposals, proposal_ids=q.texts(key="proposal_ids"))),
     "route_plan": lambda s, q: q.call(fn=partial(s.route_plan, start=q.text(key="start"), end=q.text(key="end"))),
+    "ski_signs": lambda s, q: q.call(fn=partial(s.ski_signs, water=q.objects(key="water"))),
     "confirm_edit": lambda s, q: q.call(fn=s.confirm_edit),
     "undo": lambda s, q: q.call(fn=s.undo),
     "save": lambda s, q: q.call(fn=s.save),
@@ -1091,7 +1137,7 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
             project_json=q.text(key="project_json"),
             areas=q.objects(key="areas"),
             dem_meta=q.opt_obj(key="dem_meta"),
-            buf=q.opt_buffer(),
+            buf=q.buf,  # the terrain buffer, which a design load carries only with its terrain metadata
         )
     ),
 }
@@ -1142,13 +1188,10 @@ def _object(*, model: Model, object_id: str) -> Slope | Lift:
     """The slope or lift of an id; any other id is a broken contract."""
     if object_id in model.slopes:
         return model.slopes[object_id]
-    elif object_id in model.lifts:
+    elif object_id not in model.slopes:  # edits.edit has checked that the object is a slope or a lift
         return model.lifts[object_id]
-    elif object_id not in model.lifts:
-        msg = f"unknown object {object_id}"
-        raise ContractError(msg)
     else:
-        msg = f"unreachable: {object_id} is a lift or not"
+        msg = f"unreachable: {object_id} is a slope or not"
         raise ValueError(msg)
 
 
@@ -1187,14 +1230,13 @@ class PendingEdit:
     version: int
 
 
-def followed(*, mapping: dict[str, str], before: Model, after: Model) -> dict[str, str]:
-    """The accepted nodes of a mapping, each a node the crossing merged into another one followed to that node.
+def renamed_nodes(*, before: Model, after: Model) -> dict[str, str]:
+    """Each slope end or lift station the crossing merged into another node, to that node.
 
     Landing an end on a line beside it and sharing crossings replace a node by another one everywhere it is
-    referenced; every accepted node ends a slope or is a lift's station, whose ids stay, so its successor is read there.
+    referenced; the slopes and lifts keep their ids, so a node's successor is read at its place in them.
 
     Args:
-        mapping: Proposal-local node ids to the accepted model's node ids.
         before: The model with the proposals accepted.
         after: The same model once crossed.
 
@@ -1216,11 +1258,42 @@ def followed(*, mapping: dict[str, str], before: Model, after: Model) -> dict[st
         msg = f"unreachable: nodes {unclear} replaced by more than one node"
         raise ValueError(msg)
     elif not unclear:
-        renamed = {old: news.pop() for old, news in into.items()}
-        return {**mapping, **{k: renamed[v] for k, v in mapping.items() if v in renamed}}
+        return {old: news.pop() for old, news in into.items()}
     else:
         msg = "unreachable: some node is replaced unclearly or none is"
         raise ValueError(msg)
+
+
+def still_open(
+    *, proposals: list[Proposal], renames: Mapping[str, str], after: Model, accepted: Mapping[str, str]
+) -> list[Proposal]:
+    """The proposals an accept leaves open, each design node they name followed to the node it was merged into.
+
+    One that still names a node the crossing removed can no longer be accepted, so it closes with those built on it.
+
+    Args:
+        proposals: The proposals not accepted.
+        renames: The nodes the crossing merged into others, to those.
+        after: The crossed design.
+        accepted: Proposal-local node ids to the crossed design's node ids.
+    """
+    moved = [_following(p=p, renames=renames) for p in proposals]
+    lost = {p.id for p in moved if not attachments(proposal=p, accepted=accepted) <= set(after.nodes)}
+    gone = with_dependants(proposals=moved, ids=lost)
+    return [p for p in moved if p.id not in gone]
+
+
+def _following(*, p: Proposal, renames: Mapping[str, str]) -> Proposal:
+    """A proposal naming, for every design node the crossing merged into another, that node instead."""
+    runs = tuple(
+        replace(r, start=successor(ref=r.start, renames=renames), end=successor(ref=r.end, renames=renames))
+        for r in p.runs
+    )
+    lifts = tuple(
+        replace(x, bottom=successor(ref=x.bottom, renames=renames), top=successor(ref=x.top, renames=renames))
+        for x in p.lifts
+    )
+    return replace(p, runs=runs, lifts=lifts)
 
 
 def attachments(*, proposal: Proposal, accepted: Mapping[str, str]) -> set[str]:
@@ -1228,8 +1301,7 @@ def attachments(*, proposal: Proposal, accepted: Mapping[str, str]) -> set[str]:
 
     A node of a proposal not accepted yet is no design node; the dependency on that proposal guards it.
     """
-    refs = {r.start for r in proposal.runs} | {r.end for r in proposal.runs}
-    refs |= {x.bottom for x in proposal.lifts} | {x.top for x in proposal.lifts}
+    refs = node_refs(prop=proposal)
     return {ref for ref in refs if ":" not in ref} | {accepted[ref] for ref in refs if ref in accepted}
 
 

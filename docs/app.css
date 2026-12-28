@@ -9,7 +9,15 @@
   --black: #111111;
   --lift: #7b3fe4;
   --glass: rgba(255, 255, 255, 0.88);
-  font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family:
+    Inter,
+    system-ui,
+    -apple-system,
+    "Segoe UI",
+    Roboto,
+    "Helvetica Neue",
+    Arial,
+    sans-serif;
   color: var(--ink);
   font-size: 14px;
 }
@@ -229,6 +237,25 @@ section h2 {
   overflow-y: auto;
 }
 
+#summary .loose-object {
+  border: 0;
+  padding: 1px 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+#summary .loose-object:hover:enabled,
+#summary .loose-object.active {
+  color: var(--accent);
+}
+
+#summary .loose-object:disabled {
+  cursor: default;
+}
+
 .panel-head {
   display: flex;
   align-items: center;
@@ -292,6 +319,18 @@ section h2 {
   font: inherit;
   color: var(--ink, #15251d);
   background: #fff;
+}
+
+.edit label.edit-check {
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+}
+
+.edit input[type="checkbox"] {
+  width: auto;
+  padding: 0;
+  accent-color: var(--accent);
 }
 
 table.stats {
@@ -517,4 +556,67 @@ ul.warnings li {
     width: auto;
     max-height: 40%;
   }
+}
+
+/* The ski simulator's on-screen controls: the lifts to board above, then the buttons that turn, push on and brake for touch screens, laid out like a keyboard's arrow keys, and the speed slider. */
+#ski-controls {
+  position: absolute;
+  bottom: 48px;
+  left: 0;
+  right: 0;
+  display: flex;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#ski-controls .ski-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+}
+
+/* The arrows as a keyboard's: forward on top, centred over left, backward and right. */
+#ski-controls .ski-pad {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+/* The speed slider beside the arrows' lower row, its stops wide apart and its label after it. */
+#ski-controls .ski-speed {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#ski-controls .ski-speed input {
+  width: 160px;
+  accent-color: var(--accent);
+}
+
+/* The lifts to board: a column of small buttons at the right, clear of the guest in the middle. */
+#ski-boards {
+  position: absolute;
+  right: 16px;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+#ski-controls #ski-boards .pill {
+  min-height: 32px;
+  font-size: 14px;
+  white-space: pre;
+}
+
+#ski-controls .pill {
+  pointer-events: auto;
+  min-width: 64px;
+  min-height: 48px;
+  font-size: 20px;
+  font-weight: 600;
 }

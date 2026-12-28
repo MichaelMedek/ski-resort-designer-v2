@@ -31,7 +31,19 @@ class Catenary:
         Returns:
             The heights, m.
         """
-        return np.asarray(self.z_c + self.a * np.cosh((np.asarray(x) - self.x_m) / self.a))
+        return height(a=np.asarray(self.a), x_m=np.asarray(self.x_m), z_c=np.asarray(self.z_c), x=np.asarray(x))
+
+
+def height(*, a: F64, x_m: F64, z_c: F64, x: F64) -> F64:
+    """Vectorised height z_c + a cosh((x - x_m) / a) of catenaries at x, each position on its own curve.
+
+    Args:
+        a: The parameter of each position's curve, m.
+        x_m: Its vertex position, m.
+        z_c: Its vertex height offset, m.
+        x: The positions along the spans, m.
+    """
+    return np.asarray(z_c + a * np.cosh((x - x_m) / a))
 
 
 def _half_angle(*, r: F64, sag: float) -> F64:

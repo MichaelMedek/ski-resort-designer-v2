@@ -11,7 +11,7 @@ from typing import TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import LiftCapacity, lift_capacity
+from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, lift_capacity
 from skicore.classify import classify
 from skicore.cores import CoreGroup, core_groups
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
@@ -29,17 +29,30 @@ from skicore.glide import (
     prune_glides,
     slope_passes,
 )
+from skicore.grading import graded_triangles, node_levels, platform_rows, slope_rows, surface_tracks, under_rock
 from skicore.graph import Core, SkiGraph, build_graph, core
 from skicore.kinds import Outcome, Reach, RunClass, Stage
-from skicore.lifts import LiftGeometry, LiftLine, build, range_notes
-from skicore.loading import mapped_end_tol, same_object_tol
-from skicore.model import Builder, Lift, Model, Slope
+from skicore.lifts import (
+    NOTHING_BENEATH,
+    Beneath,
+    LiftGeometry,
+    LiftLine,
+    build,
+    build_over,
+    graded_under,
+    layout_warnings,
+    range_notes,
+)
+from skicore.loading import mapped_end_tol, mapped_node_tol, same_object_tol
+from skicore.model import Builder, Lift, Model, Slope, Source
 from skicore.places import ObjectNames
 from skicore.polyline import LineMeasure, measure, sub_measure
 from skicore.progress import Progress
 from skicore.rules import Rules
+from skicore.stations import station_covers, station_levels, station_shifts, stepped_ends
 from skicore.terrain import DemWindow
-from skicore.width import run_widths
+from skicore.tunnels import Tunnel, find_tunnels, passed, through_tunnels
+from skicore.width import HALVES, run_widths
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -64,11 +77,15 @@ class DeriveCache:
     measures: dict[bytes, LineMeasure]
     lifts: dict[tuple[str, bytes], LiftGeometry]
     glides: GlideMemo
+    tunnels: dict[bytes, tuple[Tunnel, ...]]  # by a real run's imported line
+    # The lift keys the derivation before the last one used, kept through one more pruning, so an undo, which derives
+    # that design again, reuses its layouts instead of laying every lift out anew.
+    previous_lifts: set[tuple[str, bytes]]
 
 
 def new_cache() -> DeriveCache:
     """An empty cache, one per session."""
-    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo())
+    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo(), tunnels={}, previous_lifts=set())
 
 
 def in_core(*, reach: Reach | None) -> bool | None:
@@ -111,6 +128,7 @@ class SlopeInfo:
     earthwork: SideCut | None  # the side cut of a slope off its mapped line needing unrealistic earthwork; else None
     name: str
     segments: tuple[SegmentInfo, ...]  # one per pair of consecutive chain nodes, top first
+    tunnels: tuple[Tunnel, ...]  # the tunnels its line passes through, in skiing order
 
     @property
     def in_core(self) -> bool | None:
@@ -123,11 +141,15 @@ class LiftInfo:
     """One lift's derived facts: its geometry, capacity, range notes, core flags and name."""
 
     geo: LiftGeometry
-    capacity: LiftCapacity
+    capacity: float  # persons per hour
+    speed: float  # m/s, the horizontal line speed v = L / T
+    carrier_spacing: float | None  # whole m between carriers along the rope; None for a shuttle of two cabins
+    capacity_range: CapacityRange | None  # the capacities an edit may set; None for a shuttle, which has none
     notes: list[dict[str, str]]
     warnings: list[dict[str, str]]
     reach: Reach | None  # None while no core area exists to judge by
     name: str
+    levels: tuple[float, float]  # the bottom and top station platform's level, m
 
     @property
     def in_core(self) -> bool | None:
@@ -146,44 +168,77 @@ class Derived:
     lifts: Mapping[str, LiftInfo]
 
 
-def _slope_key(*, slope: Slope) -> bytes:
-    return _line_key(coords=slope.coords)
-
-
-def _line_key(*, coords: F64) -> bytes:
-    return np.ascontiguousarray(coords[:, :2]).tobytes()
+def _line_key(*, coords: F64, sources: tuple[Source, ...]) -> bytes:
+    """A line's plan with the imported lines of its sources, whose tunnels it may pass through."""
+    return b"".join([np.ascontiguousarray(coords[:, :2]).tobytes(), *(s.line.tobytes() for s in sources)])
 
 
 def measure_slope(*, slope: Slope, window: DemWindow, rules: Rules, cache: DeriveCache) -> LineMeasure:
-    """The slope's line measure on the terrain, memoised by its plan line."""
-    return measure_line(coords=slope.coords, window=window, rules=rules, cache=cache)
+    """The slope's line measure on the terrain and through its tunnels, memoised by its plan line and sources."""
+    return measure_line(coords=slope.coords, sources=slope.sources, window=window, rules=rules, cache=cache)
 
 
-def measure_line(*, coords: F64, window: DemWindow, rules: Rules, cache: DeriveCache) -> LineMeasure:
-    """A run line's measure on the terrain, memoised by its plan line, so the slope it becomes is measured once.
+def measure_line(
+    *, coords: F64, sources: tuple[Source, ...], window: DemWindow, rules: Rules, cache: DeriveCache
+) -> LineMeasure:
+    """A run line's measure, memoised by its plan line and sources, so the slope it becomes is measured once.
+
+    It lies on the terrain, and on the floor of every tunnel of its sources it passes through.
 
     Args:
         coords: The line, one row per vertex with lon and lat first.
+        sources: The sources of the slope it belongs to; empty for a drawn or proposed line.
         window: The loaded terrain window.
         rules: The learned rules.
         cache: The session's derivation cache.
     """
     return memoized(
         table=cache.measures,
-        key=_line_key(coords=coords),
-        make=lambda: _measured_line(coords=coords, window=window, rules=rules),
+        key=_line_key(coords=coords, sources=sources),
+        make=lambda: _measured_line(coords=coords, sources=sources, window=window, rules=rules, cache=cache),
     )
 
 
-def _measured_line(*, coords: F64, window: DemWindow, rules: Rules) -> LineMeasure:
-    """A run line's measure in its own frame, made only on a cache miss."""
+def _measured_line(
+    *, coords: F64, sources: tuple[Source, ...], window: DemWindow, rules: Rules, cache: DeriveCache
+) -> LineMeasure:
+    """A run line's measure in its own frame, on the floors of its tunnels, made only on a cache miss."""
     frame = frame_for(lonlat=coords[:, :2])
-    return measure(
-        window=window,
-        frame=frame,
-        xy=frame.xy_of(lonlat=coords[:, :2]),
-        gradient_h=rules.calibration.learn_gradient_m,
+    xy = frame.xy_of(lonlat=coords[:, :2])
+    m = measure(window=window, frame=frame, xy=xy, gradient_h=rules.calibration.learn_gradient_m)
+    tunnels = line_tunnels(coords=coords, sources=sources, window=window, rules=rules, cache=cache)
+    return through_tunnels(m=m, frame=frame, tunnels=tunnels, tol=same_object_tol(rules=rules))
+
+
+def source_tunnels(*, source: Source, window: DemWindow, rules: Rules, cache: DeriveCache) -> tuple[Tunnel, ...]:
+    """The tunnels of a real run's imported line, memoised by the line; recomputed from it on every load."""
+    return memoized(
+        table=cache.tunnels,
+        key=source.line.tobytes(),
+        make=lambda: find_tunnels(
+            lonlat=source.line,
+            window=window,
+            eps=rules.hubs.level_eps_m,
+            step=rules.calibration.learn_resample_m,
+        ),
     )
+
+
+def line_tunnels(
+    *, coords: F64, sources: tuple[Source, ...], window: DemWindow, rules: Rules, cache: DeriveCache
+) -> tuple[Tunnel, ...]:
+    """The tunnels of a line's sources it passes through: an edit that moves it off one leaves it on the surface.
+
+    Args:
+        coords: The line, one row per vertex with lon and lat first.
+        sources: The sources of the slope it belongs to.
+        window: The loaded terrain window.
+        rules: The learned rules.
+        cache: The session's derivation cache.
+    """
+    tunnels = tuple(t for s in sources for t in source_tunnels(source=s, window=window, rules=rules, cache=cache))
+    frame = frame_for(lonlat=coords[:, :2])
+    return passed(xy=frame.xy_of(lonlat=coords[:, :2]), frame=frame, tunnels=tunnels, tol=same_object_tol(rules=rules))
 
 
 def slope_class(*, slope: Slope, m: LineMeasure, rules: Rules) -> RunClass:
@@ -199,11 +254,16 @@ def slope_class(*, slope: Slope, m: LineMeasure, rules: Rules) -> RunClass:
 
 def _lift_key(*, lift: Lift, model: Model) -> tuple[str, bytes]:
     ends = np.vstack([model.nodes[lift.bottom].lonlat, model.nodes[lift.top].lonlat])
-    return lift.lift_type.value + ":" + lift.origin.value, ends.tobytes()
+    return _line_lift_key(lift=lift, ends=ends, beneath=NOTHING_BENEATH)
+
+
+def _line_lift_key(*, lift: Lift, ends: F64, beneath: Beneath) -> tuple[str, bytes]:
+    key = ends.tobytes() + beneath.covers.tobytes() + b"|" + beneath.graded.tobytes()
+    return lift.lift_type.value + ":" + lift.origin.value, key
 
 
 def lift_geometry(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache) -> LiftGeometry:
-    """The lift as built from its stations; a stored lift always has a geometry (a real lift is never refused)."""
+    """The lift as built between its nodes; a stored lift always has a geometry (a real lift is never refused)."""
     return memoized(
         table=cache.lifts,
         key=_lift_key(lift=lift, model=model),
@@ -231,14 +291,185 @@ def _built_lift(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) ->
         assert_never(geo)
 
 
-def _prune(*, cache: DeriveCache, model: Model) -> None:
-    keep_m = {_slope_key(slope=s) for s in model.slopes.values()}
-    keep_l = {_lift_key(lift=x, model=model) for x in model.lifts.values()}
+def _prune(*, cache: DeriveCache, model: Model, lift_keys: set[tuple[str, bytes]]) -> None:
+    keep_m = {_line_key(coords=s.coords, sources=s.sources) for s in model.slopes.values()}
+    used = {_lift_key(lift=x, model=model) for x in model.lifts.values()} | lift_keys
+    keep_l = used | cache.previous_lifts
     for k in [k for k in cache.measures if k not in keep_m]:
         del cache.measures[k]
+    keep_t = {s.line.tobytes() for x in model.slopes.values() for s in x.sources}
+    for k in [k for k in cache.tunnels if k not in keep_t]:
+        del cache.tunnels[k]
     for k2 in [k for k in cache.lifts if k not in keep_l]:
         del cache.lifts[k2]
+    cache.previous_lifts = used
     prune_glides(memo=cache.glides)
+
+
+@dataclass(frozen=True, eq=False)
+class _Stood:
+    """Every lift built where its stations stand, their platform levels, and the cache keys of those builds."""
+
+    geos: dict[str, LiftGeometry]
+    levels: dict[str, tuple[float, float]]
+    keys: set[tuple[str, bytes]]
+
+
+@dataclass(frozen=True, eq=False)
+class _Builds:
+    """What rebuilding a lift where its stations stand needs, and the cache keys of the builds made so far."""
+
+    window: DemWindow
+    rules: Rules
+    cache: DeriveCache
+    keys: set[tuple[str, bytes]]
+
+
+@dataclass(frozen=True, eq=False)
+class _Graded:
+    """What grading every slope takes from its derivation: its width per vertex and the tunnels it passes through."""
+
+    widths: Mapping[str, F64]
+    tunnels: Mapping[str, tuple[Tunnel, ...]]
+
+
+def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: _Graded, builds: _Builds) -> _Stood:
+    """Every lift built from its stations moved clear of the others, its cable clearing their tops.
+
+    Owner rule: beyond its stations' boxes every cable clears the final shown surface, the terrain raised to every
+    slope's and station platform's graded fill; the stations, their boxes and the platforms never depend on a
+    layout, so the earthwork is graded once they stand, and every lift is laid out over it.
+
+    Args:
+        model: The design model.
+        base: Every lift built between its nodes.
+        slopes: Every slope's width and tunnels, which its graded rows take.
+        builds: The terrain, the rules and the derivation cache the lifts are rebuilt with.
+    """
+    if not base:
+        return _Stood(geos={}, levels={}, keys=set())
+    elif base:
+        shifts = station_shifts(geos=base)
+        stepped = {
+            k: _rebuilt(
+                lift=model.lifts[k],
+                geo=g,
+                line=np.vstack(stepped_ends(geo=g, shifts=(shifts[k, False], shifts[k, True]))),
+                beneath=NOTHING_BENEATH,
+                builds=builds,
+            )
+            for k, g in base.items()
+        }
+        levels = station_levels(geos=stepped, merge=builds.rules.hubs.merge_m)
+        covers = station_covers(geos=stepped, levels=levels)
+        graded = _graded(model=model, stepped=stepped, levels=levels, slopes=slopes, builds=builds)
+        geos = {
+            k: _rebuilt(
+                lift=model.lifts[k],
+                geo=g,
+                line=np.vstack([g.bottom[:2], g.top[:2]]),
+                beneath=Beneath(covers=covers[k], graded=graded_under(a=g.bottom[:2], b=g.top[:2], graded=graded)),
+                builds=builds,
+            )
+            for k, g in stepped.items()
+        }
+        return _Stood(geos=geos, levels=levels, keys=builds.keys)
+    else:
+        msg = "unreachable: the design has lifts or none"
+        raise ValueError(msg)
+
+
+def _graded(
+    *,
+    model: Model,
+    stepped: Mapping[str, LiftGeometry],
+    levels: Mapping[str, tuple[float, float]],
+    slopes: _Graded,
+    builds: _Builds,
+) -> F64:
+    """Every triangle of every surface lift's track and every slope's and platform's graded rows, as drawn.
+
+    Args:
+        model: The design model.
+        stepped: Every lift built where its stations stand.
+        levels: Each lift's bottom and top platform's level, m.
+        slopes: Every slope's width and tunnels.
+        builds: The terrain and the rules.
+    """
+    on = (builds.window, builds.rules.calibration.learn_gradient_m)
+    at = node_levels(model=model, levels=levels)
+    rows = [
+        r
+        for s in model.slopes.values()
+        for r in slope_rows(
+            slope=s,
+            half=slopes.widths[s.id] / HALVES,
+            levels=at,
+            under=under_rock(slope=s, tunnels=slopes.tunnels[s.id], rules=builds.rules),
+            on=on,
+        )
+    ]
+    platforms = [
+        platform_rows(geo=g, top=top, level=levels[k][int(top)], on=on)
+        for k, g in stepped.items()
+        for top in (False, True)
+    ]
+    return graded_triangles(rows=[*surface_tracks(geos=stepped, on=on).values(), *rows, *platforms])
+
+
+def _rebuilt(*, lift: Lift, geo: LiftGeometry, line: F64, beneath: Beneath, builds: _Builds) -> LiftGeometry:
+    """A lift rebuilt between other ends (lon, lat) or over other stations and the graded earthwork, memoised.
+
+    One whose new line no layout holds keeps its line between its nodes, so a station that cannot move there never
+    refuses a valid design.
+    """
+    moved = (
+        not np.array_equal(line, np.vstack([geo.bottom[:2], geo.top[:2]]))
+        or beneath.covers.size > 0
+        or beneath.graded.size > 0
+    )
+    if not moved:
+        return geo
+    elif moved:
+        key = _line_lift_key(lift=lift, ends=line, beneath=beneath)
+        builds.keys.add(key)
+        return memoized(
+            table=builds.cache.lifts,
+            key=key,
+            make=lambda: _kept_or_built(lift=lift, geo=geo, line=line, beneath=beneath, builds=builds),
+        )
+    else:
+        assert_never(moved)
+
+
+def _kept_or_built(*, lift: Lift, geo: LiftGeometry, line: F64, beneath: Beneath, builds: _Builds) -> LiftGeometry:
+    built = build_over(
+        line=LiftLine(a=line[0], b=line[1], lift_type=lift.lift_type, origin=lift.origin),
+        beneath=beneath,
+        window=builds.window,
+        rules=builds.rules,
+    )
+    if built.kind == Outcome.REFUSED:
+        return geo
+    elif built.kind == Outcome.DONE:
+        return _same_way(built=built.value, line=line, geo=geo)
+    else:
+        assert_never(built)
+
+
+def _same_way(*, built: LiftGeometry, line: F64, geo: LiftGeometry) -> LiftGeometry:
+    """The rebuilt lift where it still runs from the line's first end, else the lift as it was.
+
+    A moved station stands on other terrain, so two stations level within the noise could swap roles in the rebuild;
+    the lift's bottom and top stay those of its nodes.
+    """
+    kept = bool(np.array_equal(built.bottom[:2], line[0]))
+    if kept:
+        return built
+    elif not kept:
+        return geo
+    else:
+        assert_never(kept)
 
 
 @dataclass(frozen=True, eq=False)
@@ -251,6 +482,7 @@ class _Network:
     pushes: Mapping[str, float | None]  # every slope's push beyond the height noise, by its entry head
     earthworks: Mapping[str, SideCut | None]  # every slope's side cut where it needs unrealistic earthwork
     segments: Mapping[str, tuple[SegmentInfo, ...]]  # every slope's segments with their own figures and warnings
+    tunnels: Mapping[str, tuple[Tunnel, ...]]  # every slope's tunnels its line passes through
 
     def reach(self, *, u: str, v: str) -> Reach | None:
         """How an object from u to v stands to the core areas; None without a core."""
@@ -304,7 +536,9 @@ def needs_push(*, slope: Slope, m: LineMeasure, rules: Rules, skied: "Skied") ->
 
 def skied_as_mapped(*, slope: Slope, rules: Rules) -> bool:
     """Whether a slope is real and runs along its mapped line, so it is skied and built as mapped."""
-    return slope.on_mapped_line(tol=same_object_tol(rules=rules), end_tol=mapped_end_tol(rules=rules))
+    return slope.on_mapped_line(
+        tol=same_object_tol(rules=rules), end_tol=mapped_end_tol(rules=rules), node_tol=mapped_node_tol(rules=rules)
+    )
 
 
 def _warned_push(*, slope: Slope, push: float, rules: Rules) -> float | None:
@@ -406,16 +640,27 @@ def _slope_info(*, slope: Slope, m: LineMeasure, run_class: RunClass, net: _Netw
         earthwork=net.earthworks[slope.id],
         segments=net.segments[slope.id],
         name=own_name(name=slope.name, object_id=slope.id),
+        tunnels=net.tunnels[slope.id],
     )
 
 
-def _lift_info(*, lift: Lift, g: LiftGeometry, net: _Network, rules: Rules, name: str) -> LiftInfo:
-    notes, warnings = range_notes(geo=g, rules=rules)
-    capacity = lift_capacity(
-        lift_type=lift.lift_type, capacity=lift.capacity, occupancy=lift.occupancy, ride=g.ride_time, rules=rules
-    )
+def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: str) -> LiftInfo:
+    g = stood.geos[lift.id]
+    notes, ranges = range_notes(geo=g, rules=rules)
+    warnings = ranges + layout_warnings(geo=g)
+    capacity = lift_capacity(lift_type=lift.lift_type, capacity=lift.capacity, ride=g.ride_time)
+    spacing = carrier_spacing(lift_type=lift.lift_type, capacity=capacity, seats=lift.seats)
     return LiftInfo(
-        geo=g, capacity=capacity, notes=notes, warnings=warnings, reach=net.reach(u=lift.bottom, v=lift.top), name=name
+        geo=g,
+        capacity=capacity,
+        speed=g.length / g.ride_time,
+        carrier_spacing=spacing,
+        capacity_range=capacity_range(lift_type=lift.lift_type),
+        notes=notes,
+        warnings=warnings,
+        reach=net.reach(u=lift.bottom, v=lift.top),
+        name=name,
+        levels=stood.levels[lift.id],
     )
 
 
@@ -450,10 +695,21 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     slopes = list(model.slopes.values())
     measures = _measures(slopes=slopes, window=window, rules=rules, cache=cache, progress=progress)
     classes = {s.id: slope_class(slope=s, m=measures[s.id], rules=rules) for s in slopes}
-    geos = _geometries(model=model, window=window, rules=rules, cache=cache, progress=progress)
+    graded = _Graded(
+        widths=run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs),
+        tunnels={
+            s.id: line_tunnels(coords=s.coords, sources=s.sources, window=window, rules=rules, cache=cache)
+            for s in slopes
+        },
+    )
+    stood = _stood(
+        model=model,
+        base=_geometries(model=model, window=window, rules=rules, cache=cache, progress=progress),
+        slopes=graded,
+        builds=_Builds(window=window, rules=rules, cache=cache, keys=set()),
+    )
     graph = build_graph(model=model, window=window, rules=rules)
     the_core = core(graph=graph, model=model)
-    widths = run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs)
     progress.advance(stage=Stage.NETWORK, done=1, total=1)
     skied = _skied(model=model, graph=graph, measures=measures, memo=cache.glides)
     pushes = {s.id: needs_push(slope=s, m=measures[s.id], rules=rules, skied=skied[s.id]) for s in slopes}
@@ -470,14 +726,30 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
         )
         for s in slopes
     }
-    net = _Network(graph=graph, core=the_core, widths=widths, pushes=pushes, earthworks=earthworks, segments=segments)
+    net = _Network(
+        graph=graph,
+        core=the_core,
+        widths=graded.widths,
+        pushes=pushes,
+        earthworks=earthworks,
+        segments=segments,
+        tunnels=graded.tunnels,
+    )
     slope_info = {s.id: _slope_info(slope=s, m=measures[s.id], run_class=classes[s.id], net=net) for s in slopes}
     lift_info = {
-        x.id: _lift_info(lift=x, g=geos[x.id], net=net, rules=rules, name=own_name(name=x.name, object_id=x.id))
+        x.id: _lift_info(
+            lift=x,
+            stood=stood,
+            net=net,
+            rules=rules,
+            name=own_name(name=x.name, object_id=x.id),
+        )
         for x in model.lifts.values()
     }
-    _prune(cache=cache, model=model)
-    groups = core_groups(model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in geos.items()})
+    _prune(cache=cache, model=model, lift_keys=stood.keys)
+    groups = core_groups(
+        model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in stood.geos.items()}
+    )
     return Derived(graph=graph, core=the_core, cores=groups, slopes=slope_info, lifts=lift_info)
 
 

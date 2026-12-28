@@ -59,6 +59,44 @@ export const numberAt = (array, index) => {
 export const unreachable = (value) => new Error(`unreachable: ${JSON.stringify(value)}`);
 
 /**
+ * A value a lookup of the code's own data must find, such as a node a lift names; undefined there is a broken invariant.
+ * @template T
+ * @param {T | undefined} value - the looked-up value
+ * @param {string} message - the error when it is missing
+ * @returns {T} the value
+ */
+export const defined = (value, message) => {
+  if (value === undefined) {
+    throw new Error(message);
+  } else if (value !== undefined) {
+    return value;
+  } else {
+    throw unreachable(value);
+  }
+};
+
+/**
+ * The value a cache holds for a key, made and kept on the first ask.
+ * @template K, V
+ * @param {{get: (key: K) => V | undefined, set: (key: K, value: V) => unknown}} cache - the cache, a Map or a WeakMap
+ * @param {K} key - the key
+ * @param {() => V} make - makes the value
+ * @returns {V} the value
+ */
+export const memo = (cache, key, make) => {
+  const kept = cache.get(key);
+  if (kept === undefined) {
+    const made = make();
+    cache.set(key, made);
+    return made;
+  } else if (kept !== undefined) {
+    return kept;
+  } else {
+    throw unreachable(kept);
+  }
+};
+
+/**
  * The message of a thrown value, as a worker's error reply carries it.
  * @param {unknown} thrown - the thrown value
  */

@@ -119,8 +119,9 @@ test("the summary shows each connected resort the picker chooses, and their figu
   for (const core of summary.cores) {
     await pickCore(page, core.id);
     await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${core.name}`);
-    // The disconnected objects and the dead ends are two lists, each collapsed until its title is clicked.
-    await expect(page.locator("details[data-loose]")).toHaveCount(2);
+    // The disconnected objects and the dead ends are two lists, each shown only while it holds an object and collapsed until its title is clicked.
+    const lists = [core.loose.disconnected, core.loose.dead_ends].filter((list) => list.objects.length > 0);
+    await expect(page.locator("details[data-loose]")).toHaveCount(lists.length);
     await expect(page.locator("details[data-loose][open]")).toHaveCount(0);
     const shown = await shownCounts(page);
     expect(shown.own).toEqual({ slopes: core.figures.n_slopes, lifts: core.figures.n_lifts });
@@ -197,5 +198,40 @@ test("Ischgl, Pizol and Flumserberg are three connected resorts of their own nam
   await page.locator("[data-core-picker] > summary").click();
   await expect(page.locator("[data-core]")).toHaveCount(LARGEST_FIRST.length);
   await page.locator("#sidebar").screenshot({ path: info.outputPath("summary-picker.png") });
+  await expectHealthy(page, errors);
+});
+
+test("a name in an unconnected list selects its object as a click on the map does, and the list stays open", async ({
+  page,
+}) => {
+  // Regression: the unconnected lists showed empty for none, and their names were plain text.
+  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, ZUGSPITZE);
+  await searchAndLoad(page, GRUENTEN);
+  const summary = loadedSummary(await appState(page));
+  const listed = summary.cores.flatMap((core) =>
+    [
+      { key: "disconnected", list: core.loose.disconnected },
+      { key: "dead_ends", list: core.loose.dead_ends },
+    ]
+      .filter(({ list }) => list.objects.length > 0)
+      .map(({ key, list }) => ({ core: core.id, key, object: itemAt(list.objects, 0) })),
+  );
+  expect(listed.length, "a fixture resort with an unconnected slope or lift").toBeGreaterThan(0);
+  const { core, key, object } = itemAt(listed, 0);
+  await pickCore(page, core);
+  await page.locator(`details[data-loose="${key}"] > summary`).click();
+  await act(page, async () => page.locator(`[data-object="${object.id}"]`).click());
+  expect(
+    await page.evaluate(
+      () =>
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.selectedId,
+    ),
+  ).toBe(object.id);
+  await expect(page.locator("#panel")).toContainText(object.name);
+  await expect(page.locator(`details[data-loose="${key}"][open]`)).toHaveCount(1);
+  await expect(page.locator(`[data-object="${object.id}"]`)).toHaveClass(/active/u);
   await expectHealthy(page, errors);
 });

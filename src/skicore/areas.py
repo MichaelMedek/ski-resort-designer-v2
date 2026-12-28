@@ -9,6 +9,8 @@ from dataclasses import dataclass, replace
 from typing import Final, assert_never
 
 import numpy as np
+from numpy.typing import NDArray
+from scipy.spatial import cKDTree
 
 from skicore.constants import (
     ALPINFANS_EXCLUDED_LIFT_TYPES,
@@ -19,7 +21,7 @@ from skicore.constants import (
     IMPORT_STATUS,
 )
 from skicore.errors import ContractError
-from skicore.geo import F64
+from skicore.geo import F64, REACH_ROW_VALUES, frame_for, line_segments, reach_intervals, row_blocks
 from skicore.jsonvalue import (
     Json,
     json_arr,
@@ -34,6 +36,7 @@ from skicore.jsonvalue import (
     json_with_keys,
 )
 from skicore.kinds import LiftType, PlaceKind
+from skicore.polyline import distinct_points, segment_lengths
 
 AREA_KEYS = frozenset({"type", "id", "name", "bbox", "features", "places"})
 FEATURE_KEYS = frozenset({"type", "geometry", "properties"})
@@ -122,9 +125,6 @@ def base_id(*, source_id: str) -> str:
 
     Args:
         source_id: An alpinfans feature id, possibly with the suffix #k.
-
-    Returns:
-        The id without the multi-part suffix #k.
     """
     return source_id.split("#", 1)[0]
 
@@ -373,8 +373,8 @@ def run_grade(*, run: RealRun) -> str:
         assert_never(run.diff)
 
 
-def importable(*, area: AreaData) -> AreaData:
-    """Keep the part of an area the planner designs with.
+def operating(*, area: AreaData) -> AreaData:
+    """Keep the kinds of features the planner designs with: what the data build, the search index and learning read.
 
     Args:
         area: A validated area.
@@ -394,3 +394,124 @@ def importable(*, area: AreaData) -> AreaData:
             and x.groom not in IMPORT_EXCLUDED_GROOMING
         ),
     )
+
+
+def importable(*, area: AreaData, merge_m: float) -> AreaData:
+    """Keep the part of an area the planner designs with, as the import and the validation that judges it read it.
+
+    Of its operating features, a piste lying over its whole length within the merge distance of a longer piste kept,
+    or of an equally long one listed before it, is that piste mapped again: it is left out, and the dataset keeps it.
+    The longest piste always stays, so an area offers a feature exactly when its operating part holds one.
+
+    Args:
+        area: A validated area.
+        merge_m: The learned merge distance, m.
+
+    Returns:
+        The area with only its operating lifts and its operating, confirmed downhill pistes, each mapped once.
+    """
+    used = operating(area=area)
+    again = mapped_again(lines=[x.lonlat for x in used.runs], merge_m=merge_m)
+    return replace(used, runs=tuple(x for x, twice in zip(used.runs, again.tolist(), strict=True) if not twice))
+
+
+def mapped_again(*, lines: list[F64], merge_m: float) -> NDArray[np.bool_]:
+    """Per line, whether it is a line mapped again: every point of it within merge_m of a line kept before it.
+
+    Lines are taken longest first, in their given order among equal lengths, so only a kept line keeps another one
+    out; all of them are measured in the frame of their bounding box.
+
+    Args:
+        lines: The lon/lat lines, (n, 2) each.
+        merge_m: The merge distance, m.
+
+    Returns:
+        The (len(lines),) flags.
+    """
+    if not lines:
+        return np.zeros(0, dtype=np.bool_)
+    elif lines:
+        distinct = [distinct_points(lonlat=x) for x in lines]  # a repeated point is no segment
+        frame = frame_for(lonlat=np.vstack(distinct))
+        return _kept_first(xy=[frame.xy_of(lonlat=x) for x in distinct], merge_m=merge_m)
+    else:
+        msg = "unreachable: an area holds runs or none"
+        raise ValueError(msg)
+
+
+def _kept_first(*, xy: list[F64], merge_m: float) -> NDArray[np.bool_]:
+    """Per line in one frame, whether it lies wholly within merge_m of a line kept before it, longest first."""
+    length = np.asarray([float(np.sum(segment_lengths(xy=x))) for x in xy], dtype=np.float64)
+    order = np.lexsort((np.arange(len(xy)), -length))
+    rank = np.empty(len(xy), dtype=np.intp)
+    rank[order] = np.arange(len(xy), dtype=np.intp)
+    covers: list[list[int]] = [[] for _ in xy]
+    for i, j in _covering(xy=xy, rank=rank, reach=merge_m):
+        covers[i].append(j)
+    again = np.zeros(len(xy), dtype=np.bool_)
+    for i in order.tolist():
+        again[i] = any(not again[j] for j in covers[i])
+    return again
+
+
+def _pieces(*, xy: list[F64], step: float) -> tuple[F64, F64, NDArray[np.intp]]:
+    """Every segment of the lines cut into equal pieces no longer than the step, the lines unchanged.
+
+    Returns:
+        The pieces' (P, 2) starts, (P, 2) ends and (P,) lines.
+    """
+    a, b, owner = line_segments(lines=xy)
+    n = np.maximum(np.ceil(np.hypot(b[:, 0] - a[:, 0], b[:, 1] - a[:, 1]) / step), 1.0).astype(np.intp)
+    seg = np.repeat(np.arange(len(a), dtype=np.intp), n)
+    k = np.arange(len(seg), dtype=np.intp) - np.repeat(np.cumsum(n) - n, n)
+    d = b[seg] - a[seg]
+    return a[seg] + (k / n[seg])[:, None] * d, a[seg] + ((k + 1) / n[seg])[:, None] * d, owner[seg]
+
+
+def _covering(*, xy: list[F64], rank: NDArray[np.intp], reach: float) -> list[tuple[int, int]]:
+    """Every pair (i, j) of a line i lying wholly within reach of a line j taken before it, exactly.
+
+    A piece no longer than the reach comes within reach of another only where their midpoints lie within twice the
+    reach, so a k-d tree of the midpoints finds every pair that can matter.
+    """
+    p0, p1, owner = _pieces(xy=xy, step=reach)
+    near = cKDTree((p0 + p1) / 2).query_pairs(r=2.0 * reach, output_type="ndarray").astype(np.intp)
+    a = np.concatenate((near[:, 0], near[:, 1]))
+    b = np.concatenate((near[:, 1], near[:, 0]))
+    before = rank[owner[b]] < rank[owner[a]]  # only a line taken before covers, never the line itself
+    a, b = a[before], b[before]
+    lo, hi = np.empty(len(a)), np.empty(len(a))
+    for blk in row_blocks(rows=len(a), values_per_row=REACH_ROW_VALUES):
+        lo[blk], hi[blk] = reach_intervals(p0=p0[a[blk]], p1=p1[a[blk]], q0=p0[b[blk]], q1=p1[b[blk]], r=reach)
+    met = lo <= hi
+    whole = _covered_pieces(piece=a[met], line=owner[b[met]], lo=lo[met], hi=hi[met])
+    held = np.column_stack((owner[a[met][whole]], owner[b[met][whole]]))
+    pairs, count = np.unique(held, axis=0, return_counts=True)
+    every = count == np.bincount(owner, minlength=len(xy))[pairs[:, 0]]
+    return [(int(i), int(j)) for i, j in pairs[every].tolist()]
+
+
+def _covered_pieces(*, piece: NDArray[np.intp], line: NDArray[np.intp], lo: F64, hi: F64) -> NDArray[np.intp]:
+    """One row of every piece and line whose parts [lo, hi] within reach of the line's pieces cover the piece.
+
+    Sorted by piece, line and lower share, the parts of one piece and line cover it when the first starts at 0, none
+    starts beyond every upper share before it, and the greatest upper share is 1.
+
+    Returns:
+        The rows.
+    """
+    order = np.lexsort((lo, line, piece))
+    piece, line, lo, hi = piece[order], line[order], lo[order], hi[order]
+    start = np.ones(len(piece), dtype=np.bool_)
+    start[1:] = (piece[1:] != piece[:-1]) | (line[1:] != line[:-1])
+    end = np.ones(len(piece), dtype=np.bool_)
+    end[:-1] = start[1:]
+    group = np.cumsum(start) - 1
+    shift = 2.0 * group  # each group's shares apart from the next, so one running maximum serves them all
+    reached = np.maximum.accumulate(hi + shift) - shift
+    gap = np.zeros(len(piece), dtype=np.bool_)
+    gap[1:] = ~start[1:] & (lo[1:] > reached[:-1])
+    heads = np.flatnonzero(start)
+    gapped = np.bincount(group, weights=gap, minlength=len(heads)) > 0
+    whole = (lo[heads] <= 0.0) & ~gapped & (reached[np.flatnonzero(end)] >= 1.0)  # the shares are clipped to [0, 1]
+    return np.asarray(order[heads[whole]], dtype=np.intp)
