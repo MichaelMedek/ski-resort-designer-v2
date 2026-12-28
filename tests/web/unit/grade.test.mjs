@@ -416,8 +416,8 @@ await test("a surface lift's track is graded level across its whole width, and p
   );
 });
 
-// The SHA-256 of a graded fixture tile at the ski scene's shallower zoom as the grading yielded it with its smoothing set in pixels; the metric smoothing yields it byte for byte.
-const FROZEN_Z15_SHA256 = "4ebabc62c7efb881cdcc5cf820a28bd4a63f6fcc7b3f7b770a8288b47ee1431d";
+// The SHA-256 of a graded fixture tile at the ski scene's shallower zoom, its banks cutting on a rising face and filling on a falling one and its smoothing set in metres; any change to the grading shows here.
+const FROZEN_Z15_SHA256 = "568126ecefd251947c88bc62b36b33414bce643def389e94dbc26208dd905c6b";
 
 /**
  * A wavy sidehill, so the final smoothing has bumps to remove.
@@ -427,7 +427,7 @@ const FROZEN_Z15_SHA256 = "4ebabc62c7efb881cdcc5cf820a28bd4a63f6fcc7b3f7b770a828
  */
 const waved = (x, y) => terrainAt(x, y) + 2 * Math.sin(x / 7) * Math.cos(y / 5);
 
-await test("the ski scene's shallower zoom grades tracks, joined slopes, a notch and platforms byte for byte as the smoothing set in pixels did", () => {
+await test("the ski scene's shallower zoom grades tracks, joined slopes, a notch and platforms byte for byte as frozen", () => {
   const pieces = [
     track(-40),
     { ...run(0), rows: runRows(0, { half: HALF_M, fills: true, level: (y) => waved(0, y) }) },
