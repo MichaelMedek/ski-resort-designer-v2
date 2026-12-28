@@ -131,19 +131,21 @@ def chaikin(*, xy: F64, passes: int) -> F64:
 def points_to_polyline(*, points_xy: F64, line_xy: F64) -> tuple[F64, F64]:
     """Distance from each point to the polyline and the arc length of its nearest point on it.
 
-    The points are projected in blocks, so the point-by-segment arrays stay within the planning array bound.
+    The points are projected in blocks, so the point-by-segment arrays stay within the planning array bound. An arc
+    takes the very segment lengths the line's arc lengths sum, so it never lies beyond the line's end.
     """
+    seg = segment_lengths(xy=line_xy)
     s0 = cumulative_length(xy=line_xy)
     a, b = line_xy[None, :-1], line_xy[None, 1:]
     dist = np.empty(len(points_xy))
     arc = np.empty(len(points_xy))
     # One block holds about this many point-by-segment arrays at once: the offsets, projections and the results.
     for blk in row_blocks(rows=len(points_xy), values_per_row=PROJECTION_ARRAYS * (len(line_xy) - 1)):
-        d, t, seg_len = project_onto_segments(points_xy=points_xy[blk, None, :], a=a, b=b)
+        d, t = project_onto_segments(points_xy=points_xy[blk, None, :], a=a, b=b)
         k = np.argmin(d, axis=1)
         rows = np.arange(len(k))
         dist[blk] = d[rows, k]
-        arc[blk] = s0[k] + t[rows, k] * seg_len[0, k]
+        arc[blk] = s0[k] + t[rows, k] * seg[k]
     return dist, arc
 
 

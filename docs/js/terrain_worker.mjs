@@ -362,13 +362,13 @@ const terrainOf = (tileId) => {
 };
 
 /**
- * The range of the terrain under a tile: the mosaic's under it, and in the ski scene the mosaic's, the lakes' basins' and the earthwork's its graded heights are made of.
+ * The range of the terrain under a tile itself, never under the margin its grading reads: the mosaic's under it, and in the ski scene the mosaic's, the lakes' basins' and the earthwork's its graded heights are made of there, so the pixels it is written into hold heights of the ground they show.
  * @param {{z: number, x: number, y: number, graded: boolean}} tileId - the tile and whether it is graded
  * @returns {import("./drape.mjs").TerrainRange} the range
  */
 const rangeOf = (tileId) => {
   if (tileId.graded) {
-    const bounds = gradedBounds(tileId);
+    const bounds = tileBounds(tileId);
     return widerRange(
       widerRange(mosaicRange(session.current, bounds), basinRange(session.basins, bounds)),
       earthworkRange(present(session.grading, "a graded tile's earthwork"), bounds),
@@ -870,22 +870,28 @@ const lakeArg = (value) => {
 };
 
 /**
+ * Whether the ski scene's ground of a grade request holds its parts: the earthwork's and the lakes' arrays and a whole zoom.
+ * @param {object} value - the ground
+ * @returns {value is {earthwork: unknown[], lakes: unknown[], zoom: number}} true for a ground of its parts
+ */
+const isGround = (value) =>
+  "earthwork" in value &&
+  Array.isArray(value.earthwork) &&
+  "lakes" in value &&
+  Array.isArray(value.lakes) &&
+  "zoom" in value &&
+  Number.isSafeInteger(value.zoom) &&
+  typeof value.zoom === "number";
+
+/**
  * The ski scene's ground of a grade request: the planner's earthwork and its lakes.
  * @param {object} value - the ground
  * @returns {{grading: import("./drape.mjs").Grading[], lakes: import("./protocol.mjs").SkiLake[], zoom: number}} the earthwork ready for painting, the lakes and the zoom of the deepest tiles
  */
 const groundArg = (value) => {
-  if (
-    !("earthwork" in value) ||
-    !Array.isArray(value.earthwork) ||
-    !("lakes" in value) ||
-    !Array.isArray(value.lakes) ||
-    !("zoom" in value) ||
-    !Number.isInteger(value.zoom) ||
-    typeof value.zoom !== "number"
-  ) {
+  if (!isGround(value)) {
     throw new TypeError("the ski scene's ground is not {earthwork, lakes, zoom} of graded pieces, lakes and a zoom");
-  } else if (Array.isArray(value.earthwork) && Array.isArray(value.lakes) && typeof value.zoom === "number") {
+  } else if (isGround(value)) {
     return {
       grading: gradingOf(value.earthwork.map((piece) => gradedPiece(piece))),
       lakes: value.lakes.map((lake) => lakeArg(lake)),

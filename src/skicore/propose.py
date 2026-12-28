@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Michael Medek
 """Automatic extension inside a lasso: candidate stations, gated runs, the lifts that serve them and the build loop.
 
-Candidates come from the run fields. Everything generated lies strictly inside the lasso; a lift's capacity is
-estimated from its type's carriers and never decides which system is proposed.
+Candidates come from the run fields. Everything generated lies strictly inside the lasso; a proposed lift holds no
+capacity, so it takes its type's once accepted, and capacity never decides which system is proposed.
 """
 
 import itertools
@@ -18,7 +18,6 @@ from scipy.spatial import cKDTree
 from scipy.stats import binom
 
 from skicore import state
-from skicore.capacity import LiftCapacity, lift_capacity
 from skicore.classify import classify
 from skicore.commonness import log_low, log_type_posterior, log_upper
 from skicore.constants import COORD_STEP_M, M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
@@ -163,12 +162,11 @@ class GenRun:
 
 @dataclass(frozen=True, eq=False)
 class GenLift:
-    """A generated lift between two nodes, straight between its stations, with its capacity."""
+    """A generated lift between two nodes, straight between its stations."""
 
     bottom: str
     top: str
     geo: LiftGeometry
-    capacity: LiftCapacity
     rides_down: bool  # up only until the way-back check on the design with its proposal finds no way back without it
 
 
@@ -311,7 +309,7 @@ def gen_slope(*, sid: str, run: GenRun, start: str, end: str) -> Slope:
 
 
 def gen_lift(*, lid: str, lift: GenLift, bottom: str, top: str) -> Lift:
-    """A generated lift as a placed lift of the design, its capacity derived from its type.
+    """A generated lift as a placed lift of the design, with no capacity of its own, so it takes its type's.
 
     Args:
         lid: The lift id.
@@ -766,7 +764,7 @@ def _nearest_on_runs(*, segs: RunSegments, xy: F64, radius: float) -> tuple[NDAr
         The segments, one per run within the radius in run order, their distances and the shares.
     """
     keep = segs.around(xy=xy, radius=radius)
-    d, share, _ = project_onto_segments(points_xy=xy[None, :], a=segs.a[keep], b=segs.b[keep])
+    d, share = project_onto_segments(points_xy=xy[None, :], a=segs.a[keep], b=segs.b[keep])
     on = d <= radius
     keep, d, share = keep[on], d[on], share[on]
     order = np.lexsort((d, segs.run[keep]))
@@ -1530,13 +1528,13 @@ def generated_lift(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, lift_type: LiftType
     return memoized(
         table=ctx.lifts,
         key=(_pair_key(bottom_ll=bottom_ll, top_ll=top_ll), lift_type),
-        make=lambda: _straight_lift(
+        make=lambda: straight_lift(
             ctx=ctx, line=LiftLine(a=bottom_ll, b=top_ll, lift_type=lift_type, origin=LiftOrigin.GENERATED)
         ),
     )
 
 
-def _straight_lift(*, ctx: Ctx, line: LiftLine) -> LiftGeometry | None:
+def straight_lift(*, ctx: Ctx, line: LiftLine) -> LiftGeometry | None:
     """The straight lift on a line, or None when the line is refused: off the terrain, too short or not climbing."""
     geo = straight(line=line, window=ctx.window, rules=ctx.rules)
     if geo.kind == Outcome.REFUSED:
@@ -1890,16 +1888,6 @@ def further_runs(
             msg = "unreachable: a run joins two stations or one"
             raise ValueError(msg)
     return [g for g in made if isinstance(g, GenRun) and g.run.m.length >= STEEP_SHORT_M]
-
-
-def generated_capacity(*, geo: LiftGeometry, rules: Rules) -> LiftCapacity:
-    """A placed or generated lift's capacity: its type's carrier size in its type's carrier model.
-
-    Args:
-        geo: The lift's geometry.
-        rules: The planner parameters.
-    """
-    return lift_capacity(lift_type=geo.lift_type, capacity=None, seats=None, ride=geo.ride_time, rules=rules)
 
 
 def _chair_built(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> bool:
@@ -2573,7 +2561,6 @@ def system_of(
                 bottom=bottom,
                 top=top,
                 geo=placed.geo,
-                capacity=generated_capacity(geo=placed.geo, rules=ctx.rules),
                 rides_down=False,
             ),
             score=0.0,
@@ -3040,7 +3027,6 @@ def _built_as(*, ctx: Ctx, sys: System, lift_type: LiftType) -> System | None:
                 bottom=sys.lift.bottom,
                 top=sys.lift.top,
                 geo=geo,
-                capacity=generated_capacity(geo=geo, rules=ctx.rules),
                 rides_down=False,
             )
             return replace(
@@ -4917,7 +4903,7 @@ def _build_proposal(*, b: Builder, p: Proposal, mapping: dict[str, str]) -> None
 
 
 def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
-    """A proposal for the app: its slopes with class, geometry and width, and its lifts with line and capacity.
+    """A proposal for the app: its slopes with class, geometry and width, and its lifts with type and line.
 
     Each lift is a straight cable between its stations: its pylons are laid out once it is accepted (owner rule).
 
@@ -4954,7 +4940,6 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
                 "stats": {
                     "length": state.r(x=g.length, nd=0),
                     "rise": state.r(x=g.rise, nd=0),
-                    "capacity": state.r(x=gl.capacity.capacity, nd=0),
                 },
                 "notes": notes,
                 # A proposal lays out no pylons before it is accepted, so the missing-layout warning is not its own.

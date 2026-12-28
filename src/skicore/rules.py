@@ -24,18 +24,15 @@ from skicore.constants import (
 )
 from skicore.errors import ContractError
 from skicore.geo import F64
-from skicore.jsonvalue import JSON_VALUE, Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
+from skicore.jsonvalue import Json, json_arr, json_int, json_keys, json_num, json_obj, json_str, load_json
 from skicore.kinds import (
-    CARRIER,
     COMPASS_ORDER,
     GENERATABLE,
     PROFILES,
     RANGE_MEASURES,
     RUN_CLASS_ORDER,
-    SHUTTLES,
     SITE_RANKED,
     SITE_TWO_SIDED,
-    Carrier,
     Compass,
     LiftMeasure,
     LiftType,
@@ -85,16 +82,6 @@ class Ranges:
 
 
 @dataclass(frozen=True)
-class Interval:
-    """The learned interval between a circulating lift's carriers: a headway plus a boarding time per person."""
-
-    headway_s: float
-    per_person_s: float
-    n: int
-    objective: str
-
-
-@dataclass(frozen=True)
 class LiftRules:
     """Learned ranges and limits of one lift type."""
 
@@ -104,10 +91,8 @@ class LiftRules:
     extreme: Ranges
     overshoot_max: float  # how far the ground under the line may rise above the top station, m
     counter_max: float  # the ground's largest cumulative descent along the line from bottom to top, m
-    capacity: float | None  # the median published capacity, pph; None for a shuttle, whose data is never read
     n: int
     share: float | None  # among serious lifts (chairlift, gondola, aerial tram); None for the surface lift
-    interval: Interval | None  # exactly the interval carrier types have one
 
 
 @dataclass(frozen=True)
@@ -397,29 +382,9 @@ def _ranges(*, r: dict[str, Json], where: str) -> tuple[Ranges, Ranges]:
     return typical, extreme
 
 
-def _opt_capacity(*, v: Json, t: LiftType, where: str) -> float | None:
-    """A type's median published capacity, positive; none for a shuttle, whose published capacity is never read."""
-    shuttles = t in SHUTTLES
-    _need(ok=(v is None) == shuttles, where=where, rule="exactly a circulating type has one")
-    if v is None:
-        return None
-    elif isinstance(v, JSON_VALUE):
-        value = _f(v=v, where=where)
-        _need(ok=value > 0, where=where, rule="a capacity is positive")
-        return value
-    else:
-        assert_never(v)
-
-
 def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
     share = r["share"]
     _need(ok=(share is None) == (t not in GENERATABLE), where=f"{where}.share", rule="exactly generated types have one")
-    interval = r["interval"]
-    need(
-        ok=(interval is None) == (CARRIER[t] != Carrier.INTERVAL),
-        where=f"{where}.interval",
-        rule="exactly the interval carrier types have one",
-    )
     share_v: float | None
     if share is not None:
         share_v = _f(v=share, where=f"{where}.share")
@@ -427,13 +392,6 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
         share_v = None
     else:
         assert_never(share)
-    interval_v: Interval | None
-    if interval is not None:
-        interval_v = _interval(v=interval, where=f"{where}.interval")
-    elif interval is None:
-        interval_v = None
-    else:
-        assert_never(interval)
     typical, extreme = _ranges(r=r, where=where)
     out = LiftRules(
         length=typical.length,
@@ -442,31 +400,12 @@ def _lift_rules(*, t: LiftType, r: dict[str, Json], where: str) -> LiftRules:
         extreme=extreme,
         overshoot_max=_f(v=r["overshoot_max"], where=f"{where}.overshoot_max"),
         counter_max=_f(v=r["counter_max"], where=f"{where}.counter_max"),
-        capacity=_opt_capacity(v=r["capacity"], t=t, where=f"{where}.capacity"),
         n=_i(v=r["n"], where=f"{where}.n"),
         share=share_v,
-        interval=interval_v,
     )
     _need(ok=out.counter_max >= 0, where=f"{where}.counter_max", rule="a cumulative descent is non-negative")
     _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")
     _need(ok=out.share is None or 0 <= out.share <= 1, where=f"{where}.share", rule="a share lies in [0, 1]")
-    return out
-
-
-def _interval(*, v: Json, where: str) -> Interval:
-    d = _obj(v=v, keys=frozenset(f.name for f in fields(Interval)), where=where)
-    out = Interval(
-        headway_s=_f(v=d["headway_s"], where=f"{where}.headway_s"),
-        per_person_s=_f(v=d["per_person_s"], where=f"{where}.per_person_s"),
-        n=_i(v=d["n"], where=f"{where}.n"),
-        objective=_s(v=d["objective"], where=f"{where}.objective"),
-    )
-    need(
-        ok=out.headway_s > 0 and out.per_person_s >= 0,
-        where=where,
-        rule="the headway is positive and the boarding time per person not negative, none for one carrier size",
-    )
-    _need(ok=out.n >= 1, where=f"{where}.n", rule="learned from at least one lift")
     return out
 
 

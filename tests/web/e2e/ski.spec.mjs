@@ -1009,8 +1009,7 @@ const expectChairCountdowns = async (page, { state, chair, shot }) => {
   await enterMode(page, "🏂 Ski");
   await startAtNode(page, nodeOf(state, chair.bottom));
   await page.keyboard.down("KeyS");
-  const up = countdownOf({ lift, down: false, strand: 1, departs: 0 }, 0).seconds;
-  const wait = (JUST_LEFT * 2 * up) / present(lift.carrier_count, "the chairlift's carrier count");
+  const wait = JUST_LEFT * present(lift.headway, "the chairlift's headway");
   expect(wait).toBeGreaterThan(2);
   await waitJustAfterAChair(page, lift, wait);
   const seated = await rideCounting(page, {

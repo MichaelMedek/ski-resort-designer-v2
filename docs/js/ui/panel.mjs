@@ -2,7 +2,6 @@
 import { CLASS_CHOICES, COLOURS, COLOUR_EMOJI, LIFT_EMOJI, ROUTE_CRITERIA, colourLabel, lookup } from "../planner.mjs";
 import {
   CHANNEL_MAX,
-  capacityBasis,
   canAccept,
   colourOf,
   extremaOf,
@@ -745,7 +744,8 @@ const liftView = (app, lift, busy) => {
       ["Inclination", fmtPct(stats.inclination)],
       ["Pylons", String(stats.n_pylons)],
       ["Ride time", fmtDuration(stats.ride_time)],
-      ["Capacity", `${String(stats.capacity)} p/h, ${capacityBasis(lift)}`],
+      ["Line speed", `${String(stats.line_speed)} m/s`],
+      ["Capacity", `${String(stats.capacity)} p/h`],
       ["Carriers", carriersText(stats)],
       ["Direction", liftDirection(lift)],
     ]),

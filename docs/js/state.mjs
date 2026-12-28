@@ -229,7 +229,7 @@ export const REFUSALS = Object.freeze({
   nothing_to_connect: () => "Draw the lasso over at least one station or slope end of two resorts to connect them.",
   lasso_too_large: () => "The lasso is too large to plan in the browser; draw a smaller one.",
   no_lift_fits: () =>
-    "Not even a gondola or aerial tram that skiers also ride down fits between these resorts inside the lasso; draw it wider.",
+    "Not even a gondola or aerial tram fits between stations of these resorts inside the lasso; draw it wider.",
   line_profile: () =>
     "Real lifts climb all the way: the ground under this line rises above the top station or dips too far on the way up.",
   lift_too_short: (detail) =>
@@ -360,30 +360,6 @@ export const liftWarningSentence = (warning, type) => {
     throw new Error("unreachable: a warning is about pylons or not");
   }
 };
-
-/**
- * Where a lift's capacity comes from, as its panel names it: a set one, published for a real gondola, chairlift or surface lift or set by you with ✏️ Edit (a real lift's published and edited capacity look alike in the state), one estimated from its carriers, as an aerial tram's always is, or the typical one of its type.
- * @type {Readonly<Record<string, (lift: Readonly<{source_id: string | null}>) => string>>}
- */
-const CAPACITY_BASIS = Object.freeze({
-  set: (lift) => {
-    if (lift.source_id === null) {
-      return "set by you";
-    } else if (typeof lift.source_id === "string") {
-      return "published or set";
-    } else {
-      throw new Error("unreachable: a source id is a string or null");
-    }
-  },
-  carriers: () => "estimated from its carriers",
-  type: () => "typical for its type",
-});
-
-/**
- * The basis of a lift's capacity as its panel names it.
- * @param {Readonly<{source_id: string | null, capacity_basis: string}>} lift - the lift
- */
-export const capacityBasis = (lift) => lookup(CAPACITY_BASIS, lift.capacity_basis, "capacity basis")(lift);
 
 /**
  * Which way riders ride a lift, as its details name it, read straight from its riding down.

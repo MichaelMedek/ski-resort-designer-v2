@@ -254,12 +254,12 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {{layer: "track" | "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
  */
 /**
- * Per pixel of a tile's grid of this side: the surface a layer of earthwork lies on, the natural terrain its banks were graded against, and the highest fill and the lowest cut over it.
- * @typedef {{side: number, terrain: Float64Array, natural: Float64Array, fill: Float64Array, cut: Float64Array}} GradeField
+ * Per pixel of a tile's grid of this side: the surface a layer of earthwork lies on, and the highest fill and the lowest cut over it.
+ * @typedef {{side: number, terrain: Float64Array, fill: Float64Array, cut: Float64Array}} GradeField
  */
 /**
- * A point of a graded row in a tile's pixels, with its height.
- * @typedef {readonly [number, number, number]} PixelPoint
+ * A point of a graded row in a tile's pixels, with its height and its rise above its row's belt level: positive on a cut bank's face, negative on a fill bank's, 0 on the belt.
+ * @typedef {readonly [number, number, number, number]} PixelPoint
  */
 
 /**
@@ -332,19 +332,29 @@ const gridOf = (tile) => {
  * A point in a tile's grid, a pixel's centre at its whole column and row.
  * @param {GradeGrid} grid - the grid
  * @param {GradePoint} point - lon, lat, z
- * @returns {PixelPoint} column, row, z
+ * @param {number} level - the belt level of the point's row, m
+ * @returns {PixelPoint} column, row, z and the rise above the level
  */
-const pixelOf = ({ tile: { z, x, y }, margin }, [lon, lat, height]) => [
+const pixelOf = ({ tile: { z, x, y }, margin }, [lon, lat, height], level) => [
   (tileX(lon, z) - x) * TILE_PX - PIXEL_CENTRE + margin,
   (tileY(lat, z) - y) * TILE_PX - PIXEL_CENTRE + margin,
   height,
+  height - level,
 ];
 
 /**
- * Visit every pixel centre of a grid inside a triangle with the triangle's height there, interpolated linearly between its corners.
+ * The belt level of a piece's row: its edges' height on a vertex row, and the neighbouring vertex row's on an end row, whose points are the toes of its end banks.
+ * @param {readonly (readonly GradePoint[])[]} rows - the piece's rows
+ * @param {number} k - the row's index
+ * @returns {number} the level, m
+ */
+const rowLevel = (rows, k) => itemAt(itemAt(rows, Math.min(Math.max(k, 1), rows.length - 2)), 1)[2];
+
+/**
+ * Visit every pixel centre of a grid inside a triangle with the triangle's height and rise there, interpolated linearly between its corners.
  * @param {number} side - the grid's side, px
  * @param {readonly [PixelPoint, PixelPoint, PixelPoint]} corners - the three corners
- * @param {(pixel: number, height: number) => void} visit - called per pixel inside
+ * @param {(pixel: number, height: number, rise: number) => void} visit - called per pixel inside
  */
 const eachInside = (side, [a, b, c], visit) => {
   // A degenerate triangle of no area holds no pixel: every weight over its zero area is infinite or NaN.
@@ -363,7 +373,11 @@ const eachInside = (side, [a, b, c], visit) => {
       const wc = ((b[0] - a[0]) * (row - a[1]) - (b[1] - a[1]) * (column - a[0])) / area;
       const isInside = wb >= 0 && wc >= 0 && wb + wc <= 1;
       if (isInside) {
-        visit(row * side + column, (1 - wb - wc) * a[2] + wb * b[2] + wc * c[2]);
+        visit(
+          row * side + column,
+          (1 - wb - wc) * a[2] + wb * b[2] + wc * c[2],
+          (1 - wb - wc) * a[3] + wb * b[3] + wc * c[3],
+        );
       } else if (!isInside) {
         // A pixel beside the triangle keeps what it holds.
       } else {
@@ -377,7 +391,7 @@ const eachInside = (side, [a, b, c], visit) => {
  * Visit every pixel of a grid inside a quad, as its two triangles.
  * @param {number} side - the grid's side, px
  * @param {readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint]} quad - its corners in order round it
- * @param {(pixel: number, height: number) => void} visit - called per pixel inside
+ * @param {(pixel: number, height: number, rise: number) => void} visit - called per pixel inside
  */
 const eachInQuad = (side, [p, q, r, s], visit) => {
   eachInside(side, [p, q, r], visit);
@@ -422,24 +436,24 @@ const beltPainter = (field, fills) => (pixel, height) => {
 };
 
 /**
- * Paint one point of a bank: below the surface under it a cut, and where the belt fills a fill above that surface and above the natural terrain, on known terrain only. A bank is a cut or a fill as against the natural terrain the planner graded it on, so a station platform's cut bank only digs and never fills the notch or a slope's cut that lies below the terrain.
+ * Paint one point of a bank by its own sense, as the planner built it: where its face rises from its belt it is a cut and caps the surface, where it falls a fill and raises it, wherever its plane lies against the surface under it. Between two rows the planner's bank is a plane through its toes on the terrain, which the terrain between them bulges above or dips below; judged against that surface, a cut's face above it filled and stopped capping the fill of other earthwork, and a fill's face below it dug, so isolated spikes, walls and trenches stood along its toe, the more of them the finer the tile. So a station platform's cut bank only digs and never fills the notch its rope leaves through, a notch's bank never fills, and nothing a layer before graded changes how a bank cuts or fills.
  * @param {GradeField} field - the tile's field
  * @param {boolean} fills - whether the belt fills
- * @returns {(pixel: number, height: number) => void} the painter
+ * @returns {(pixel: number, height: number, rise: number) => void} the painter
  */
-const bankPainter = (field, fills) => (pixel, height) => {
-  const surface = numberAt(field.terrain, pixel);
-  const isFill = fills && height > surface && height > numberAt(field.natural, pixel);
-  if (height < surface) {
+const bankPainter = (field, fills) => (pixel, height, rise) => {
+  const isCut = rise > 0;
+  const isFill = rise < 0;
+  if (isCut) {
     cutTo(field, pixel, height);
-  } else if (isFill) {
+  } else if (isFill && fills) {
     fillTo(field, pixel, height);
-  } else if (height >= surface || Number.isNaN(surface)) {
-    // A notch's bank above the surface, a cut bank over earthwork dug below the terrain, the surface itself, or unknown terrain leaves the pixel as it is.
+  } else if (isFill && !fills) {
+    // A notch only digs.
+  } else if (rise === 0) {
+    // A point on the belt's edge is the belt's.
   } else {
-    throw new Error(
-      "unreachable: a bank lies below the surface, fills above it, lies on or over it, or over unknown terrain",
-    );
+    throw new Error("unreachable: a bank's face rises from its belt, falls from it or lies at its level");
   }
 };
 
@@ -447,10 +461,10 @@ const bankPainter = (field, fills) => (pixel, height) => {
  * Paint every quad of a piece into the tile's field: the belt between two vertex rows with its own painter, and its banks and end banks.
  * @param {GradeField} field - the tile's field
  * @param {Grading} piece - the piece
- * @param {{toPixel: (point: GradePoint) => PixelPoint, belt: (pixel: number, height: number) => void}} paint - a point in the tile's pixels, and the belt's painter
+ * @param {{toPixel: (point: GradePoint, level: number) => PixelPoint, belt: (pixel: number, height: number) => void}} paint - a point in the tile's pixels with its rise above a belt level, and the belt's painter
  */
 const paintPiece = (field, { fills, rows }, { toPixel, belt }) => {
-  const pixels = rows.map((row) => row.map((point) => toPixel(point)));
+  const pixels = rows.map((row, k) => row.map((point) => toPixel(point, rowLevel(rows, k))));
   for (const [pair, row] of pixels.slice(0, -1).entries()) {
     const next = itemAt(pixels, pair + 1);
     const isEnd = pair === 0 || pair === pixels.length - 2;
@@ -480,7 +494,7 @@ const farOn = (edge, toe, top) => {
   const isCarried = run > 0 && toe[2] > edge[2] && top > toe[2];
   if (isCarried) {
     const out = (top - toe[2]) / ((toe[2] - edge[2]) / run);
-    return [toe[0] + ((toe[0] - edge[0]) / run) * out, toe[1] + ((toe[1] - edge[1]) / run) * out, top];
+    return [toe[0] + ((toe[0] - edge[0]) / run) * out, toe[1] + ((toe[1] - edge[1]) / run) * out, top, top - edge[2]];
   } else if (!isCarried) {
     return null;
   } else {
@@ -492,10 +506,10 @@ const farOn = (edge, toe, top) => {
  * Carry every cut bank of a piece on beyond its toe where other earthwork fills, so that cut caps that fill there and the surface runs on without a step; it never cuts the natural terrain beyond its toe.
  * @param {GradeField} field - the tile's field
  * @param {Grading} piece - the piece
- * @param {{toPixel: (point: GradePoint) => PixelPoint, top: number}} reach - a point in the tile's pixels, and the highest fill of the tile
+ * @param {{toPixel: (point: GradePoint, level: number) => PixelPoint, top: number}} reach - a point in the tile's pixels with its rise above a belt level, and the highest fill of the tile
  */
 const carryCuts = (field, { rows }, { toPixel, top }) => {
-  const pixels = rows.slice(1, -1).map((row) => row.map((point) => toPixel(point)));
+  const pixels = rows.slice(1, -1).map((row, k) => row.map((point) => toPixel(point, rowLevel(rows, k + 1))));
   for (const [pair, row] of pixels.slice(0, -1).entries()) {
     const next = itemAt(pixels, pair + 1);
     for (const { edge, toe } of SIDE_BANKS) {
@@ -552,16 +566,15 @@ const reaches = ({ box }, bounds) =>
 
 /**
  * The surface of one layer of earthwork over a terrain: min(lowest cut, max(terrain, highest fill)), each belt painted by its own painter, and every cut bank carried on beyond its toe over the layer's fill.
- * @param {{terrain: Float64Array, natural: Float64Array}} ground - the surface under the layer and the natural terrain per pixel, NaN without data
+ * @param {Float64Array} terrain - the surface under the layer per pixel, NaN without data
  * @param {readonly Grading[]} pieces - the layer's pieces
- * @param {{toPixel: (point: GradePoint) => PixelPoint, side: number, belt: (field: GradeField, piece: Grading) => (pixel: number, height: number) => void}} paint - a point in the tile's grid, the grid's side, and each piece's belt painter
+ * @param {{toPixel: (point: GradePoint, level: number) => PixelPoint, side: number, belt: (field: GradeField, piece: Grading) => (pixel: number, height: number) => void}} paint - a point in the tile's grid with its rise above a belt level, the grid's side, and each piece's belt painter
  * @returns {Float64Array} the surface per pixel
  */
-const layerSurface = ({ terrain, natural }, pieces, { toPixel, side, belt }) => {
+const layerSurface = (terrain, pieces, { toPixel, side, belt }) => {
   const field = {
     side,
     terrain,
-    natural,
     fill: new Float64Array(side * side).fill(-Infinity),
     cut: new Float64Array(side * side).fill(Infinity),
   };
@@ -786,7 +799,7 @@ export const gradedBounds = (tile) => boundsOf(tile, smoothingAt(tile.z).margin)
  * The graded terrain of a tile: the natural terrain where no earthwork lies, else the planner's graded rows painted on it in three passes, then smoothed over the groomed area as a whole.
  * First every surface lift's track lies on the terrain as a belt of its own, its banks running out to the terrain, so its riders are towed up on groomed snow.
  * Then the slopes and notches carve that surface, overriding every track they reach: where they overlap the surface is min(lowest cut, max(terrain, highest fill)), a cut bank carrying on beyond its toe over other earthwork's fill, so the surface is continuous and the lower belt of two prevails.
- * Then the station platforms lie over that surface and take priority: each belt stands at its own level whatever a slope made of it, its banks run out to the carved surface, each a cut or a fill as against the natural terrain, so a cut bank never fills the notch its station's rope leaves through, a top platform prevails over a bottom one, two top platforms at the highest of their levels and two bottom platforms at the lowest.
+ * Then the station platforms lie over that surface and take priority: each belt stands at its own level whatever a slope made of it, its banks run out to the carved surface, each a cut or a fill as the planner built it, so a cut bank never fills the notch its station's rope leaves through, a top platform prevails over a bottom one, two top platforms at the highest of their levels and two bottom platforms at the lowest.
  * Last the final smoothing pass relaxes every slope's belt together, the platforms holding it, and only the surface it leaves carries the skier, the signs and the piste markers.
  * @param {Tile} tile - the tile
  * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data
@@ -798,23 +811,24 @@ export const gradedHeights = (tile, heightAt, pieces) => {
   const grid = gridOf(tile);
   const { side } = grid;
   /**
-   * A point of a graded row in the grid's pixels.
+   * A point of a graded row in the grid's pixels, with its rise above its row's belt level.
    * @param {GradePoint} point - lon, lat, z
+   * @param {number} level - the belt level of its row, m
    */
-  const toPixel = (point) => pixelOf(grid, point);
+  const toPixel = (point, level) => pixelOf(grid, point, level);
   const belts = {
     low: new Float64Array(grid.samples).fill(Infinity),
     high: new Float64Array(grid.samples).fill(-Infinity),
   };
   const terrain = sampledHeights(tile, heightAt, grid.margin);
   // Each step grades on the surface the one before it left: the tracks on the terrain, the slopes over the tracks.
-  const natural = layerSurface(
-    { terrain, natural: terrain },
+  const tracked = layerSurface(
+    terrain,
     near.filter((piece) => piece.layer === "track"),
     { toPixel, side, belt: (field, { fills }) => beltPainter(field, fills) },
   );
   const carved = layerSurface(
-    { terrain: natural, natural },
+    tracked,
     near.filter((piece) => piece.layer === "earth"),
     { toPixel, side, belt: (field, piece) => earthPainter(field, piece, belts) },
   );
@@ -823,7 +837,7 @@ export const gradedHeights = (tile, heightAt, pieces) => {
     bottom: new Float64Array(grid.samples).fill(Infinity),
   };
   const banked = layerSurface(
-    { terrain: carved, natural },
+    carved,
     near.filter((piece) => piece.layer === "bottom" || piece.layer === "top"),
     { toPixel, side, belt: (_field, { layer }) => platformPainter(platforms, layer) },
   );
@@ -897,15 +911,16 @@ const higherOf = (a, b) => {
 export const widerRange = (a, b) => ({ low: lowerOf(a.low, b.low), high: higherOf(a.high, b.high) });
 
 /**
- * The range of the earthwork's points in the pieces that reach a box, whose graded surface, made of the terrain and those points, lies between them and the terrain.
+ * The range of the earthwork's points inside a box, whose graded surface, made of the terrain and those points, lies between them and the terrain there. Regression: the range held every point of each piece reaching the box, so a coarse tile wrote the top of a long slope far beyond it, hundreds of metres higher, into its edge pixel, a needle the ski scene showed wherever it drew that tile.
  * @param {readonly Grading[]} pieces - the earthwork
  * @param {{west: number, south: number, east: number, north: number}} bounds - the box
- * @returns {TerrainRange} the range, at infinite heights where no piece reaches the box
+ * @returns {TerrainRange} the range, at infinite heights where no point lies in the box
  */
 export const earthworkRange = (pieces, bounds) =>
   pieces
     .filter((piece) => reaches(piece, bounds))
     .flatMap((piece) => piece.rows.flat())
+    .filter(([lon, lat]) => lon >= bounds.west && lon <= bounds.east && lat >= bounds.south && lat <= bounds.north)
     .reduce(
       (/** @type {TerrainRange} */ range, [lon, lat, height]) => {
         const point = { at: /** @type {[number, number]} */ ([lon, lat]), height };

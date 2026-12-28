@@ -183,7 +183,7 @@ Where every place is taken, the placeholder stays until a place becomes free.
 
 Choose a type and click both stations in any order, a straight line running from the first station to the mouse with nothing planned before the second click; the tool's card names the next station as for slopes. The lower station becomes the bottom unless the two are level for the terrain, where the first clicked is, and slopes' snapping applies.
 A lift shorter than its type's minimum length, a fixed multiple of its minimum pylon spacing, is not built, and the panel says why; every other lift always gets its pylons.
-The planner places the **pylons** where the terrain needs them, no span longer than the type's longest, in the layout of least total pylon height; the rope runs level out of each station to its exit, never climbs from there steeper than a fixed angle above the ground, and rises over the station's graded cut to the type's clearance below its carriers, which it keeps everywhere above the ground 🏂 Ski shows, pistes, banks and platforms included, every pylon standing on that ground. It hangs the **cable** as a catenary and estimates the **capacity** from the **Carriers** (*Lift details*), rounded to a whole capacity step and, for a gondola, chairlift or surface lift, held to its type's design range; a published capacity stays as published, and every capacity spaces the carriers to carry exactly it at the line speed; an aerial tram shuttles two cabins.
+The planner places the **pylons** where the terrain needs them, no span longer than the type's longest, in the layout of least total pylon height; the rope runs level out of each station to its exit, never climbs from there steeper than a fixed angle above the ground, and rises over the station's graded cut to the type's clearance below its carriers, which it keeps everywhere above the ground 🏂 Ski shows, pistes, banks and platforms included, every pylon standing on that ground. It hangs the **cable** as a catenary; a gondola, chairlift or surface lift keeps its edited **capacity**, or starts at its published one rounded to a whole capacity step and held to its type's design range, else takes the middle of that range rounded to a whole capacity step, and its capacity, its carriers' persons and its line speed space the **Carriers** (*Lift details*) in whole metres; an aerial tram shuttles two cabins, its capacity following from its ride and its cabins' wait in the stations.
 While a lift is selected, another type button changes its type and rebuilds pylons, cable and capacity, keeping the name; the panel says that it then rides up only.
 
 ## Lift details
@@ -198,9 +198,10 @@ While a lift is selected, another type button changes its type and rebuilds pylo
 | **Horizontal / inclined length** | Ground distance and cable distance |
 | **Vertical rise** / **Inclination** | Elevation gain and average steepness |
 | **Pylons** | Number of towers |
-| **Ride time** | The rope's length at its type's line speed, the one speed of its carriers in 🏂 Ski and of its capacity |
-| **Capacity** | Persons per hour: published, edited or estimated, for an aerial tram always estimated from its cabins |
-| **Carriers** | Each chair's, cabin's or hanger's persons and their spacing, or an aerial tram's two cabins and their persons. A chairlift seats its published seats rounded to the nearest chair size, or as edited, else its type's carrier size, as drawn and proposed chairlifts do; a gondola, surface lift and aerial tram always carry their type's carrier size |
+| **Ride time** | The rope's length at its type's line speed |
+| **Line speed** | Its type's line speed along the rope, the one speed of its ride time, of its carriers in 🏂 Ski and of its capacity |
+| **Capacity** | Persons per hour |
+| **Carriers** | Each chair's, cabin's or hanger's persons and how far apart they run along the rope in whole metres, exactly as in 🏂 Ski, or an aerial tram's two cabins and their persons. A chairlift seats its published seats rounded to the nearest chair size, or as edited, else its type's carrier size, as drawn and proposed chairlifts do; a gondola, surface lift and aerial tram always carry their type's carrier size |
 | **Direction** | ⬆️ **Up only**, or ⬆️⬇️ **Up and down** where it rides down |
 
 A **profile** shows terrain, cable and pylons.
@@ -218,15 +219,15 @@ Every resort with a station or slope end inside the lasso is joined, one proposa
 
 - **is skied both ways:** every new lift has its own slope back to its bottom and further slopes carry you where no lift is needed, so you never ride a lift down; no proposed slope needs pushing;
 - **uses the fewest lifts:** among those, it prefers a crossing on blue and red (black only as an extra slope), then the fewest stations left above where their slopes part, then the fewest tops on a rocky crest, then the least to build;
-- **uses real ropeways:** a chairlift or a gondola, and an aerial tram only where neither fits, each at a typical capacity;
-- **stays strictly inside the lasso**;
+- **uses real ropeways:** a chairlift or a gondola, and an aerial tram only where neither fits, each at its type's capacity;
+- **stands inside the lasso:** every new station and slope lies strictly inside it, while a lift's straight line between two stations may cross outside it, as across the gap of a C-shaped lasso;
 - **tops out where the slopes part:** a new top stands where its slopes split and a new bottom where they meet, so no lift climbs higher than needed;
 - **shares stations** with a lift station close by;
 - **opens varied slopes:** a blue or red slope down every other side of each new top where the terrain allows one.
 
-Only where no chain of lifts with their own slopes fits inside the lasso, as where rock walls leave no slope, does the planner join the resorts by gondolas or aerial trams you also ride down, marked ⚠️ in the right panel.
+Only where no chain of lifts with their own slopes fits inside the lasso, as where rock walls leave no slope, does the planner join the resorts by gondolas or aerial trams you also ride down, marked ⚠️ in the right panel; where not even such a lift of the planner fits, one stands between stations of the resorts inside the lasso as a lift you place would.
 A lift a connection or extension builds rides down by ✏️ Edit's rule for a loaded real lift.
-The panel says so when the lasso holds fewer than two resorts or needs to be drawn wider.
+The panel says so when the lasso holds fewer than two resorts, or when it is too small for even such a gondola between them and needs to be drawn wider.
 In 🤝 Connect and 🪄 Extend alike, a lasso too large to plan, or with a point where the terrain holds no height, is refused.
 
 ### Examples
@@ -278,7 +279,7 @@ Browse them with **◀ ▶**; if nothing fits, the panel says **No valid extensi
 - **✅ Accept** turns the current proposal into normal slopes and lifts, and **✅ Accept all** takes every proposal.
 - **✖️ Discard** drops the current proposal and those built on it; **🗑️ Discard all** asks you to confirm first.
 
-Every proposal keeps the guarantees of a connection (its own slope for every lift, real ropeway types, strictly inside the lasso) and also:
+Every proposal keeps the guarantees of a connection (its own slope for every lift, real ropeway types), stays strictly inside the lasso with its lift lines too, and also:
 
 - **climbs like real lifts:** no top behind a summit, no dip on the way up and no lift closer beside another than real lifts stand;
 - **leads somewhere:** every top offers a second way on besides its own slope;
@@ -371,7 +372,7 @@ The touch buttons sit like a keyboard's arrow keys: **▲** on top, and **◀**,
 - Near a station, numbered buttons list up to nine lifts to board there, closest first, each with its name, direction (↑ or ↓) and distance to its own station, which may stand a little along its line from a shared node.
 - Every lift goes up from its bottom station, and one that rides down also down from its top.
 - Near a tunnel's portal, an arch in the rock at each end, the same list offers **Tunnel to the other portal** with the tunnel's length; its button or number key takes the skier through to rest at the other portal, facing out along the run.
-- A button or its number key boards the lift: the skier waits for its chair, cabin or T-bar, rides to the other station and stands there ready to ski on; for a gondola or an aerial tram it takes off its skis and holds them upright beside it while waiting and riding in the cabin, putting them on again at the other station, and on a chairlift or a surface lift it keeps them on.
+- A button or its number key boards the lift: the skier waits for its chair, cabin or T-bar, rides to the other station and stands on the ground exactly where its chair, cabin or T-bar sets it down, facing the way the lift carried it (up the line after a ride up, down it after a ride down), ready to ski on; for a gondola or an aerial tram it takes off its skis and holds them upright beside it while waiting and riding in the cabin, putting them on again at the other station, and on a chairlift or a surface lift it keeps them on.
 - While the skier waits and rides, the panel counts down in whole seconds of simulation time, held at **×0**: **Departs in** to the pick-up by the next chair, cabin or T-bar, or an aerial tram cabin's departure at the end of its stop, then **Arrives in** to the other station, from the carriers' motion over the distance left.
 
 **The scene**

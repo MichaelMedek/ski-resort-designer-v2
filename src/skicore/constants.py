@@ -156,9 +156,10 @@ class StationPlan(NamedTuple):
 # leaves a chairlift, gondola or aerial tram station through a cut and a surface lift's on the snow.
 TRAM_HALL_BACK_M: Final = 14.6
 TRAM_HALL_PLAN: Final = (9.0, 8.0, 9.0)  # behind the line's end, along it and half across, m
-# Owner rule: a chairlift and a gondola share one hood, sized for the widest chair: an 8-seater 4.8 m wide swinging
-# round under it on ropes the shared gauge apart, so its half width holds half the gauge and the chair's width.
-DETACHABLE_PLAN: Final = StationPlan(5.5, 17.6, 5.5, 8.0, notch=True)
+# Owner rule: a chairlift and a gondola share one hood, sized for the widest chair: an 8-seater 4.88 m wide with its
+# frame, on ropes 6.38 m apart that clear the hood's centre pillar, so its half width holds half the gauge, half the
+# chair and the column clearance (3.19 + 2.44 + 0.05 m, held to a quarter metre).
+DETACHABLE_PLAN: Final = StationPlan(5.5, 17.6, 5.75, 8.0, notch=True)
 STATION_PLAN: Final[Mapping[LiftType, StationPlan]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: StationPlan(2.5, 2.5, 2.5, 6.25, notch=False),
@@ -198,8 +199,9 @@ MIN_LIFT_LENGTH_SPANS: Final = 3.0  # owner rule: minimum lift length = 3 s_min 
 # Owner rule: every capacity the planner derives is rounded to the nearest 100 persons per hour, and never below one
 # such step; a published or user-set capacity stays exactly as given, and an edit sets one in the same steps.
 CAPACITY_STEP_PPH: Final = 100.0
-# ENG, the design capacity range of circulating ropeways per type, its least and greatest, persons per hour: a
-# circulating lift's capacity, set or derived, lies within it; an aerial tram's follows from its length and has none.
+# ENG, the design capacity range of circulating ropeways per type, its least and greatest, persons per hour: an edit
+# sets a circulating lift's capacity within it, and one with none published or set takes its middle, rounded (owner
+# design); an aerial tram's follows from its length and has none.
 CAPACITY_RANGE_PPH: Final[Mapping[LiftType, tuple[float, float]]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: (500.0, 2000.0),
@@ -213,12 +215,12 @@ assert set(CAPACITY_RANGE_PPH) == set(LiftType) - SHUTTLES
 # W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway). Owner
 # rule: a gondola, a surface lift and an aerial tram always carry their type's persons, whatever a real lift
 # publishes; a chairlift seats its type's where it publishes no occupancy and on every drawn or proposed chairlift.
-CARRIER_PERSONS: Final[Mapping[LiftType, float]] = MappingProxyType(
+CARRIER_PERSONS: Final[Mapping[LiftType, int]] = MappingProxyType(
     {
-        LiftType.SURFACE_LIFT: 2.0,
-        LiftType.CHAIRLIFT: 6.0,
-        LiftType.GONDOLA: 10.0,
-        LiftType.AERIAL_TRAM: 100.0,
+        LiftType.SURFACE_LIFT: 2,
+        LiftType.CHAIRLIFT: 6,
+        LiftType.GONDOLA: 10,
+        LiftType.AERIAL_TRAM: 100,
     }
 )
 assert set(CARRIER_PERSONS) == set(LiftType)
@@ -226,7 +228,7 @@ assert set(CARRIER_PERSONS) == set(LiftType)
 # Zweier- bis Achtersesselbahn); owner rule: a real chairlift seats its published occupancy rounded to the nearest of
 # these, halves up and beyond the most to the most, and an edit sets one of them.
 CHAIR_SEATS: Final = (2, 4, 6, 8)
-assert int(CARRIER_PERSONS[LiftType.CHAIRLIFT]) in CHAIR_SEATS
+assert CARRIER_PERSONS[LiftType.CHAIRLIFT] in CHAIR_SEATS
 # ENG, the design line speed of each lift type along its rope, m/s, never learned: a detachable chairlift or gondola
 # runs at 6, a surface lift at 3 and an aerial tram at 12; the one speed of a lift's ride time, its carriers and its
 # capacity, a real lift's too, whatever ride time it publishes.
@@ -313,14 +315,14 @@ BUILD_FRAGMENTED_MAX: Final = 0.02  # MEAS data-build gate: share of lifts with 
 # CHOICE architecture: the route rounds of one connect, the batches handed to the route workers one after another,
 # that every connect of the must-join regression keeps within; a worker budget, so it stays out of the algorithm.
 CONNECT_ROUNDS_MAX: Final = 20
-# Owner rule: the search budget the hard 15 s Connect limit implies, in route batches of the slope-chain
+# Owner rule: the search budget the hard 20 s Connect limit implies, in route batches of the slope-chain
 # search, each one round trip to the route workers; every must-join connect finds its join within it on every lasso
 # of the validation, and where the search finds no chain within it, the two-way lifts join.
-CONNECT_CHAIN_BATCHES: Final = 9
+CONNECT_CHAIN_BATCHES: Final = 12
 # CHOICE architecture: the route batches one verifying round of the slope-chain search hands out at most, one for
 # each system's most promising class and one for the other classes of those whose run failed.
 CONNECT_VERIFY_BATCHES: Final = 2
-# Owner rule: the station pairs within the longest lift line one Connect plans within the hard 15 s limit, above
+# Owner rule: the station pairs within the longest lift line one Connect plans within the hard 20 s limit, above
 # those of every must-join lasso; a lasso whose finer station lattice holds more is planned on the coarser one.
 CONNECT_PAIRS_MAX: Final = 2**20
 

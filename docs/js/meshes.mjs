@@ -1989,11 +1989,9 @@ export const TERMINAL_GAUGE_M = 5;
  * @typedef {import("./protocol.mjs").StationPlan} StationPlan
  */
 
-// CHOICE rendering: the one raised hood of every chairlift and gondola station, after the Leitner hood on its single column: a slim capsule over the planner's plan, its ends rounded by this share of its half width and its line-side end narrowed by this share into a nose over its last this many half widths; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it, fixed to the rope, so the rope enters it at its nose and runs inside its body to the line's end and the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, where the planner's carriers start to change speed.
+// CHOICE rendering: the one raised hood of every chairlift and gondola station, after the Leitner hood on its single column: owner rule, a rounded rectangle over the planner's plan, as wide along its whole length as the plan, never narrowing in plan and never wider than the station's platform, its corners rounded by this share of the smaller of its half width and half length in this many sides; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it, fixed to the rope, so the rope enters it at its end and runs inside its body to the line's end and the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, where the planner's carriers start to change speed.
 export const HOOD = Object.freeze({
   round: 0.9,
-  nose: 0.35,
-  noseLength: 2,
   sides: 6,
   footIn: 0.35,
   stripeFrom: 0.5,
@@ -2011,36 +2009,27 @@ export const HOOD_PILLAR_MESH = meshOf({
   boxes: [centredBox({ x: HOOD.pillar.across, y: HOOD.pillar.along, z0: 0, z1: 1 }, COLOUR.concrete)],
 });
 
-/**
- * A share held between 0 and 1.
- * @param {number} t - the share
- * @returns {number} 0 to 1
- */
-const ramp01 = (t) => Math.min(Math.max(t, 0), 1);
+// How far a hood's supports on its centre line, its concrete pillar and its round pillar, reach across from the line, m, which every carrier swings round beside.
+const HOOD_CORE_M = Math.max(HOOD.pillar.across, HOOD.column * COLUMN_M.foot);
 
 /**
- * The outline of a hood's plan: a capsule from behind the line's end to along the line, its line-side end narrowed into a nose.
+ * The radius of a hood's corners: a share of the smaller of its plan's half width and half length, so the corners never meet, m.
+ * @param {StationPlan} plan - the planner's plan, whose half width the hood takes, never wider than the station's platform
+ * @returns {number} metres
+ */
+const hoodCorner = ({ back, front, half }) => HOOD.round * Math.min(half, (front + back) / 2);
+
+/**
+ * The outline of a hood's plan: a rounded rectangle of the plan's one width from behind the line's end to along the line.
  * @param {StationPlan} plan - the planner's plan
  * @returns {Outline} the outline
  */
-const hoodOutline = ({ back, front, half }) => {
-  const capsule = movedOutline(
-    roundedRect({
-      x: half,
-      y: (front + back) / 2,
-      r: HOOD.round * half,
-      sides: HOOD.sides,
-    }),
+const hoodOutline = (plan) =>
+  movedOutline(
+    roundedRect({ x: plan.half, y: (plan.front + plan.back) / 2, r: hoodCorner(plan), sides: HOOD.sides }),
     0,
-    (front - back) / 2,
+    (plan.front - plan.back) / 2,
   );
-  const narrow = (/** @type {number} */ y) =>
-    1 - HOOD.nose * ramp01((y - front + HOOD.noseLength * half) / (HOOD.noseLength * half));
-  return {
-    points: capsule.points.map(([x, y]) => /** @type {[number, number]} */ ([x * narrow(y), y])),
-    normals: capsule.normals,
-  };
-};
 
 // The hoods built so far by their plans.
 /** @type {Map<string, Mesh>} */
@@ -2589,7 +2578,8 @@ export const signpostMesh = (places, length) => {
  * @param {StationPlan} plan - its plan
  * @returns {NameFace[]} the faces
  */
-export const nameFacesOf = (kind, { back, front, half }) => {
+export const nameFacesOf = (kind, plan) => {
+  const { back, front, half } = plan;
   const sides = (/** @type {{y0: number, y1: number, z0: number, z1: number, x: number, wall: string}} */ span) =>
     [-1, 1].map((side) => ({
       middle: [side * (span.x + STATION_NAME_M.proud), (span.y0 + span.y1) / 2, (span.z0 + span.z1) / 2],
@@ -2602,10 +2592,10 @@ export const nameFacesOf = (kind, { back, front, half }) => {
     }));
   switch (kind) {
     case "housing": {
-      // The hood's sides run straight between its rounded back and its nose.
+      // The hood's sides run straight between its rounded corners.
       return sides({
-        y0: HOOD.round * half - back,
-        y1: front - HOOD.noseLength * half,
+        y0: hoodCorner(plan) - back,
+        y1: front - hoodCorner(plan),
         z0: HOOD.stripeTo,
         z1: HOOD.windowFrom,
         x: half,
@@ -2919,9 +2909,29 @@ const widestHalf = (type) => {
     }
   }
 };
-// The least gauge each lift type with towers is drawn with, so its widest carrier passes a tower's column clear, m.
+/**
+ * How far the supports on a lift type's line reach across from it where its carriers pass them: its towers' and, for a chairlift and a gondola, the supports under its hood too, m.
+ * @param {import("./planner.mjs").LiftType} type - the lift's type
+ * @returns {number} metres
+ */
+const coreHalf = (type) => {
+  const { station } = lookup(LIFT_LOOK, type, "lift type");
+  switch (station) {
+    case "housing": {
+      return Math.max(towerHalf(type), HOOD_CORE_M);
+    }
+    case "wheel":
+    case "hall": {
+      return towerHalf(type);
+    }
+    default: {
+      throw unreachable(station);
+    }
+  }
+};
+// The least gauge each lift type with towers is drawn with, so two of its widest carriers, the full width of an 8-seat chair with its frame and bar ends on a chairlift and a gondola, pass each other on the up and down ropes and pass its towers' columns and its hood's centre supports clear on both sides, m.
 const CLEAR_GAUGE_M = Object.freeze(
-  Object.fromEntries(LIFT_TYPES.map((type) => [type, 2 * (widestHalf(type) + towerHalf(type) + COLUMN_M.clear)])),
+  Object.fromEntries(LIFT_TYPES.map((type) => [type, 2 * (widestHalf(type) + coreHalf(type) + COLUMN_M.clear)])),
 );
 
 /**
@@ -2931,3 +2941,10 @@ const CLEAR_GAUGE_M = Object.freeze(
  * @returns {number} metres between its two ropes
  */
 export const towerGauge = (type, gauge) => Math.max(gauge, lookup(CLEAR_GAUGE_M, type, "lift type"));
+
+/**
+ * How far from its line a hood's plan must reach to hold a lift's ropes and carriers: half the gauge out to each rope, the widest carrier of a chairlift or gondola, the 8-seat chair, outside it, and a carrier's clearance beyond, m.
+ * @param {number} gauge - the lift's gauge, m
+ * @returns {number} metres
+ */
+export const housedHalf = (gauge) => gauge / 2 + widestHalf("chairlift") + COLUMN_M.clear;

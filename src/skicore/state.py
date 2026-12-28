@@ -8,8 +8,16 @@ from typing import Final, assert_never
 
 import numpy as np
 
-from skicore.capacity import CapacityRange, carrier_persons
-from skicore.constants import CHAIR_SEATS, COORD_DECIMALS, LIFT_PARAMS, M_PER_KM, PERCENT, TRACK_GAUGE_M
+from skicore.capacity import CapacityRange, carriers, held_carriers
+from skicore.constants import (
+    CHAIR_SEATS,
+    COORD_DECIMALS,
+    LIFT_PARAMS,
+    LINE_SPEED_M_S,
+    M_PER_KM,
+    PERCENT,
+    TRACK_GAUGE_M,
+)
 from skicore.cores import CoreGroup
 from skicore.derive import Derived
 from skicore.earthwork import SideCut
@@ -160,7 +168,7 @@ def _side_cut(*, cut: SideCut | None) -> dict[str, float] | None:
 
 
 def _optional(*, x: float | None, nd: int) -> float | None:
-    """A number that may be absent for JSON, rounded to the given decimals: a slope's push, a lift's carrier spacing."""
+    """A number that may be absent for JSON, rounded to the given decimals: a slope or segment push."""
     if x is None:
         return None
     elif isinstance(x, float):
@@ -191,16 +199,17 @@ def _seat_sizes(*, lift_type: LiftType) -> list[int]:
 
 
 def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
-    """One lift as the main thread draws and inspects it."""
+    """One lift as the main thread draws and inspects it, its capacity, persons, spacing and speed held together."""
     x = model.lifts[lid]
     info = d.lifts[lid]
     g = info.geo
+    persons = carriers(lift_type=x.lift_type, seats=x.seats)
+    held_carriers(lift_type=x.lift_type, capacity=info.capacity, persons=persons, spacing=info.carrier_spacing)
     return {
         "id": lid,
         "name": info.name,
         "source_id": x.source_id,
         "type": x.lift_type.value,
-        "capacity_basis": info.capacity.basis.value,  # set (published or edited), carriers or type
         "rides_down": x.rides_down,
         "capacity_range": _capacity_range(span=info.capacity_range),  # none for an aerial tram
         "seat_sizes": _seat_sizes(lift_type=x.lift_type),  # the chair sizes of a chairlift, none for another type
@@ -220,9 +229,10 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
             "inclination": r(x=PERCENT * g.rise / g.length, nd=1),
             "n_pylons": g.n_pylons,
             "ride_time": r(x=g.ride_time, nd=0),
-            "capacity": float(info.capacity.capacity),  # a published or set value unchanged, an estimate rounded
-            "persons": carrier_persons(lift_type=x.lift_type, seats=x.seats),  # per chair, cabin, hanger
-            "carrier_spacing": _optional(x=info.carrier_spacing, nd=1),  # none for a shuttle
+            "capacity": float(info.capacity),  # a published or set value unchanged, a default or a tram's rounded
+            "persons": persons,  # per chair, cabin, hanger
+            "carrier_spacing": info.carrier_spacing,  # whole m along the rope, as the carriers run; none for a shuttle
+            "line_speed": LINE_SPEED_M_S[x.lift_type],  # m/s along the rope
             "gauge": TRACK_GAUGE_M[x.lift_type],
         },
         "notes": info.notes,

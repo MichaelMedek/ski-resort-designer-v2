@@ -9,6 +9,7 @@ import argparse
 import json
 import sys
 import time
+import warnings
 from collections import Counter
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor
@@ -41,7 +42,6 @@ from sets import (
 
 from skicore.api import Session, dispatch, new_session, renamed_nodes, steps
 from skicore.areas import AreaData, run_grade
-from skicore.capacity import derived_capacity
 from skicore.classify import classify
 from skicore.connect import crossing_class
 from skicore.constants import (
@@ -67,8 +67,6 @@ from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_rows, jso
 from skicore.kinds import (
     GENERATABLE,
     RUN_CLASS_ORDER,
-    SHUTTLES,
-    CapacityBasis,
     Kind,
     LiftType,
     Outcome,
@@ -81,10 +79,7 @@ from skicore.loading import (
     lift_identity,
     lift_stations,
     mapped_uphill,
-    match_sources,
     run_identity,
-    same_object_tol,
-    source_lines,
 )
 from skicore.patterns import is_black
 from skicore.pistes import FrameGround, PisteGauge, design_belts, run_belts, shared_pistes
@@ -111,16 +106,7 @@ STRICT_LAYOUT_MIN = 0.90  # owner-set: at least this share of the real lifts get
 LEARN_BOUNDS_TOL = 1.0
 LEARN_REL_TOL = 0.05
 LEARN_NOT_COMPARED = frozenset({"meta.learn_git_rev"})  # the provenance names the code, not a learned value
-# Capacity with every published capacity hidden: the carrier model against the published value.
-CAPACITY_MEDIAN_MAX = 0.16  # median |ln(pred / Q)| over every circulating lift
-CAPACITY_WITHIN_25_MIN = 0.65  # share with |pred / Q - 1| <= 0.25
-CAPACITY_WITHIN_50_MIN = 0.88  # share with |pred / Q - 1| <= 0.5
-CAPACITY_BIAS_MAX = 0.08  # |exp(median ln(pred / Q)) - 1|
-CAPACITY_WITHIN = (0.25, 0.5)
-# Per type over the circulating lifts only: an aerial tram's published data is never read, not even here.
-# A surface lift's estimate is its type's learned median, so only the type-median baseline bounds it.
-CAPACITY_TYPE_MEDIAN_MAX = {LiftType.CHAIRLIFT: 0.13, LiftType.GONDOLA: 0.14}
-PROTOCOLS = ("router", "pylons", "half", "connect", "capacity", "naming", "learning")
+PROTOCOLS = ("router", "pylons", "half", "connect", "naming", "learning")
 
 Box = tuple[float, float, float, float]
 
@@ -224,24 +210,6 @@ class ConnectReport(TypedDict):
     success_share: float
 
 
-class CapacityStats(TypedDict):
-    """The carrier model against the published capacities of one set of lifts; None where it holds none."""
-
-    n: int
-    median_abs_ln: float | None
-    within_25: float | None
-    within_50: float | None
-    bias: float | None
-    type_median_abs_ln: float | None  # the baseline: every lift at its type's median capacity, rounded as derived
-
-
-class CapacityReport(TypedDict):
-    """The capacity protocol: overall and per lift type."""
-
-    overall: CapacityStats
-    per_type: dict[str, CapacityStats]
-
-
 class LearningReport(TypedDict):
     """The learning bar: the documented values, and every learned value regenerated from the learning set."""
 
@@ -259,7 +227,6 @@ class Report(TypedDict):
     pylons: NotRequired[PylonReport]
     half_rebuild: NotRequired[HalfReport]
     connect: NotRequired[ConnectReport]
-    capacity: NotRequired[CapacityReport]
     naming: NotRequired["NamingReport"]
     learning: NotRequired[LearningReport]
     misses: NotRequired[list[str]]
@@ -1021,211 +988,6 @@ def half_rebuild(*, rows: tuple[IndexRow, ...], rules_text: str) -> HalfReport:
     }
 
 
-# --- capacity --------------------------------------------------------------------------------------------------
-
-Estimate = tuple[Identity, str, float, float, float]  # lift, type, estimate, published capacity, type median
-
-
-def hidden_capacity_json(*, full: Json, where: str) -> Json:
-    """The published area file with every lift's capacity set to 0, which the data contract reads as unpublished.
-
-    Args:
-        full: The area file.
-        where: The area, for errors.
-
-    Returns:
-        The area file with every capacity hidden.
-    """
-    doc = json_obj(value=full, where=where)
-    out: list[Json] = []
-    for i, f in enumerate(json_arr(value=doc["features"], where=where)):
-        feat = json_obj(value=f, where=f"{where}.features[{i}]")
-        props = json_obj(value=feat["properties"], where=f"{where}.features[{i}].properties")
-        hidden = json_str(value=props["kind"], where=f"{where}.features[{i}].kind") == Kind.LIFT.value
-        if hidden:
-            out.append({**feat, "properties": {**props, "capacity": 0}})
-        elif not hidden:
-            out.append(feat)
-        else:
-            assert_never(hidden)
-    return {**doc, "features": out}
-
-
-def real_lifts(*, s: Session, a: AreaData) -> dict[str, int]:
-    """Every real lift of the design by the index of its feature among the area's lifts.
-
-    The lifts are re-matched by the stations each was imported with, exactly as a design load re-matches them, so
-    distinct features that share an alpinfans id, or a lift's stations, are never taken for one another.
-
-    Args:
-        s: The session holding the area's design.
-        a: The area.
-
-    Returns:
-        Lift id -> feature index; a lift without a feature of the area is absent.
-    """
-    real = [(k, src) for k, x in s.model.lifts.items() for src in x.sources]
-    match = match_sources(
-        stored={Kind.SLOPE: [], Kind.LIFT: [src for _, src in real]},
-        fresh=source_lines(runs=[], lifts=list(a.lifts)),
-        tol=same_object_tol(rules=s.rules),
-    )
-    return {oid: j for (oid, _), j in zip(real, match[Kind.LIFT], strict=True) if j is not None}
-
-
-def _capacity_one(task: tuple[str, str]) -> list[Estimate]:
-    """Every real circulating lift of one validation resort with a published capacity, estimated with it hidden.
-
-    An aerial tram takes no part: its published data is never read, so its capacity is never compared with it.
-
-    Raises:
-        SystemExit: A lift kept a set capacity, so the capacity was not hidden.
-    """
-    rules_text, area_id = task
-    a = area(area_id=area_id)
-    rules = load_rules(text=rules_text)
-    hidden = hidden_capacity_json(full=area_json(area_id=area_id), where=a.name)
-    s = session_for(rules_text=rules_text, areas=[hidden], win=area_window(boxes=(a.bbox,)))
-    feature = real_lifts(s=s, a=a)
-    d = s.der()
-    real: list[str] = []
-    for lid, x in s.model.lifts.items():
-        if x.sources and d.lifts[lid].capacity.basis != CapacityBasis.SET:
-            real.append(lid)
-        elif not x.sources or d.lifts[lid].capacity.basis == CapacityBasis.SET:
-            msg = f"{a.name}: lift {lid} is not a real lift with its capacity hidden"
-            raise SystemExit(msg)
-        else:
-            msg = f"unreachable: lift {lid} is real with a hidden capacity or not"
-            raise ValueError(msg)
-    lifts = s.model.lifts
-    circulating = [lid for lid in real if lid in feature and lifts[lid].lift_type not in SHUTTLES]
-    return [
-        (
-            lift_identity(lift=a.lifts[feature[lid]]),
-            lifts[lid].lift_type.value,
-            d.lifts[lid].capacity.capacity,
-            a.lifts[feature[lid]].capacity,
-            _type_median(rules=rules, lift_type=lifts[lid].lift_type),
-        )
-        for lid in circulating
-        if a.lifts[feature[lid]].capacity > 0
-    ]
-
-
-def _type_median(*, rules: Rules, lift_type: LiftType) -> float:
-    """The baseline estimate of a circulating lift: its type's median published capacity, rounded as derived."""
-    median = rules.lifts[lift_type].capacity
-    if median is None:
-        msg = f"lift type {lift_type} has no median capacity, so it takes no part in the capacity protocol"
-        raise ValueError(msg)
-    elif isinstance(median, float):
-        return derived_capacity(value=median)
-    else:
-        assert_never(median)
-
-
-def capacity_stats(*, estimates: list[Estimate]) -> CapacityStats:
-    """Median |ln(pred / Q)|, the shares within 25 % and 50 %, the bias and the type-median baseline.
-
-    Args:
-        estimates: The lifts.
-
-    Returns:
-        The statistics, None for an empty set.
-    """
-    if not estimates:
-        return {
-            "n": 0,
-            "median_abs_ln": None,
-            "within_25": None,
-            "within_50": None,
-            "bias": None,
-            "type_median_abs_ln": None,
-        }
-    elif estimates:
-        pred, real, median = (np.asarray([e[k] for e in estimates], dtype=np.float64) for k in (2, 3, 4))
-        ln = np.log(pred / real)
-        rel = np.abs(pred / real - 1.0)
-        return {
-            "n": len(estimates),
-            "median_abs_ln": round(float(np.median(np.abs(ln))), 4),
-            "within_25": round(float(np.mean(rel <= CAPACITY_WITHIN[0])), 4),
-            "within_50": round(float(np.mean(rel <= CAPACITY_WITHIN[1])), 4),
-            "bias": round(float(np.expm1(np.median(ln))), 4),
-            "type_median_abs_ln": round(float(np.median(np.abs(np.log(median / real)))), 4),
-        }
-    else:
-        msg = "unreachable: a list of estimates is empty or not"
-        raise ValueError(msg)
-
-
-def capacity_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> CapacityReport:
-    """Load every validation resort with every published capacity hidden and compare the estimate with it.
-
-    A lift several resorts hold counts once.
-
-    Args:
-        rows: The validation resorts.
-        rules_text: The rules.json text.
-    """
-    with ProcessPoolExecutor(max_workers=WORKERS) as pool:
-        res = list(pool.map(_capacity_one, [(rules_text, r.id) for r in rows]))
-    unique = list({e[0]: e for es in res for e in es}.values())
-    return {
-        "overall": capacity_stats(estimates=unique),
-        "per_type": {
-            t.value: capacity_stats(estimates=[e for e in unique if e[1] == t.value])
-            for t in LiftType
-            if t not in SHUTTLES
-        },
-    }
-
-
-def _above(*, value: float | None, bound: float | None) -> bool:
-    """Whether a statistic misses an upper bound; a set without lifts misses every bound."""
-    return value is None or bound is None or value > bound
-
-
-def _below(*, value: float | None, bound: float) -> bool:
-    """Whether a statistic misses a lower bound; a set without lifts misses every bound."""
-    return value is None or value < bound
-
-
-def _beyond(*, value: float | None, bound: float) -> bool:
-    """Whether a signed statistic lies farther from zero than the bound; a set without lifts misses every bound."""
-    return value is None or abs(value) > bound
-
-
-def capacity_misses(*, report: CapacityReport) -> list[str]:
-    """The capacity thresholds missed, each also bounded by the type-median baseline of the same run.
-
-    Args:
-        report: The capacity report.
-    """
-    o = report["overall"]
-    per = report["per_type"]
-    gated = [("all", o)] + [(t.value, per[t.value]) for t in CAPACITY_TYPE_MEDIAN_MAX]
-    checks = [
-        ("capacity median |ln|", _above(value=o["median_abs_ln"], bound=CAPACITY_MEDIAN_MAX)),
-        ("capacity within 25 %", _below(value=o["within_25"], bound=CAPACITY_WITHIN_25_MIN)),
-        ("capacity within 50 %", _below(value=o["within_50"], bound=CAPACITY_WITHIN_50_MIN)),
-        ("capacity bias", _beyond(value=o["bias"], bound=CAPACITY_BIAS_MAX)),
-        *[
-            (f"capacity median |ln| of {t.value}", _above(value=per[t.value]["median_abs_ln"], bound=bound))
-            for t, bound in CAPACITY_TYPE_MEDIAN_MAX.items()
-        ],
-        *[
-            (
-                f"capacity of {name} above the type-median baseline",
-                _above(value=st["median_abs_ln"], bound=st["type_median_abs_ln"]),
-            )
-            for name, st in gated
-        ],
-    ]
-    return [m for m, bad in checks if bad]
-
-
 # --- connecting resorts ----------------------------------------------------------------------------------------
 
 
@@ -1246,8 +1008,8 @@ def _connect_cases() -> list[ConnectCase]:
 CONNECT_CASES = _connect_cases()
 
 
-def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[list[np.float64]]]:
-    """The named top station of each end, and the lasso around them padded by the margin of the case.
+def case_tops(*, s: Session, case: ConnectCase) -> list[str]:
+    """The current top station of each end's named lift, read anew after an accept may have landed it on a slope.
 
     A case names its lifts by name, since source ids change with every data build; the name must name one real lift.
 
@@ -1265,6 +1027,12 @@ def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[li
         else:
             msg = "unreachable: one real lift has the name or not"
             raise ValueError(msg)
+    return tops
+
+
+def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[list[np.float64]]]:
+    """The named top station of each end, and the lasso around them padded by the margin of the case."""
+    tops = case_tops(s=s, case=case)
     ll = np.asarray([s.model.nodes[t].lonlat for t in tops], dtype=np.float64)
     pad = case.pad_deg
     lo, hi = ll.min(axis=0) - pad, ll.max(axis=0) + pad
@@ -1316,7 +1084,7 @@ def proposed_short_runs(*, s: Session) -> int:
     return sum(r.run.m.length < STEEP_SHORT_M for p in s.proposals for r in p.runs)
 
 
-def _crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
+def crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
     """Whether a skier crosses between two tops both ways riding no lift down, and the easiest class cap that does.
 
     Args:
@@ -1350,7 +1118,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         seed: The seed of the jittered lasso, None for the case's own.
     """
     s = connect_session(rules_text=rules_text, case=case)
-    tops, lasso = tops_and_lasso(s=s, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
     if isinstance(seed, int):
         lasso = jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=seed)
     elif not isinstance(seed, int):
@@ -1369,7 +1137,7 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
         ridden_down = any(json_obj(value=p, where="proposal")["ridden_down"] is True for p in props)
         call(s=s, method="accept", args={"proposal_ids": [_proposal(value=p).id for p in props]}, buf=None)
-        joined, crossed = _crossing(s=s, tops=tops)
+        joined, crossed = crossing(s=s, tops=case_tops(s=s, case=case))
     elif "state" not in out:
         pass  # the other case leaves everything as it is
     else:
@@ -1794,22 +1562,23 @@ def _half_misses(*, i: _Inputs, out: Report) -> list[str]:
 
 def _connect_misses(*, i: _Inputs, out: Report) -> list[str]:
     k = out["connect"] = connect_protocol(rules_text=i.rules_text)
+    # Owner rule: a join a skier crosses only on black passes with a warning, one on blue or red silently.
+    black = [
+        x["pair"] for x in k["pairs"] if isinstance(x["crossed"], str) and is_black(run_class=RunClass(x["crossed"]))
+    ]
+    for pair in black:
+        warnings.warn(f"a must-join crossed only on black: {pair}", UserWarning, stacklevel=1)
     return _missed(
         bars=(
             ("connecting resorts", k["success_share"] < 1.0),
             (
-                "joins crossable both ways at the red cap",
-                any(x["crossed"] is None or is_black(run_class=RunClass(x["crossed"])) for x in k["pairs"]),
+                "joins crossable both ways by slopes, riding no lift down",
+                any(x["crossed"] is None or x["ridden_down"] for x in k["pairs"]),
             ),
             ("one piste per run", any(x["shared_pistes"] > 0 or x["short_runs"] > 0 for x in k["pairs"])),
             ("connect route rounds", max(p["rounds"] for p in k["pairs"]) > CONNECT_ROUNDS_MAX),
         )
     )
-
-
-def _capacity_misses(*, i: _Inputs, out: Report) -> list[str]:
-    q = out["capacity"] = capacity_protocol(rows=i.rows, rules_text=i.rules_text)
-    return capacity_misses(report=q)
 
 
 def _naming_misses(*, i: _Inputs, out: Report) -> list[str]:
@@ -1841,7 +1610,6 @@ PROTOCOL_RUNS: Final[Mapping[str, _ProtocolRun]] = MappingProxyType(
         "pylons": _pylon_misses,
         "half": _half_misses,
         "connect": _connect_misses,
-        "capacity": _capacity_misses,
         "naming": _naming_misses,
         "learning": _learning_misses,
     }

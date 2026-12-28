@@ -39,7 +39,7 @@ from skicore.geo import (
     compass_sector,
     pair_distance,
     points_in_polygon,
-    segment_inside_polygon,
+    polyline_inside_polygon,
 )
 from skicore.glide import AT_REST, can_glide, push_head
 from skicore.graph import (
@@ -56,6 +56,7 @@ from skicore.kinds import (
     GENERATABLE,
     RUN_CLASS_ORDER,
     TWO_WAY_JOIN,
+    LiftOrigin,
     LiftType,
     Pattern,
     RunClass,
@@ -64,12 +65,15 @@ from skicore.kinds import (
 )
 from skicore.lifts import (
     LiftGeometry,
+    LiftLine,
     Lines,
     Profiles,
+    bottom_first,
     crest_top,
     line_measures,
     line_profiles,
     measure_lines,
+    min_length,
     profile_steps,
 )
 from skicore.model import Model, Node
@@ -103,7 +107,6 @@ from skicore.propose import (
     depends,
     first_admitted,
     further_runs,
-    generated_capacity,
     grown_labels,
     grown_with,
     horizon,
@@ -126,6 +129,7 @@ from skicore.propose import (
     sites_of,
     slopelines_below,
     snapped_run,
+    straight_lift,
     with_crossings,
     with_ways_back,
     working_model,
@@ -1059,7 +1063,7 @@ def _with_others(
         edge: The system.
         first: The most promising class, already routed.
     """
-    passed = any(ctx.routed[c, t.tobytes()] is not None for c, t in first)
+    passed = any(_system_run(ctx=ctx, plan=plan, edge=edge, trace=(c, t)) is not None for c, t in first)
     if passed:
         return first
     elif not passed:
@@ -1103,7 +1107,39 @@ def _verify(*, ctx: Ctx, plan: _Plan, edges: list[int], progress: Progress) -> R
     rest = [(t, cls) for k, o in options.items() for cls, t in o[len(promising[k]) :]]
     plan.batches += yield from route_all(ctx=ctx, traces=rest, report=second)
     for k, o in options.items():
-        plan.runs[k] = next((r for c, t in o if (r := ctx.routed[c, t.tobytes()]) is not None), None)
+        plan.runs[k] = next((r for c, t in o if (r := _system_run(ctx=ctx, plan=plan, edge=k, trace=(c, t)))), None)
+
+
+def _system_run(*, ctx: Ctx, plan: _Plan, edge: int, trace: tuple[RunClass, NDArray[np.intp]]) -> RoutedRun | None:
+    """A system's routed run of a class where it passes the run gates on its final line, else None (*Run gates*).
+
+    The router holds a route to the glide rule at the cruising head; the final line has its ends snapped onto the
+    system's stations and is entered at rest at its lift's top, exactly as the join builds it.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        edge: The system.
+        trace: The class and the slopeline the run was routed from.
+    """
+    cls, cells = trace
+    run = ctx.routed[cls, cells.tobytes()]
+    if run is None:
+        return None
+    elif isinstance(run, RoutedRun):
+        return _passed(run=run, final=_own_run(ctx=ctx, plan=plan, k=edge, run=run, node_at={})[2])
+    else:
+        assert_never(run)
+
+
+def _passed(*, run: RoutedRun, final: GenRun | None) -> RoutedRun | None:
+    """The routed run where its final line passed the run gates."""
+    if final is None:
+        return None
+    elif isinstance(final, GenRun):
+        return run
+    else:
+        assert_never(final)
 
 
 @dataclass(frozen=True, eq=False)
@@ -1537,31 +1573,62 @@ def _hop(*, ctx: Ctx, plan: _Plan, k: int, node_at: dict[int, Node]) -> _Hop | N
     Raises:
         ContractError: The system has no verified run.
     """
-    bottom = _station(plan=plan, k=int(plan.edges.low.item(k)), node_at=node_at)
-    top = _station(plan=plan, k=int(plan.edges.high.item(k)), node_at=node_at)
     run = plan.runs[k]
     if run is None:
         msg = "a chain was built on a system whose run failed its gates"
         raise ContractError(msg)
-    # left at rest at its top
-    elif (snapped := snapped_run(ctx=ctx, run=run, start=top, end=bottom, entry_head=AT_REST)) is None:
+    elif isinstance(run, RoutedRun):
+        bottom, top, snapped = _own_run(ctx=ctx, plan=plan, k=k, run=run, node_at=node_at)
+        return _hop_of(ctx=ctx, k=k, ends=(bottom, top), snapped=snapped)
+    else:
+        assert_never(run)
+
+
+def _hop_of(*, ctx: Ctx, k: int, ends: tuple[Node, Node], snapped: GenRun | None) -> _Hop | None:
+    """A system's hop from its stations and its run on its final line; none when that run failed its gates."""
+    if snapped is None:
         return None
     elif isinstance(snapped, GenRun):
+        bottom, top = ends
         pa, pb = (ctx.frame.xy_of(lonlat=n.lonlat[None, :])[0, :] for n in (bottom, top))
         return _Hop(bottom=bottom, top=top, run=snapped, line=_Placed(edge=k, bottom=pa, top=pb))
     else:
         assert_never(snapped)
 
 
+def _own_run(
+    *, ctx: Ctx, plan: _Plan, k: int, run: RoutedRun, node_at: dict[int, Node]
+) -> tuple[Node, Node, GenRun | None]:
+    """A system's stations and its routed run snapped onto them, entered at rest at its lift's top.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        k: The system.
+        run: The system's routed run.
+        node_at: The joined networks' nodes by station; a station without one stands at its own position.
+
+    Returns:
+        The bottom and the top station, and the run on its final line, None where that line fails the run gates.
+    """
+    bottom = _station(plan=plan, k=int(plan.edges.low.item(k)), node_at=node_at)
+    top = _station(plan=plan, k=int(plan.edges.high.item(k)), node_at=node_at)
+    return bottom, top, snapped_run(ctx=ctx, run=run, start=top, end=bottom, entry_head=AT_REST)
+
+
 def _own_line_ok(*, ctx: Ctx, plan: _Plan, line: _Placed) -> bool:
-    """Whether a lift line stays inside the lasso and conflicts with no lift of the design.
+    """Whether a lift's stations lie strictly inside the lasso and its line conflicts with no lift of the design.
+
+    Owner rule: Connect's lasso bounds its nodes, so a lift's straight line between two stations may pass outside it,
+    as across the gap of a C-shaped lasso.
 
     Args:
         ctx: The extension context.
         plan: The station graph.
         line: The line.
     """
-    inside = segment_inside_polygon(a=line.bottom, b=line.top, polygon_xy=ctx.lasso_xy)
+    ends = (line.bottom, line.top)
+    inside = all(polyline_inside_polygon(line_xy=at[None, :], polygon_xy=ctx.lasso_xy) for at in ends)
     return inside and not lift_conflicts(ctx=ctx, bottom=line.bottom, top=line.top, segs=plan.segs)
 
 
@@ -1581,7 +1648,7 @@ def _in_way(*, ctx: Ctx, line: _Placed, lifts: list[_Placed]) -> frozenset[int]:
 
 
 def _system(*, ctx: Ctx, ends: tuple[Node, Node], runs: tuple[GenRun, ...], geo: LiftGeometry) -> System:
-    """The lift from bottom to top serving its runs, at its type's generated capacity.
+    """The lift from bottom to top serving its runs.
 
     Args:
         ctx: The extension context.
@@ -1598,7 +1665,6 @@ def _system(*, ctx: Ctx, ends: tuple[Node, Node], runs: tuple[GenRun, ...], geo:
             bottom=bottom.id,
             top=top.id,
             geo=geo,
-            capacity=generated_capacity(geo=geo, rules=ctx.rules),
             rides_down=False,
         ),
         score=0.0,
@@ -2004,6 +2070,19 @@ def _searched_join(
             raise ValueError(msg)
 
 
+def _design_refuses(*, ctx: Ctx, nodes: dict[str, Node], run: GenRun, missing: list[RouteJob]) -> bool:
+    """Whether one piste per run refuses a run of a join merged alone with the design's pistes.
+
+    Args:
+        ctx: The extension context.
+        nodes: The join's own nodes the run uses.
+        run: The run.
+        missing: The list that collects the crossings not routed yet.
+    """
+    fresh = _piste_state(ctx=ctx, nodes=nodes, merges=({}, missing))
+    return bool(next(merged_runs(ctx=ctx, fresh=lambda: fresh, runs=[run])).lost)
+
+
 def _built_join(
     *,
     ctx: Ctx,
@@ -2039,7 +2118,8 @@ def _built_join(
         )
         plan.batches += batches
         search.forbidden.append(frozenset(chain.systems))
-        # A join with no one run per piste is none: the systems whose runs one piste per run refuses leave the search.
+        # A join with no one run per piste is none, its lifts excluded together like those of every join built; the
+        # systems whose runs the design's pistes alone refuse leave the search.
         dead = _lost_edges(built=shared, chain=chain, lost=lost)
         return replace(built, dead=dead), _candidates(ctx=ctx, plan=plan, pair=pair, built=(single, len(chain.systems)))
     else:
@@ -2372,7 +2452,8 @@ def _one_piste(
     apart or with a lift lacking its own way down is none. `built` holds the join and the unrouted crossings.
 
     Returns:
-        The join, or None, and the identities of its runs that lose a piece to the refusal.
+        The join, or None, and the identities of its runs that leave the search: those the first order leaves out that
+        the design's pistes refuse alone.
     """
     single = _single_runs(ctx=ctx, built=built[0])
     orders = list(_merged_runs(ctx=ctx, built=(single, built[1])))
@@ -2383,11 +2464,37 @@ def _one_piste(
     elif not pending:
         design = grown_with(ctx=ctx, prop=_to_proposal(ctx=ctx, plan=plan, built=single))
         cap = _crossing_index(ctx=ctx, pair=pair, design=(design.model, design.graph))
-        # A merged join that holds loses no run; none holding loses the runs the first order leaves out.
-        held = ((m[0], frozenset[int]()) for m in orders if _holds(ctx=ctx, plan=plan, pair=pair, built=(m[0], cap)))
-        return next(held, (None, orders[0][1]))
+        # A merged join that holds loses no run.
+        held = next((m[0] for m in orders if _holds(ctx=ctx, plan=plan, pair=pair, built=(m[0], cap))), None)
+        if held is None:
+            return None, _refused_alone(ctx=ctx, built=single, lost=orders[0][1], missing=built[1])
+        elif isinstance(held, _Built):
+            return held, frozenset()
+        else:
+            assert_never(held)
     else:
         assert_never(pending)
+
+
+def _refused_alone(*, ctx: Ctx, built: _Built, lost: frozenset[int], missing: list[RouteJob]) -> frozenset[int]:
+    """The identities of the lost runs of a join that one piste per run refuses against the design's pistes alone.
+
+    Such a run is refused in every join, as the design does not change while the pair is searched; a run refused only
+    beside another run of the join is a conflict of the two, which excluding the join's lifts together settles, as it
+    does for two conflicting lifts.
+
+    Args:
+        ctx: The extension context.
+        built: The join's systems and runs.
+        lost: The identities of the runs one piste per run refused in the join.
+        missing: The list that collects the crossings not routed yet.
+    """
+    nodes = {k: v for k, (_, v) in built.shared.items()}
+    return frozenset(
+        id(r)
+        for r in _join_runs(built=built)
+        if id(r) in lost and _design_refuses(ctx=ctx, nodes=nodes, run=r, missing=missing)
+    )
 
 
 def _lost_edges(*, built: _Built, chain: Chain, lost: frozenset[int]) -> frozenset[int]:
@@ -3761,8 +3868,9 @@ def _two_way_system(*, arcs: tuple[NDArray[np.intp], NDArray[np.intp], NDArray[n
 def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
     """The join of two groups by the fewest two-way lifts that skiers ride up and down, without runs of their own.
 
-    The last resort where no chain of systems joins: each lift is a generatable two-way type its line admits, inside the
-    lasso and in conflict with no lift of an earlier join or of its own path.
+    The last resort where no chain of systems joins: each lift is a generatable two-way type its line admits, its
+    stations inside the lasso and in conflict with no lift of an earlier join or of its own path; where no such path
+    exists, the two-way lifts a user could place (`_placed_join`).
 
     Args:
         ctx: The extension context.
@@ -3770,14 +3878,12 @@ def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
         pair: The groups to join.
 
     Returns:
-        The joining proposal or none.
+        The joining proposal, or none only where not even a placed lift fits.
 
     Raises:
         ContractError: The built lifts do not join the groups.
     """
-    model = working_model(base=ctx.model, proposals=ctx.proposals)
-    node_at, ends = _ends(model=model, plan=plan, pair=pair)
-    built = _two_way_search(ctx=ctx, plan=plan, ends=ends, node_at=node_at, earlier=pair.earlier)
+    built = _two_way_lifts(ctx=ctx, plan=plan, pair=pair)
     if built is None:
         return _Outcome(joined=None, placed=[], in_way=frozenset())
     elif isinstance(built, _Built):
@@ -3795,6 +3901,19 @@ def _two_way_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Outcome:
             return _Outcome(joined=prop, placed=built.placed, in_way=frozenset())
         else:
             assert_never(merged)
+    else:
+        assert_never(built)
+
+
+def _two_way_lifts(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Built | None:
+    """The cheapest path of two-way lifts the planner proposes between two groups, else the lifts a user could place."""
+    model = working_model(base=ctx.model, proposals=ctx.proposals)
+    node_at, ends = _ends(model=model, plan=plan, pair=pair)
+    built = _two_way_search(ctx=ctx, plan=plan, ends=ends, node_at=node_at, earlier=pair.earlier)
+    if built is None:
+        return _placed_join(ctx=ctx, plan=plan, pair=pair)
+    elif isinstance(built, _Built):
+        return built
     else:
         assert_never(built)
 
@@ -3935,3 +4054,166 @@ def _two_way_built(
         blocked={},
         pairs=pairs,
     )
+
+
+# --- the placed lifts (owner rule: a lasso over several resorts always joins them, refused only where none fits) ----
+
+
+@dataclass(frozen=True, eq=False)
+class _PlacedTry:
+    """A placed join to try: each lift's two stations, its new station by id, and the lifts' plane length together."""
+
+    legs: tuple[tuple[Node, Node], ...]
+    shared: dict[str, tuple[int, Node]]
+    length: float
+
+
+def _placed_join(*, ctx: Ctx, plan: _Plan, pair: _Join) -> _Built | None:
+    """The two-way lifts a user could place joining two groups, where no line the planner proposes fits.
+
+    One lift between nodes of the two groups inside the lasso, else two through a plan station that holds no node; of
+    equally many, those in conflict with no lift first, then the shortest. Each takes the two-way type of highest
+    posterior and is refused only as a placed lift is, off the known terrain or too short for its type.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph, whose stations that hold no node may stand between two lifts.
+        pair: The groups to join.
+
+    Returns:
+        The lifts, without runs, and their new station; None where not even a placed lift fits.
+    """
+    model = working_model(base=ctx.model, proposals=ctx.proposals)
+    ends = (_lasso_nodes(ctx=ctx, model=model, nodes=pair.a), _lasso_nodes(ctx=ctx, model=model, nodes=pair.b))
+    segs = lift_segments(ctx=ctx, model=model)
+    levels = (_first_placed(ctx=ctx, tries=tries, segs=segs) for tries in _placed_tries(ctx=ctx, plan=plan, ends=ends))
+    return next((built for built in levels if built is not None), None)
+
+
+def _lasso_nodes(*, ctx: Ctx, model: Model, nodes: set[str]) -> list[Node]:
+    """The nodes of a group inside the lasso, by id."""
+    ids = sorted(nodes)
+    inside: list[bool] = points_in_polygon(
+        points_xy=ctx.frame.xy_of(lonlat=model.lonlats(ids=ids)), polygon_xy=ctx.lasso_xy
+    ).tolist()
+    return [model.nodes[n] for n, k in zip(ids, inside, strict=True) if k]
+
+
+def _plane(*, ctx: Ctx, nodes: list[Node]) -> F64:
+    """The positions of nodes in the frame, (n, 2)."""
+    return ctx.frame.xy_of(lonlat=np.asarray([n.lonlat for n in nodes], dtype=np.float64).reshape(-1, 2))
+
+
+def _placed_tries(*, ctx: Ctx, plan: _Plan, ends: tuple[list[Node], list[Node]]) -> Iterator[list[_PlacedTry]]:
+    """The placed joins to try: by one lift between the nodes of the groups, then by two through a free station."""
+    a, b = ends
+    shortest = min(min_length(lift_type=t) for t in TWO_WAY_JOIN)
+    xa, xb = _plane(ctx=ctx, nodes=a), _plane(ctx=ctx, nodes=b)
+    d = np.hypot(xa[:, None, 0] - xb[None, :, 0], xa[:, None, 1] - xb[None, :, 1])
+    i, j = np.nonzero(d >= shortest)
+    yield [
+        _PlacedTry(legs=((a[p], b[q]),), shared={}, length=float(d[p, q]))
+        for p, q in zip(i.tolist(), j.tolist(), strict=True)
+    ]
+    yield _via_tries(ctx=ctx, plan=plan, ends=ends, shortest=shortest)
+
+
+def _via_tries(*, ctx: Ctx, plan: _Plan, ends: tuple[list[Node], list[Node]], shortest: float) -> list[_PlacedTry]:
+    """The joins by two placed lifts through a plan station holding no node, each from the nearest node far enough.
+
+    Args:
+        ctx: The extension context.
+        plan: The station graph.
+        ends: The nodes of both groups inside the lasso.
+        shortest: The shortest lift of a two-way type, m.
+    """
+    st = plan.stations
+    free = np.setdiff1d(np.arange(st.z.size), np.fromiter(st.of.values(), dtype=np.intp, count=len(st.of)))
+    xs = st.xy[free]
+    near: list[tuple[NDArray[np.intp], F64]] = []
+    for nodes in ends:
+        xn = _plane(ctx=ctx, nodes=nodes)
+        d = np.hypot(xn[:, None, 0] - xs[None, :, 0], xn[:, None, 1] - xs[None, :, 1])
+        far = np.where(d >= shortest, d, np.inf)
+        nearest = np.argmin(far, axis=0)
+        near.append((nearest, far[nearest, np.arange(free.size)]))
+    (ia, la), (ib, lb) = near
+    out: list[_PlacedTry] = []
+    for k in np.flatnonzero(np.isfinite(la) & np.isfinite(lb)).tolist():
+        s = _station(plan=plan, k=int(free[k]), node_at={})
+        legs = ((ends[0][int(ia[k])], s), (s, ends[1][int(ib[k])]))
+        out.append(_PlacedTry(legs=legs, shared={s.id: (int(free[k]), s)}, length=float(la[k] + lb[k])))
+    return out
+
+
+def _first_placed(*, ctx: Ctx, tries: list[_PlacedTry], segs: tuple[F64, F64]) -> _Built | None:
+    """The first try whose lifts all build: those in conflict with no lift first, each set shortest first."""
+    oriented = [tuple(_bottom_up(ctx=ctx, ends=leg) for leg in t.legs) for t in tries]
+    clash = [
+        any(
+            lift_conflicts(ctx=ctx, bottom=xy[0], top=xy[1], segs=segs)
+            for xy in (_plane(ctx=ctx, nodes=list(leg)) for leg in legs)
+        )
+        for legs in oriented
+    ]
+    order = sorted(range(len(tries)), key=lambda k: (clash[k], tries[k].length))
+    built = (_placed_lifts(ctx=ctx, legs=oriented[k], shared=tries[k].shared) for k in order)
+    return next((b for b in built if b is not None), None)
+
+
+def _bottom_up(*, ctx: Ctx, ends: tuple[Node, Node]) -> tuple[Node, Node]:
+    """The two stations of a placed lift, bottom first by the one lift rule on the terrain under them."""
+    p, q = ends
+    z = elevation(window=ctx.window, lon=np.asarray([p.lon, q.lon]), lat=np.asarray([p.lat, q.lat]))
+    first = bottom_first(z=z, eps=ctx.rules.hubs.level_eps_m)
+    if first:
+        return p, q
+    elif not first:
+        return q, p
+    else:
+        assert_never(first)
+
+
+def _placed_lifts(
+    *, ctx: Ctx, legs: tuple[tuple[Node, Node], ...], shared: dict[str, tuple[int, Node]]
+) -> _Built | None:
+    """The lifts of a placed join, without runs, or None when one of them cannot be built."""
+    systems = [
+        _system(ctx=ctx, ends=leg, runs=(), geo=geo)
+        for leg in legs
+        if (geo := _placed_lift(ctx=ctx, ends=leg)) is not None
+    ]
+    whole = len(systems) == len(legs)
+    if not whole:
+        return None
+    elif whole:
+        return _Built(
+            systems=systems,
+            slopes=[],
+            shared=dict(shared),
+            merges={},
+            placed=[],  # no system edge serves a placed lift, so no later search bans an edge for it
+            dead=frozenset(),
+            liftless=frozenset(),
+            blocked={},
+            pairs=[],
+        )
+    else:
+        assert_never(whole)
+
+
+def _placed_lift(*, ctx: Ctx, ends: tuple[Node, Node]) -> LiftGeometry | None:
+    """The placed lift of a line, of the two-way type of highest posterior that builds there, else None.
+
+    Owner rule: it stands as a lift the user places would, so only the known terrain and the shortest length of its
+    type refuse it, never the climb rules of the planner.
+    """
+    bottom, top = ends
+    length = pair_distance(a=bottom.lonlat[None, :], b=top.lonlat[None, :])
+    rise = np.asarray([top.z - bottom.z], dtype=np.float64)
+    post = {
+        t: log_type_posterior(lift_type=t, length=length, vertical=rise, rules=ctx.rules).item(0) for t in TWO_WAY_JOIN
+    }
+    types = sorted(post, key=lambda t: (-post[t], GENERATABLE.index(t)))
+    lines = (LiftLine(a=bottom.lonlat, b=top.lonlat, lift_type=t, origin=LiftOrigin.PLACED) for t in types)
+    return next((geo for geo in (straight_lift(ctx=ctx, line=line) for line in lines) if geo is not None), None)

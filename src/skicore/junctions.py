@@ -313,7 +313,7 @@ def near_segments(*, search: Search, points: F64, radius: float) -> Near:
     p, g = _distinct_pairs(point=near["i"], seg=sample_seg[near["j"]], n_seg=runs.seg_v.size)
     # Measured in the frame at the point's own latitude: x shrinks by the cosine ratio.
     stretch = np.column_stack((lon_scale(lat=points[p, 1]) / frame.kx, np.ones(p.size)))
-    d, t, _ = project_onto_segments(
+    d, t = project_onto_segments(
         points_xy=frame.xy_of(lonlat=points[p]) * stretch,
         a=frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g]]) * stretch,
         b=frame.xy_of(lonlat=runs.lonlat[runs.seg_v[g] + 1]) * stretch,

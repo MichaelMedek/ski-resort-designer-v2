@@ -6,7 +6,7 @@ from dataclasses import replace
 
 import numpy as np
 import pytest
-from backtest import CONNECT_CASES, call, connect_session, tops_and_lasso
+from backtest import CONNECT_CASES, call, case_tops, connect_session, tops_and_lasso
 from conftest import J, load_area, load_window, loaded_session
 from conftest import call as call_api
 
@@ -393,7 +393,7 @@ def _joined_arlberg_kappl(*, rules_text: str) -> tuple[Session, bool]:
     """The second must-join pair connected with every proposal accepted, and whether its two tops are joined."""
     case = CONNECT_CASES[1]
     s = connect_session(rules_text=rules_text, case=case)
-    tops, lasso = tops_and_lasso(s=s, case=case)
+    _, lasso = tops_and_lasso(s=s, case=case)
     out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
     assert "state" in out, out
     props = json_arr(value=json_obj(value=out["state"], where="state")["proposals"], where="proposals")
@@ -401,7 +401,8 @@ def _joined_arlberg_kappl(*, rules_text: str) -> tuple[Session, bool]:
     call(s=s, method="accept", args={"proposal_ids": ids}, buf=None)
     g = build_graph(model=s.model, window=s.win(), rules=s.rules)
     labels = skiable_labels(graph=g)
-    return s, bool(labels[g.index(node_id=tops[0])] == labels[g.index(node_id=tops[1])])
+    after = case_tops(s=s, case=case)
+    return s, bool(labels[g.index(node_id=after[0])] == labels[g.index(node_id=after[1])])
 
 
 @pytest.mark.timeout(900)

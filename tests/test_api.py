@@ -39,13 +39,24 @@ from test_graph import FLAT, FRAME, net, terrain
 from skicore import edits, landing, router
 from skicore.api import METHODS, STEPPED, Session, new_session, steps, still_open
 from skicore.areas import run_grade, validate
-from skicore.capacity import CapacityRange, capacity_range, carriers, imported_seats, lift_capacity
+from skicore.capacity import (
+    CapacityRange,
+    capacity_range,
+    carrier_headway,
+    carrier_spacing,
+    carriers,
+    held_carriers,
+    held_published,
+    imported_seats,
+    lift_capacity,
+)
 from skicore.classify import classify
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     CAPACITY_RANGE_PPH,
     CAPACITY_STEP_PPH,
     CARRIER_PERSONS,
+    CHAIR_SEATS,
     COORD_DECIMALS,
     COORD_STEP_M,
     EXTENSION_MARGIN_DEG,
@@ -63,7 +74,7 @@ from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.graph import EdgeKind, build_graph
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
-from skicore.kinds import RUN_CLASS_ORDER, CapacityBasis, LiftType, RefusalReason, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, SHUTTLES, LiftType, RefusalReason, RunClass
 from skicore.lifts import measure_lines
 from skicore.loading import landed_on_lines
 from skicore.model import Slope, frozen_map
@@ -242,48 +253,30 @@ def test_nodes_farther_apart_than_the_walk_distance_are_refused_as_one_place(hoc
     assert state(s=s).value == before.value
 
 
-def expected_capacity(*, s: Session, lift_type: LiftType, n: float, ride: float) -> tuple[float, CapacityBasis]:
-    """The carrier model written out, rounded as every derived capacity is: to the nearest 100 pph.
+def expected_capacity(*, lift_type: LiftType, ride: float) -> float:
+    """The capacity of a lift with none published or set, written out and rounded to the nearest 100 pph, halves up.
 
-    A circulating lift's is then held to its type's design range.
+    A circulating lift takes the middle of its type's design range, an aerial tram one cabin per ride plus dwell.
     """
-    q, basis = _carrier_model(s=s, lift_type=lift_type, n=n, ride=ride)
-    rounded = max(100.0, 100.0 * math.floor(q / 100.0 + 0.5))
     span = capacity_range(lift_type=lift_type)
     if span is None:
-        return rounded, basis
+        q = 3600.0 * CARRIER_PERSONS[lift_type] / (ride + TRAM_DWELL_S)
     elif isinstance(span, CapacityRange):
-        return min(span.greatest, max(span.least, rounded)), basis
+        q = (span.least + span.greatest) / 2.0
     else:
         assert_never(span)
-
-
-def _carrier_model(*, s: Session, lift_type: LiftType, n: float, ride: float) -> tuple[float, CapacityBasis]:
-    """The carrier model unrounded: n persons per carrier at the learned interval, per cycle, or the type median."""
-    rules = s.rules.lifts[lift_type]
-    interval = rules.interval
-    if lift_type in {LiftType.CHAIRLIFT, LiftType.GONDOLA} and interval is not None:
-        return 3600.0 * n / (interval.headway_s + interval.per_person_s * n), CapacityBasis.CARRIERS
-    elif lift_type == LiftType.AERIAL_TRAM:
-        return 3600.0 * n / (ride + TRAM_DWELL_S), CapacityBasis.CARRIERS
-    elif lift_type == LiftType.SURFACE_LIFT and rules.capacity is not None:
-        return rules.capacity, CapacityBasis.TYPE
-    else:
-        msg = f"unreachable: lift type {lift_type} with interval {interval} and median {rules.capacity}"
-        raise ValueError(msg)
+    return max(100.0, 100.0 * math.floor(q / 100.0 + 0.5))
 
 
 def assert_type_capacity(*, s: Session, lift: J) -> None:
-    """A placed lift has no published carrier: its type's carrier size in its type's formula, or its median."""
+    """A placed lift has no published capacity or carrier: its type's default capacity, carrier size and line speed."""
     t = LiftType(lift["type"].text)
     ride = s.der().lifts[lift["id"].text].geo.ride_time
     # The ride time is the inclined length at the type's design line speed, never a learned one.
     assert ride == pytest.approx(s.der().lifts[lift["id"].text].geo.inclined_length / LINE_SPEED_M_S[t])
-    q, basis = expected_capacity(s=s, lift_type=t, n=CARRIER_PERSONS[t], ride=ride)
-    assert lift["stats"]["capacity"].num == round(q)
+    assert lift["stats"]["capacity"].num == expected_capacity(lift_type=t, ride=ride)
     assert lift["stats"]["persons"].num == CARRIER_PERSONS[t]
-    assert lift["capacity_basis"].text == basis.value
-    assert lift_capacity(lift_type=t, capacity=None, seats=None, ride=ride, rules=s.rules).capacity == pytest.approx(q)
+    assert lift["stats"]["line_speed"].num == LINE_SPEED_M_S[t]
 
 
 @pytest.mark.parametrize("lift_type", LIFT_TYPES)
@@ -856,9 +849,10 @@ def test_real_objects_keep_their_published_difficulty_and_capacity(hochzeiger: S
     assert lifts
     assert (parts[0], parts[-1]) == (1, 2)  # slopes that join nothing, and the one joined of two pieces
     assert all(x["class"].text == mapped[part[x["id"].text]].value and x["class_set"] for x in slopes)
-    assert all(x["stats"]["capacity"].num == round(published[x["source_id"].text]) for x in lifts)
-    assert all(x["capacity_basis"].text == CapacityBasis.SET.value for x in lifts)
-    # A published capacity spaces a real circulating lift's carriers so they carry exactly it.
+    for x in lifts:
+        held = held_published(lift_type=LiftType(x["type"].text), given=published[x["source_id"].text])
+        assert x["stats"]["capacity"].num == held
+    # A published capacity spaces a real circulating lift's carriers in the whole metres it gives.
     for x in (y for y in lifts if not y["stats"]["carrier_spacing"].is_null):
         _assert_carriers_deliver(s=hochzeiger, lift=x)
 
@@ -874,57 +868,70 @@ def test_every_lift_rides_at_its_types_design_line_speed_whatever_ride_time_it_p
         assert info.geo.ride_time == pytest.approx(info.geo.inclined_length / speed), lid
 
 
-def test_a_derived_capacity_is_rounded_to_100_and_a_published_one_stays_as_given(hochzeiger: Session) -> None:
-    """Owner rule: a computed 1378 p/h becomes 1400 p/h, a published or set 2378 p/h stays 2378 p/h.
+def test_a_default_capacity_is_its_types_middle_in_whole_hundreds_and_a_held_one_stays_as_given() -> None:
+    """Owner rule: an unset gondola or chairlift carries 2500 p/h, a surface lift 1300, a held 2378 p/h stays 2378 p/h.
 
-    An aerial tram holds no capacity at all: its capacity always follows from its carriers.
+    An aerial tram holds no capacity at all: its capacity always follows from its ride.
     """
-    rules = hochzeiger.rules
-    odd = _with_surface_median(rules=rules, median=1378.0)
-    for t in LiftType:
-        derived = lift_capacity(lift_type=t, capacity=None, seats=None, ride=300.0, rules=rules)
-        assert derived.capacity % 100 == 0
-        assert derived.capacity >= 100
+    defaults = {t: lift_capacity(lift_type=t, capacity=None, ride=300.0) for t in LiftType}
+    assert defaults[LiftType.GONDOLA] == defaults[LiftType.CHAIRLIFT] == pytest.approx(2500.0)
+    assert defaults[LiftType.SURFACE_LIFT] == pytest.approx(1300.0)
+    assert defaults[LiftType.AERIAL_TRAM] == expected_capacity(lift_type=LiftType.AERIAL_TRAM, ride=300.0)
     for t in (LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA):
-        given = lift_capacity(lift_type=t, capacity=2378.0, seats=None, ride=300.0, rules=rules)
-        assert given.capacity == pytest.approx(2378.0)
-        assert given.basis == CapacityBasis.SET
+        assert lift_capacity(lift_type=t, capacity=2378.0, ride=300.0) == pytest.approx(2378.0)
     with pytest.raises(ContractError, match="aerial tram"):
-        lift_capacity(lift_type=LiftType.AERIAL_TRAM, capacity=2378.0, seats=None, ride=300.0, rules=rules)
-    median = lift_capacity(lift_type=LiftType.SURFACE_LIFT, capacity=None, seats=None, ride=300.0, rules=odd)
-    assert median.capacity == pytest.approx(1400.0)
-    assert median.basis == CapacityBasis.TYPE
+        lift_capacity(lift_type=LiftType.AERIAL_TRAM, capacity=2378.0, ride=300.0)
 
 
-def _with_surface_median(*, rules: Rules, median: float) -> Rules:
-    """The rules with another median published surface-lift capacity."""
-    return replace(
-        rules,
-        lifts={**rules.lifts, LiftType.SURFACE_LIFT: replace(rules.lifts[LiftType.SURFACE_LIFT], capacity=median)},
-    )
-
-
-@pytest.mark.parametrize(("median", "held"), [(120.0, 500.0), (9000.0, 2000.0)])
-def test_a_derived_capacity_is_held_to_its_types_design_range_and_a_published_one_is_not(
-    hochzeiger: Session, median: float, held: float
+@pytest.mark.parametrize(
+    ("lift_type", "given", "held"),
+    [
+        (LiftType.CHAIRLIFT, 4870.0, 4000.0),
+        (LiftType.GONDOLA, 32200.0, 4000.0),
+        (LiftType.SURFACE_LIFT, 450.0, 500.0),
+        (LiftType.SURFACE_LIFT, 1249.0, 1200.0),
+        (LiftType.CHAIRLIFT, 1250.0, 1300.0),
+        (LiftType.GONDOLA, 2400.0, 2400.0),
+        (LiftType.CHAIRLIFT, None, None),
+    ],
+)
+def test_a_published_capacity_starts_rounded_to_the_nearest_hundred_and_held_to_its_types_range(
+    *, lift_type: LiftType, given: float | None, held: float | None
 ) -> None:
-    """A derived capacity outside its type's design range is held to it; a published one stays as published."""
-    rules = _with_surface_median(rules=hochzeiger.rules, median=median)
-    derived = lift_capacity(lift_type=LiftType.SURFACE_LIFT, capacity=None, seats=None, ride=300.0, rules=rules)
-    assert (derived.capacity, derived.basis) == (held, CapacityBasis.TYPE)
-    interval = rules.lifts[LiftType.CHAIRLIFT].interval
-    assert interval is not None
-    slow = replace(
-        rules,
-        lifts={
-            **rules.lifts,
-            LiftType.CHAIRLIFT: replace(rules.lifts[LiftType.CHAIRLIFT], interval=replace(interval, headway_s=60.0)),
-        },
-    )
-    chair = lift_capacity(lift_type=LiftType.CHAIRLIFT, capacity=None, seats=2, ride=300.0, rules=slow)
-    assert chair.capacity == CAPACITY_RANGE_PPH[LiftType.CHAIRLIFT][0]
-    given = lift_capacity(lift_type=LiftType.SURFACE_LIFT, capacity=median, seats=None, ride=300.0, rules=rules)
-    assert (given.capacity, given.basis) == (median, CapacityBasis.SET)
+    """Owner rule: a real lift's published capacity starts at the nearest 100 p/h, halves up, in its type's range."""
+    assert held_published(lift_type=lift_type, given=given) == held
+
+
+CIRCULATING_SEATS: list[tuple[LiftType, int | None]] = [
+    *((t, None) for t in LiftType if t not in SHUTTLES),
+    *((LiftType.CHAIRLIFT, n) for n in CHAIR_SEATS),
+]
+
+
+@pytest.mark.parametrize(("lift_type", "seats"), CIRCULATING_SEATS)
+def test_the_carrier_spacing_is_the_whole_metres_capacity_persons_and_line_speed_give(
+    lift_type: LiftType, seats: int | None
+) -> None:
+    """Regression: 2 persons every 25 m at 3 m/s showed as 800 p/h; the spacing is round(3600 v n / Q), whole metres.
+
+    Every capacity of the type's range in whole steps, every seat count a chairlift takes; a drifted spacing crashes.
+    """
+    least, greatest = CAPACITY_RANGE_PPH[lift_type]
+    n = carriers(lift_type=lift_type, seats=seats)
+    v = LINE_SPEED_M_S[lift_type]
+    for q in (float(x) for x in range(int(least), int(greatest) + 1, int(CAPACITY_STEP_PPH))):
+        d = carrier_spacing(lift_type=lift_type, capacity=q, seats=seats)
+        assert d == math.floor(3600.0 * v * n / q + 0.5), q
+        assert carrier_headway(lift_type=lift_type, spacing=d) == pytest.approx(3600.0 * n / q, abs=0.5 / v)
+        held_carriers(lift_type=lift_type, capacity=q, persons=n, spacing=d)
+        with pytest.raises(ContractError, match="apart"):
+            held_carriers(lift_type=lift_type, capacity=q, persons=n, spacing=3600.0 * v * n / q + 1.0)
+
+
+def test_a_surface_lifts_two_persons_at_800_per_hour_and_3_m_s_run_27_m_apart() -> None:
+    """Regression (owner): the details showed 2 persons 25 m apart at 800 p/h, which deliver 864 p/h at 3 m/s."""
+    assert carrier_spacing(lift_type=LiftType.SURFACE_LIFT, capacity=800.0, seats=None) == pytest.approx(27.0)
+    assert carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=800.0, seats=None) is None
 
 
 def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_them(hochzeiger: Session) -> None:
@@ -963,7 +970,7 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
         buf=None,
     )
     assert next(x for x in out["state"]["lifts"] if x["id"].text == lift["id"].text)["stats"]["capacity"].num == 1300
-    # Moving a station rebuilds the lift, so it is estimated again from its carriers, its seats held.
+    # Moving a station rebuilds the lift, so it takes its type's default again, its seats held.
     seated = hochzeiger.model.lifts[lift["id"].text].seats
     nodes = {n["id"].text: n for n in out["state"]["nodes"]}
     top = nodes[lift["top"].text]
@@ -977,7 +984,8 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
     x = hochzeiger.model.lifts[lift["id"].text]
     assert (x.capacity, x.seats) == (None, seated)
     shown = next(y for y in moved["state"]["lifts"] if y["id"].text == lift["id"].text)
-    assert shown["capacity_basis"].text != CapacityBasis.SET.value
+    ride = hochzeiger.der().lifts[lift["id"].text].geo.ride_time
+    assert shown["stats"]["capacity"].num == expected_capacity(lift_type=x.lift_type, ride=ride)
 
 
 def test_a_drag_back_onto_its_place_and_a_retype_to_the_same_type_keep_published_values(hochzeiger: Session) -> None:
@@ -1195,11 +1203,12 @@ def _lift_of(*, out: J, lid: str) -> J:
 
 
 def _assert_carriers_deliver(*, s: Session, lift: J) -> None:
-    """The carriers hang as far apart as carries exactly the capacity shown: d = 3600 v n / Q, to its rounding."""
-    info = s.der().lifts[lift["id"].text]
+    """The carriers run the whole metres apart the capacity shown gives at the line speed: d = round(3600 v n / Q)."""
     stats = lift["stats"]
-    delivered = 3600.0 * info.speed * stats["persons"].num / stats["carrier_spacing"].num
-    assert delivered == pytest.approx(stats["capacity"].num, rel=0.051 / stats["carrier_spacing"].num)
+    v = LINE_SPEED_M_S[LiftType(lift["type"].text)]
+    assert stats["line_speed"].num == v
+    assert stats["carrier_spacing"].num == math.floor(3600.0 * v * stats["persons"].num / stats["capacity"].num + 0.5)
+    assert s.der().lifts[lift["id"].text].carrier_spacing == stats["carrier_spacing"].num
 
 
 @pytest.mark.parametrize("lift_type", [LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA])
@@ -1208,20 +1217,21 @@ def test_a_capacity_set_within_its_types_range_is_the_capacity_its_carriers_deli
 ) -> None:
     """Regression: the edit showed a set capacity the details did not; now the set capacity spaces the carriers.
 
-    Every value from the type's least to its greatest capacity is set and shown as set, its carriers spaced to carry it,
-    and the simulator circulates as many carriers as that spacing gives; one above the greatest is refused unchanged.
+    Every value from the type's least to its greatest capacity is set and shown, its carriers spaced in the whole metres
+    it gives, and the simulator runs its carriers exactly that far apart; one above the greatest is refused unchanged.
     """
     lid = _first_of(s=hochzeiger, lift_type=lift_type)
     least, greatest = CAPACITY_RANGE_PPH[lift_type]
     for capacity in (least, 1500.0, greatest):
         lift = _lift_of(out=_set_capacity(s=hochzeiger, lid=lid, capacity=capacity), lid=lid)
         assert lift["capacity_range"].value == {"least": least, "greatest": greatest, "step": CAPACITY_STEP_PPH}
-        assert (lift["stats"]["capacity"].num, lift["capacity_basis"].text) == (capacity, CapacityBasis.SET.value)
+        assert lift["stats"]["capacity"].num == capacity
         _assert_carriers_deliver(s=hochzeiger, lift=lift)
     rope = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"][lid]
     spacing = hochzeiger.der().lifts[lid].carrier_spacing
     assert isinstance(spacing, float)
-    assert rope["carrier_count"].num == max(1, math.floor(2.0 * hochzeiger.der().lifts[lid].geo.length / spacing + 0.5))
+    # A carrier leaves the bottom station every headway, so at the line speed they run exactly the spacing apart.
+    assert rope["headway"].num * LINE_SPEED_M_S[lift_type] == pytest.approx(spacing)
     before = state(s=hochzeiger)
     assert rope["seats"].num == next(x for x in before["lifts"] if x["id"].text == lid)["stats"]["persons"].num
     for capacity in (least - CAPACITY_STEP_PPH, least + CAPACITY_STEP_PPH / 2, greatest + CAPACITY_STEP_PPH):
@@ -1260,7 +1270,6 @@ def test_a_set_capacity_and_its_carrier_spacing_are_saved_and_loaded(hochzeiger:
     assert saved["capacity"] == greatest
     loaded = _lift_of(out=_reload(s=hochzeiger, doc=doc), lid=lid)
     assert loaded["stats"].value == set_lift["stats"].value
-    assert loaded["capacity_basis"].text == CapacityBasis.SET.value
 
 
 def test_discarding_a_proposal_drops_it_and_the_proposals_built_on_it(rules_text: str) -> None:
@@ -1674,13 +1683,8 @@ def test_a_real_trams_published_capacity_is_never_read_and_it_shows_the_derived_
     tram = next(x for x in state(s=s)["lifts"] if x["source_id"].value == sid)
     assert tram["type"].text == LiftType.AERIAL_TRAM.value
     lid = tram["id"].text
-    q, basis = expected_capacity(
-        s=s,
-        lift_type=LiftType.AERIAL_TRAM,
-        n=CARRIER_PERSONS[LiftType.AERIAL_TRAM],
-        ride=s.der().lifts[lid].geo.ride_time,
-    )
-    assert (tram["stats"]["capacity"].num, tram["capacity_basis"].text) == (q, basis.value)
+    q = expected_capacity(lift_type=LiftType.AERIAL_TRAM, ride=s.der().lifts[lid].geo.ride_time)
+    assert tram["stats"]["capacity"].num == q
     assert s.model.lifts[lid].capacity is None
     assert "4321" not in json.dumps(tram.value)
     text = call(session=s, method="save", args={}, buf=None)["project_json"].text
@@ -1738,12 +1742,13 @@ def hidden_session(*, rules_text: str) -> Session:
     )
 
 
-def test_an_unpublished_capacity_is_estimated_from_the_lifts_published_carriers(rules_text: str) -> None:
+def test_an_unpublished_capacity_is_its_types_default_and_its_chairs_seat_their_published_occupancy(
+    rules_text: str,
+) -> None:
     """Regression: an unpublished capacity was sized from the flow its runs carry (Zeblasbahn, 6-seat: 3,905 p/h).
 
-    A chairlift carries 3600 n / (a + b n) with its seats n, its published occupancy rounded to a chair size, a
-    gondola the same with its type's cabin, an aerial tram one cabin of its type per cycle, and a surface lift its
-    type's median; a gondola, a surface lift and a tram never read their published occupancy.
+    A circulating lift takes the middle of its type's design range and an aerial tram one cabin of its type per cycle;
+    a chairlift seats its published occupancy rounded to a chair size, and the other types never read their occupancy.
     """
     s = hidden_session(rules_text=rules_text)
     occupancy = {x.source_id: x.occupancy for x in validate(geojson=load_area(name="hochzeiger")).lifts}
@@ -1755,10 +1760,9 @@ def test_an_unpublished_capacity_is_estimated_from_the_lifts_published_carriers(
         seats = imported_seats(lift_type=x.lift_type, occupancy=occupancy[source.id], where=source.id)
         assert x.seats == seats
         n = carriers(lift_type=x.lift_type, seats=seats)
-        q, basis = expected_capacity(s=s, lift_type=x.lift_type, n=n, ride=s.der().lifts[lid].geo.ride_time)
-        assert lifts[lid]["stats"]["capacity"].num == round(q)
+        q = expected_capacity(lift_type=x.lift_type, ride=s.der().lifts[lid].geo.ride_time)
+        assert lifts[lid]["stats"]["capacity"].num == q
         assert lifts[lid]["stats"]["persons"].num == n
-        assert lifts[lid]["capacity_basis"].text == basis.value
     assert any(x.seats is not None for x in s.model.lifts.values())
 
 
@@ -1802,9 +1806,10 @@ def test_an_edit_sets_a_chairs_seats_which_space_its_chairs_hold_through_a_drag_
     assert "state" in out, out.value
     after = next(y for y in out["state"]["lifts"] if y["id"].text == lid)
     assert (s.model.lifts[lid].seats, after["stats"]["persons"].num) == (seats, seats)
-    # Other seats a chair at the same line speed space the chairs otherwise or derive another capacity.
-    spaced = (after["stats"]["carrier_spacing"].num, after["stats"]["capacity"].num)
-    assert spaced != (before["stats"]["carrier_spacing"].num, before["stats"]["capacity"].num)
+    # Other seats on a chair at the same capacity and line speed space the chairs otherwise.
+    assert after["stats"]["capacity"].num == before["stats"]["capacity"].num
+    assert after["stats"]["carrier_spacing"].num != before["stats"]["carrier_spacing"].num
+    _assert_carriers_deliver(s=s, lift=after)
     # The seats hold through a drag of a station and through a save and load.
     top = s.model.nodes[s.model.lifts[lid].top]
     moved = call(session=s, method="move_node", args={"node_id": top.id, "to": [top.lon + 0.0002, top.lat]}, buf=None)
@@ -2182,7 +2187,7 @@ def _held_proposals(*, s: Session) -> tuple[str, str]:
     """
     lid, lift = min(s.model.lifts.items())
     info = s.der().lifts[lid]
-    gen = GenLift(bottom=lift.bottom, top=lift.top, geo=info.geo, capacity=info.capacity, rides_down=False)
+    gen = GenLift(bottom=lift.bottom, top=lift.top, geo=info.geo, rides_down=False)
 
     def prop(*, pid: str, on: tuple[str, ...], lifts: tuple[GenLift, ...]) -> Proposal:
         return Proposal(id=pid, depends_on=on, nodes={}, runs=(), lifts=lifts, score=0.0)
@@ -2394,7 +2399,7 @@ def test_a_saved_design_rebuilds_on_an_empty_map_with_its_names_and_counters_and
     assert first["lift_id"].text == second["lift_id"].text
 
 
-def test_a_set_capacity_is_sent_unchanged_and_an_estimate_in_whole_hundreds(hochzeiger: Session) -> None:
+def test_a_set_capacity_is_sent_unchanged_and_a_default_in_whole_hundreds(hochzeiger: Session) -> None:
     """Regression: the protocol rounded a published or set capacity as if it were an estimate."""
     s = hochzeiger
     lid = min(s.model.lifts)
@@ -2406,8 +2411,8 @@ def test_a_set_capacity_is_sent_unchanged_and_an_estimate_in_whole_hundreds(hoch
     )
     lifts = {x["id"].text: x for x in state(s=s)["lifts"]}
     assert lifts[lid]["stats"]["capacity"].num == 1300
-    estimated = [x for x in lifts.values() if x["capacity_basis"].text != "set"]
-    assert all(x["stats"]["capacity"].num % 100 == 0 for x in estimated)
+    derived = [x for k, x in lifts.items() if s.model.lifts[k].capacity is None]
+    assert all(x["stats"]["capacity"].num % 100 == 0 for x in derived)
 
 
 def test_an_imported_run_keeps_its_mapped_vertices_as_its_source_line(hochzeiger: Session) -> None:

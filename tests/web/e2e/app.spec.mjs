@@ -20,7 +20,8 @@ import {
   viewAndSettle,
   viewport,
 } from "./helpers.mjs";
-import { itemAt, present } from "../../../docs/js/strict.mjs";
+import { defined, itemAt, present } from "../../../docs/js/strict.mjs";
+import { DESIGN_KEY } from "../../../docs/js/store.mjs";
 import { expect, test } from "@playwright/test";
 import { CLASS_CHOICES, LIFT_NAME, ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
@@ -44,6 +45,20 @@ const EMPTY_CORNER = [10.9, 47.355, 10.92, 47.375];
 test.beforeEach(() => {
   expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
 });
+
+/**
+ * The capacity the browser keeps for a lift in its design, the Save file's: null where none is published or set.
+ * @param {Page} page - the app page
+ * @param {string} id - the lift
+ * @returns {Promise<number | null>} its kept capacity, persons per hour
+ */
+const keptCapacity = async (page, id) => {
+  const text = await page.evaluate((key) => localStorage.getItem(key), DESIGN_KEY);
+  /** @type {unknown} */
+  const parsed = JSON.parse(present(text, "the kept design"));
+  const design = /** @type {{lifts: Record<string, {capacity: number | null} | undefined>}} */ (parsed);
+  return defined(design.lifts[id], `the kept design holds no lift ${id}`).capacity;
+};
 
 /**
  * The longest slope of the state.
@@ -257,14 +272,20 @@ async function changeType(page, lift) {
 }
 
 /**
- * Check a lift's capacity edit after its capacity was set to 1500 persons per hour and its name to Testbahn: the details show the capacity its carriers deliver and how far apart they hang, the field takes no capacity above the greatest of its type, and a type change to an aerial tram beneath the open edit leaves no capacity field, as a tram's capacity follows from its length.
+ * Check a lift's capacity edit after its capacity was set to 1500 persons per hour and its name to Testbahn: the details show the plain capacity its carriers deliver, how far apart they run in whole metres and the line speed, the field takes no capacity above the greatest of its type, and a type change to an aerial tram beneath the open edit leaves no capacity field, as a tram's capacity follows from its length.
  * @param {Page} page - the app page
  * @param {PlannerLift} edited - the selected lift with its set capacity
  */
 async function expectCapacityEdit(page, edited) {
   // Regression: the edit showed a set capacity the details did not; the details show the capacity the carriers deliver.
-  await expect(page.locator("#panel-body")).toContainText("1500 p/h, set by you");
-  await expect(page.locator("#panel-body")).toContainText(`${String(edited.stats.persons)} persons each, `);
+  // Regression: the details named where the capacity came from ("typical for its type"); they show plain values only.
+  await expect(page.locator("#panel-body")).toContainText("1500 p/h");
+  await expect(page.locator("#panel-body")).not.toContainText(/typical|estimated|published or set|set by you/u);
+  const spacing = present(edited.stats.carrier_spacing, "the carrier spacing");
+  await expect(page.locator("#panel-body")).toContainText(
+    `${String(edited.stats.persons)} persons each, ${String(spacing)} m apart`,
+  );
+  await expect(page.locator("#panel-body")).toContainText(`${String(edited.stats.line_speed)} m/s`);
   const { greatest } = present(edited.capacity_range, "the capacity range");
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
   await page.locator(".edit-capacity").fill(String(greatest * 10));
@@ -532,11 +553,12 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   );
   const lift = await changeType(page, liftById(await appState(page), selected));
   // Regression: re-entering the derived capacity shown did not set it, since the form compared numbers.
-  expect(liftById(await appState(page), lift.id).capacity_basis).not.toBe("set");
+  expect(await keptCapacity(page, lift.id)).toBeNull();
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await page.locator(".edit-capacity").fill(await page.locator(".edit-capacity").inputValue());
+  const shownCapacity = await page.locator(".edit-capacity").inputValue();
+  await page.locator(".edit-capacity").fill(shownCapacity);
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-  expect(liftById(await appState(page), lift.id).capacity_basis).toBe("set");
+  expect(await keptCapacity(page, lift.id)).toBe(Number(shownCapacity));
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
   // An empty name offers no Apply.
   await page.locator(".edit-name").fill("");
@@ -553,7 +575,7 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   const edited = liftById(await appState(page), lift.id);
   expect(edited.name).toBe("Testbahn");
   expect(edited.stats.capacity).toBe(1500);
-  expect(edited.capacity_basis).toBe("set");
+  expect(await keptCapacity(page, lift.id)).toBe(1500);
   await expectCapacityEdit(page, edited);
   // Deleting asks first: declining keeps the lift, confirming deletes it.
   dialogs.declineNext = true;

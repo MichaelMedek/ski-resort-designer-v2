@@ -376,8 +376,11 @@ def ball_pairs(*, tree: cKDTree, points: F64, r: float | F64) -> tuple[NDArray[n
     return rows, cols
 
 
-def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, F64]:
+def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64]:
     """Each point's nearest point on the segment a -> b, broadcast over the leading axes.
+
+    The floor under the squared length only keeps the share finite; a length from it would put a point beyond a
+    segment shorter than the floor's root, so a caller measuring arcs takes the segments' own lengths.
 
     Args:
         points_xy: Points, (..., 2).
@@ -385,7 +388,7 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
         b: Segment ends, (..., 2).
 
     Returns:
-        The distance, the position along the segment as a share of it, and the segment length.
+        The distance and the position along the segment as a share of it.
     """
     # One array per coordinate rather than interleaved pairs: the same arithmetic in a fraction of the memory passes.
     px, py = points_xy[..., 0], points_xy[..., 1]
@@ -394,7 +397,7 @@ def project_onto_segments(*, points_xy: F64, a: F64, b: F64) -> tuple[F64, F64, 
     len2: F64 = np.maximum(abx * abx + aby * aby, TINY)  # a zero-length segment projects onto its one point
     t: F64 = np.clip(((px - ax) * abx + (py - ay) * aby) / len2, 0.0, 1.0)
     d: F64 = np.hypot(px - (ax + t * abx), py - (ay + t * aby))
-    return d, t, np.sqrt(len2)
+    return d, t
 
 
 # The float64 values one row of reach_intervals holds at once, its four segments and every intermediate, rounded up.

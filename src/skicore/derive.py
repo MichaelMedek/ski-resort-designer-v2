@@ -11,7 +11,7 @@ from typing import TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import CapacityRange, LiftCapacity, capacity_range, carrier_spacing, lift_capacity
+from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, lift_capacity
 from skicore.classify import classify
 from skicore.cores import CoreGroup, core_groups
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
@@ -141,9 +141,9 @@ class LiftInfo:
     """One lift's derived facts: its geometry, capacity, range notes, core flags and name."""
 
     geo: LiftGeometry
-    capacity: LiftCapacity
+    capacity: float  # persons per hour
     speed: float  # m/s, the horizontal line speed v = L / T
-    carrier_spacing: float | None  # m between carriers along the line; None for a shuttle of two cabins
+    carrier_spacing: float | None  # whole m between carriers along the rope; None for a shuttle of two cabins
     capacity_range: CapacityRange | None  # the capacities an edit may set; None for a shuttle, which has none
     notes: list[dict[str, str]]
     warnings: list[dict[str, str]]
@@ -648,15 +648,12 @@ def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: 
     g = stood.geos[lift.id]
     notes, ranges = range_notes(geo=g, rules=rules)
     warnings = ranges + layout_warnings(geo=g)
-    capacity = lift_capacity(
-        lift_type=lift.lift_type, capacity=lift.capacity, seats=lift.seats, ride=g.ride_time, rules=rules
-    )
-    speed = g.length / g.ride_time
-    spacing = carrier_spacing(lift_type=lift.lift_type, capacity=capacity.capacity, seats=lift.seats, speed=speed)
+    capacity = lift_capacity(lift_type=lift.lift_type, capacity=lift.capacity, ride=g.ride_time)
+    spacing = carrier_spacing(lift_type=lift.lift_type, capacity=capacity, seats=lift.seats)
     return LiftInfo(
         geo=g,
         capacity=capacity,
-        speed=speed,
+        speed=g.length / g.ride_time,
         carrier_spacing=spacing,
         capacity_range=capacity_range(lift_type=lift.lift_type),
         notes=notes,

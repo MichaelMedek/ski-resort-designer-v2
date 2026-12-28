@@ -516,7 +516,8 @@ def test_where_no_layout_clears_a_stretch_only_that_stretch_runs_close_to_the_gr
     lift_type = LiftType.CHAIRLIFT
     p = LIFT_PARAMS[lift_type]
     length = 2.0 * p.span_max
-    wall = (203.0, 207.0, 3.0 * p.pylon_height)  # between two profile places, far taller than any pylon
+    # Between two places a pylon may stand, even at half the profile step, and far taller than any pylon.
+    wall = (201.0, 204.0, 3.0 * p.pylon_height)
     ground = replace(_flat(length=length, step=10.0), fills=np.asarray([[wall[0], wall[1], wall[2], wall[2]]]))
     sol = place(ground=ground, lift_type=lift_type)
     assert not sol.full
@@ -524,6 +525,54 @@ def test_where_no_layout_clears_a_stretch_only_that_stretch_runs_close_to_the_gr
     x = np.linspace(lo, length - hi, 8001)
     away = (x < wall[0] - p.span_min) | (x > wall[1] + p.span_min)
     assert float(np.min(_cable_at(sol=sol, sag=p.sag, x=x[away]))) >= p.clearance - 1e-9
+
+
+def test_below_a_top_station_on_a_shelf_a_pylon_between_two_profile_places_carries_the_cable_over_the_knee() -> None:
+    """Where the profile places hold no full layout, the places halfway between them do.
+
+    Regression (Hochzeiger extension): the top's 30 degree line capped the pylon next to it, and at the profile step no
+    pylon stood near enough below that one to carry the cable over the knee under the shelf, so the accepted chairlift
+    kept less than its clearance.
+    """
+    length, knee = 600.0, 555.0
+    s = np.linspace(0.0, length, 21)  # every 30 m, below a chairlift's least span
+    middle = 0.5 * (s[:-1] + s[1:])
+    xs, zs = np.asarray([0.0, knee, length]), np.asarray([0.0, 0.7 * knee, 0.7 * knee + 0.1 * (length - knee)])
+    ground = Ground(
+        s=s,
+        knot_s=s,
+        knot_z=np.interp(s, xs, zs),
+        mid_z=np.interp(middle, xs, zs),
+        covers=np.zeros((0, 3)),
+        fills=NO_FILLS,
+    )
+    sol = place(ground=ground, lift_type=LiftType.CHAIRLIFT)
+    assert sol.full
+    assert np.any(np.isin(sol.s, middle))
+
+
+def test_a_top_platforms_fill_bank_past_its_box_lies_under_a_rope_still_rising_to_its_clearance() -> None:
+    """Owner rule: the clearance starts where the rope from the exit has risen to it over the final shown surface.
+
+    The cable keeps its clearance from twice the distance at which the 30 degree line first stands it above the final
+    shown surface; before that the rope only stays above the snow. Regression (Hochzeiger extension): that distance was
+    judged over the bare terrain inside the box, so the clearance began at the box end over the top platform's fill
+    bank reaching past it, which no rope out of the station clears.
+    """
+    grade, length, raised = 0.2, 600.0, 1.0  # the platform 1 m above its terrain, where neighbouring tops share a level
+    s = np.linspace(0.0, length, 21)
+    level, front = grade * length + raised, STATION_PLAN[LiftType.CHAIRLIFT].front
+    run = (raised + grade * front) / (BANK_SLOPE - grade)  # from the plan's front down to where the bank meets terrain
+    fills = np.asarray(
+        [
+            [length - front - run, length - front, level - BANK_SLOPE * run, level],
+            [length - front, length, level, level],
+        ]
+    )
+    ground = Ground(
+        s=s, knot_s=s, knot_z=grade * s, mid_z=grade * 0.5 * (s[:-1] + s[1:]), covers=np.zeros((0, 3)), fills=fills
+    )
+    assert place(ground=ground, lift_type=LiftType.CHAIRLIFT).full
 
 
 def _planes_on(*, tris: F64, frame: LocalFrame, xy: F64) -> F64:

@@ -193,7 +193,7 @@ class Lift:
     lift_type: LiftType
     bottom: str
     top: str
-    capacity: float | None  # published or set by the user, pph; None: estimated from its carriers
+    capacity: float | None  # published or set by the user, pph; None: its type's default, a tram's from its ride
     seats: int | None  # a chairlift's published or set seats per chair; None: its type's carrier size
     rides_down: (
         bool  # whether riders also ride it down: as the import's or a lasso tool's way-back check or Edit set it

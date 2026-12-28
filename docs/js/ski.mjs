@@ -11,6 +11,7 @@ import {
   LIFT_LOOK,
   UP,
   carrierHalf,
+  housedHalf,
   towerGauge,
   cross,
   dot,
@@ -48,7 +49,7 @@ import { itemAt, memo, present, unreachable } from "./strict.mjs";
  * @typedef {{at: LonLatZ, heading: number, pitch: number, type: import("./planner.mjs").LiftType, seats: number, hang: number}} Carrier
  */
 /**
- * A lift as the simulator rides it: the state's lift on the planner's densely sampled rope, with the persons each of its carriers seats, its line speed, its carrier count and the gauge it is drawn with, m.
+ * A lift as the simulator rides it: the state's lift on the planner's densely sampled rope, with the persons each of its carriers seats, its line speed, the time between its carriers and the gauge it is drawn with, m.
  * @typedef {Lift & import("./protocol.mjs").SkiRope & {gauge: number}} SkiLift
  */
 
@@ -482,7 +483,7 @@ export const drawnLine = (slope) => {
 };
 
 /**
- * Every surface lift's track as the scene draws it, groomed like a piste: from the planner's graded rows, the middle of its belt and the belt's width at each of its vertex rows, its end banks left out.
+ * Every surface lift's track as the scene draws it, by the very code that draws a slope: the middle of its belt and the belt's width at each of the planner's graded rows, its end banks left out.
  * @param {readonly import("./drape.mjs").GradedPiece[]} earthwork - the planner's earthwork
  * @returns {DrawnLine[]} the tracks
  */
@@ -491,13 +492,12 @@ export const trackLines = (earthwork) =>
     .filter((piece) => piece.kind === "track")
     .map(({ rows }) => {
       const belts = rows.slice(1, -1).map((row) => ({ left: itemAt(row, 1), right: itemAt(row, 2) }));
-      return {
-        coords: belts.map(
-          ({ left, right }) =>
-            /** @type {LonLatZ} */ ([0, 1, 2].map((axis) => (itemAt(left, axis) + itemAt(right, axis)) / 2)),
-        ),
-        width: belts.map(({ left, right }) => distanceBetween(left, right)),
-      };
+      const coords = belts.map(
+        ({ left, right }) =>
+          /** @type {LonLatZ} */ ([0, 1, 2].map((axis) => (itemAt(left, axis) + itemAt(right, axis)) / 2)),
+      );
+      const width = belts.map(({ left, right }) => distanceBetween(left, right));
+      return drawnLine({ coords, along: cumulative(coords), width });
     });
 
 /**
@@ -1211,7 +1211,7 @@ const dockedRope = (lift, rope) => ({ ...rope, pylon_along: lift.pylon_along });
  * @param {import("./protocol.mjs").SkiRope} rope - its rope
  * @returns {SkiLift} the lift
  */
-export const skiLift = (lift, rope) => {
+const seatedLift = (lift, rope) => {
   const isSeated = lift.seat_sizes.length === 0 || lift.seat_sizes.includes(rope.seats);
   const towered = lift.pylons.length > 0;
   if (isSeated && towered) {
@@ -1224,6 +1224,27 @@ export const skiLift = (lift, rope) => {
     );
   } else {
     throw new Error("unreachable: a lift seats its chairs or not, with towers or none");
+  }
+};
+
+/**
+ * A lift on its rope as the simulator rides it, by seatedLift, whose hooded stations hold its ropes and carriers: a chairlift's or gondola's plan, which its platform and its hood are, must reach the 8-seat chair outside each rope and its clearance beyond, else the planner's plan breaks the contract.
+ * @param {Lift} lift - the state's lift
+ * @param {import("./protocol.mjs").SkiRope} rope - its rope
+ * @returns {SkiLift} the lift
+ */
+export const skiLift = (lift, rope) => {
+  const ridden = seatedLift(lift, rope);
+  const isHooded = isHoodedType(ridden.type);
+  const holds = ridden.plan.half >= housedHalf(ridden.gauge);
+  if (!isHooded || holds) {
+    return ridden;
+  } else if (isHooded && !holds) {
+    throw new Error(
+      `the ${ridden.type} ${ridden.id}'s station plan is ${String(ridden.plan.half)} m wide either side of its line, narrower than the ${String(housedHalf(ridden.gauge))} m its ropes and widest chairs need`,
+    );
+  } else {
+    throw new Error("unreachable: a lift's stations are hoods that hold its carriers or not");
   }
 };
 
@@ -1323,14 +1344,27 @@ const timeUp = (lift, s) => {
 };
 
 /**
- * The circulating carriers of a lift as a loop: up the line on one rope and down it on the other, the planner's carriers spaced evenly round it in time, so those slowed in a housing bunch there.
+ * The circulating carriers of a lift as a loop: up the line on one rope and down it on the other, one carrier leaving the bottom station every headway the planner gives, so on the line they run exactly its carrier spacing apart and those slowed in a housing bunch there.
  * @param {SkiLift} lift - the lift
- * @param {number} count - the planner's carrier count
+ * @param {number} headway - the planner's time between two carriers, s
  * @returns {{period: number, gap: number, up: number}} the loop's period, the time between two carriers and the time up the line, s
  */
-const loopOf = (lift, count) => {
+const loopOf = (lift, headway) => {
   const up = upTime(lift);
-  return { period: 2 * up, gap: (2 * up) / count, up };
+  return { period: 2 * up, gap: headway, up };
+};
+
+/**
+ * The carriers on a loop at a time whose times into the loop lie within a window: carrier j leaves the bottom station at j gaps and is on its loop from then until it is back there, the clock less j gaps into it.
+ * @param {{period: number, gap: number}} loop - the loop
+ * @param {number} clock - simulated seconds
+ * @param {{first: number, last: number}} window - the least and the most time into the loop, s
+ * @returns {number[]} the carriers' numbers j
+ */
+const onLoop = (loop, clock, { first, last }) => {
+  const low = Math.max(Math.ceil((clock - last) / loop.gap), Math.floor((clock - loop.period) / loop.gap) + 1);
+  const high = Math.min(Math.floor((clock - first) / loop.gap), Math.floor(clock / loop.gap));
+  return Array.from({ length: Math.max(high - low + 1, 0) }, (_unused, k) => low + k);
 };
 
 /**
@@ -1376,18 +1410,20 @@ const shuttleAt = (lift, clock) => {
  * @returns {CarrierPlace[]} the places
  */
 export const carrierPlaces = (lift, clock) => {
-  const count = lift.carrier_count;
-  if (count === null) {
+  const { headway } = lift;
+  if (headway === null) {
     const s = shuttleAt(lift, clock);
     return [
       { s, strand: 1 },
       { s: itemAt(lift.along, -1) - s, strand: -1 },
     ];
-  } else if (typeof count === "number") {
-    const loop = loopOf(lift, count);
-    return Array.from({ length: count }, (_unused, k) => placeOnLoop(lift, loop, (clock + k * loop.gap) % loop.period));
+  } else if (typeof headway === "number") {
+    const loop = loopOf(lift, headway);
+    return onLoop(loop, clock, { first: 0, last: loop.period }).map((j) =>
+      placeOnLoop(lift, loop, clock - j * loop.gap),
+    );
   } else {
-    throw unreachable(count);
+    throw unreachable(headway);
   }
 };
 
@@ -1412,12 +1448,11 @@ const ropeNear = (lift, at, reach) =>
  * @returns {CarrierPlace[]} the places
  */
 export const carrierPlacesNear = (lift, clock, { at, reach }) => {
-  const count = lift.carrier_count;
-  if (count === null) {
+  const { headway } = lift;
+  if (headway === null) {
     return carrierPlaces(lift, clock);
-  } else if (typeof count === "number") {
-    const loop = loopOf(lift, count);
-    const phase = clock % loop.period;
+  } else if (typeof headway === "number") {
+    const loop = loopOf(lift, headway);
     // A carrier passes a stretch uphill within one window of its loop and downhill within another.
     const windows = ropeNear(lift, at, reach).flatMap(({ from, to }) => [
       { first: timeUp(lift, from), last: timeUp(lift, to) },
@@ -1426,16 +1461,10 @@ export const carrierPlacesNear = (lift, clock, { at, reach }) => {
         last: loop.period - timeUp(lift, from),
       },
     ]);
-    const indices = new Set(
-      windows.flatMap(({ first, last }) => {
-        const low = Math.ceil((first - phase) / loop.gap);
-        const size = Math.max(Math.floor((last - phase) / loop.gap) - low + 1, 0);
-        return Array.from({ length: size }, (_unused, j) => (((low + j) % count) + count) % count);
-      }),
-    );
-    return [...indices].map((k) => placeOnLoop(lift, loop, (clock + k * loop.gap) % loop.period));
+    const numbers = new Set(windows.flatMap((window) => onLoop(loop, clock, window)));
+    return [...numbers].map((j) => placeOnLoop(lift, loop, clock - j * loop.gap));
   } else {
-    throw unreachable(count);
+    throw unreachable(headway);
   }
 };
 
@@ -1585,8 +1614,8 @@ export const guestPose = (ride, clock) => {
  * @returns {Ride} the ride
  */
 const departure = (lift, { down, clock, way, share }) => {
-  const count = lift.carrier_count;
-  if (count === null) {
+  const { headway } = lift;
+  if (headway === null) {
     // A cabin leaves each station at the end of every dwell, half a round apart: in the first half the first cabin leaves the bottom on the uphill track while the other leaves the top on the downhill one, in the second half they swap.
     const half = dwellOf(lift) + upTime(lift);
     const departs = clock + ((((dwellOf(lift) - clock) % half) + half) % half);
@@ -1596,9 +1625,9 @@ const departure = (lift, { down, clock, way, share }) => {
       strand: way * (-1) ** Math.round((departs - dwellOf(lift)) / half),
       departs,
     };
-  } else if (typeof count === "number") {
+  } else if (typeof headway === "number") {
     // A carrier passes the bottom at every multiple of the gap and the top half a loop later.
-    const { gap, up } = loopOf(lift, count);
+    const { gap, up } = loopOf(lift, headway);
     const offset = share * up;
     return {
       lift,
@@ -1607,7 +1636,7 @@ const departure = (lift, { down, clock, way, share }) => {
       departs: clock + ((((offset - clock) % gap) + gap) % gap),
     };
   } else {
-    throw unreachable(count);
+    throw unreachable(headway);
   }
 };
 
@@ -1674,24 +1703,27 @@ export const countdownOf = ({ lift, departs }, clock) => {
   }
 };
 
-// CHOICE controls: a guest alighting stands this far inside its station's level platform, from its side and from its front, m.
-const ALIGHT_INSET_M = 1;
-
 /**
- * Where a guest alights from its ride: at rest on the level platform of the station it arrives at, beside its exit, the front the line leaves the station by, on its carrier's side, facing out of the station along the line; never on the steep ground beyond the platform, where it would slide off.
+ * Where a guest's carrier holds it at a time and the way its ride carries it: the carrier's point and the line's bearing there, up the line on a ride up and down it on a ride down, whatever its type and whichever track its carrier runs on, a tram cabin's on either.
  * @param {Ride} ride - the ride
- * @returns {Along} the place and the heading out of the station
+ * @param {number} clock - simulated seconds
+ * @returns {Along} the carrier's point and the heading of travel
  */
-export const alightingOf = ({ lift, down, strand }) => {
-  const station = itemAt(stationsOf(lift), 1 - Number(down));
-  // The carrier comes in on its strand's side of the line, which a top station, facing back down the line, sees mirrored.
-  const side = strand * (2 * Number(down) - 1);
-  const { half, front } = station.plan;
+export const riderAt = (ride, clock) => {
+  const place = ridePlace(ride, clock);
+  // Regression: a tram's guest faced its cabin's heading, back down the line on one track, and an alighting guest its arrival station's, back the way it came; the line's bearing points up the line, so a ride down turns it half round.
   return {
-    at: stationPoint(station, { x: side * (half - ALIGHT_INSET_M), y: front - ALIGHT_INSET_M }),
-    heading: station.heading,
+    at: carrierAt(ride.lift, place).at,
+    heading: pointAt(ride.lift.cable, ride.lift.along, place.s).heading + Number(ride.down) * DEGREES_PER_HALF_TURN,
   };
 };
+
+/**
+ * Where a guest alights from its ride: exactly where its carrier sets it down, the carrier's point as it arrives at its line's end in the station it rides to and lets the guest go, which the guest stands on the ground under, facing the way it rode, so stepping off never turns it.
+ * @param {Ride} ride - the ride
+ * @returns {Along} the drop point and the heading of travel
+ */
+export const alightingOf = (ride) => riderAt(ride, ride.departs + upTime(ride.lift));
 
 /**
  * The compass heading a way sets off in.

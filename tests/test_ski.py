@@ -336,10 +336,10 @@ def test_a_tucked_guest_tops_out_at_the_owner_speeds_on_the_typical_grades(hochz
 
 
 def test_carriers_hang_as_far_apart_as_their_persons_need_at_the_capacity() -> None:
-    """D = v 3600 n / Q: a double chair at 2.5 m/s carrying 1200 persons per hour hangs every 15 m."""
-    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, seats=2, speed=2.5)
-    assert spacing == pytest.approx(15.0)
-    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, seats=None, speed=5.0)
+    """D = round(v 3600 n / Q): a double chair at its 6 m/s carrying 1200 persons per hour hangs every 36 m."""
+    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, seats=2)
+    assert spacing == pytest.approx(36.0)
+    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, seats=None)
     assert tram is None
 
 
@@ -422,15 +422,17 @@ def test_every_rope_carries_its_lift_line_speed_of_length_over_ride_time(hochzei
         assert speed == pytest.approx(stats["length"].num / stats["ride_time"].num, rel=0.01)
 
 
-def test_circulating_carriers_fill_the_loop_at_their_spacing_and_shuttles_have_none(hochzeiger: Session) -> None:
-    """The count is the loop up and down the line over the spacing, rounded, at least one; the state rounds both."""
+def test_circulating_carriers_run_exactly_their_spacing_apart_and_shuttles_have_none(hochzeiger: Session) -> None:
+    """Regression: the simulator spread a rounded carrier count round the loop, so its carriers ran another spacing.
+
+    One carrier leaves the bottom station every headway, so at the line speed they run the state's spacing apart.
+    """
     ropes, lifts = _ropes_and_lifts(s=hochzeiger)
     for lift in lifts:
-        count, spacing = ropes[lift["id"].text]["carrier_count"], lift["stats"]["carrier_spacing"]
-        assert count.is_null == spacing.is_null
-        loop = 2.0 * lift["stats"]["length"].num
-        assert count.is_null or count.num >= 1
-        assert count.is_null or abs(count.num - loop / spacing.num) <= 0.5 + loop * 0.06 / spacing.num**2
+        headway, spacing = ropes[lift["id"].text]["headway"], lift["stats"]["carrier_spacing"]
+        assert headway.is_null == spacing.is_null
+        speed = LINE_SPEED_M_S[LiftType(lift["type"].text)]
+        assert headway.is_null or headway.num * speed == pytest.approx(spacing.num)
 
 
 def test_a_trams_cabins_wait_its_design_dwell_in_its_capacity_and_its_rope_and_only_a_shuttle_waits(
@@ -447,7 +449,7 @@ def test_a_trams_cabins_wait_its_design_dwell_in_its_capacity_and_its_rope_and_o
     ropes, lifts = _ropes_and_lifts(s=hochzeiger)
     for lift in lifts:
         rope = ropes[lift["id"].text]
-        assert rope["dwell"].is_null == (not rope["carrier_count"].is_null)
+        assert rope["dwell"].is_null == (not rope["headway"].is_null)
     assert ropes[lid]["dwell"].num == TRAM_DWELL_S
     ride = hochzeiger.der().lifts[lid].geo.ride_time
     q = 3600.0 * CARRIER_PERSONS[LiftType.AERIAL_TRAM] / (ride + TRAM_DWELL_S)

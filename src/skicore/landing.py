@@ -182,7 +182,7 @@ def nearest_slope(*, model: Model, lonlat: F64, within: float, besides: frozense
         segs = np.asarray([len(s.coords) - 1 for s in others], dtype=np.intp)
         inner = np.ones(len(xy) - 1, dtype=np.bool_)
         inner[np.cumsum(segs + 1)[:-1] - 1] = False  # no segment joins one line's last vertex to the next one's first
-        d, _, _ = project_onto_segments(points_xy=p, a=xy[:-1][inner], b=xy[1:][inner])
+        d, _ = project_onto_segments(points_xy=p, a=xy[:-1][inner], b=xy[1:][inner])
         gaps = np.minimum.reduceat(d, starts(counts=segs))
         k = int(np.argmin(gaps))
         near = gaps.item(k) <= within

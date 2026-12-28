@@ -37,6 +37,7 @@ import {
   guestPose,
   hangOf,
   ridePlace,
+  riderAt,
   ropesOf,
   runAt,
   sideways,
@@ -2730,13 +2731,13 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
   }
 
   /**
-   * The guest on its ride: towed on the snow under its T-bar, waiting on the snow under a hood for its chair or cabin, or on its carrier's floor, a shuttle's standing at its platform.
+   * The guest on its ride, facing the way it rides: towed on the snow under its T-bar, waiting on the snow under a hood for its chair or cabin, or on its carrier's floor, a shuttle's standing at its platform.
    * @param {import("./ski.mjs").Ride} ride - the ride
    * @returns {Along} where the guest is
    */
   function onRide(ride) {
     const look = lookOf(ride.lift.type);
-    const { at, heading } = carrierAt(ride.lift, ridePlace(ride, sim.clock));
+    const { at, heading } = riderAt(ride, sim.clock);
     const onFoot = isOnFoot({ lift: ride.lift, departed: sim.clock >= ride.departs });
     if (onFoot) {
       return { at: onSnow(map, at), heading };
@@ -2777,7 +2778,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
    */
   function waitingFor(ride) {
     const dock = carrierAt(ride.lift, ridePlace(ride, ride.departs)).at;
-    const shuttle = ride.lift.carrier_count === null;
+    const shuttle = ride.lift.headway === null;
     const waits = shuttle && sim.clock < ride.departs - present(ride.lift.dwell, "a shuttle's dwell");
     return { dock, waits };
   }
@@ -3298,8 +3299,8 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
   }
 
   /**
-   * Set the guest down at rest where a ride or a tunnel ends, facing on along its way, ready to ski on.
-   * @param {Along} out - the place and the heading
+   * Set the guest down at rest on the ground at the drop point where a ride or a tunnel ends, its carrier's or the other portal, facing on along its way, ready to ski on.
+   * @param {Along} out - the drop point and the heading
    */
   function arrive({ at, heading }) {
     restAt(sim, { map, at, facing: heading });
@@ -3365,10 +3366,8 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
         const ride = present(sim.ride, "the ride");
         const isThere = hasArrived(ride, sim.clock);
         if (isThere) {
-          // Regression: an alighting guest stepped out up to a hundred metres beyond its station onto steep ground, where it slid off down the mountain; it stands on the station's level platform.
-          const out = alightingOf(ride);
-          const run = waysOf(phase.way.to).filter((way) => way.kind === "slope");
-          arrive({ at: out.at, heading: startHeading(run, out.heading) });
+          // Regression: an alighting guest stood 1 m inside a corner of its station's platform, away from its carrier; it stands where its carrier sets it down.
+          arrive(alightingOf(ride));
         } else if (!isThere) {
           // The guest rides on.
         } else {

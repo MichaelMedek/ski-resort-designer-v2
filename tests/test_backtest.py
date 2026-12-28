@@ -11,7 +11,6 @@ import numpy as np
 import pytest
 from backtest import (
     half_split,
-    hidden_capacity_json,
     kept_area_json,
     main,
     matched,
@@ -73,13 +72,7 @@ def _mutated(*, rules_text: str, path: tuple[str, ...], value: Json) -> str:
         (("commonness", "joint", "gondola"), {"length": [900.0, 1800.0], "vertical": [300.0, 600.0]}),  # not its n
         (("runs", "blue", "cap100"), 10.0),
         (("runs", "blue", "cross_max"), 13.5),
-        (("lifts", "gondola", "capacity"), 0),
-        (("lifts", "aerial_tram", "capacity"), 970.0),  # a tram's published capacity is never read, so none is learned
         (("lifts", "gondola", "share"), -0.1),
-        (("lifts", "chairlift", "interval", "headway_s"), 0),
-        (("lifts", "gondola", "interval", "per_person_s"), -0.5),
-        (("lifts", "gondola", "interval"), None),
-        (("lifts", "surface_lift", "interval"), {"headway_s": 5.0, "per_person_s": 0.5, "n": 3, "objective": "x"}),
         (("classify300",), [30.1, 30.1]),
         (("meta", "n_resorts"), 59),
         (("meta", "built_utc"), 20261221),
@@ -137,16 +130,6 @@ def test_the_half_split_withholds_every_hidden_feature_by_its_complete_identity(
     assert len(reread.runs) == len(keep.runs)
     assert hide.lifts
     assert hide.runs
-
-
-def test_the_capacity_protocol_hides_every_published_capacity_and_nothing_else() -> None:
-    full = load_area(name="hochzeiger")
-    shown = validate(geojson=full)
-    hidden = validate(geojson=hidden_capacity_json(full=full, where="hochzeiger"))
-    assert any(x.capacity > 0 for x in shown.lifts)
-    assert all(x.capacity == 0 for x in hidden.lifts)
-    assert [(x.source_id, x.occupancy) for x in hidden.lifts] == [(x.source_id, x.occupancy) for x in shown.lifts]
-    assert len(hidden.runs) == len(shown.runs)
 
 
 def test_one_generated_top_recovers_at_most_one_hidden_top() -> None:

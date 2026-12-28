@@ -49,12 +49,11 @@ interface PlannerLift {
   top: string;
   bottom: string;
   source_id: string | null;
-  capacity_basis: "set" | "carriers" | "type";
   rides_down: boolean;
   capacity_range: { least: number; greatest: number; step: number } | null;
   seat_sizes: number[];
   cable: PlannerCoord[];
-  stats: { length: number; capacity: number; persons: number; carrier_spacing: number | null };
+  stats: { length: number; capacity: number; persons: number; carrier_spacing: number | null; line_speed: number };
 }
 
 /**

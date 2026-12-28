@@ -18,7 +18,7 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
-from skicore.capacity import carrier_count, carrier_persons
+from skicore.capacity import carrier_headway, carriers
 from skicore.constants import (
     DETACHABLE,
     DETACHED_SPEED_M_S,
@@ -291,8 +291,8 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
 
     The ground is the terrain, and inside each station's plan its platform's level. Also its line speed, the speed its
     carriers pass through a station at and where they change between the two, from a hood's round pillar, which the
-    simulator draws there, to its front, its carrier count, a shuttle's dwell, its stations' plan, which the simulator
-    draws each station over and the earthwork levels, how each of its towers holds the rope, and its type's
+    simulator draws there, to its front, the time between its carriers, a shuttle's dwell, its stations' plan, which the
+    simulator draws each station over and the earthwork levels, how each of its towers holds the rope, and its type's
     clearance h_min, which its lane keeps clear of trees beyond its carriers either side.
 
     Args:
@@ -324,7 +324,7 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
         "speed": info.speed,
         "station_speed": motion[0],
         "speed_change": list(motion[1]),
-        "carrier_count": carrier_count(length=geo.length, spacing=info.carrier_spacing),
+        "headway": carrier_headway(lift_type=geo.lift_type, spacing=info.carrier_spacing),
         "dwell": dwell,
         "plan": {"back": station.back, "front": station.front, "half": station.half, "top": station.top},
         "station_height": LIFT_PARAMS[geo.lift_type].station_height,
@@ -450,8 +450,9 @@ def ski_signs(
         {"lifts": [lift id], "runs": [slope id]},
         "ropes": {lift id: {"cable": [[lon, lat, z]], "along": [m], "ground": [m], "seats": persons per carrier,
         "speed": m/s, "station_speed": m/s, "speed_change": [from, to] m from each station's line end, where a
-        carrier changes uniformly between the two, from a hood's round pillar to its front, "carrier_count":
-        circulating carriers, None for a shuttle, "dwell": s, None for circulating,
+        carrier changes uniformly between the two, from a hood's round pillar to its front, "headway": s between two
+        circulating carriers, which leave its bottom station that often and so run its carrier spacing apart along
+        the rope, None for a shuttle, "dwell": s, None for circulating,
         "plan": {"back", "front", "half", "top"} m, "station_height": H_s, m,
         "exit_towers": [[lon, lat, foot, head]] of a level rope's exit towers, "exit_along": [m],
         "pylon_holds", "exit_holds": ["support" | "compression" | "combined"] per line pylon and exit tower,
@@ -502,7 +503,7 @@ def ski_signs(
             lift_id: _rope(
                 info=info,
                 window=window,
-                seats=carrier_persons(lift_type=model.lifts[lift_id].lift_type, seats=model.lifts[lift_id].seats),
+                seats=carriers(lift_type=model.lifts[lift_id].lift_type, seats=model.lifts[lift_id].seats),
                 dwell=_dwell(info=info),
             )
             for lift_id, info in derived.lifts.items()

@@ -109,7 +109,8 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number} capacity - persons per hour, exactly what its carriers deliver
  * @property {number} persons - persons per chair, cabin or hanger
  * @property {number} gauge - the track gauge of its type, the least distance the simulator draws between its uphill and downhill rope, m
- * @property {number | null} carrier_spacing - metres between carriers along the line, null for an aerial tram, which shuttles two cabins
+ * @property {number | null} carrier_spacing - whole metres between carriers along the rope, exactly as they run in 🏂 Ski, null for an aerial tram, which shuttles two cabins
+ * @property {number} line_speed - the line speed of its type along the rope, m/s
  */
 /**
  * The capacities ✏️ Edit may set on a circulating lift: its type's design range in whole steps, persons per hour.
@@ -125,7 +126,6 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string} name - display name
  * @property {string | null} source_id - alpinfans id of a real lift
  * @property {import("./planner.mjs").LiftType} type - lift type
- * @property {"set" | "carriers" | "type"} capacity_basis - where its capacity comes from: set (published or edited), estimated from its carriers, or its type's median
  * @property {boolean} rides_down - whether riders also ride it down: up only unless the import's or a lasso tool's way-back check or ✏️ Edit set it to ride down
  * @property {CapacityRange | null} capacity_range - the capacities ✏️ Edit may set, null for an aerial tram, whose capacity follows from its length
  * @property {number[]} seat_sizes - the seats per chair ✏️ Edit may set on a chairlift, none on another type, whose carriers always carry its type's persons
@@ -157,7 +157,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string} id - proposal object id
  * @property {import("./planner.mjs").LiftType} type - lift type
  * @property {LonLatZ[]} cable - the cable line, straight between its stations until the proposal is accepted
- * @property {{length: number, rise: number, capacity: number, cabin: number | null}} stats - statistics
+ * @property {{length: number, rise: number}} stats - statistics
  * @property {LiftNote[]} notes - typical-band comparisons
  * @property {LiftNote[]} warnings - extreme-band comparisons
  */
@@ -321,8 +321,8 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {"support" | "compression" | "combined"} TowerHold
  */
 /**
- * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers seats; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; its count of circulating carriers (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; its rope's height above a station's platform, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
- * @typedef {{cable: LonLatZ[], along: number[], ground: number[], seats: number, speed: number, station_speed: number, speed_change: [number, number], carrier_count: number | null, dwell: number | null, plan: StationPlan, station_height: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
+ * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers seats; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; the time between two circulating carriers, which leave its bottom station that often and so run exactly its carrier spacing apart along the rope, s (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; its rope's height above a station's platform, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
+ * @typedef {{cable: LonLatZ[], along: number[], ground: number[], seats: number, speed: number, station_speed: number, speed_change: [number, number], headway: number | null, dwell: number | null, plan: StationPlan, station_height: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
  */
 /**
  * The plan of a lift's stations, which the simulator draws each station over and the planner's earthwork levels: how far it reaches behind the line's end and along the line, its half width and its roof's height above its platform, m.

@@ -15,7 +15,7 @@ from skicore.constants import PERCENT, PLAN_ARRAY_BYTES
 from skicore.geo import crossing_pairs, segments_cross_many
 from skicore.kinds import LiftType
 from skicore.loading import lift_stations
-from skicore.polyline import points_to_polyline, steepest_window
+from skicore.polyline import cumulative_length, points_to_polyline, steepest_window
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -72,6 +72,17 @@ def test_projecting_many_points_onto_a_long_line_stays_within_the_planning_array
     d, s = out[0]
     assert np.allclose(d, 10.0)
     assert np.allclose(s, pts[:, 0])
+
+
+def test_a_point_beyond_a_line_ending_in_a_tiny_segment_lies_at_its_end_never_past_it() -> None:
+    """An arc along a line takes the line's own segment lengths, so it never lies beyond the line's end.
+
+    Regression: an arc took the projection's floored segment length, so past a last segment shorter than the floor's
+    root it lay beyond the line's end, and Extend crashed on a branch parting there with no place on the kept piste.
+    """
+    line = np.asarray([[0.0, 0.0], [100.0, 0.0], [100.0 + 1e-10, 0.0]])
+    _, s = points_to_polyline(points_xy=np.asarray([[150.0, 5.0]]), line_xy=line)
+    assert s.item(0) == cumulative_length(xy=line).item(-1)
 
 
 def test_the_stations_of_a_densely_mapped_loop_lift_are_found_within_the_planning_array_bound() -> None:

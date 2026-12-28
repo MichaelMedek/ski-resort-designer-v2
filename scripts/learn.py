@@ -19,12 +19,11 @@ from collections import Counter
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TypeVar, assert_never, cast
+from typing import TYPE_CHECKING, TypeVar, assert_never, cast
 
 import numpy as np
 import scipy
 from calibrate import Calibration, derived, entry, r
-from scipy.optimize import minimize
 from scipy.spatial import ConvexHull, Delaunay, cKDTree
 from sets import (
     HF_DIR,
@@ -47,7 +46,6 @@ from sets import (
 )
 
 from skicore.areas import AreaData, RealLift, RealRun, run_grade
-from skicore.capacity import SECONDS_PER_HOUR, carriers, imported_seats, interval_capacity
 from skicore.constants import (
     ALPINFANS_DIFFICULTY,
     COMMON_EXTREME_PCT,
@@ -74,13 +72,10 @@ from skicore.geo import (
 from skicore.graph import adjacency
 from skicore.jsonvalue import Json
 from skicore.kinds import (
-    CARRIER,
     COMPASS_ORDER,
     GENERATABLE,
     PROFILES,
     RUN_CLASS_ORDER,
-    SHUTTLES,
-    Carrier,
     Kind,
     LiftMeasure,
     LiftType,
@@ -120,17 +115,6 @@ HUB_NEIGHBOURS = 8  # nearest end points searched for the nearest end of another
 # Every radius learning needs is the planner's place radius PLACE_M (theory), never a learned distance.
 # Theory: learning orients a run or a lift by the sign of its raw end heights, a tie keeping the mapped order.
 SIGN_TIE_M = 0.0
-# The carrier-interval fit: a Nelder-Mead start (headway, boarding time per person, s), its tolerance and the rounding.
-INTERVAL_START_S = (4.0, 0.7)
-INTERVAL_TOL = 1e-8
-INTERVAL_MAX_ITER = 100_000
-HEADWAY_DECIMALS = 2
-PER_PERSON_DECIMALS = 3
-INTERVAL_OBJECTIVE = (
-    "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q, "
-    "n its persons per carrier as the planner reads them: a chairlift's published seats rounded to a chair size, of "
-    "chairlifts that publish them; a type of one carrier size fits the one headway a at its n, b = 0"
-)
 
 Key = tuple[str, str, bytes]  # (kind, base id, geometry): a feature's identity, the same in every domain holding it
 EndKey = tuple[Key, int]  # one end of a feature: 0 its start or bottom, 1 its end or top
@@ -225,8 +209,6 @@ class LearnLift:
     overshoot: float  # how far the ground under the line rises above the top station, m
     counter: float  # the ground's cumulative descent along the line from bottom to top, m
     sag: float  # the largest depth of the ground below the chord, as a share of the rise
-    capacity: float  # 0: unpublished
-    occupancy: float
     bottom_xy: F64
     top_xy: F64
     summit: bool  # the grid post nearest its top is the highest within one place
@@ -479,31 +461,6 @@ def _sample_runs(*, a: AreaData, terrain: _Terrain) -> _RunPieces:
     return out
 
 
-def _circulating(*, lift: RealLift, value: float) -> float:
-    """A circulating lift's published count or measure as the data writes it; 0, unpublished, for an aerial tram.
-
-    The planner never reads a tram's published data, so no learned table does either.
-    """
-    shuttles = lift.lift_type in SHUTTLES
-    if shuttles:
-        return 0.0
-    elif not shuttles:
-        return value
-    else:
-        assert_never(shuttles)
-
-
-def _median_capacity(*, values: list[float], lift_type: LiftType) -> float | None:
-    """The median published capacity of a circulating type; none for a shuttle, whose capacity is never read."""
-    shuttles = lift_type in SHUTTLES
-    if shuttles:
-        return None
-    elif not shuttles:
-        return pct(values=values, q=50)
-    else:
-        assert_never(shuttles)
-
-
 def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64) -> LearnLift:
     """One oriented real lift measured on the terrain."""
     window, frame, steps = terrain.window, terrain.frame, terrain.steps
@@ -523,8 +480,6 @@ def _learn_lift(*, key: Key, lift: RealLift, terrain: _Terrain, xy: F64, z: F64)
         overshoot=float(np.max(ground)) - z.item(1),
         counter=-float(np.sum(np.minimum(np.diff(ground), 0.0), dtype=np.float64)),
         sag=profile_sag(ground=ground),
-        capacity=_circulating(lift=lift, value=lift.capacity),
-        occupancy=_circulating(lift=lift, value=lift.occupancy),
         bottom_xy=xy[0, :],
         top_xy=xy[1, :],
         summit=is_summit(window=window, lonlat=ll[1, :]),
@@ -769,112 +724,6 @@ def _shares(*, lifts: list[LearnLift]) -> dict[LiftType, float]:
     return share
 
 
-def interval_fit(*, lifts: list[LearnLift], lift_type: LiftType) -> dict[str, Json]:
-    """The headway a and boarding time per person b that minimise the summed |ln(pred / Q)| of the carrier model.
-
-    Least absolute deviations in log space is the estimator consistent with the median |ln| error the backtest gates;
-    a and b are fitted as logarithms, so both stay positive; a type of one carrier size fits the one headway at it.
-
-    Args:
-        lifts: Every learning-set lift.
-        lift_type: The interval carrier type.
-
-    Returns:
-        The interval table with its sample count and objective.
-    """
-    seated = lift_type == LiftType.CHAIRLIFT
-    fit = [x for x in lifts if x.lift_type == lift_type and x.capacity > 0 and (x.occupancy > 0 or not seated)]
-    n = np.asarray([_persons(lift=x) for x in fit], dtype=np.float64)
-    log_q = np.log(np.asarray([x.capacity for x in fit], dtype=np.float64))
-
-    def loss(*, a: float, b: float) -> float:
-        pred = interval_capacity(n=n, headway_s=a, per_person_s=b)
-        return float(np.sum(np.abs(np.log(pred) - log_q)))
-
-    if seated:
-        a, b = _two_part_interval(loss=loss, lift_type=lift_type)
-    elif not seated:
-        # One carrier size: the least absolute log deviation is at the median log capacity, so a = 3600 n / Q~.
-        a, b = SECONDS_PER_HOUR * n.item(0) / float(np.exp(np.median(log_q))), 0.0
-    else:
-        assert_never(seated)
-    report(line=f"{lift_type} interval a = {a:.4f} s, b = {b:.5f} s on {len(fit)} lifts, sum |ln| {loss(a=a, b=b):.4f}")
-    return {
-        "headway_s": round(float(a), HEADWAY_DECIMALS),
-        "per_person_s": round(float(b), PER_PERSON_DECIMALS),
-        "n": len(fit),
-        "objective": INTERVAL_OBJECTIVE,
-    }
-
-
-def _persons(*, lift: LearnLift) -> float:
-    """A learning lift's persons per carrier as the planner reads them, through the planner's own import and carriers.
-
-    Args:
-        lift: The learning lift.
-    """
-    seats = imported_seats(lift_type=lift.lift_type, occupancy=lift.occupancy, where=f"{lift.lift_type} occupancy")
-    return carriers(lift_type=lift.lift_type, seats=seats)
-
-
-class IntervalLoss(Protocol):
-    """The summed |ln| error of a carrier interval's headway a and boarding time per person b."""
-
-    def __call__(self, *, a: float, b: float) -> float:
-        """The error of a and b."""
-        ...
-
-
-def _two_part_interval(*, loss: IntervalLoss, lift_type: LiftType) -> tuple[float, float]:
-    """The headway a and boarding time per person b of a type of several carrier sizes, fitted as logarithms.
-
-    Args:
-        loss: The summed |ln| error of a and b, given by keyword.
-        lift_type: The type, for the error.
-
-    Raises:
-        RuntimeError: The optimiser did not converge.
-    """
-
-    def logs(p: F64) -> float:
-        return loss(a=float(np.exp(p.item(0))), b=float(np.exp(p.item(1))))
-
-    res = minimize(
-        logs,
-        x0=np.log(np.asarray(INTERVAL_START_S, dtype=np.float64)),
-        method="Nelder-Mead",
-        options={"xatol": INTERVAL_TOL, "fatol": INTERVAL_TOL, "maxiter": INTERVAL_MAX_ITER},
-    )
-    converged = bool(res.success)
-    if not converged:
-        msg = f"{lift_type} carrier interval did not converge: {res.message}"
-        raise RuntimeError(msg)
-    elif converged:
-        a, b = np.exp(np.asarray(res.x, dtype=np.float64))
-        return float(a), float(b)
-    else:
-        assert_never(converged)
-
-
-def interval_entry(*, lifts: list[LearnLift], lift_type: LiftType) -> Json:
-    """The learned carrier interval of an interval carrier type, null for every other type.
-
-    Args:
-        lifts: Every learning-set lift.
-        lift_type: The lift type.
-
-    Returns:
-        The interval table or None.
-    """
-    model = CARRIER[lift_type]
-    if model == Carrier.INTERVAL:
-        return interval_fit(lifts=lifts, lift_type=lift_type)
-    elif model in {Carrier.CYCLE, Carrier.MEDIAN}:
-        return None
-    else:
-        assert_never(model)
-
-
 def _share_of(*, share: dict[LiftType, float], lift_type: LiftType) -> float | None:
     """The learned share of a generatable type among serious lifts; a type the planner never generates has none."""
     generated = lift_type in GENERATABLE
@@ -904,7 +753,6 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
         length = [x.length for x in ls]
         incl = [100.0 * x.rise / x.length for x in ls]
         vert = [x.rise for x in ls]
-        cap = [x.capacity for x in ls if x.capacity > 0]
         # The summaries are read off the same table the commonness ranks by, so the two never drift apart.
         tab = {
             k: _table(values=v, what=f"lift {t.value} {k}")
@@ -915,10 +763,8 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
             "extreme": {k: _band(table=tab[k], pct_hi=COMMON_EXTREME_PCT) for k in tab},
             "overshoot_max": pct(values=[x.overshoot for x in ls], q=95),
             "counter_max": pct(values=[x.counter for x in ls], q=95),
-            "capacity": _median_capacity(values=cap, lift_type=t),
             "n": len(ls),
             "share": _share_of(share=share, lift_type=t),
-            "interval": interval_entry(lifts=lifts, lift_type=t),
         }
     return out
 

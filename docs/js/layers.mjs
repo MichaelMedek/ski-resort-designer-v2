@@ -599,23 +599,24 @@ const lakeLayers = (sheets) =>
     );
 
 /**
+ * What an entry of the ski scene's landscape starts with: no trees and no lakes yet, nothing laid out or asked for; its layers are new on every call, since deck layers that were drawn and removed cannot be drawn again.
+ * @returns {{scatter: LayersList, lakes: LayersList, isHeld: boolean, near: null, isAsking: boolean, isLaid: boolean}} its start
+ */
+const freshEntry = () => ({
+  scatter: scatterLayers(NO_SCATTER),
+  lakes: [],
+  isHeld: false,
+  near: null,
+  isAsking: false,
+  isLaid: false,
+});
+
+/**
  * The ski scene's landscape, which only the scene draws: on every entry the terrain worker downloads the landscape under the loaded terrain, whose water the planner shapes into lakes, then lays it out on the ground the terrain is graded with, the map lays the forest floor on the snow under a layer the scene names, the conifers stand on the mapped forest near the guest, beyond the planner's earthwork, every lift's lane and every lake, and each lake lies as one flat sheet of water at its level, as deck layers there from the scene's first frame on, empty until the worker has laid the landscape out. Leaving the scene removes all of it and the worker forgets it; every entry builds its layers anew, since deck layers that were drawn and removed cannot be drawn again.
  * @param {Pick<import("./map.mjs").MapView, "showSceneLandscape" | "hideSceneLandscape">} view - the map, which draws the forest floor's tiles from the landscape the worker holds
  * @param {{enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (lanes: readonly import("./landscape.mjs").Lane[]) => Promise<Mesh>, leave: () => Promise<unknown>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>, laid: () => void}} worker - the terrain worker's landscape: its download on entry with the water of its cells, its layout with every lift's lane and the sheets of the lakes' water, its exit and the trees, rocks and bushes near a point; and what is told once an entry's landscape is laid out, its first trees round the guest
  */
 export const createSceneLandscape = (view, worker) => {
-  /**
-   * What an entry starts with: no trees and no lakes yet, nothing laid out or asked for.
-   * @returns {{scatter: LayersList, lakes: LayersList, isHeld: boolean, near: null, isAsking: boolean, isLaid: boolean}} its start
-   */
-  const freshEntry = () => ({
-    scatter: scatterLayers(NO_SCATTER),
-    lakes: [],
-    isHeld: false,
-    near: null,
-    isAsking: false,
-    isLaid: false,
-  });
   /**
    * The scene's entries so far, so what was asked for a scene already left stands nowhere; the download of the entry's landscape, none before it; its trees' and its lakes' layers; whether the worker has laid the landscape out, where the trees were last asked for and whether an ask is under way.
    * @type {{entry: number, download: Promise<import("./protocol.mjs").WaterCell[]> | null, scatter: LayersList, lakes: LayersList, isHeld: boolean, near: import("./protocol.mjs").LonLatZ | null, isAsking: boolean, isLaid: boolean}}

@@ -579,14 +579,26 @@ def _bracketed(*, above: bool, near: float, mid: float, far: float) -> tuple[flo
         assert_never(above)
 
 
-def _exits(*, ground: Ground, lift_type: LiftType) -> tuple[Ground, tuple[Exit, Exit]]:
+def _half_steps(*, s: F64) -> F64:
+    """The profile positions and the middle between every two neighbours: the places at the difference step, m.
+
+    At the profile step a span between two pylons is a whole number of steps, its shortest up to a step longer than the
+    type's least span, so below a station whose 30 degree line caps the pylon next to it no pylon may stand near enough
+    to carry the cable over a knee; half the profile step holds spans nearer every type's least.
+    """
+    return np.concatenate((s, 0.5 * (s[:-1] + s[1:])))
+
+
+def _exits(*, ground: Ground, lift_type: LiftType, places: F64) -> tuple[Ground, tuple[Exit, Exit]]:
     """The terrain with knots at the stations' exits and box ends, and the two exits, bottom first.
 
-    It also has a knot at both edges of every other station's plan under the line, where a pylon may stand next to it.
+    It also has a knot at both edges of every other station's plan under the line, where a pylon may stand next to it,
+    and at every place a pylon may stand, added once the boxes are found, so the boxes never depend on the places.
 
     Args:
         ground: The terrain under the lift line.
         lift_type: The lift type.
+        places: Where along the line a pylon may stand, every profile position among them, m.
     """
     p = LIFT_PARAMS[lift_type]
     length = float(ground.s[-1])
@@ -602,7 +614,7 @@ def _exits(*, ground: Ground, lift_type: LiftType) -> tuple[Ground, tuple[Exit, 
         replace(e, box=_box_end(ground=g, exit_=e, away=away, lift_type=lift_type))
         for e, away in zip(exits, (1.0, -1.0), strict=True)
     ]
-    edges = np.concatenate(([boxed[0].box, boxed[1].box], ground.covers[:, 0], ground.covers[:, 1]))
+    edges = np.concatenate(([boxed[0].box, boxed[1].box], ground.covers[:, 0], ground.covers[:, 1], places))
     g = _with_knots(ground=g, extra=edges)
     knot = np.searchsorted(g.knot_s, np.asarray((reach, length - reach)))
     return g, (replace(boxed[0], knot=int(knot[0])), replace(boxed[1], knot=int(knot[1])))
@@ -714,7 +726,9 @@ def _cleared(*, bare: Ground, exits: tuple[Exit, Exit], lift_type: LiftType) -> 
 
     Owner rule: a rope leaving its station first rises to its clearance, so the cable keeps it beyond the box and from
     the rise factor times the distance past the exit at which the station's 30 degree line first stands it above the
-    shown ground, room for its sag; before that the rope stays above the snow. The ground has a knot there.
+    shown ground, room for its sag; before that the rope stays above the snow. The ground has a knot there. That line
+    is judged over the shown ground from the exit on, inside the box too: a platform's fill bank reaching past the box
+    end lies under the rope there, and the bare terrain below it would start the clearance where no cable keeps it.
 
     Args:
         bare: The terrain, with a knot at the exits and the box ends.
@@ -722,7 +736,7 @@ def _cleared(*, bare: Ground, exits: tuple[Exit, Exit], lift_type: LiftType) -> 
         lift_type: The lift type.
     """
     bottom, top = exits
-    shown, _terrain = _filled(ground=bare, lo=bottom.box, hi=top.box)
+    shown, _terrain = _filled(ground=bare, lo=bottom.s, hi=top.s)
     reach = [
         _clear_from(bare=bare, shown=shown, exit_=e, away=away, lift_type=lift_type)
         for e, away in ((bottom, 1.0), (top, -1.0))
@@ -788,20 +802,21 @@ def _first_clear(*, bare: Ground, shown: Ground, exit_: Exit, bracket: F64, clea
     return far
 
 
-def _anchors(*, ground: Ground, exits: tuple[Exit, Exit], lift_type: LiftType) -> _Anchors:
+def _anchors(*, ground: Ground, exits: tuple[Exit, Exit], lift_type: LiftType, along: F64) -> _Anchors:
     """The two stations' exits and every place between them a pylon may stand, each pylon at its full height.
 
-    Every profile position, each box end and both edges of every other station's plan under the line, so a plan a
-    pylon may not stand in never leaves a gap wider than the plan itself.
+    The given places along the line, each box end and both edges of every other station's plan under the line, so a
+    plan a pylon may not stand in never leaves a gap wider than the plan itself.
 
     Args:
-        ground: The terrain, with a knot at the exits, the box ends and the plans' edges.
+        ground: The terrain, with a knot at the exits, the box ends, the plans' edges and the places along the line.
         exits: The stations' exits.
         lift_type: The lift type whose pylon parameters apply.
+        along: The places along the line a pylon may stand, m.
     """
     p = LIFT_PARAMS[lift_type]
     bottom, top = exits
-    inner = np.concatenate((ground.s, [bottom.box, top.box], ground.covers[:, 0], ground.covers[:, 1]))
+    inner = np.concatenate((along, [bottom.box, top.box], ground.covers[:, 0], ground.covers[:, 1]))
     places = np.unique(np.concatenate(([bottom.s], inner[(inner > bottom.s) & (inner < top.s)], [top.s])))
     # No pylon stands inside another station's plan.
     over = np.any((places[:, None] > ground.covers[None, :, 0]) & (places[:, None] < ground.covers[None, :, 1]), axis=1)
@@ -1271,7 +1286,7 @@ def _held(*, found: tuple[Ints, Ints] | None) -> tuple[Ints, Ints]:
 
 def station_boxes(*, ground: Ground, lift_type: LiftType) -> tuple[float, float]:
     """How far each station's protected box reaches along its line from the line's end, bottom then top, m."""
-    _g, (bottom, top) = _exits(ground=ground, lift_type=lift_type)
+    _g, (bottom, top) = _exits(ground=ground, lift_type=lift_type, places=ground.s)
     return bottom.box, float(ground.s[-1]) - top.box
 
 
@@ -1282,16 +1297,37 @@ def place(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
     full clearance where one keeps it and else the greatest clearance any layout keeps; the rope runs level out of each
     station to its exit, the first and last pylon under their station's 30 degree line. The exits, the boxes and the 30
     degree lines stand on the bare terrain; beyond the boxes every pylon stands on, and every span clears, the terrain
-    raised to the graded fills over it.
+    raised to the graded fills over it. A pylon stands at a profile position; where no layout over those keeps the full
+    clearance, also halfway between two, and every layout is sought over both.
 
     Args:
         ground: The terrain under the lift line, with the graded fills over it.
         lift_type: The lift type whose pylon parameters apply.
     """
+    grid, rule = _search(ground=ground, lift_type=lift_type, places=ground.s)
+    full = _layout(grid=grid, rule=rule)
+    if isinstance(full, tuple):
+        return _solution(grid=grid, layout=full, full=True)
+    elif full is None:
+        finer, finer_rule = _search(ground=ground, lift_type=lift_type, places=_half_steps(s=ground.s))
+        layout, kept = _best(grid=finer, rule=finer_rule)
+        return _solution(grid=finer, layout=layout, full=kept)
+    else:
+        assert_never(full)
+
+
+def _search(*, ground: Ground, lift_type: LiftType, places: F64) -> tuple[_Grid, _Rule]:
+    """The anchors at the given places along the line with every whole-metre pylon height, and the type's full rule.
+
+    Args:
+        ground: The terrain under the lift line, with the graded fills over it.
+        lift_type: The lift type whose pylon parameters apply.
+        places: Where along the line a pylon may stand, every profile position among them, m.
+    """
     p = LIFT_PARAMS[lift_type]
-    bare, boxed = _exits(ground=ground, lift_type=lift_type)
+    bare, boxed = _exits(ground=ground, lift_type=lift_type, places=places)
     g, terrain, exits = _cleared(bare=bare, exits=boxed, lift_type=lift_type)
-    anchors = _anchors(ground=g, exits=exits, lift_type=lift_type)
+    anchors = _anchors(ground=g, exits=exits, lift_type=lift_type, along=places)
     grid = _Grid(ground=g, anchors=anchors, heights=np.arange(lowest_pylon(lift_type=lift_type), p.pylon_height + 1.0))
     rule = _Rule(
         lift_type=lift_type,
@@ -1302,10 +1338,15 @@ def place(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
         relaxed=np.zeros(g.knot_s.size - 1, dtype=np.bool_),
         relaxed_clearance=p.clearance,
     )
-    (path, height), full = _best(grid=grid, rule=rule)
+    return grid, rule
+
+
+def _solution(*, grid: _Grid, layout: tuple[Ints, Ints], full: bool) -> PylonSolution:
+    """A layout's pylons: their heights, every attachment height and position, and whether it keeps the clearance."""
+    path, height = layout
     return PylonSolution(
         height=grid.heights[height[1:-1]],
         attach_z=grid.attach(k=path, h=height),
-        attach_s=anchors.x[path],
+        attach_s=grid.anchors.x[path],
         full=full,
     )

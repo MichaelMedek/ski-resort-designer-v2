@@ -31,10 +31,12 @@ import {
   ribbonOf,
   ribbonTop,
   ridePlace,
+  riderAt,
   runAt,
   skiLift,
   skiOn,
   stationsOf,
+  turn,
   valueAt,
   wheelHeadingAt,
 } from "../../../docs/js/ski.mjs";
@@ -48,6 +50,7 @@ import {
   LIFT_LOOK,
   SIGNPOST_M,
   SKIER_CARRY_MESH,
+  carrierHalf,
   carrierMeshes,
   chairOf,
   hallOf,
@@ -510,13 +513,16 @@ await test("the run under the guest is the slope whose width holds it; off the p
   assert.equal(runAt([run], [10 + 40 * NORTH_DEG, 47 + 50 * NORTH_DEG, 0]), null);
 });
 
+// The planner's time between two carriers of the test chairlift, s.
+const HEADWAY_S = 8;
+
 /**
- * A straight chairlift northwards, its rope sampled every 2 m as the planner samples it, its carriers as many as the planner counts.
+ * A straight chairlift northwards, its rope sampled every 2 m as the planner samples it, a carrier leaving its bottom station every headway the planner gives.
  * @param {number} lengthM - its length
- * @param {number} count - the planner's carrier count
+ * @param {number | null} headway - the planner's time between two carriers, s, null for a shuttle
  * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
  */
-const straightLift = (lengthM, count) => {
+const straightLift = (lengthM, headway) => {
   const along = Array.from({ length: lengthM / 2 + 1 }, (_unused, k) => 2 * k);
   /** @type {import("../../../docs/js/protocol.mjs").LonLatZ[]} */
   const cable = along.map((s) => [10, 47 + s / (MILLIDEGREE_M * 1000), 1500 + s / 4]);
@@ -531,7 +537,7 @@ const straightLift = (lengthM, count) => {
       speed: 5,
       station_speed: 1,
       speed_change: [8.5, 16],
-      carrier_count: count,
+      headway,
       gauge: 5,
       plan: { back: 5, front: 16, half: 5, top: 8 },
       station_height: 5,
@@ -559,7 +565,7 @@ const placeKey = (place) => `${String(place.strand)}:${place.s.toFixed(6)}`;
 const placeKeys = (places) => places.map((place) => placeKey(place)).toSorted((a, b) => a.localeCompare(b));
 
 await test("a detachable lift's carriers run at the station speed through its housings and at the line speed between them", () => {
-  const lift = straightLift(2000, 101);
+  const lift = straightLift(2000, HEADWAY_S);
   const speeds = carrierPlaces(lift, 100).map((place, k) => ({
     s: place.s,
     speed: Math.abs(itemAt(carrierPlaces(lift, 100.01), k).s - place.s) / 0.01,
@@ -568,14 +574,15 @@ await test("a detachable lift's carriers run at the station speed through its ho
   const between = speeds.filter(({ s }) => s > 50 && s < 1950);
   assert.ok(inside.length > 0 && inside.every(({ speed }) => Math.abs(speed - 1) < 1e-6));
   assert.ok(between.every(({ speed }) => Math.abs(speed - lift.speed) < 1e-6));
-  // The planner's carriers go round the loop evenly in time, so on the line they all stand equally far apart.
+  // Regression: a rounded carrier count spread round the loop ran the carriers at another spacing than the planner's.
+  // A carrier leaves the bottom station every headway, so on the line they all run exactly the line speed times it apart.
   const line = carrierPlaces(lift, 100)
     .filter(({ s, strand }) => strand === 1 && s > 50 && s < 1950)
     .map(({ s }) => s)
     .toSorted((a, b) => a - b);
-  assert.equal(carrierPlaces(lift, 100).length, 101);
+  assert.ok(line.length > 40);
   const gaps = line.slice(1).map((s, k) => s - itemAt(line, k));
-  assert.ok(gaps.every((gap) => Math.abs(gap - itemAt(gaps, 0)) < 1e-6));
+  assert.ok(gaps.every((gap) => Math.abs(gap - lift.speed * HEADWAY_S) < 1e-6));
 });
 
 /**
@@ -598,7 +605,11 @@ await test("a detached carrier runs level at the station speed up to its hood's 
     ["chairlift", [8.5, 16]],
     ["gondola", [9.725, 17.6]],
   ])) {
-    const lift = { ...straightLift(2000, 101), type, speed_change: /** @type {[number, number]} */ ([...change]) };
+    const lift = {
+      ...straightLift(2000, HEADWAY_S),
+      type,
+      speed_change: /** @type {[number, number]} */ ([...change]),
+    };
     const [pillar, front] = change;
     const speeds = speedsUp(lift).filter(({ s }) => s < 1000);
     const atBack = speeds.filter(({ s }) => s > 0.1 && s < pillar - 0.1);
@@ -615,11 +626,11 @@ await test("a detached carrier runs level at the station speed up to its hood's 
 
 await test("a shuttle's two cabins stand in their stations for the dwell, then one rides up while the other comes down", () => {
   const tram = {
-    ...straightLift(1000, 0),
+    ...straightLift(1000, null),
     type: /** @type {const} */ ("aerial_tram"),
     station_speed: 5,
     speed_change: /** @type {[number, number]} */ ([0, 0]),
-    carrier_count: null,
+    headway: null,
     dwell: 40,
   };
   assert.deepEqual(
@@ -674,11 +685,11 @@ const expectNextCabin = (tram, { down, clock }) => {
 
 await test("a guest boarding a shuttle at either station at any time rides the next cabin docking there, on whichever track it docks", () => {
   const tram = {
-    ...straightLift(1000, 0),
+    ...straightLift(1000, null),
     type: /** @type {const} */ ("aerial_tram"),
     station_speed: 5,
     speed_change: /** @type {[number, number]} */ ([0, 0]),
-    carrier_count: null,
+    headway: null,
     dwell: 40,
   };
   // Spread over many rounds, landing on and around the instants cabins dock and leave.
@@ -690,7 +701,7 @@ await test("a guest boarding a shuttle at either station at any time rides the n
 });
 
 await test("a guest boarding a chairlift rides the next chair through the bottom station up to the top", () => {
-  const lift = straightLift(2000, 101);
+  const lift = straightLift(2000, HEADWAY_S);
   const ride = boardAt(lift, { down: false, clock: 7.3 });
   assert.ok(ride.departs >= 7.3);
   const chair = carrierPlaces(lift, ride.departs + 60).find(
@@ -719,12 +730,12 @@ const expectCountingDown = (ride, { boarded, up }) => {
 };
 
 await test("a chairlift ride counts down to the next chair's departure, then to its arrival by the carrier motion over the line left", () => {
-  const lift = straightLift(2000, 101);
+  const lift = straightLift(2000, HEADWAY_S);
   const [length, [pillar, front]] = [itemAt(lift.along, -1), lift.speed_change];
   // A chair runs at the station speed up to the pillar, changes speed uniformly up to the front, and runs at the line speed between the two fronts.
   const housing = pillar / lift.station_speed + (2 * (front - pillar)) / (lift.station_speed + lift.speed);
   const up = 2 * housing + (length - 2 * front) / lift.speed;
-  const gap = (2 * up) / 101;
+  const gap = HEADWAY_S;
   const boarded = 0.3;
   const ride = boardAt(lift, { down: false, clock: boarded });
   assert.ok(Math.abs(ride.departs - gap) < 1e-9);
@@ -742,11 +753,11 @@ await test("a chairlift ride counts down to the next chair's departure, then to 
 
 await test("an aerial tram ride counts down to its cabin's departure at the end of its dwell, then to its arrival, either way", () => {
   const tram = {
-    ...straightLift(1000, 0),
+    ...straightLift(1000, null),
     type: /** @type {const} */ ("aerial_tram"),
     station_speed: 5,
     speed_change: /** @type {[number, number]} */ ([0, 0]),
-    carrier_count: null,
+    headway: null,
     dwell: 40,
   };
   const up = itemAt(tram.along, -1) / tram.speed;
@@ -768,17 +779,19 @@ await test("an aerial tram ride counts down to its cabin's departure at the end 
 });
 
 /**
- * Check where the guests of both tracks alight at the station a ride arrives at: on its level platform, inside its plan, facing out of it, on opposite sides of the line.
+ * Check where the guests of both tracks alight at the station a ride arrives at: exactly at their carrier's drop point there, its point at the line's end on its strand half the gauge out from the line, on opposite sides of the line.
  * @param {import("../../../docs/js/ski.mjs").SkiLift} lift - the lift
  * @param {boolean} down - whether the ride goes down, to the bottom station
  */
-const expectAlightsOnPlatform = (lift, down) => {
+const expectAlightsAtDrop = (lift, down) => {
   const station = itemAt(stationsOf(lift), 1 - Number(down));
   const angle = station.heading * RAD_PER_DEG;
+  const end = Number(!down) * itemAt(lift.along, -1);
   // Each alighting point in the station's frame: across to the right of its heading and along it from its line's end, m.
   const spots = [1, -1].map((strand) => {
     const out = alightingOf({ lift, down, strand, departs: 0 });
-    assert.equal(out.heading, station.heading);
+    const drop = carrierAt(lift, { s: end, strand }).at;
+    assert.ok(Math.hypot(...metresBetween(drop, out.at)) < TOLERANCE_M && Math.abs(drop[2] - out.at[2]) < TOLERANCE_M);
     const [east, north] = metresBetween(station.at, out.at);
     return {
       across: east * Math.cos(angle) - north * Math.sin(angle),
@@ -786,27 +799,94 @@ const expectAlightsOnPlatform = (lift, down) => {
     };
   });
   for (const { across, along } of spots) {
-    assert.ok(Math.abs(across) < station.plan.half && along > -station.plan.back && along < station.plan.front);
+    assert.ok(Math.abs(Math.abs(across) - lift.gauge / 2) < TOLERANCE_M && Math.abs(along) < TOLERANCE_M);
   }
   assert.ok(itemAt(spots, 0).across * itemAt(spots, 1).across < 0);
 };
 
-// Regression (Ischgl, Piz Val Grondabahn): a guest arriving by tram stepped out far beyond its station onto steep ground and slid 400 m down the mountain.
-await test("a guest alights on the level platform of the station it arrives at, beside its exit on its carrier's side, up or down", () => {
+// Regression: a guest alighting stood 1 m inside a corner of its station's platform, away from where its carrier set it down.
+await test("a guest alights exactly where its carrier sets it down, at the line's end of the station it arrives at on its carrier's side, up or down", () => {
   const tram = {
-    ...straightLift(1000, 0),
+    ...straightLift(1000, null),
     type: /** @type {const} */ ("aerial_tram"),
     station_speed: 5,
     speed_change: /** @type {[number, number]} */ ([0, 0]),
-    carrier_count: null,
+    headway: null,
     dwell: 40,
   };
-  expectAlightsOnPlatform(tram, false);
-  expectAlightsOnPlatform(tram, true);
+  expectAlightsAtDrop(tram, false);
+  expectAlightsAtDrop(tram, true);
+  expectAlightsAtDrop(straightLift(2000, HEADWAY_S), false);
+});
+
+/**
+ * A lift laid out as straightLift lays it, turned round its bottom station from northwards onto a bearing in plan, its rope's heights and distances kept.
+ * @param {import("../../../docs/js/ski.mjs").SkiLift} lift - the lift northwards
+ * @param {number} bearing - degrees clockwise from north
+ * @returns {import("../../../docs/js/ski.mjs").SkiLift} the turned lift
+ */
+const turnedLift = (lift, bearing) => {
+  const [east, north] = [Math.sin(bearing * RAD_PER_DEG), Math.cos(bearing * RAD_PER_DEG)];
+  const lonM = MILLIDEGREE_M * 1000 * Math.cos(47 * RAD_PER_DEG);
+  return {
+    ...lift,
+    cable: lift.along.map(
+      (s, k) =>
+        /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */ ([
+          10 + (s * east) / lonM,
+          47 + (s * north) / (MILLIDEGREE_M * 1000),
+          itemAt(lift.cable, k)[2],
+        ]),
+    ),
+  };
+};
+
+// Regression: a guest alighting faced its arrival station's own heading, back down the line after a ride up and back up it after a ride down, and a tram's guest rode facing its cabin's heading, back down the line on one track.
+await test("a guest waits, rides and alights facing the way its lift carries it, up the line on a ride up and down it on a ride down, on every lift type and either track, so stepping off never turns it", () => {
+  const circulating = straightLift(1000, HEADWAY_S);
+  const lifts = [
+    .../** @type {const} */ (["surface_lift", "chairlift", "gondola"]).map((type) => ({ ...circulating, type })),
+    {
+      ...circulating,
+      type: /** @type {const} */ ("aerial_tram"),
+      station_speed: 5,
+      speed_change: /** @type {[number, number]} */ ([0, 0]),
+      headway: null,
+      dwell: 40,
+    },
+  ].map((lift) => turnedLift(lift, 60));
+  assert.deepEqual(
+    lifts.map((lift) => lift.type),
+    [...LIFT_TYPES],
+  );
+  for (const lift of lifts) {
+    const stations = stationsOf(lift);
+    for (const down of [false, true]) {
+      // The bearing in plan from the station the guest boards at towards the one it arrives at.
+      const [east, north] = metresBetween(itemAt(stations, Number(down)).at, itemAt(stations, 1 - Number(down)).at);
+      const travel = Math.atan2(east, north) / RAD_PER_DEG;
+      for (const strand of [1, -1]) {
+        const ride = { lift, down, strand, departs: 0 };
+        const label = `${lift.type} ${String(down)} ${String(strand)}`;
+        // The ride's time from its departure to its arrival, s.
+        const up = countdownOf(ride, 0).seconds;
+        // The guest waiting in the station, on its way and arriving, then stepping off.
+        const clocks = [-5, 0.25 * up, 0.5 * up, 0.75 * up, up];
+        for (const { heading } of [...clocks.map((clock) => riderAt(ride, clock)), alightingOf(ride)]) {
+          assert.ok(Math.abs(turn(travel, heading)) < 1e-2, label);
+          // Up the line along the lift's bearing, down it the opposite way.
+          assert.ok(Math.abs(turn(60 + Number(down) * 180, heading)) < 1e-2, label);
+        }
+        assert.equal(alightingOf(ride).heading, riderAt(ride, up).heading, label);
+        // The guest rides where its carrier is.
+        assert.deepEqual(riderAt(ride, 0.5 * up).at, carrierAt(lift, ridePlace(ride, 0.5 * up)).at, label);
+      }
+    }
+  }
 });
 
 await test("the carriers near a point are exactly those of all the planner's carriers on the rope within reach", () => {
-  const lift = straightLift(2000, 101);
+  const lift = straightLift(2000, HEADWAY_S);
   const clock = 123.4;
   const all = placeKeys(carrierPlaces(lift, clock));
   // A reach over the whole line places every carrier, each where carrierPlaces puts it.
@@ -928,19 +1008,37 @@ await test("a tram cabin hanging its station height below its track rope passes 
   }
 });
 
+// The planner's shared station plan of every chairlift and gondola, m.
+const HOODED_PLAN = Object.freeze({ back: 5.5, front: 17.6, half: 5.75, top: 8 });
+
 /**
- * A lift of a type on the planner's gauge with one tower, its chairs seating some persons, as the simulator rides it.
+ * A lift of a type on the planner's gauge and station plan with one tower, its chairs seating some persons, as the simulator rides it.
+ * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its chair sizes, none but a chairlift's
+ * @param {{seats: number, half: number}} carriers - the persons each carrier seats and its station plan's half width, m
+ * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
+ */
+const planLift = ({ type, gauge, sizes }, { seats, half }) =>
+  skiLift(
+    /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (
+      /** @type {unknown} */ ({
+        id: "l1",
+        type,
+        pylons: [[10, 47, 1500, 1510]],
+        stats: { gauge },
+        seat_sizes: sizes,
+        plan: { ...HOODED_PLAN, half },
+      })
+    ),
+    /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ seats })),
+  );
+
+/**
+ * A lift of a type on the planner's gauge and shared station plan with one tower, its chairs seating some persons, as the simulator rides it.
  * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its chair sizes, none but a chairlift's
  * @param {number} seats - the persons each carrier seats
  * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
  */
-const toweredLift = ({ type, gauge, sizes }, seats) =>
-  skiLift(
-    /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (
-      /** @type {unknown} */ ({ id: "l1", type, pylons: [[10, 47, 1500, 1510]], stats: { gauge }, seat_sizes: sizes })
-    ),
-    /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ seats })),
-  );
+const toweredLift = (lift, seats) => planLift(lift, { seats, half: HOODED_PLAN.half });
 
 await test("a chair hangs from its grip by one middle bar down to a bar as wide as its seat above it, whose ends come down to the seat", () => {
   for (const seats of [2, 4, 6, 8]) {
@@ -983,6 +1081,27 @@ await test("every carrier passes its tower's column on its drawn gauge, one for 
   ];
   assert.equal(new Set(gauges).size, 1);
   assert.throws(() => toweredLift({ type: "chairlift", gauge: 5, sizes: chairSizes }, 5));
+});
+
+await test("a hood is as wide along its whole length as the planner's plan, never wider, and two 8-seat chairs pass each other and its centre supports", () => {
+  // Regression: the hood narrowed towards its line-side end, and an 8-seat chair passed through its concrete pillar.
+  const chairlift = { type: /** @type {const} */ ("chairlift"), gauge: 5, sizes: [2, 4, 6, 8] };
+  const gauge = toweredLift(chairlift, 8).gauge;
+  assert.ok(gauge / 2 - carrierHalf("chairlift", 8) > HOOD.pillar.across);
+  // The planner's plan holds the ropes and the 8-seat chairs outside them, clear; a narrower one is a broken contract.
+  const needed = gauge / 2 + carrierHalf("chairlift", 8) + 0.05;
+  assert.ok(HOODED_PLAN.half >= needed);
+  assert.throws(() => planLift(chairlift, { seats: 8, half: needed - 0.1 }), /narrower than/u);
+  assert.throws(() => planLift({ type: "gondola", gauge: 5, sizes: [] }, { seats: 10, half: needed - 0.1 }));
+  assert.equal(planLift(chairlift, { seats: 2, half: needed }).gauge, gauge);
+  const plan = HOODED_PLAN;
+  const ring = meshPoints(hoodOf(plan)).filter((point) => Math.abs(itemAt(point, 2) - HOOD.stripeFrom) < TOLERANCE_M);
+  assert.ok(Math.abs(Math.max(...ring.map((point) => Math.abs(itemAt(point, 0)))) - plan.half) < TOLERANCE_M);
+  // Its straight sides keep that width from behind the line's end to past the middle of its plan.
+  const sides = ring
+    .filter((point) => Math.abs(Math.abs(itemAt(point, 0)) - plan.half) < TOLERANCE_M)
+    .map((point) => itemAt(point, 1));
+  assert.ok(Math.min(...sides) < 0 && Math.max(...sides) > plan.front / 2);
 });
 
 await test("a hood stands fixed to its rope on its concrete pillar from the snow and on its round pillar on its plinth where the carriers start to change speed", () => {
@@ -1032,7 +1151,7 @@ const inStation = (station, floor, at) => {
 await test("a hood's ropes reach straight and level into it to the line's end, inside its body, even where the planner's cable climbs through it", () => {
   // Regression (Sölden, Seiterkar): the ropes stopped short of the hood's nose, up to a rope step beyond its front.
   // The straight chairlift's cable climbs a quarter metre per metre from its stations, as a short line's straight cable does.
-  const lift = straightLift(2000, 101);
+  const lift = straightLift(2000, HEADWAY_S);
   const stations = stationsOf(lift);
   for (const [station, end] of /** @type {const} */ ([
     [itemAt(stations, 0), 0],
@@ -1280,7 +1399,7 @@ await test("every station mesh, a hall's glass too, is a non-empty set of whole 
   const meshes = {
     ...hallOf(hall),
     saddles: hallSaddlesOf(hall, 10, 0.3),
-    hood: hoodOf({ back: 5.5, front: 17.6, half: 5.5, top: 8 }),
+    hood: hoodOf(HOODED_PLAN),
     wheel: BULL_WHEEL_MESH,
   };
   for (const [name, mesh] of Object.entries(meshes)) {
@@ -1410,7 +1529,7 @@ await test("a support head holds its rope from below, a compression head from ab
 await test("a tower's head turns along the rope's slope over it, the planner's cable climbing either side", () => {
   // The straight chairlift's cable climbs a quarter metre per metre; one tower stands half way up it.
   const lift = {
-    ...straightLift(200, 4),
+    ...straightLift(200, HEADWAY_S),
     pylons: [/** @type {[number, number, number, number]} */ ([10, 47 + 100 / (MILLIDEGREE_M * 1000), 1510, 1525])],
     pylon_along: [100],
     pylon_holds: [/** @type {const} */ ("support")],
@@ -1442,7 +1561,7 @@ await test("a surface lift's bull wheel turns with its rope, its rim moving at t
 
 await test("a carrier's grip and a tram's carriage follow the rope's slope: its pitch is the rope's climb along its heading, uphill and downhill, at the line's ends too", () => {
   // The straight chairlift's cable climbs a quarter metre per metre.
-  const lift = straightLift(200, 4);
+  const lift = straightLift(200, HEADWAY_S);
   const climb = Math.atan(1 / 4) / RAD_PER_DEG;
   assert.ok(Math.abs(carrierAt(lift, { s: 100, strand: 1 }).pitch - climb) < 1e-6);
   assert.ok(Math.abs(carrierAt(lift, { s: 100, strand: -1 }).pitch + climb) < 1e-6);

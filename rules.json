@@ -2,7 +2,7 @@
     "meta": {
         "alpinfans_version": "202612170004",
         "built_utc": "2026-12-28T08:39:41Z",
-        "learn_git_rev": "5633357f14f2632cb8cb765f7f33b1d3c9cbcbe8 sha256:5a89688960db64739b3b26b631926b5ca9c1b74d2289f897f497eefdcf1ecedb dem:298575976:sha256:7e55c6e603fc32a4239893a293d1a95bdaa9453832f15a3e2da22254b236634c python:3.14.3 numpy:2.4.6 scipy:1.18.0",
+        "learn_git_rev": "8fea513a3057708a9ea14080f924dae4ad79c5d7 sha256:49a2d0c7b6aabc8e871a32e061c9a13b6b01982c33c104a1c388c9ad7c15f716 dem:298575976:sha256:7e55c6e603fc32a4239893a293d1a95bdaa9453832f15a3e2da22254b236634c python:3.14.3 numpy:2.4.6 scipy:1.18.0",
         "n_resorts": 60,
         "resorts": [
             {
@@ -323,10 +323,8 @@
             },
             "overshoot_max": 1.2599,
             "counter_max": 1.9413,
-            "capacity": 780.0,
             "n": 819,
-            "share": null,
-            "interval": null
+            "share": null
         },
         "chairlift": {
             "length": [
@@ -357,15 +355,8 @@
             },
             "overshoot_max": 0.0,
             "counter_max": 5.8156,
-            "capacity": 2400.0,
             "n": 1094,
-            "share": 0.6432,
-            "interval": {
-                "headway_s": 4.98,
-                "per_person_s": 0.554,
-                "n": 797,
-                "objective": "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q, n its persons per carrier as the planner reads them: a chairlift's published seats rounded to a chair size, of chairlifts that publish them; a type of one carrier size fits the one headway a at its n, b = 0"
-            }
+            "share": 0.6432
         },
         "gondola": {
             "length": [
@@ -396,15 +387,8 @@
             },
             "overshoot_max": 2.1485,
             "counter_max": 42.3411,
-            "capacity": 2400.0,
             "n": 493,
-            "share": 0.2898,
-            "interval": {
-                "headway_s": 15.0,
-                "per_person_s": 0.0,
-                "n": 414,
-                "objective": "min sum |ln(3600 n / (a + b n)) - ln Q| over every learning-set lift of the type with a published capacity Q, n its persons per carrier as the planner reads them: a chairlift's published seats rounded to a chair size, of chairlifts that publish them; a type of one carrier size fits the one headway a at its n, b = 0"
-            }
+            "share": 0.2898
         },
         "aerial_tram": {
             "length": [
@@ -435,10 +419,8 @@
             },
             "overshoot_max": 0.0,
             "counter_max": 147.29,
-            "capacity": null,
             "n": 114,
-            "share": 0.067,
-            "interval": null
+            "share": 0.067
         }
     },
     "hubs": {

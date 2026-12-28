@@ -105,31 +105,6 @@ class LiftMeasure(StrEnum):
 RANGE_MEASURES: tuple[LiftMeasure, ...] = (LiftMeasure.LENGTH, LiftMeasure.INCLINATION, LiftMeasure.VERTICAL)
 
 
-class Carrier(StrEnum):
-    """How a lift type's capacity is estimated where none is set: from its carriers or as the type's median."""
-
-    INTERVAL = "interval"  # circulating carriers at a learned headway plus a boarding time per person
-    CYCLE = "cycle"  # one reversible cabin per ride plus dwell
-    MEDIAN = "median"  # the type's median published capacity: no carrier attribute predicts it
-
-
-CARRIER: dict[LiftType, Carrier] = {
-    LiftType.SURFACE_LIFT: Carrier.MEDIAN,
-    LiftType.CHAIRLIFT: Carrier.INTERVAL,
-    LiftType.GONDOLA: Carrier.INTERVAL,
-    LiftType.AERIAL_TRAM: Carrier.CYCLE,
-}
-assert set(CARRIER) == set(LiftType)
-
-
-class CapacityBasis(StrEnum):
-    """What a lift's capacity rests on, as the panel names it."""
-
-    SET = "set"  # published or set by the user
-    CARRIERS = "carriers"  # estimated from its carriers: persons per carrier and the interval between them
-    TYPE = "type"  # the median published capacity of its type
-
-
 class LiftOrigin(StrEnum):
     """What counts as acceptable for a lift build: a user click, the planner, or imported real data."""
 
