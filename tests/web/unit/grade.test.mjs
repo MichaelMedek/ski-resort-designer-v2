@@ -4,8 +4,11 @@ import {
   TILE_PX,
   gradedHeights,
   gradingOf,
+  guarded,
   smoothingAt,
   tileHeights,
+  tileLat,
+  tileLon,
   tileX,
   tileY,
 } from "../../../docs/js/drape.mjs";
@@ -232,6 +235,20 @@ await test("a station platform lies over the slopes: its belt stays at its own l
       assert.ok(Math.abs(surface(x, 0) - (terrainAt(0, 0) + rise)) < 0.05, `the platform at ${String(rise)} m holds`);
     }
   }
+});
+
+await test("a tunnel portal's platform lies over the run at its own level as a station's does, the lower prevailing where it meets a bottom station's, a top station's prevailing over it", () => {
+  const portal = {
+    kind: /** @type {const} */ ("portal_platform"),
+    id: "portal",
+    rows: runRows(0, { half: 5, fills: true, level: () => terrainAt(0, 0) + 2 }),
+  };
+  const surface = graded([run(0), portal]);
+  for (const x of [-2, 0, 2]) {
+    assert.ok(Math.abs(surface(x, 0) - (terrainAt(0, 0) + 2)) < 0.05, "the portal's platform holds its level");
+  }
+  assert.ok(Math.abs(graded([portal, platformAt("bottom_platform", -2)])(0, 0) - (terrainAt(0, 0) - 2)) < 0.05);
+  assert.ok(Math.abs(graded([portal, platformAt("top_platform", 3)])(0, 0) - (terrainAt(0, 0) + 3)) < 0.05);
 });
 
 await test("where two top platforms overlap the higher prevails, where two bottom platforms overlap the lower, and a top prevails over a bottom", () => {
@@ -473,4 +490,109 @@ await test("the final smoothing spreads a height as far in metres at the deeper 
   assert.deepEqual(smoothingAt(shallow), { passes: 48, margin: 48 });
   // The margin holds many spreads, so a seam's two tiles agree.
   assert.ok(margin(deep) > 10 * spread(deep));
+});
+
+/**
+ * A run on the sidehill cut below the terrain of its centre whose banks stand vertical at its belt's edges, as the planner builds them where the terrain beyond an edge is steeper than the norm slope: each toe at its edge, on the terrain there.
+ * @param {number} x - its centre line's east coordinate, m
+ * @param {number} drop - how far its belt lies below the terrain of its centre, m
+ * @returns {import("../../../docs/js/drape.mjs").GradedPiece} the piece
+ */
+const walled = (x, drop) => ({
+  kind: "slope",
+  id: `w${String(x)}`,
+  rows: runRows(x, { half: HALF_M, fills: true, level: (y) => terrainAt(x, y) - drop }).map((row) => {
+    const [east, west] = [itemAt(row, 1), itemAt(row, 2)];
+    return [[east[0], east[1], sidehill(east[0], east[1])], east, west, [west[0], west[1], sidehill(west[0], west[1])]];
+  }),
+});
+
+await test("a vertical bank draws no face beyond its belt's edge, and off every belt a graded tile never leaves the terrain and the planes its graded rows paint there", () => {
+  // Owner rule: a bank whose terrain beyond its belt's edge is steeper than the norm slope stands vertical at the edge, a rock cut or a retaining wall.
+  const { tile } = pixelOf(0, 0);
+  const notch = /** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ ({
+    kind: "notch",
+    id: "n",
+    rows: runRows(10, { half: 5, fills: false, level: (y) => terrainAt(10, y) - 4 }),
+  });
+  const pieces = [walled(-60, 5), run(0), run(25), platformAt("bottom_platform", 3), notch];
+  const heights = gradedHeights(tile, sidehill, gradingOf(pieces));
+  const natural = tileHeights(tile, sidehill);
+  const surface = graded(pieces);
+  assert.ok(Math.abs(surface(-60, 0) - (terrainAt(-60, 0) - 5)) < 0.05, "the walled belt lies at its level");
+  for (const x of [-60 - HALF_M - 3, -60 + HALF_M + 3]) {
+    const { pixel } = pixelOf(x, 0);
+    assert.equal(
+      numberAt(heights, pixel),
+      numberAt(natural, pixel),
+      `beyond the edge at ${String(x)} m the terrain shows`,
+    );
+  }
+  const planes = pieces.flatMap((piece) => trianglesOf(piece, tile, { pairs: () => true, quads: [0, 1, 2] }));
+  const belts = pieces
+    .filter((piece) => piece.kind === "slope")
+    .flatMap((piece) => trianglesOf(piece, tile, { pairs: (k) => k > 0 && k < piece.rows.length - 2, quads: [1] }));
+  const offBelt = Array.from({ length: TILE_PX * TILE_PX }, (_unused, pixel) => pixel).filter((pixel) =>
+    belts.every((corners) => planeAt(corners, pixel % TILE_PX, Math.floor(pixel / TILE_PX)) === -Infinity),
+  );
+  const outside = offBelt.filter((pixel) => {
+    const [column, row] = [pixel % TILE_PX, Math.floor(pixel / TILE_PX)];
+    const painted = planes.map((corners) => planeAt(corners, column, row)).filter((height) => height > -Infinity);
+    const ground = numberAt(natural, pixel);
+    const height = numberAt(heights, pixel);
+    return height < Math.min(ground, ...painted) - 1e-9 || height > Math.max(ground, ...painted) + 1e-9;
+  });
+  assert.ok(offBelt.length > 0);
+  assert.deepEqual(outside, []);
+});
+
+await test("the guard flattens a spike, a wall and a trench beyond the heights the terrain and the earthwork reaching them were built with, and leaves every other height as it is", () => {
+  const { tile } = pixelOf(0, 0);
+  const { margin } = smoothingAt(tile.z);
+  const side = TILE_PX + 2 * margin;
+  const terrain = Float64Array.from({ length: side * side }, (_unused, pixel) =>
+    sidehill(
+      tileLon(tile.x + ((pixel % side) - margin + 1 / 2) / TILE_PX, tile.z),
+      tileLat(tile.y + (Math.floor(pixel / side) - margin + 1 / 2) / TILE_PX, tile.z),
+    ),
+  );
+  /**
+   * The pixel of the grid round the tile at a local point.
+   * @param {number} x - east, m
+   * @param {number} y - north, m
+   */
+  const gridPixel = (x, y) => {
+    const { pixel } = pixelOf(x, y);
+    return (Math.floor(pixel / TILE_PX) + margin) * side + (pixel % TILE_PX) + margin;
+  };
+  const pieces = gradingOf([run(0)]);
+  const bank = HALF_M + (EAST * HALF_M) / (BANK - EAST) / 2;
+  const places = [pixelOf(0, 0), pixelOf(bank, 0), pixelOf(-300, 0)].map(({ pixel }) => pixel);
+  const [needle, trench, wall] = [gridPixel(0, 0), gridPixel(bank, 0), gridPixel(-300, 0)];
+  const heights = Float64Array.from(terrain);
+  heights[needle] = numberAt(terrain, needle) + 500;
+  heights[trench] = numberAt(terrain, trench) - 30;
+  heights[wall] = numberAt(terrain, wall) + 40;
+  const flattened = guarded(heights, terrain, pieces, tile);
+  const [onBelt, onBank, offEarthwork] = places.map((pixel) => numberAt(flattened, pixel));
+  // Off every earthwork the terrain shows; on a cut bank the bank as built, its plane the lowest height there.
+  assert.equal(offEarthwork, numberAt(terrain, wall));
+  assert.equal(onBank, numberAt(gradedHeights(tile, sidehill, pieces), itemAt(places, 1)));
+  assert.ok(onBank < numberAt(terrain, trench));
+  // On the groomed belt the highest height within the final smoothing's reach: the terrain at the window's highest corner, above every plane of the run there.
+  const [row, column] = [Math.floor(needle / side), needle % side];
+  const reached = Array.from({ length: (2 * margin + 1) ** 2 }, (_unused, k) =>
+    numberAt(
+      terrain,
+      (row - margin + Math.floor(k / (2 * margin + 1))) * side + column - margin + (k % (2 * margin + 1)),
+    ),
+  );
+  assert.equal(onBelt, Math.max(...reached));
+  const kept = Array.from({ length: TILE_PX * TILE_PX }, (_unused, pixel) => pixel).filter(
+    (pixel) =>
+      !places.includes(pixel) &&
+      numberAt(flattened, pixel) !==
+        numberAt(heights, (Math.floor(pixel / TILE_PX) + margin) * side + (pixel % TILE_PX) + margin),
+  );
+  assert.deepEqual(kept, []);
 });

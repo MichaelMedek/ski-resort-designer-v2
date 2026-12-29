@@ -291,12 +291,13 @@ await test("a route worker withdraws a job only before it starts, and keeps no w
 });
 
 await test("the memory budget sets the ski scene's terrain zoom: the deeper one where half the device memory holds its scene, the assumed 4 GiB device where the browser reports none", () => {
+  assert.equal(skiTerrainZoom(32), SKI_TERRAIN_ZOOMS.deep);
   assert.equal(skiTerrainZoom(8), SKI_TERRAIN_ZOOMS.deep);
-  assert.equal(skiTerrainZoom(4), SKI_TERRAIN_ZOOMS.deep);
+  assert.equal(skiTerrainZoom(4), SKI_TERRAIN_ZOOMS.shallow);
   assert.equal(skiTerrainZoom(2), SKI_TERRAIN_ZOOMS.shallow);
   assert.equal(skiTerrainZoom(1), SKI_TERRAIN_ZOOMS.shallow);
-  assert.equal(skiTerrainZoom(deviceGib({})), SKI_TERRAIN_ZOOMS.deep);
-  assert.equal(skiTerrainZoom(deviceGib({ deviceMemory: 2 })), SKI_TERRAIN_ZOOMS.shallow);
+  assert.equal(skiTerrainZoom(deviceGib({})), SKI_TERRAIN_ZOOMS.shallow);
+  assert.equal(skiTerrainZoom(deviceGib({ deviceMemory: 8 })), SKI_TERRAIN_ZOOMS.deep);
   assert.throws(() => deviceGib({ deviceMemory: "8" }), TypeError);
   const zooms = [0.25, 0.5, 1, 2, 4, 8].map((memoryGib) => skiTerrainZoom(memoryGib));
   assert.ok(

@@ -468,6 +468,17 @@ class SystemEdges:
     rarity: F64  # -ln C of the type of highest posterior: how unusual a real lift of that type the line would be
 
 
+# No systems at all: the leading part every set of systems is concatenated onto, so a lasso whose planning grid holds no
+# station, too large to plan or thinner than one cell, has none rather than nothing to concatenate.
+_NO_SYSTEMS: Final = SystemEdges(
+    low=np.zeros(0, dtype=np.intp),
+    high=np.zeros(0, dtype=np.intp),
+    liftable=np.zeros(0, dtype=np.bool_),
+    preferred=np.zeros(0, dtype=np.bool_),
+    rarity=np.zeros(0, dtype=np.float64),
+)
+
+
 def _uphill_pairs(
     *, tree: cKDTree, xy: F64, z: F64, r: float
 ) -> Generator[tuple[NDArray[np.intp], NDArray[np.intp]], None, None]:
@@ -694,7 +705,7 @@ def systems_of(*, ctx: Ctx, st: "Stations", measured: list[MeasuredPairs], glidi
         measured: The pairs within the longest lift line, chunk by chunk, with their lines.
         gliding: Whether the systems are those whose run could glide, or the lines only a two-way lift may serve.
     """
-    parts = [_system_edges(ctx=ctx, ll=st.ll, pairs=pairs, gliding=gliding) for pairs in measured]
+    parts = [_NO_SYSTEMS, *(_system_edges(ctx=ctx, ll=st.ll, pairs=pairs, gliding=gliding) for pairs in measured)]
     low = np.concatenate([p.low for p in parts])
     high = np.concatenate([p.high for p in parts])
     (bottom_ok, bottom_c), (top_ok, top_c) = (

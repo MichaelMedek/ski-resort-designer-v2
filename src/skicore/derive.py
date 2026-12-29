@@ -29,7 +29,15 @@ from skicore.glide import (
     prune_glides,
     slope_passes,
 )
-from skicore.grading import graded_triangles, node_levels, platform_rows, slope_rows, surface_tracks, under_rock
+from skicore.grading import (
+    graded_triangles,
+    node_levels,
+    platform_rows,
+    portal_nodes,
+    rock_of,
+    slope_rows,
+    surface_tracks,
+)
 from skicore.graph import Core, SkiGraph, build_graph, core
 from skicore.kinds import Outcome, Reach, RunClass, Stage
 from skicore.lifts import (
@@ -387,7 +395,7 @@ def _graded(
     slopes: _Graded,
     builds: _Builds,
 ) -> F64:
-    """Every triangle of every surface lift's track and every slope's and platform's graded rows, as drawn.
+    """Every triangle of every surface lift's track and every slope's, portal's and station's platform's rows, as drawn.
 
     Args:
         model: The design model.
@@ -398,17 +406,18 @@ def _graded(
     """
     on = (builds.window, builds.rules.calibration.learn_gradient_m)
     at = node_levels(model=model, levels=levels)
-    rows = [
-        r
-        for s in model.slopes.values()
-        for r in slope_rows(
+    nodes = portal_nodes(model=model, tunnels=slopes.tunnels, rules=builds.rules)
+    graded = [
+        slope_rows(
             slope=s,
             half=slopes.widths[s.id] / HALVES,
             levels=at,
-            under=under_rock(slope=s, tunnels=slopes.tunnels[s.id], rules=builds.rules),
+            rock=rock_of(slope=s, tunnels=slopes.tunnels[s.id], rules=builds.rules, nodes=nodes),
             on=on,
         )
+        for s in model.slopes.values()
     ]
+    rows = [r for g in graded for r in (*g.belts, *g.portals)]
     platforms = [
         platform_rows(geo=g, top=top, level=levels[k][int(top)], on=on)
         for k, g in stepped.items()

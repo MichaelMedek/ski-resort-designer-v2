@@ -51,7 +51,20 @@ from skicore.earthwork import graded_rows
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
-from skicore.grading import node_levels, platform_rows, runs_of, slope_rows, surface_tracks, under_rock
+from skicore.grading import (
+    Portal,
+    flush_line,
+    node_levels,
+    outward,
+    platform_rows,
+    portal_nodes,
+    rock_of,
+    runs_of,
+    slope_rows,
+    surface_tracks,
+    tunnel_portals,
+    under_rock,
+)
 from skicore.graph import EdgeKind, SkiGraph
 from skicore.junctions import ranks, slope_arc
 from skicore.kinds import LiftType, RunClass
@@ -461,17 +474,18 @@ def ski_signs(
         "glide": {"gravity": m/s², "friction", "drag": 1/m, "tuck": 1/m, "push": m/s},
         "board_m": m}, how near a station in plan the guest boards there: the learned merge distance, within which a
         place is the station's own,
-        "earthwork": [{"kind": "track" | "slope" | "bottom_platform" | "top_platform" | "notch", "id": slope or lift
-        id, "rows": graded rows}], the graded surface of every surface lift's track, of every slope, of every
-        station's platform and of the cut its rope leaves a station through, the tracks first,
+        "earthwork": [{"kind": "track" | "slope" | "portal_platform" | "bottom_platform" | "top_platform" | "notch",
+        "id": slope or lift id, "rows": graded rows}], the graded surface of every surface lift's track, of every
+        slope, of the level platform before every tunnel portal, of every station's platform and of the cut its rope
+        leaves a station through, the tracks first,
         "lakes": [{"level": m, "water": [[lon, lat, ...]], "edge": [[lon, lat, ...]]}], every lake whose shore the
         terrain holds whole: its level at its lowest shore, its water as fans of triangles from their first point and
-        its shore's polylines, both off every track, every slope's belt and every station's platform,
+        its shore's polylines, both off every track, every slope's belt and every portal's and station's platform,
         "markers": {slope id: {"left": [[from, to]], "right": [[from, to]]}}, the stretches of each edge, looking
         downhill, off every other slope's belt and outside its tunnels, where its piste markers stand, m along its line,
         "tunnels": [{"slope": slope id, "portals": [[lon, lat, z]] entry and exit, "headings": [degrees] out of each
-        portal, "length": m}], every tunnel a slope passes through, each portal at the run's vertex beside it on its
-        graded surface and facing along the run away from the tunnel.
+        portal, "length": m}], every tunnel a slope passes through, each portal at the run's vertex beside it at the
+        level of the platform it stands on and facing along the run away from the tunnel, along that platform.
     """
     g = derived.graph
     kinds = g.edge_kind
@@ -533,7 +547,7 @@ def _ground(
 
 
 def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rules) -> list[dict[str, object]]:
-    """The graded surface of every surface lift's track, then of every slope and every station's platform and notch.
+    """The graded surface of every surface lift's track, of every slope and portal platform, then of every station.
 
     A track is graded first, so every slope that crosses it overrides it. Every slope lies on loaded terrain, so a
     slope vertex on unknown terrain is a broken contract.
@@ -549,22 +563,22 @@ def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rule
         ).items()
     ]
     levels = platform_levels(model=model, derived=derived)
+    nodes = portal_nodes(model=model, tunnels={sid: info.tunnels for sid, info in derived.slopes.items()}, rules=rules)
     for sid, slope in model.slopes.items():
         known = bool(np.all(np.isfinite(elevation(window=window, lon=slope.coords[:, 0], lat=slope.coords[:, 1]))))
         if not known:
             msg = f"the terrain under slope {sid} is not loaded"
             raise ContractError(msg)
         elif known:
-            pieces.extend(
-                _piece(kind="slope", piece_id=sid, rows=rows)
-                for rows in slope_rows(
-                    slope=slope,
-                    half=derived.slopes[sid].width / HALVES,
-                    levels=levels,
-                    under=under_rock(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules),
-                    on=(window, step),
-                )
+            graded = slope_rows(
+                slope=slope,
+                half=derived.slopes[sid].width / HALVES,
+                levels=levels,
+                rock=rock_of(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules, nodes=nodes),
+                on=(window, step),
             )
+            pieces.extend(_piece(kind="slope", piece_id=sid, rows=rows) for rows in graded.belts)
+            pieces.extend(_piece(kind="portal_platform", piece_id=sid, rows=rows) for rows in graded.portals)
         else:
             assert_never(known)
     for lift_id, info in derived.lifts.items():
@@ -758,38 +772,31 @@ def _tunnels(*, model: Model, derived: Derived, rules: Rules) -> list[dict[str, 
     Each entry also holds the tunnel's length. Regression: the portals stood at the tunnel's mapped ends, facing along
     its axis, so a guest passing through came out on the run's line but skied straight on off its belt where the run
     turns; it now arrives on the first vertex of the run's graded surface past the portal, facing down the run, or up
-    it at the entry.
+    it at the entry. Each portal stands at the level of its platform, the run's height there flush with its stations.
     """
+    levels = platform_levels(model=model, derived=derived)
     out: list[dict[str, object]] = []
     for sid, info in derived.slopes.items():
         slope = model.slopes[sid]
-        xy = frame_for(lonlat=slope.coords[:, :2]).xy_of(lonlat=slope.coords[:, :2])
-        for t in info.tunnels:
-            inside = np.flatnonzero(under_rock(slope=slope, tunnels=(t,), rules=rules))
-            entry, beyond = max(int(inside[0]) - 1, 0), min(int(inside[-1]) + 1, len(xy) - 1)
-            out.append(
-                {
-                    "slope": sid,
-                    "portals": ll(a=slope.coords[[entry, beyond]]),
-                    "headings": [_away(xy=xy, at=entry, step=-1), _away(xy=xy, at=beyond, step=1)],
-                    "length": round(t.length),
-                }
+        line = flush_line(slope=slope, levels=levels)
+        xy = frame_for(lonlat=line[:, :2]).xy_of(lonlat=line[:, :2])
+        out.extend(
+            {
+                "slope": sid,
+                "portals": ll(a=line[[portal.vertex for portal in pair]]),
+                "headings": [_away(xy=xy, portal=portal) for portal in pair],
+                "length": round(t.length),
+            }
+            for t, pair in zip(
+                info.tunnels, tunnel_portals(slope=slope, tunnels=info.tunnels, rules=rules), strict=True
             )
+        )
     return out
 
 
-def _away(*, xy: F64, at: int, step: int) -> float:
-    """The heading along a line from one of its vertices on, one vertex either way, degrees.
-
-    At the line's end it is the heading of its last segment out of it.
-    """
-    ahead = 0 <= at + step < len(xy)
-    if ahead:
-        return round(math.degrees(_heading(xy=xy[[at, at + step]])), 1)
-    elif not ahead:
-        return round(math.degrees(_heading(xy=xy[[at - step, at]])), 1)
-    else:
-        assert_never(ahead)
+def _away(*, xy: F64, portal: Portal) -> float:
+    """The heading out of a tunnel at its portal along the line's segment out of it, the platform's axis, degrees."""
+    return round(math.degrees(_heading(xy=xy[list(outward(n=len(xy), portal=portal))])), 1)
 
 
 def _markers(*, model: Model, derived: Derived, rules: Rules) -> dict[str, dict[str, list[list[float]]]]:

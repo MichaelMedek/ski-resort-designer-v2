@@ -295,13 +295,14 @@ const SUN_RAY = Object.freeze([
   -Math.sin(SUN.elevationDeg * RAD_PER_DEG),
 ]);
 const SUN_TOWARDS = Object.freeze(SUN_RAY.map((value) => -value));
-// CHOICE rendering: every object casts its silhouette along the sun's rays onto the snow's plane, sampled this far either side and lying this far above it, m, darkening the lit snow by this share of the way to the shade, fading to none as its caster stands this high above the snow, and cast within this distance of the guest, m.
+// CHOICE rendering: every object casts its silhouette along the sun's rays onto the snow's plane, sampled this far either side and lying this far above it, m, darkening the lit snow by this share of the way to the shade, fading to none as its caster stands this high above the snow, and cast within this distance of the guest, m, onto snow the rays meet at least at this angle, degrees, so a silhouette stretches at most a few times its length on level snow.
 const SHADOW = Object.freeze({
   upM: 0.03,
   probeM: 1,
   strength: 0.85,
   fadeM: 25,
   nearM: 400,
+  grazeDeg: 10,
 });
 // CHOICE rendering: the materials of the scene's meshes under the sun: most take the sky's light fully and the sun's by the angle it falls on them, with a faint highlight; the signposts take the sun only half and no highlight, plain boards whose letters read on either side; the snow's marks and shadows lie unlit in their own colours.
 const LIGHTING = Object.freeze({
@@ -838,19 +839,16 @@ function wheelParts(map, stations) {
 }
 
 /**
- * Every tunnel's two portals on the terrain as drawn, each facing out of its tunnel.
- * @param {MapLibreMap} map - the map
+ * Every tunnel's two portals, each standing on its level platform at the planner's level, facing out of its tunnel along it.
  * @param {readonly import("./protocol.mjs").SkiTunnel[]} tunnels - the tunnels
  * @returns {Part[]} the parts
  */
-function portalParts(map, tunnels) {
+function portalParts(tunnels) {
   return [
     {
       id: "ski-portals",
       mesh: PORTAL_MESH,
-      placed: tunnels.flatMap((tunnel) =>
-        tunnel.portals.map((at, k) => standingAt([at[0], at[1], snowAt(map, at)], itemAt(tunnel.headings, k))),
-      ),
+      placed: tunnels.flatMap((tunnel) => tunnel.portals.map((at, k) => standingAt(at, itemAt(tunnel.headings, k)))),
       casts: true,
     },
   ];
@@ -1854,21 +1852,70 @@ function sunHit(map, middle) {
 }
 
 /**
- * A caster's silhouette laid along the sun's rays onto the plane of the snow where the ray through its middle meets it: the matrix turns its mesh to its heading, scales it and projects every point along the rays onto that plane, just above it, column by column as deck takes a model matrix.
+ * The gentler of the snow's two one-sided slopes along an axis at a point, none where they fall opposite ways: a step, a bank's face or a cliff beside the point never tilts the plane of the snow it stands on (the minmod limiter).
+ * @param {number} before - the slope from the point behind it, m per m
+ * @param {number} after - the slope to the point ahead of it, m per m
+ * @returns {number} the slope, m per m
+ */
+const gentler = (before, after) => {
+  const isOneWay = before * after > 0;
+  if (isOneWay) {
+    return Math.sign(before) * Math.min(Math.abs(before), Math.abs(after));
+  } else if (!isOneWay) {
+    return 0;
+  } else {
+    throw unreachable(isOneWay);
+  }
+};
+
+/**
+ * The upward normal of the snow's plane at a point, from its height there and at a probe's distance either side east and north, each slope the gentler of its two one-sided ones. Regression: the central difference across the step at a platform's edge, a bank's face or a cliff tilted the plane a silhouette lies on almost upright, so the sun's rays met it edge on and laid the silhouette out as a pane hanging in the air.
+ * @param {{at: number, east: [number, number], north: [number, number]}} heights - the snow's height at the point, a probe west and east of it, and a probe south and north of it, m
+ * @param {number} probe - the probe's distance, m
+ * @returns {[number, number, number]} the normal, east, north and up, its up component 1
+ */
+export const snowNormal = ({ at, east, north }, probe) => [
+  -gentler((at - east[0]) / probe, (east[1] - at) / probe),
+  -gentler((at - north[0]) / probe, (north[1] - at) / probe),
+  1,
+];
+
+/**
+ * Whether the sun's rays meet a plane of the snow steeply enough for a silhouette to lie on it: snow they graze or never reach lies in its own shade, and a silhouette laid along the rays onto its plane would stretch without bound far off the snow.
+ * @param {readonly number[]} normal - the plane's upward normal, east, north and up
+ * @returns {boolean} true where the rays meet it at least at the graze angle
+ */
+export const isSunlit = (normal) =>
+  -dot(normal, SUN_RAY) >= Math.sin(SHADOW.grazeDeg * RAD_PER_DEG) * Math.hypot(...normal);
+
+/**
+ * A caster's silhouette laid along the sun's rays onto the plane of the snow where the ray through its middle meets it: the matrix turns its mesh to its heading, scales it and projects every point along the rays onto that plane, just above it, column by column as deck takes a model matrix; none where the sun's rays meet that plane too flatly for a silhouette to lie on it.
  * @param {MapLibreMap} map - the map
  * @param {Placed} caster - the caster
- * @returns {number[]} the matrix
+ * @returns {number[][]} its matrix, none on snow the sun's rays graze or never reach
  */
-function castMatrix(map, { at, heading, pitch, scale, middle }) {
-  const hit = sunHit(map, [at[0], at[1], at[2] + middle]);
+function castMatrices(map, caster) {
+  const hit = sunHit(map, [caster.at[0], caster.at[1], caster.at[2] + caster.middle]);
   const probe = (/** @type {number} */ east, /** @type {number} */ north) =>
     snowAt(map, moved(hit, { east, north, up: 0 }));
-  const step = 2 * SHADOW.probeM;
-  const normal = [
-    (probe(-SHADOW.probeM, 0) - probe(SHADOW.probeM, 0)) / step,
-    (probe(0, -SHADOW.probeM) - probe(0, SHADOW.probeM)) / step,
-    1,
-  ];
+  const normal = snowNormal(
+    {
+      at: hit[2],
+      east: [probe(-SHADOW.probeM, 0), probe(SHADOW.probeM, 0)],
+      north: [probe(0, -SHADOW.probeM), probe(0, SHADOW.probeM)],
+    },
+    SHADOW.probeM,
+  );
+  return [normal].filter((plane) => isSunlit(plane)).map((plane) => castMatrix(caster, { hit, normal: plane }));
+}
+
+/**
+ * The matrix of a caster's silhouette laid along the sun's rays onto a plane of the snow the rays meet from above.
+ * @param {Placed} caster - the caster
+ * @param {{hit: LonLatZ, normal: readonly number[]}} snow - a point of the plane and its upward normal
+ * @returns {number[]} the matrix
+ */
+function castMatrix({ at, heading, pitch, scale }, { hit, normal }) {
   const plane = dot(normal, [...metresBetween(at, hit), hit[2] - at[2]]) + SHADOW.upM * Math.hypot(...normal);
   const towardsSun = dot(normal, SUN_RAY);
   const laid = (/** @type {number[]} */ column) => plus(column, SUN_RAY, -dot(normal, column) / towardsSun);
@@ -1933,29 +1980,23 @@ function castLayer(id, mesh, casts) {
 }
 
 /**
- * A standing caster's silhouette, in the shade of a shadow on the snow.
+ * A standing caster's silhouette, in the shade of a shadow on the snow; none on snow the sun's rays graze or never reach.
  * @param {MapLibreMap} map - the map
  * @param {Placed} caster - the caster
- * @returns {Cast} the silhouette
+ * @returns {Cast[]} the silhouette, none or one
  */
-const standing = (map, caster) => ({
-  at: caster.at,
-  matrix: castMatrix(map, caster),
-  shade: shadeAt(0),
-});
+const standing = (map, caster) =>
+  castMatrices(map, caster).map((matrix) => ({ at: caster.at, matrix, shade: shadeAt(0) }));
 
 /**
- * A caster hanging over the snow and its shade, which fades as its middle hangs higher above the snow under it.
+ * A caster hanging over the snow and its shade, which fades as its middle hangs higher above the snow under it; none on snow the sun's rays graze or never reach.
  * @param {MapLibreMap} map - the map
  * @param {Placed} caster - the caster
- * @returns {Cast} its silhouette
+ * @returns {Cast[]} its silhouette, none or one
  */
 function hanging(map, caster) {
-  return {
-    at: caster.at,
-    matrix: castMatrix(map, caster),
-    shade: shadeAt(caster.at[2] + caster.middle - snowAt(map, caster.at)),
-  };
+  const shade = shadeAt(caster.at[2] + caster.middle - snowAt(map, caster.at));
+  return castMatrices(map, caster).map((matrix) => ({ at: caster.at, matrix, shade }));
 }
 
 /**
@@ -1966,7 +2007,7 @@ function hanging(map, caster) {
  */
 function signLayers(map, { key, post }) {
   return [
-    castLayer(`ski-cast-sign-${key}`, post.mesh, [standing(map, standingAt(post.foot, post.heading))]),
+    castLayer(`ski-cast-sign-${key}`, post.mesh, standing(map, standingAt(post.foot, post.heading))),
     new deck.SimpleMeshLayer({
       id: `ski-sign-${key}`,
       data: [post],
@@ -2083,7 +2124,7 @@ function carrierCasts(map, { where, groups }) {
       mesh,
       carriers
         .filter((carrier) => isNear(carrier))
-        .map((carrier) =>
+        .flatMap((carrier) =>
           hanging(map, {
             ...standingAt(carrier.at, carrier.heading),
             middle: lookOf(carrier.type).frame.middle,
@@ -2231,7 +2272,7 @@ function standingCastLayers(map, { at: here, parts }) {
       castLayer(
         `ski-cast-${part.id}`,
         part.mesh,
-        part.placed.filter((p) => distanceBetween(here, p.at) <= SHADOW.nearM).map((p) => standing(map, p)),
+        part.placed.filter((p) => distanceBetween(here, p.at) <= SHADOW.nearM).flatMap((p) => standing(map, p)),
       ),
     );
 }
@@ -2246,7 +2287,7 @@ function guestCasts(map, { where, chair, figure }) {
   const shown = [where].filter((point) => point !== null);
   const upright = shown
     .filter(() => chair.length === 0)
-    .map((p) =>
+    .flatMap((p) =>
       hanging(map, {
         ...standingAt(p.at, p.heading),
         scale: figure.scale,
@@ -2254,8 +2295,8 @@ function guestCasts(map, { where, chair, figure }) {
       }),
     );
   const onChair = shown.filter(() => chair.length > 0);
-  const sitting = onChair.map((p) => hanging(map, standingAt(p.at, p.heading)));
-  const lowered = onChair.map((p) =>
+  const sitting = onChair.flatMap((p) => hanging(map, standingAt(p.at, p.heading)));
+  const lowered = onChair.flatMap((p) =>
     hanging(map, {
       ...standingAt([p.at[0], p.at[1], p.at[2] - SEAT_M], p.heading),
       middle: SEAT_M,
@@ -3040,7 +3081,7 @@ export const createSkier = (map, { setLayers, onChange, freePadding, grade: grad
         ...towerParts(map, sim.pylons, sim.ribbons),
         ...housingParts(map, sim.stations),
         ...wheelParts(map, sim.stations),
-        ...portalParts(map, present(sim.signs, "the ski signs").tunnels),
+        ...portalParts(present(sim.signs, "the ski signs").tunnels),
         ...halls.opaque,
       ];
       sim.grounded = sim.groundParts.map((part) => partLayer(part));

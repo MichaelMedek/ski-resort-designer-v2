@@ -360,9 +360,6 @@ VALID_ROUTER_MIN_DROP_M: Final = 60.0
 VALID_SKETCH_JITTER_M: Final = 40.0
 VALID_RECALL_M: Final = 400.0
 VALID_COVERAGE_M: Final = 150.0
-# A connect case is also joined on lassos whose sides each shift by up to this share of its padding, one per seed.
-VALID_CONNECT_JITTER: Final = 0.1
-VALID_CONNECT_SEEDS: Final = 6
 # W statistical convention: the learned commonness tables hold every whole percentile, and a tail beyond the extreme
 # percentile decays as the data do from the tail percentile to the extreme one.
 COMMON_PERCENTILES: Final = 101

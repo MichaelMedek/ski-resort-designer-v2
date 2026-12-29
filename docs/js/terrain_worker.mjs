@@ -89,11 +89,11 @@ const RGBA = 4;
 const GREEN = 1;
 const BLUE = 2;
 const ALPHA = 3;
-// A graded point is lon, lat and z, a row holds four points, and a piece at least its two end rows and two vertex rows; a piece is a surface lift's track, a slope, a station's platform or the notch under a rope.
+// A graded point is lon, lat and z, a row holds four points, and a piece at least its two end rows and two vertex rows; a piece is a surface lift's track, a slope, a tunnel portal's or a station's platform or the notch under a rope.
 const GRADE_POINT_LENGTH = 3;
 const GRADE_ROW_POINTS = 4;
 const GRADE_LEAST_ROWS = 4;
-const GRADE_KINDS = Object.freeze(["track", "slope", "bottom_platform", "top_platform", "notch"]);
+const GRADE_KINDS = Object.freeze(["track", "slope", "portal_platform", "bottom_platform", "top_platform", "notch"]);
 // A lane's point is lon and lat, and its line holds its two stations at least.
 const LANE_POINT_LENGTH = 2;
 const LANE_LEAST_POINTS = 2;

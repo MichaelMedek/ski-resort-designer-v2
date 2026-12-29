@@ -246,8 +246,8 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {{tile: Tile, margin: number, side: number, samples: number, passes: number}} GradeGrid
  */
 /**
- * A piece of the planner's earthwork as ski_signs sends it: a surface lift's track, a slope, a bottom or top station's platform or the notch under a rope leaving a station, and its graded rows, the first and last its end banks.
- * @typedef {{kind: "track" | "slope" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
+ * A piece of the planner's earthwork as ski_signs sends it: a surface lift's track, a slope, the level platform before a tunnel portal, a bottom or top station's platform or the notch under a rope leaving a station, and its graded rows, the first and last its end banks.
+ * @typedef {{kind: "track" | "slope" | "portal_platform" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
  */
 /**
  * A piece ready for painting: its layer (the surface lifts' tracks first, then the slopes and notches over them, then the bottom and the top platforms over those), whether its belt fills up to itself where the terrain lies below (a notch only digs), its rows and the box of all its points.
@@ -261,9 +261,17 @@ const SIDE_BANKS = Object.freeze([
  * A point of a graded row in a tile's pixels, with its height and its rise above its row's belt level: positive on a cut bank's face, negative on a fill bank's, 0 on the belt.
  * @typedef {readonly [number, number, number, number]} PixelPoint
  */
+/**
+ * A quad between two neighbouring graded rows in a tile's pixels, its corners in order round it.
+ * @typedef {readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint]} Quad
+ */
+/**
+ * The places along a line of a grid from the first and below the second.
+ * @typedef {readonly [number, number]} Span
+ */
 
 /**
- * A piece's layer and whether its belt fills: a track's, a slope's and a platform's do, the notch under a rope only digs; the slopes and notches lie over the tracks, the platforms over them.
+ * A piece's layer and whether its belt fills: a track's, a slope's and a platform's do, the notch under a rope only digs; the slopes and notches lie over the tracks, the platforms over them, a tunnel portal's with the bottom stations'.
  * @param {GradedPiece["kind"]} kind - the piece's kind
  * @returns {{layer: Grading["layer"], fills: boolean}} its layer and fill
  */
@@ -278,6 +286,7 @@ const layerOf = (kind) => {
     case "notch": {
       return { layer: "earth", fills: false };
     }
+    case "portal_platform":
     case "bottom_platform": {
       return { layer: "bottom", fills: true };
     }
@@ -390,7 +399,7 @@ const eachInside = (side, [a, b, c], visit) => {
 /**
  * Visit every pixel of a grid inside a quad, as its two triangles.
  * @param {number} side - the grid's side, px
- * @param {readonly [PixelPoint, PixelPoint, PixelPoint, PixelPoint]} quad - its corners in order round it
+ * @param {Quad} quad - the quad
  * @param {(pixel: number, height: number, rise: number) => void} visit - called per pixel inside
  */
 const eachInQuad = (side, [p, q, r, s], visit) => {
@@ -458,28 +467,38 @@ const bankPainter = (field, fills) => (pixel, height, rise) => {
 };
 
 /**
+ * Visit every quad between two neighbouring rows of a piece in the tile's pixels, its corners in order round it, and whether it is a belt between two vertex rows or a bank or end bank.
+ * @param {readonly (readonly GradePoint[])[]} rows - the piece's rows
+ * @param {(point: GradePoint, level: number) => PixelPoint} toPixel - a point in the tile's pixels with its rise above a belt level
+ * @param {(quad: Quad, isBelt: boolean) => void} visit - called per quad
+ */
+const eachQuad = (rows, toPixel, visit) => {
+  const pixels = rows.map((row, k) => row.map((point) => toPixel(point, rowLevel(rows, k))));
+  for (const [pair, row] of pixels.slice(0, -1).entries()) {
+    const next = itemAt(pixels, pair + 1);
+    const isEnd = pair === 0 || pair === pixels.length - 2;
+    for (const k of QUADS) {
+      visit([itemAt(row, k), itemAt(row, k + 1), itemAt(next, k + 1), itemAt(next, k)], k === BELT_QUAD && !isEnd);
+    }
+  }
+};
+
+/**
  * Paint every quad of a piece into the tile's field: the belt between two vertex rows with its own painter, and its banks and end banks.
  * @param {GradeField} field - the tile's field
  * @param {Grading} piece - the piece
  * @param {{toPixel: (point: GradePoint, level: number) => PixelPoint, belt: (pixel: number, height: number) => void}} paint - a point in the tile's pixels with its rise above a belt level, and the belt's painter
  */
 const paintPiece = (field, { fills, rows }, { toPixel, belt }) => {
-  const pixels = rows.map((row, k) => row.map((point) => toPixel(point, rowLevel(rows, k))));
-  for (const [pair, row] of pixels.slice(0, -1).entries()) {
-    const next = itemAt(pixels, pair + 1);
-    const isEnd = pair === 0 || pair === pixels.length - 2;
-    for (const k of QUADS) {
-      const quad = /** @type {const} */ ([itemAt(row, k), itemAt(row, k + 1), itemAt(next, k + 1), itemAt(next, k)]);
-      const isBelt = k === BELT_QUAD && !isEnd;
-      if (isBelt) {
-        eachInQuad(field.side, quad, belt);
-      } else if (!isBelt) {
-        eachInQuad(field.side, quad, bankPainter(field, fills));
-      } else {
-        throw unreachable(isBelt);
-      }
+  eachQuad(rows, toPixel, (quad, isBelt) => {
+    if (isBelt) {
+      eachInQuad(field.side, quad, belt);
+    } else if (!isBelt) {
+      eachInQuad(field.side, quad, bankPainter(field, fills));
+    } else {
+      throw unreachable(isBelt);
     }
-  }
+  });
 };
 
 /**
@@ -758,15 +777,109 @@ const smoothed = (surface, grid) => {
 };
 
 /**
- * The tile's own pixels of the graded grid round it.
- * @param {Float64Array} heights - the grid's heights
- * @param {GradeGrid} grid - the grid
- * @returns {Float64Array} the tile's heights
+ * The lowest and the highest of a range per pixel within a radius round each place along lines of a grid, at the places a window keeps (van Herk 1992; Gil and Werman 1993): along a line each block as wide as the window holds the running lowest and highest from its start and from its end, and the window round a place spans the end of one block and the start of the next, or, clipped by the grid's edge, more of its block, so it is never narrower.
+ * @param {{low: Float64Array, high: Float64Array}} range - the lowest and the highest per pixel of the grid, none NaN
+ * @param {{side: number, radius: number, lines: Span, keep: Span}} window - the grid's side, the window's radius, the lines it runs along and the places along them it keeps, each from and below to
+ * @param {(line: number, k: number) => number} at - the pixel at place k along a line
+ * @returns {{low: Float64Array, high: Float64Array}} the window's lowest and highest at every pixel kept, per pixel of the grid
  */
-const tileOf = (heights, { margin, side }) =>
-  Float64Array.from({ length: TILE_SAMPLES }, (_unused, pixel) =>
-    numberAt(heights, (Math.floor(pixel / TILE_PX) + margin) * side + (pixel % TILE_PX) + margin),
+const alongLines = ({ low, high }, { side, radius, lines, keep }, at) => {
+  const width = 2 * radius + 1;
+  const out = { low: new Float64Array(low.length), high: new Float64Array(high.length) };
+  const start = { low: new Float64Array(side), high: new Float64Array(side) };
+  const end = { low: new Float64Array(side), high: new Float64Array(side) };
+  for (let line = lines[0]; line < lines[1]; line += 1) {
+    for (let block = 0; block < side; block += width) {
+      const last = Math.min(block + width, side) - 1;
+      let [lowest, highest] = [Infinity, -Infinity];
+      for (let k = block; k <= last; k += 1) {
+        lowest = Math.min(lowest, numberAt(low, at(line, k)));
+        highest = Math.max(highest, numberAt(high, at(line, k)));
+        start.low[k] = lowest;
+        start.high[k] = highest;
+      }
+      [lowest, highest] = [Infinity, -Infinity];
+      for (let k = last; k >= block; k -= 1) {
+        lowest = Math.min(lowest, numberAt(low, at(line, k)));
+        highest = Math.max(highest, numberAt(high, at(line, k)));
+        end.low[k] = lowest;
+        end.high[k] = highest;
+      }
+    }
+    for (let k = keep[0]; k < keep[1]; k += 1) {
+      const [from, to] = [Math.max(k - radius, 0), Math.min(k + radius, side - 1)];
+      out.low[at(line, k)] = Math.min(numberAt(end.low, from), numberAt(start.low, to));
+      out.high[at(line, k)] = Math.max(numberAt(end.high, from), numberAt(start.high, to));
+    }
+  }
+  return out;
+};
+
+/**
+ * The guard over the finished ground of a tile, whatever produced it: every height held between the lowest and the highest height the terrain and the earthwork reaching its pixel were built with, so no spike, wall or trench the earthwork does not hold is ever drawn and a pixel no earthwork reaches shows the terrain. A quad of graded rows reaches the pixels it holds with the height its plane gives there; on the groomed area, which the final smoothing moves, the earthwork within the smoothing's reach, the grid's margin, reaches a pixel too, as the smoothing carries a height that far as a mean of heights and never beyond their range. So every height the grading paints lies in its range, and the guard flattens only what lies beyond.
+ * @param {Float64Array} heights - the finished surface per pixel of the tile's grid
+ * @param {Float64Array} terrain - the terrain per pixel of the grid, NaN without data
+ * @param {readonly Grading[]} pieces - the earthwork reaching the grid
+ * @param {Tile} tile - the tile
+ * @returns {Float64Array} the guarded surface per pixel of the tile, NaN without data
+ */
+export const guarded = (heights, terrain, pieces, tile) => {
+  const grid = gridOf(tile);
+  const { side, margin } = grid;
+  const built = { low: new Float64Array(grid.samples), high: new Float64Array(grid.samples) };
+  for (const [pixel, height] of terrain.entries()) {
+    const isKnown = !Number.isNaN(height);
+    if (isKnown) {
+      built.low[pixel] = height;
+      built.high[pixel] = height;
+    } else if (!isKnown) {
+      built.low[pixel] = Infinity;
+      built.high[pixel] = -Infinity;
+    } else {
+      throw unreachable(isKnown);
+    }
+  }
+  const groomed = new Uint8Array(grid.samples);
+  for (const { layer, fills, rows } of pieces) {
+    const isSlope = layer === "earth" && fills;
+    eachQuad(
+      rows,
+      (point, level) => pixelOf(grid, point, level),
+      (quad, isBelt) => {
+        const grooms = Number(isSlope && isBelt);
+        eachInQuad(side, quad, (pixel, height) => {
+          built.low[pixel] = Math.min(numberAt(built.low, pixel), height);
+          built.high[pixel] = Math.max(numberAt(built.high, pixel), height);
+          groomed[pixel] = Math.max(numberAt(groomed, pixel), grooms);
+        });
+      },
+    );
+  }
+  // The tile's own pixels lie a margin inside the grid, so a window of the margin's radius round them is never clipped.
+  const tilePlaces = /** @type {const} */ ([margin, margin + TILE_PX]);
+  const across = alongLines(
+    built,
+    { side, radius: margin, lines: [0, side], keep: tilePlaces },
+    (line, k) => line * side + k,
   );
+  const reached = alongLines(
+    across,
+    { side, radius: margin, lines: tilePlaces, keep: tilePlaces },
+    (line, k) => k * side + line,
+  );
+  return Float64Array.from({ length: TILE_SAMPLES }, (_unused, tilePixel) => {
+    const pixel = (Math.floor(tilePixel / TILE_PX) + margin) * side + (tilePixel % TILE_PX) + margin;
+    const isGroomed = numberAt(groomed, pixel) === 1;
+    const height = numberAt(heights, pixel);
+    if (isGroomed) {
+      return Math.min(Math.max(height, numberAt(reached.low, pixel)), numberAt(reached.high, pixel));
+    } else if (!isGroomed) {
+      return Math.min(Math.max(height, numberAt(built.low, pixel)), numberAt(built.high, pixel));
+    } else {
+      throw unreachable(isGroomed);
+    }
+  });
+};
 
 /**
  * The bounds of a tile widened by a margin of its pixels.
@@ -799,8 +912,9 @@ export const gradedBounds = (tile) => boundsOf(tile, smoothingAt(tile.z).margin)
  * The graded terrain of a tile: the natural terrain where no earthwork lies, else the planner's graded rows painted on it in three passes, then smoothed over the groomed area as a whole.
  * First every surface lift's track lies on the terrain as a belt of its own, its banks running out to the terrain, so its riders are towed up on groomed snow.
  * Then the slopes and notches carve that surface, overriding every track they reach: where they overlap the surface is min(lowest cut, max(terrain, highest fill)), a cut bank carrying on beyond its toe over other earthwork's fill, so the surface is continuous and the lower belt of two prevails.
- * Then the station platforms lie over that surface and take priority: each belt stands at its own level whatever a slope made of it, its banks run out to the carved surface, each a cut or a fill as the planner built it, so a cut bank never fills the notch its station's rope leaves through, a top platform prevails over a bottom one, two top platforms at the highest of their levels and two bottom platforms at the lowest.
- * Last the final smoothing pass relaxes every slope's belt together, the platforms holding it, and only the surface it leaves carries the skier, the signs and the piste markers.
+ * Then the station platforms and the tunnel portals' platforms lie over that surface and take priority: each belt stands at its own level whatever a slope made of it, its banks run out to the carved surface, each a cut or a fill as the planner built it, so a cut bank never fills the notch its station's rope leaves through, a top platform prevails over a bottom one or a portal's, two top platforms at the highest of their levels and two bottom or portal platforms at the lowest.
+ * Then the final smoothing pass relaxes every slope's belt together, the platforms holding it.
+ * Last the guard holds every height within the heights the terrain and the earthwork reaching it were built with, and only the surface it leaves carries the skier, the signs and the piste markers.
  * @param {Tile} tile - the tile
  * @param {(lon: number, lat: number) => number} heightAt - the window's elevation, NaN without data
  * @param {readonly Grading[]} pieces - the planner's earthwork
@@ -854,7 +968,8 @@ export const gradedHeights = (tile, heightAt, pieces) => {
       throw new Error("unreachable: a pixel lies on a platform or not");
     }
   });
-  return tileOf(smoothed(surface, { roles: smoothRoles(carved, belts, platforms), side, passes: grid.passes }), grid);
+  const smooth = smoothed(surface, { roles: smoothRoles(carved, belts, platforms), side, passes: grid.passes });
+  return guarded(smooth, terrain, near, tile);
 };
 
 // --- the range of a coarse tile -------------------------------------------------------------------------------------

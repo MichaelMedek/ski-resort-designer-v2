@@ -1,20 +1,23 @@
 # Copyright (c) 2026 Michael Medek
-"""The graded rows of every surface lift's track, slope and station platform: what the ski view draws, cables clear.
+"""The graded rows of every surface lift's track, slope and platform: what the ski view draws and cables clear.
 
 A slope lies level across its line, flush with the station platforms at its nodes, and graded on every stretch on the
-surface, a tunnel taking none; a platform lies level at its station's level under its plan. The notch under a rope
-only digs, so it is no part of the ground a cable must clear.
+surface, a tunnel taking none; a platform lies level at its station's level under its plan, and before every tunnel
+portal at the portal's height, where the run reaches it. The notch under a rope only digs, so it is no part of the
+ground a cable must clear.
 """
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
 
 from skicore.constants import STATION_PLAN
 from skicore.earthwork import graded_rows
-from skicore.geo import F64, frame_for
+from skicore.geo import F64, TINY, frame_for
 from skicore.kinds import LiftType
 from skicore.lifts import LiftGeometry
 from skicore.loading import same_object_tol
@@ -23,6 +26,7 @@ from skicore.rules import Rules
 from skicore.stations import station_axis
 from skicore.terrain import DemWindow, elevation
 from skicore.tunnels import Tunnel, inside_tunnels
+from skicore.width import HALVES
 
 
 def node_levels(*, model: Model, levels: Mapping[str, tuple[float, float]]) -> dict[tuple[str, bool], float]:
@@ -88,31 +92,221 @@ def surface_runs(*, under: NDArray[np.bool_]) -> list[tuple[int, int]]:
     return [(int(a), int(b)) for a, b in zip(first, last, strict=True) if b > a]
 
 
+class Portal(NamedTuple):
+    """A tunnel's portal on a slope's line: the vertex beside the tunnel's inside and the way out of the tunnel.
+
+    Attributes:
+        vertex: The slope's vertex at the portal.
+        way: The way along the line out of the tunnel: -1 back at its entry, +1 on at its exit.
+    """
+
+    vertex: int
+    way: int
+
+
+@dataclass(frozen=True)
+class Rock:
+    """Where a slope's line runs through the rock: inside its tunnels, at their portals, and at its ends.
+
+    Attributes:
+        under: Per vertex whether it lies inside one of the tunnels.
+        portals: The entry and the exit portal of each tunnel, in the order of the tunnels.
+        ends: Whether its first and its last vertex stand at a node where a tunnel's portal stands, its own or another
+            run's that meets it there.
+    """
+
+    under: NDArray[np.bool_]
+    portals: list[tuple[Portal, Portal]]
+    ends: tuple[bool, bool]
+
+
+def tunnel_portals(*, slope: Slope, tunnels: tuple[Tunnel, ...], rules: Rules) -> list[tuple[Portal, Portal]]:
+    """The entry and the exit portal on a slope's line of each tunnel it passes through: the vertices beside its inside.
+
+    Args:
+        slope: The slope.
+        tunnels: The tunnels its line passes through, each with a vertex inside.
+        rules: The learned rules, for the tolerance of one object.
+    """
+    last = len(slope.coords) - 1
+    portals: list[tuple[Portal, Portal]] = []
+    for t in tunnels:
+        inside = np.flatnonzero(under_rock(slope=slope, tunnels=(t,), rules=rules))
+        portals.append(
+            (
+                Portal(vertex=max(int(inside[0]) - 1, 0), way=-1),
+                Portal(vertex=min(int(inside[-1]) + 1, last), way=1),
+            )
+        )
+    return portals
+
+
+def portal_nodes(*, model: Model, tunnels: Mapping[str, tuple[Tunnel, ...]], rules: Rules) -> frozenset[str]:
+    """Every node of the design a tunnel's portal stands at, where other runs meet the tunnel's run at its portal.
+
+    Args:
+        model: The design.
+        tunnels: Every slope's tunnels its line passes through, by slope id.
+        rules: The learned rules, for the tolerance of one object.
+    """
+    return frozenset(
+        slope.nodes[slope.breaks.index(portal.vertex)]
+        for sid, slope in model.slopes.items()
+        for pair in tunnel_portals(slope=slope, tunnels=tunnels[sid], rules=rules)
+        for portal in pair
+        if portal.vertex in slope.breaks
+    )
+
+
+def rock_of(*, slope: Slope, tunnels: tuple[Tunnel, ...], rules: Rules, nodes: frozenset[str]) -> Rock:
+    """Where a slope's line runs through the tunnels it passes through, each tunnel's two portals, and its ends' rock.
+
+    Args:
+        slope: The slope.
+        tunnels: The tunnels its line passes through, each with a vertex inside.
+        rules: The learned rules, for the tolerance of one object.
+        nodes: Every node of the design a tunnel's portal stands at.
+    """
+    return Rock(
+        under=under_rock(slope=slope, tunnels=tunnels, rules=rules),
+        portals=tunnel_portals(slope=slope, tunnels=tunnels, rules=rules),
+        ends=(slope.nodes[0] in nodes, slope.nodes[-1] in nodes),
+    )
+
+
+def outward(*, n: int, portal: Portal) -> tuple[int, int]:
+    """The two vertices of a line of n vertices whose segment points out of a tunnel at its portal along the line.
+
+    From the portal to the next vertex on the way out, or from the vertex before it where the line ends at it.
+    """
+    onward = portal.vertex + portal.way
+    ahead = 0 <= onward < n
+    if ahead:
+        return portal.vertex, onward
+    elif not ahead:
+        return portal.vertex - portal.way, portal.vertex
+    else:
+        assert_never(ahead)
+
+
+@dataclass(frozen=True)
+class SlopeRows:
+    """The graded rows of a slope: of every stretch of it on the surface, and of the platform before every portal."""
+
+    belts: list[F64]
+    portals: list[F64]
+
+
 def slope_rows(
     *,
     slope: Slope,
     half: F64,
     levels: Mapping[tuple[str, bool], float],
-    under: NDArray[np.bool_],
+    rock: Rock,
     on: tuple[DemWindow, float],
-) -> list[F64]:
-    """The graded rows of every stretch of a slope on the surface: level across its line, flush with its platforms.
+) -> SlopeRows:
+    """The graded rows of every stretch of a slope on the surface and of every tunnel portal's level platform.
 
-    A tunnel's stretch runs through the rock and takes no earthwork.
+    A tunnel's stretch runs through the rock and takes no earthwork. A portal stands on a level platform before it,
+    and a stretch that comes out of a tunnel or goes into one there ends at the platform's front at the portal's
+    height; neither has a bank there, the platform running on from the stretch and the tunnel on under the ground, nor
+    has the slope at its own end where it meets a tunnel's run at that run's portal.
 
     Args:
         slope: The slope.
         half: Its half width at each vertex, m.
         levels: Every station platform's level by its node and whether it is a top station, m.
-        under: Per vertex whether it lies inside a tunnel.
+        rock: Where its line runs through the rock, and the portals.
         on: The loaded terrain and the distance between two samples of a bank, m.
     """
     line = flush_line(slope=slope, levels=levels)
+    xy = frame_for(lonlat=line[:, :2]).xy_of(lonlat=line[:, :2])
+    platforms = {
+        portal: _portal_line(line=line, xy=xy, half=half, portal=portal)
+        for pair in rock.portals
+        for portal in pair
+        if _on_surface(under=rock.under, portal=portal)
+    }
     window, step = on
-    return [
-        graded_rows(window=window, line=line[a : b + 1], half=half[a : b + 1], fills=True, step=step)
-        for a, b in surface_runs(under=under)
-    ]
+    belts: list[F64] = []
+    for a, b in surface_runs(under=rock.under):
+        ends = [(p, k) for p, k in ((Portal(vertex=a, way=1), 0), (Portal(vertex=b, way=-1), -1)) if p in platforms]
+        stretch = line[a : b + 1].copy()
+        for portal, k in ends:
+            stretch[k] = platforms[portal][1]
+        rows = graded_rows(window=window, line=stretch, half=half[a : b + 1], fills=True, step=step)
+        at_rock = (a == 0 and rock.ends[0], b == len(line) - 1 and rock.ends[1])
+        for k in {k for _portal, k in ends} | {k for k, end in zip((0, -1), at_rock, strict=True) if end}:
+            rows[k] = rows[_BELT_ROW[k]]
+        belts.append(rows)
+    return SlopeRows(
+        belts=belts,
+        portals=[_portal_rows(line=c, half=float(half[portal.vertex]), on=on) for portal, c in platforms.items()],
+    )
+
+
+# The row of a stretch's first and last vertex in its graded rows, by the index of its end bank's row there.
+_BELT_ROW: dict[int, int] = {0: 1, -1: -2}
+
+
+def _on_surface(*, under: NDArray[np.bool_], portal: Portal) -> bool:
+    """Whether a portal stands on the surface with no tunnel's rock along the line out of it: a platform's place.
+
+    A portal between two tunnels that share it, the run going from the one straight into the other, has none.
+    """
+    onward = portal.vertex + portal.way
+    return not bool(under[portal.vertex]) and not (0 <= onward < len(under) and bool(under[onward]))
+
+
+def _portal_line(*, line: F64, xy: F64, half: F64, portal: Portal) -> F64:
+    """The centre line of the level platform before a portal, (2, 3) lon, lat, z.
+
+    It runs from the portal out of the tunnel along the line's segment out of it, both ends at the portal's height. It
+    reaches the run's half width out, at most half the segment where the slope runs on out of the portal, so the
+    platforms at a segment's two ends never meet; where the slope ends at the portal it runs on along that segment.
+    """
+    a, b = outward(n=len(xy), portal=portal)
+    length = float(np.hypot(*(xy[b] - xy[a])))
+    runs_on = a == portal.vertex
+    if runs_on:
+        reach = min(float(half[portal.vertex]), length / HALVES)
+    elif not runs_on:
+        reach = float(half[portal.vertex])
+    else:
+        assert_never(runs_on)
+    at = line[portal.vertex]
+    front = at[:2] + reach * (line[b, :2] - line[a, :2]) / max(length, TINY)
+    return np.array([at, [*front, at[2]]])
+
+
+def _portal_rows(*, line: F64, half: float, on: tuple[DemWindow, float]) -> F64:
+    """The graded rows of a portal's platform, level as a station's, with no end bank behind the portal.
+
+    Behind its back edge at the portal the tunnel runs on under the ground, so no earthwork reaches over its line.
+
+    Args:
+        line: The platform's centre line from the portal to its front, (2, 3) lon, lat, z.
+        half: Its half width, the run's at the portal, m.
+        on: The loaded terrain and the distance between two samples of a bank, m.
+    """
+    rows = _level_rows(ends=line[:, :2], level=float(line[0, 2]), half=half, on=on)
+    rows[0] = rows[1]
+    return rows
+
+
+def _level_rows(*, ends: F64, level: float, half: float, on: tuple[DemWindow, float]) -> F64:
+    """The graded rows of a level platform, a station's or a portal's: a belt between two ends at one level.
+
+    Args:
+        ends: Its centre line's two ends, (2, 2) lon, lat.
+        level: Its level, m.
+        half: Its half width, m.
+        on: The loaded terrain and the distance between two samples of a bank, m.
+    """
+    window, step = on
+    return graded_rows(
+        window=window, line=np.column_stack((ends, np.full(2, level))), half=np.full(2, half), fills=True, step=step
+    )
 
 
 def platform_rows(*, geo: LiftGeometry, top: bool, level: float, on: tuple[DemWindow, float]) -> F64:
@@ -128,14 +322,7 @@ def platform_rows(*, geo: LiftGeometry, top: bool, level: float, on: tuple[DemWi
     frame = frame_for(lonlat=geo.cable[:, :2])
     station, d = station_axis(geo=geo, top=top, frame=frame)
     ends = frame.lonlat_of(xy=np.vstack((station - plan.back * d, station + plan.front * d)))
-    window, step = on
-    return graded_rows(
-        window=window,
-        line=np.column_stack((ends, np.full(2, level))),
-        half=np.full(2, plan.half),
-        fills=True,
-        step=step,
-    )
+    return _level_rows(ends=ends, level=level, half=plan.half, on=on)
 
 
 def track_rows(*, geo: LiftGeometry, on: tuple[DemWindow, float]) -> F64:

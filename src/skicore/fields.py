@@ -18,7 +18,6 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from skicore.constants import M2_PER_KM2, PERCENT, PLAN_ARRAY_BYTES
-from skicore.errors import ContractError
 from skicore.geo import F64, Arr, LocalFrame, ball_pairs, polygon_mask
 from skicore.kinds import RUN_CLASS_ORDER, RunClass
 from skicore.router import cross_penalty, grade_penalty
@@ -129,31 +128,32 @@ def lasso_fits(*, lasso_xy: F64, rules: Rules) -> bool:
 def plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Rules) -> PlanGrid:
     """The planning grid of a lasso with its skiing graphs, built once per lasso.
 
+    A lasso beyond the planning memory budget plans on no cell: Extend refuses it first, and Connect joins it by the
+    lifts a user could place alone, which need no cell.
+
     Args:
         window: The terrain window.
         frame: The local frame of the lasso.
         lasso_xy: Lasso vertices in the frame.
         rules: The planner rules.
-
-    Raises:
-        ContractError: The lasso does not fit the planning memory budget; both lasso tools refuse such a lasso first.
     """
-    fits = lasso_fits(lasso_xy=lasso_xy, rules=rules)
-    if not fits:
-        msg = "a lasso beyond the planning memory budget reached the planning grid"
-        raise ContractError(msg)
-    elif fits:
-        return _plan_grid(window=window, frame=frame, lasso_xy=lasso_xy, rules=rules)
-    else:
-        assert_never(fits)
-
-
-def _plan_grid(*, window: DemWindow, frame: LocalFrame, lasso_xy: F64, rules: Rules) -> PlanGrid:
-    """The planning grid of a lasso that fits the planning memory budget."""
     step = rules.calibration.grid_plan_m
     lo: F64 = np.minimum.reduce(lasso_xy, axis=0)
     hi: F64 = np.maximum.reduce(lasso_xy, axis=0)
-    terrain = grid(window=window, frame=frame, bbox_xy=(lo.item(0), lo.item(1), hi.item(0), hi.item(1)), step=step)
+    fits = lasso_fits(lasso_xy=lasso_xy, rules=rules)
+    if fits:
+        terrain = grid(window=window, frame=frame, bbox_xy=(lo.item(0), lo.item(1), hi.item(0), hi.item(1)), step=step)
+    elif not fits:
+        empty = np.empty((0, 0), dtype=np.float64)
+        terrain = TerrainGrid(x0=lo.item(0), y0=lo.item(1), step=step, z=empty, dzdx=empty, dzdy=empty)
+    else:
+        assert_never(fits)
+    return _plan_grid(terrain=terrain, lasso_xy=lasso_xy, rules=rules)
+
+
+def _plan_grid(*, terrain: TerrainGrid, lasso_xy: F64, rules: Rules) -> PlanGrid:
+    """The planning grid of a lasso on the terrain grid over its bounding box, or over none beyond the budget."""
+    step = terrain.step
     inside = _inside(terrain=terrain, lasso_xy=lasso_xy, step=step)
     cy, cx = np.nonzero(inside)
     index = np.full(terrain.shape, -1, dtype=np.intp)

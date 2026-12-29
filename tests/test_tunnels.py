@@ -1,16 +1,21 @@
 # Copyright (c) 2026 Michael Medek
 """Ski tunnels: found from the mapped line and the terrain alone, skied on their floor, never on a surface run."""
 
+import itertools
 import json
 from typing import assert_never
 
+import numpy as np
 import pytest
 from backtest import session_for
+from conftest import call
+from numpy.typing import NDArray
 from sets import ROOT, area, area_json, area_window, index, learning_set, validation_set
 
 from skicore.api import Session
 from skicore.areas import RealRun
-from skicore.geo import F64
+from skicore.geo import F64, LocalFrame, frame_for
+from skicore.grading import graded_triangles
 from skicore.kinds import RunClass
 from skicore.loading import mapped_uphill
 from skicore.rules import Rules
@@ -109,3 +114,87 @@ def test_soelden_ski_tunnel_is_a_blue_run_through_the_rock(rules_text: str) -> N
     tunnels = signs["tunnels"]
     assert isinstance(tunnels, list)
     assert [t["slope"] for t in tunnels] == [sid]
+
+
+# The rows carry heights to a centimetre and positions to about a centimetre; a point of a tunnel's line lies beyond
+# its portals farther than this from both, m.
+HEIGHT_TOL_M = 0.011
+PLAN_TOL_M = 0.05
+BEYOND_M = 1.0
+# The tunnel's line is sampled this often per segment for the earthwork over it.
+LINE_SAMPLES = 400
+
+
+def _apart(*, a: F64, b: F64) -> F64:
+    """The horizontal distance from every point of a to every point of b, (len(a), len(b)) m."""
+    d = a[:, None, :2] - b[None, :, :2]
+    return np.asarray(np.hypot(d[..., 0], d[..., 1]))
+
+
+def _middles(*, rows: F64, at: tuple[int, ...]) -> F64:
+    """The middle of a piece's belt at the given rows, between its two edges, lon, lat, z."""
+    return np.asarray((rows[list(at), 1] + rows[list(at), 2]) / 2)
+
+
+def _covered(*, rows: list[F64], points: F64, frame: LocalFrame) -> NDArray[np.bool_]:
+    """Per point in the frame, whether a triangle of the rows covers it in plan; one of no area covers nothing."""
+    tris = graded_triangles(rows=rows).reshape(-1, 3, 3)
+    xy = frame.xy_of(lonlat=tris[:, :, :2].reshape(-1, 2)).reshape(-1, 3, 2)
+    a, b, c = xy[:, 0], xy[:, 1], xy[:, 2]
+    area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    keep = np.abs(area2) > 0.0
+    a, b, c, area2 = a[keep], b[keep], c[keep], area2[keep]
+    p = points[:, None, :]
+    wb = ((p[..., 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (p[..., 1] - a[:, 1]) * (c[:, 0] - a[:, 0])) / area2
+    wc = ((b[:, 0] - a[:, 0]) * (p[..., 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (p[..., 0] - a[:, 0])) / area2
+    return np.asarray(((wb >= 0) & (wc >= 0) & (wb + wc <= 1)).any(axis=1))
+
+
+def _beyond_portals(*, line: F64, portals: F64) -> F64:
+    """The points of a tunnel's line, in a frame, farther than the tolerance from both its portals on the run."""
+    share = np.linspace(0.0, 1.0, LINE_SAMPLES)[:, None]
+    points = np.concatenate([a + share * (b - a) for a, b in itertools.pairwise(line)])
+    return np.asarray(points[_apart(a=points, b=portals).min(axis=1) > BEYOND_M])
+
+
+def _assert_run_reaches_its_platforms(*, belts: list[F64], platforms: list[F64], frame: LocalFrame) -> None:
+    """Where the run runs on out of a portal, it reaches the platform's front at the platform's level."""
+    fronts = np.vstack([_middles(rows=r, at=(-2,)) for r in platforms])
+    ends = np.vstack([_middles(rows=r, at=(1, -2)) for r in belts])
+    gaps = _apart(a=frame.xy_of(lonlat=fronts[:, :2]), b=frame.xy_of(lonlat=ends[:, :2]))
+    front, end = np.nonzero(gaps < PLAN_TOL_M)
+    assert front.size > 0
+    assert np.allclose(ends[end, 2], fronts[front, 2], atol=HEIGHT_TOL_M)
+
+
+def test_each_soelden_portal_stands_on_a_level_platform_and_no_earthwork_digs_over_the_tunnel(
+    rules_text: str,
+) -> None:
+    """Regression: a portal stood half buried in end banks that cut along the tunnel into the mountain.
+
+    They were its own run's and those of the runs meeting it at the entry portal's junction. Owner rule: each portal
+    stands on a level platform at its height, graded as a station's, the run reaching it there at that height, while
+    behind the portal the tunnel runs on under the ground: no earthwork reaches over the tunnel's line beyond it.
+    """
+    s = _soelden(rules_text=rules_text)
+    signs = call(session=s, method="ski_signs", args={"water": []}, buf=None)
+    (tunnel,) = signs["tunnels"].items
+    sid = tunnel["slope"].text
+    portals = tunnel["portals"].floats
+    every = signs["earthwork"].items
+    pieces = [p for p in every if p["id"].text == sid]
+    platforms = [p["rows"].floats for p in pieces if p["kind"].text == "portal_platform"]
+    belts = [p["rows"].floats for p in pieces if p["kind"].text == "slope"]
+    frame = frame_for(lonlat=portals[:, :2])
+    at = frame.xy_of(lonlat=portals[:, :2])
+    assert len(platforms) == len(portals)
+    for portal, xy, rows in zip(portals, at, platforms, strict=True):
+        # Level at the portal's height over its whole belt, its back edge's middle at the portal, no bank behind it.
+        assert np.allclose(rows[1:-1, 1:3, 2], portal[2], atol=HEIGHT_TOL_M)
+        back = frame.xy_of(lonlat=_middles(rows=rows, at=(1,))[:, :2])
+        assert _apart(a=back, b=xy[None]).item() < PLAN_TOL_M
+        assert np.allclose(rows[0], rows[1])
+    _assert_run_reaches_its_platforms(belts=belts, platforms=platforms, frame=frame)
+    (t,) = s.der().slopes[sid].tunnels
+    beyond = _beyond_portals(line=frame.xy_of(lonlat=t.line), portals=at)
+    assert not _covered(rows=[p["rows"].floats for p in every], points=beyond, frame=frame).any()

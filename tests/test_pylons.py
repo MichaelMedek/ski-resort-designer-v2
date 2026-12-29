@@ -445,8 +445,9 @@ def test_the_langeggbahn_chairs_clear_the_shown_snow_where_run_11s_fill_bank_lif
     """Owner rule: the cable clears the final shown surface; every pylon stands on it, its head as laid out.
 
     Regression (owner, Soelden): run 11 crosses a steep side slope beside the Langeggbahn's second tower, and its fill
-    bank lifted the shown snow about 9 m there, so the tower drew as a stub and the chairs ran under the snow. The
-    layout now stands on that bank and the chairs pass above it beyond the stations' boxes.
+    lifted the shown snow there, so the tower drew as a stub and the chairs ran under the snow. The layout now stands
+    on that fill and the chairs pass above it beyond the stations' boxes. Over the side slope, steeper than the norm
+    bank slope, the fill ends in a retaining wall at the belt's edge (owner rule), still metres above the terrain.
     """
     a = area(area_id=SOELDEN)
     win = area_window(boxes=(a.bbox,))
@@ -454,9 +455,9 @@ def test_the_langeggbahn_chairs_clear_the_shown_snow_where_run_11s_fill_bank_lif
     info = next(x for x in s.der().lifts.values() if x.name == "Langeggbahn")
     geo, sol = info.geo, info.geo.solution
     assert isinstance(sol, PylonSolution)
-    bank = np.linspace(230.0, 265.0, 36)
-    lon, lat = (np.interp(bank, geo.along, geo.cable[:, k]) for k in (0, 1))
-    assert float(np.min(_shown_bound(geo=geo, at=bank, window=win) - elevation(window=win, lon=lon, lat=lat))) > 5.0
+    fill = np.linspace(250.0, 270.0, 21)
+    lon, lat = (np.interp(fill, geo.along, geo.cable[:, k]) for k in (0, 1))
+    assert float(np.min(_shown_bound(geo=geo, at=fill, window=win) - elevation(window=win, lon=lon, lat=lat))) > 3.0
     beyond = (sol.s > geo.boxes[0]) & (sol.s < geo.length - geo.boxes[1])
     feet = (sol.attach_z[1:-1] - sol.height)[beyond]
     assert feet.tolist() == pytest.approx(_shown_bound(geo=geo, at=sol.s[beyond], window=win).tolist(), abs=0.01)

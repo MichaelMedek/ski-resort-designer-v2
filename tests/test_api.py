@@ -189,15 +189,17 @@ def test_every_hub_link_end_is_one_lon_lat_position_inside_the_window(hochzeiger
             assert b.south <= end[1] <= b.north
 
 
-@pytest.mark.parametrize("method", ["extend", "connect"])
-def test_a_lasso_too_large_to_plan_is_refused_before_any_terrain_is_requested(hochzeiger: Session, method: str) -> None:
+def test_an_extend_lasso_too_large_to_plan_is_refused_before_any_terrain_is_requested(hochzeiger: Session) -> None:
     # Regression: the lasso's terrain was requested before its size was admitted, so a lasso reaching beyond the
-    # window loaded terrain only to be refused; its size needs only its vertices and the rules.
+    # window loaded terrain only to be refused; its size needs only its vertices and the rules. Connect plans such a
+    # lasso by the lifts a user could place alone, so over one resort it has nothing to connect.
     b = hochzeiger.win().bounds()
     huge = [[b.west - 0.5, b.south - 0.5], [b.east + 0.5, b.south - 0.5], [b.east + 0.5, b.north + 0.5]]
     before = state(s=hochzeiger)
-    out = call(session=hochzeiger, method=method, args={"lasso": huge}, buf=None)
+    out = call(session=hochzeiger, method="extend", args={"lasso": huge}, buf=None)
     assert out["refused"]["reason"].text == "lasso_too_large"
+    out = call(session=hochzeiger, method="connect", args={"lasso": huge}, buf=None)
+    assert out["refused"]["reason"].text == "nothing_to_connect"
     assert state(s=hochzeiger).value == before.value
 
 

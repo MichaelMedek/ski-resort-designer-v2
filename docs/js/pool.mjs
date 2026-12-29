@@ -7,14 +7,14 @@ import { SKI_TERRAIN_ZOOMS } from "./drape.mjs";
 
 // Route jobs queued ahead in each route worker (CHOICE architecture): while the planner computes a job of its own it handles no message, so every route worker holds jobs to start on meanwhile; an idle worker claims queued jobs that have not started, so a deep queue never leaves the tail of a batch waiting on one worker.
 export const JOBS_AHEAD = 3;
-// The memory budget of the route workers, evaluated again with every terrain window they receive: each costs its booted Pyodide runtime with numpy, scipy and the planner plus the working set of the longest route job a sketch may ask for, 0.6 GiB (MEAS: renderer memory 443-471 MiB above the page after a route worker boots, and 134-167 MiB more after a route_path job on the longest learning run, Hochzeiger's Panorama-Abfahrt), plus four copies of its terrain window (MEAS: 4.1 times the window's bytes, fitted over windows of 1.7, 18.6 and 74.2 MiB; the structured clone the message delivers, the to_py copy and the numpy copy of the glue, and the replaced window while the new one is built, in a WebAssembly heap that never shrinks); together they may take half the device memory the browser reports (CHOICE architecture); browsers clamp that report (Chrome at 8 GiB), and one that reports none is taken as a 4 GiB device, the smallest common one (CHOICE).
+// The memory budget of the route workers, evaluated again with every terrain window they receive: each costs its booted Pyodide runtime with numpy, scipy and the planner plus the working set of the longest route job a sketch may ask for, 0.6 GiB (MEAS: renderer memory 443-471 MiB above the page after a route worker boots, and 134-167 MiB more after a route_path job on the longest learning run, Hochzeiger's Panorama-Abfahrt), plus four copies of its terrain window (MEAS: 4.1 times the window's bytes, fitted over windows of 1.7, 18.6 and 74.2 MiB; the structured clone the message delivers, the to_py copy and the numpy copy of the glue, and the replaced window while the new one is built, in a WebAssembly heap that never shrinks); together they may take half the device memory the browser reports (CHOICE architecture); a browser may round or clamp that report, and one that reports none is taken as a 4 GiB device, the smallest common one (CHOICE).
 const ROUTE_WORKER_GIB = 0.6;
 const WINDOW_COPIES = 4;
 const BYTES_PER_GIB = 1_073_741_824;
 const MEMORY_SHARE = 0.5;
 const ASSUMED_DEVICE_GIB = 4;
-// The same budget holds the ski scene at its deeper terrain zoom or not: the tab's memory in the scene at that zoom (MEAS, pending: the renderer, GPU and terrain worker processes in the largest showcase resort's scene at the deeper zoom; until measured, the value that keeps a 4 GiB device deep and a 2 GiB one shallow).
-const SKI_DEEP_SCENE_GIB = 1.5;
+// The same budget holds the ski scene at its deeper terrain zoom or not: the tab's memory in the scene at that zoom, 3 GiB (MEAS: footprint of the renderer and GPU processes 3008-3175 MiB at its peak while Ischgl's scene loads at a lift's bottom, 2907-3117 MiB once loaded, 1789-2001 MiB above the page before, in headless Chrome at 1600 × 1000 px without route workers, which the budget admits on their own; the shallower zoom takes the same within that spread).
+const SKI_DEEP_SCENE_GIB = 3;
 // The planner itself as the claimant of a job a route worker holds.
 const PLANNER = "planner";
 

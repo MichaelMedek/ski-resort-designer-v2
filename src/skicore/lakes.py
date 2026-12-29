@@ -33,8 +33,8 @@ _SIDES: Final = 4
 _INTERIOR: Final = 2**_SIDES - 1  # all four corners marked
 _TRIANGLE: Final = 3
 # The kinds of earthwork piece whose belt the water gives way to: a surface lift's track, a slope's belt and a
-# station's platform, never a notch.
-_BELT_KINDS: Final = frozenset({"track", "slope", "bottom_platform", "top_platform"})
+# tunnel portal's or a station's platform, never a notch.
+_BELT_KINDS: Final = frozenset({"track", "slope", "portal_platform", "bottom_platform", "top_platform"})
 
 
 @dataclass(frozen=True)

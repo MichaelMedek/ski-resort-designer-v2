@@ -40,7 +40,15 @@ import {
   valueAt,
   wheelHeadingAt,
 } from "../../../docs/js/ski.mjs";
-import { KEY_CONTROL, SPEEDS, boardLength, countdownLine, signBoards } from "../../../docs/js/skier.mjs";
+import {
+  KEY_CONTROL,
+  SPEEDS,
+  boardLength,
+  countdownLine,
+  isSunlit,
+  signBoards,
+  snowNormal,
+} from "../../../docs/js/skier.mjs";
 import {
   HALL_M,
   HOOD,
@@ -1707,4 +1715,31 @@ await test("the mosaic's range under a box is the lowest and the highest cell it
   const outside = mosaicRange([rect], { west: 179, south: 80, east: 179.5, north: 80.5 });
   assert.equal(outside.low.height, Infinity);
   assert.equal(outside.high.height, -Infinity);
+});
+
+/**
+ * Whether a normal is the expected one, a signed zero equal to zero.
+ * @param {number[]} normal - the normal
+ * @param {number[]} expected - the expected normal
+ * @returns {boolean} true where every component agrees
+ */
+const isNormal = (normal, expected) => normal.every((value, k) => Math.abs(value - itemAt(expected, k)) < 1e-9);
+
+await test("a silhouette lies on the plane of the snow its caster stands on, never on a step beside it, and only where the sun's rays meet that plane from above", () => {
+  // Regression: a portal at its platform's back edge laid its silhouette on the near-upright plane across the step, a translucent pane hanging in the air.
+  const level = snowNormal({ at: 3233, east: [3233, 3243], north: [3233, 3233] }, 1);
+  assert.ok(isNormal(level, [0, 0, 1]), "a step beside the point leaves the snow's plane level");
+  const ridge = snowNormal({ at: 3233, east: [3232, 3232], north: [3232.5, 3233.5] }, 1);
+  assert.ok(isNormal(ridge, [0, -0.5, 1]), "a crest across one axis is level along it, an even slope keeps its fall");
+  assert.ok(isSunlit(level), "level snow takes a silhouette");
+  // The sun stands in the south-south-east: a slope falling north turns away from it.
+  const gentleNorth = snowNormal({ at: 0, east: [0, 0], north: [0.3, -0.3] }, 1);
+  const cliffNorth = snowNormal({ at: 0, east: [0, 0], north: [2, -2] }, 1);
+  const grazed = snowNormal({ at: 0, east: [0, 0], north: [0.68, -0.68] }, 1);
+  assert.ok(isSunlit(gentleNorth), "a gentle slope turned from the sun still takes a silhouette");
+  assert.ok(!isSunlit(cliffNorth), "a face the sun's rays never reach takes none");
+  assert.ok(
+    !isSunlit(grazed),
+    "a face the sun's rays graze takes none, which would stretch the silhouette without bound",
+  );
 });

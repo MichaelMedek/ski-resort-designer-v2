@@ -19,7 +19,7 @@ from numpy.typing import NDArray
 from scipy.sparse.csgraph import shortest_path
 from sets import area_json, area_window, index
 
-from skicore import edits
+from skicore import edits, fields
 from skicore.api import Session
 from skicore.areas import validate
 from skicore.commonness import log_lower, log_two_sided, log_type_posterior, log_upper
@@ -35,7 +35,7 @@ from skicore.constants import (
 from skicore.derive import measure_slope, new_cache
 from skicore.errors import Done, Refusal
 from skicore.extension import design_black
-from skicore.fields import cells_near, local_maxima, plan_grid
+from skicore.fields import cells_near, lasso_fits, local_maxima, plan_grid
 from skicore.geo import (
     LocalFrame,
     common_stretch_separation,
@@ -368,29 +368,102 @@ def joined(*, s: Session, a: str, b: str) -> bool:
     return bool(labels[graph.index(node_id=a)] == labels[graph.index(node_id=b)])
 
 
-def test_a_connect_lasso_too_tight_for_a_planned_lift_joins_by_a_placed_two_way_lift(rules_text: str) -> None:
-    """Regression: a Connect lasso over two resorts is never refused for want of a lift (owner rule).
-
-    A strip a few metres wide between the closest stations of the two resorts holds both networks, no run and only
-    their straight line, whose ground no generated lift climbs; the join is a gondola or aerial tram skiers also ride
-    down, placed as the user would place it, and accepting it joins the two networks.
-    """
-    s = pair_session(rules_text=rules_text)
-    a, b = closest_stations(s=s)
-    out = call(session=s, method="connect", args={"lasso": strip_between(a=a, b=b, half_width_m=5.0)}, buf=None)
-    assert "state" in out, out.value
-    lifts = [x for p in s.proposals for x in p.lifts]
-    assert lifts
-    assert all(x.geo.lift_type in {LiftType.GONDOLA, LiftType.AERIAL_TRAM} for x in lifts)
-    assert any(x.rides_down for x in lifts)
-    assert not any(p.runs for p in s.proposals)
+def joins_on_accept(*, s: Session, out: J) -> bool:
+    """Whether accepting every proposal of a Connect answer puts the two fixture resorts into one network."""
     ids = [p["id"].text for p in out["state"]["proposals"]]
     call(session=s, method="accept", args={"proposal_ids": ids}, buf=None)
     graph = build_graph(model=s.model, window=s.win(), rules=s.rules)
     labels = scc_labels(graph=graph)
     ends = [resort_nodes(s=s, name=n) for n in ("lermoos", "biberwier")]
     sides = [{int(labels[graph.index(node_id=n)]) for n in nodes} for nodes in ends]
-    assert sides[0] & sides[1]
+    return bool(sides[0] & sides[1])
+
+
+def assert_placed_join(*, s: Session, lasso: list[list[float]]) -> None:
+    """A Connect lasso over the two fixture resorts joins them by two-way lifts placed as the user would place them.
+
+    The join is a gondola or aerial tram skiers also ride down, with no run, and accepting it joins the two networks.
+    """
+    out = call(session=s, method="connect", args={"lasso": lasso}, buf=None)
+    assert "state" in out, out.value
+    lifts = [x for p in s.proposals for x in p.lifts]
+    assert lifts
+    assert all(x.geo.lift_type in {LiftType.GONDOLA, LiftType.AERIAL_TRAM} for x in lifts)
+    assert any(x.rides_down for x in lifts)
+    assert not any(p.runs for p in s.proposals)
+    assert joins_on_accept(s=s, out=out)
+
+
+def test_a_connect_lasso_too_tight_for_a_planned_lift_joins_by_a_placed_two_way_lift(rules_text: str) -> None:
+    """Regression: a Connect lasso over two resorts is never refused for want of a lift (owner rule).
+
+    A strip a few metres wide between the closest stations of the two resorts holds both networks, no run and only
+    their straight line, whose ground no generated lift climbs.
+    """
+    s = pair_session(rules_text=rules_text)
+    a, b = closest_stations(s=s)
+    assert_placed_join(s=s, lasso=strip_between(a=a, b=b, half_width_m=5.0))
+
+
+# CHOICE protocol: the padding of a Connect box round the closest stations of the two fixture resorts, in degrees of
+# longitude and of latitude, a few hundred metres either way.
+_BOX_PAD = (0.004, 0.003)
+
+
+def box_round(*, s: Session) -> tuple[float, float, float, float]:
+    """The padded box round the closest stations of the two fixture resorts: west, south, east and north."""
+    a, b = closest_stations(s=s)
+    dx, dy = _BOX_PAD
+    return min(a[0], b[0]) - dx, min(a[1], b[1]) - dy, max(a[0], b[0]) + dx, max(a[1], b[1]) + dy
+
+
+def test_a_connect_lasso_partly_off_the_loaded_terrain_plans_on_its_known_part(rules_text: str) -> None:
+    """Regression: a Connect lasso with a vertex off the loaded terrain was refused as outside it (owner rule).
+
+    The box round the closest stations of the two resorts with a thin arm reaching past the terrain's east edge plans
+    on its known cells, the unknown ones masked, and accepting the join puts the two networks into one.
+    """
+    s = pair_session(rules_text=rules_text)
+    w, so, e, n = box_round(s=s)
+    mid, arm, far = 0.5 * (so + n), 0.2 * _BOX_PAD[1], s.win().bounds().east + _BOX_PAD[0]
+    lasso = [[w, so], [e, so], [e, mid], [far, mid], [far, mid + arm], [e, mid + arm], [e, n], [w, n]]
+    ll = np.asarray(lasso, dtype=np.float64)
+    assert not np.isfinite(elevation(window=s.win(), lon=ll[:, 0], lat=ll[:, 1])).all()
+    out = call(session=s, method="connect", args={"lasso": lasso}, buf=None)
+    assert "state" in out, out.value
+    assert joins_on_accept(s=s, out=out)
+
+
+def test_a_connect_lasso_too_large_to_plan_joins_by_a_placed_two_way_lift(
+    rules_text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: a Connect lasso beyond the planning memory budget was refused as too large (owner rule).
+
+    With the budget shrunk below a single cell, the box round the closest stations of the two resorts plans on no cell,
+    so the slope search finds nothing and the join is the lifts a user could place.
+    """
+    s = pair_session(rules_text=rules_text)
+    w, so, e, n = box_round(s=s)
+    lasso = [[w, so], [e, so], [e, n], [w, n]]
+    monkeypatch.setattr(fields, "PLAN_VALUES", 0)
+    ll = np.asarray(lasso, dtype=np.float64)
+    assert not lasso_fits(lasso_xy=frame_for(lonlat=ll).xy_of(lonlat=ll), rules=s.rules)
+    assert_placed_join(s=s, lasso=lasso)
+
+
+def test_a_connect_lasso_thinner_than_the_planning_grid_joins_by_a_placed_two_way_lift(rules_text: str) -> None:
+    """Regression: a Connect lasso holding no planning cell was refused as having nothing to connect (owner rule).
+
+    Handed to the search, its grid without a station crashed on concatenating no systems; a strip under a metre wide
+    between the closest stations of the two resorts holds both networks but no planning cell.
+    """
+    s = pair_session(rules_text=rules_text)
+    a, b = closest_stations(s=s)
+    lasso = strip_between(a=a, b=b, half_width_m=0.3)
+    ll = np.asarray(lasso, dtype=np.float64)
+    frame = frame_for(lonlat=ll)
+    assert plan_grid(window=s.win(), frame=frame, lasso_xy=frame.xy_of(lonlat=ll), rules=s.rules).n == 0
+    assert_placed_join(s=s, lasso=lasso)
 
 
 def along_across(

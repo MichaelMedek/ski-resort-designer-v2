@@ -338,11 +338,11 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{left: [number, number][], right: [number, number][]}} SkiMarkers
  */
 /**
- * A tunnel a slope passes through: the slope, its entry and its exit portal on the terrain, the heading out of each portal, degrees, and its length, m.
+ * A tunnel a slope passes through: the slope, its entry and its exit portal at the level of the platform each stands on, the heading out of each portal along its platform, degrees, and its length, m.
  * @typedef {{slope: string, portals: [LonLatZ, LonLatZ], headings: [number, number], length: number}} SkiTunnel
  */
 /**
- * A lake whose shore the loaded terrain holds whole: its level at its lowest shore, m, its water as fans of triangles from their first point and its shore's polylines with the water on their left, each a flat list of lon and lat, both off every slope's belt and every station's platform.
+ * A lake whose shore the loaded terrain holds whole: its level at its lowest shore, m, its water as fans of triangles from their first point and its shore's polylines with the water on their left, each a flat list of lon and lat, both off every slope's belt and every portal's and station's platform.
  * @typedef {{level: number, water: number[][], edge: number[][]}} SkiLake
  */
 /**
@@ -350,7 +350,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{cell: string, bbox: number[], water: string}} WaterCell
  */
 /**
- * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, station platform and notch under a rope leaving a station, every lake, per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt and outside its tunnels, where its piste markers stand, and every tunnel a slope passes through.
+ * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, tunnel portal's and station's platform and notch under a rope leaving a station, every lake, per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt and outside its tunnels, where its piste markers stand, and every tunnel a slope passes through.
  * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], markers: Readonly<Record<string, SkiMarkers>>, tunnels: SkiTunnel[]}} SkiSigns
  */
 /**

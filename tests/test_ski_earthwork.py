@@ -65,10 +65,16 @@ def test_every_slope_is_graded_level_across_its_width_on_its_centre_line(hochzei
         assert np.allclose((body[:, 1, :2] + body[:, 2, :2]) / 2, coords[:, :2], atol=1e-6)
 
 
-def test_every_bank_runs_out_at_the_norm_slope_until_it_meets_the_terrain(hochzeiger: Session) -> None:
-    """A cut rises and a fill falls at 2:3 from the edge of its belt, and its toe lies on the natural terrain."""
+def test_every_bank_runs_out_at_the_norm_slope_until_it_meets_the_terrain_or_stands_vertical(
+    hochzeiger: Session,
+) -> None:
+    """A cut rises and a fill falls at 2:3 from the edge of its belt, and its toe lies on the natural terrain.
+
+    Where the terrain beyond the edge is at least as steep, the bank stands vertical at the edge instead (owner rule),
+    its toe the terrain there, and an edge on the level of the terrain, or a notch's above it, has no bank.
+    """
     window = hochzeiger.win()
-    banks = 0
+    banks = sheer = 0
     for piece in _earthwork(s=hochzeiger):
         rows = piece["rows"].floats[1:-1]
         for edge, toe in ((rows[:, 1], rows[:, 0]), (rows[:, 2], rows[:, 3])):
@@ -77,9 +83,13 @@ def test_every_bank_runs_out_at_the_norm_slope_until_it_meets_the_terrain(hochze
             banks += int(np.sum(has))
             # The rounded positions and heights move a short bank's face by a few centimetres at most.
             assert np.allclose(np.abs(toe[has, 2] - edge[has, 2]), BANK_SLOPE * run[has], atol=3 * HEIGHT_TOL_M)
-            ground = elevation(window=window, lon=toe[has, 0], lat=toe[has, 1])
-            assert np.all(np.abs(ground - toe[has, 2]) < TOE_TOL_M), piece["id"].text
+            ground = elevation(window=window, lon=toe[:, 0], lat=toe[:, 1])
+            assert np.all(np.abs(ground[has] - toe[has, 2]) < TOE_TOL_M), piece["id"].text
+            face = ~has & (np.abs(toe[:, 2] - edge[:, 2]) > HEIGHT_TOL_M)
+            sheer += int(np.sum(face))
+            assert np.allclose(toe[face, 2], ground[face], atol=HEIGHT_TOL_M), piece["id"].text
     assert banks > 0
+    assert sheer > 0
 
 
 def test_every_station_stands_level_and_its_rope_leaves_through_a_notch_the_station_height_under_it(

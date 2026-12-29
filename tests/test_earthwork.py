@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Michael Medek
 """Earthwork: the original app's belt model, ranked in routing, warned on sketches and gated on generated runs."""
 
+from collections.abc import Callable
 from typing import assert_never
 
 import numpy as np
@@ -10,21 +11,22 @@ from conftest import call as call_api
 from conftest import load_area, load_window, loaded_session
 
 from skicore.api import Session
-from skicore.constants import WIDTH_BAND, WidthBand
+from skicore.constants import BANK_SLOPE, DEM_CELL_ARCSEC, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, WIDTH_BAND, WidthBand
 from skicore.earthwork import (
     buildable,
     edge_cut,
     equivalent_length,
     excess_ratio,
+    graded_rows,
     longest_unrealistic,
     needs_unrealistic,
     side_cut,
 )
-from skicore.geo import frame_for
+from skicore.geo import F64, LocalFrame, frame_for
 from skicore.kinds import RunClass
 from skicore.polyline import LineMeasure
 from skicore.rules import Calibration, Rules
-from skicore.terrain import elevation
+from skicore.terrain import ARCSEC_PER_DEG, DemRect, DemWindow, elevation
 from skicore.width import cut_limit, slope_width
 
 # The side-gradient regression: its traverses, and the share of their earthwork the learned weights keep at most.
@@ -274,3 +276,103 @@ def test_a_level_piste_along_a_crest_fills_both_edges_and_on_a_planar_sidehill_c
     assert crest > 0.0
     gully = edge_cut(cross_slope=np.zeros(1), bend=np.asarray([0.02]), band=band, c_ok=c_ok).item()
     assert gully == pytest.approx(crest)
+
+
+# A synthetic sidehill of DEM cells round its centre cell, and a level belt due south along its contour through it.
+HILL_ROW0, HILL_COL0, HILL_HALF_CELLS = 5000, 10000, 20
+HILL_BASE_M, BELT_HALF_M = 2000.0, 15.0
+
+
+def _hill_cell(*, i: int, j: int) -> F64:
+    """The (lon, lat) of a cell centre of the sidehill window."""
+    lon = (DEM_TIE_X_ARCSEC + DEM_CELL_ARCSEC * (HILL_COL0 + j + 0.5)) / ARCSEC_PER_DEG
+    lat = (DEM_TIE_Y_ARCSEC - DEM_CELL_ARCSEC * (HILL_ROW0 + i + 0.5)) / ARCSEC_PER_DEG
+    return np.asarray((lon, lat), dtype=np.float64)
+
+
+def _contour_belt(*, east: Callable[[F64], F64], rules: Rules) -> tuple[F64, DemWindow, LocalFrame]:
+    """The graded rows of a level belt due south along the contour of a sidehill level from north to south.
+
+    Args:
+        east: The terrain's height over the centre at x metres east of it, m.
+        rules: The planner rules, for the bank's sample step.
+
+    Returns:
+        The rows, the terrain and the frame round the centre.
+    """
+    centre = _hill_cell(i=HILL_HALF_CELLS, j=HILL_HALF_CELLS)
+    frame = LocalFrame(lon0=centre.item(0), lat0=centre.item(1))
+    side = 2 * HILL_HALF_CELLS + 1
+    x = frame.xy_of(lonlat=np.asarray([_hill_cell(i=HILL_HALF_CELLS, j=j) for j in range(side)]))[:, 0]
+    values = np.tile(HILL_BASE_M + east(x), (side, 1))
+    window = DemWindow(rects=(DemRect(values=values.astype(np.float32), row0=HILL_ROW0, col0=HILL_COL0),))
+    y = np.linspace(200.0, -200.0, 9)
+    line = np.column_stack((frame.lonlat_of(xy=np.column_stack((np.zeros_like(y), y))), np.full(y.size, HILL_BASE_M)))
+    rows = graded_rows(
+        window=window,
+        line=line,
+        half=np.full(y.size, BELT_HALF_M),
+        fills=True,
+        step=rules.calibration.learn_gradient_m,
+    )
+    return rows, window, frame
+
+
+def _banks(*, rows: F64, window: DemWindow, frame: LocalFrame) -> dict[str, tuple[F64, F64, F64]]:
+    """Per side, looking south (east on the left), each vertex's bank run-out, its toe's rise and the terrain there."""
+    body = rows[1:-1]
+    out = {}
+    for name, edge, toe in (("east", 1, 0), ("west", 2, 3)):
+        run = np.hypot(*(frame.xy_of(lonlat=body[:, toe]) - frame.xy_of(lonlat=body[:, edge])).T)
+        ground = elevation(window=window, lon=body[:, toe, 0], lat=body[:, toe, 1])
+        out[name] = (run, body[:, toe, 2] - body[:, edge, 2], ground - body[:, toe, 2])
+    return out
+
+
+def _vertical(*, bank: tuple[F64, F64, F64], face: float) -> None:
+    """The bank stands vertical at its belt's edge: no toe beyond the edge, and its face runs to the terrain there."""
+    run, rise, off = bank
+    assert np.all(run < 1e-6)
+    assert np.allclose(rise, face, atol=0.01)
+    assert np.allclose(off, 0.0, atol=0.01)
+
+
+def _sloped(*, bank: tuple[F64, F64, F64], sign: float) -> None:
+    """The bank runs out at the norm slope, a cut rising and a fill falling, to its toe on the terrain."""
+    run, rise, off = bank
+    assert np.all(run > 1.0)
+    assert np.allclose(rise, sign * BANK_SLOPE * run, atol=0.01)
+    assert np.allclose(off, 0.0, atol=0.05)
+
+
+def test_a_bank_stands_vertical_at_its_belts_edge_where_the_terrain_beyond_is_steeper_than_the_norm_slope(
+    rules: Rules,
+) -> None:
+    """Owner rule: a bank whose terrain beyond its belt's edge is steeper than the norm slope stands vertical.
+
+    It would never meet the terrain, or meet it only by running on into or off rock, so it is a rock cut or a retaining
+    wall at the edge, and a bank that meets the terrain on gentler ground is unchanged. Regression (owner, the
+    Ischgl and Scuol join in the ski view): such a cut bank ran on hundreds of metres into the rock as a canyon beside
+    its slope, and such a fill bank off a cliff as a ledge in the air.
+    """
+    steep = 1.0  # a sidehill of 45 degrees, steeper than the norm bank slope
+    rows, window, frame = _contour_belt(east=lambda x: steep * x, rules=rules)
+    banks = _banks(rows=rows, window=window, frame=frame)
+    _vertical(bank=banks["east"], face=steep * BELT_HALF_M)
+    _vertical(bank=banks["west"], face=-steep * BELT_HALF_M)
+    gentle = 0.3  # gentler than the norm bank slope: both banks meet the terrain as before
+    rows, window, frame = _contour_belt(east=lambda x: gentle * x, rules=rules)
+    banks = _banks(rows=rows, window=window, frame=frame)
+    for name, sign in (("east", 1.0), ("west", -1.0)):
+        _sloped(bank=banks[name], sign=sign)
+        reach = gentle * BELT_HALF_M / (BANK_SLOPE - gentle)
+        assert np.allclose(banks[name][0], reach, atol=0.01)
+    # A ledge just gentler than the norm slope under a cliff: the cut bank would meet the ledge only beyond the cliff's
+    # foot, so it would run on up the cliff, and it stands vertical; the fill bank down the even ledge meets it.
+    ledge, cliff, foot = 0.6, 1.5, 60.0
+    rows, window, frame = _contour_belt(
+        east=lambda x: np.where(x < foot, ledge * x, ledge * foot + cliff * (x - foot)), rules=rules
+    )
+    banks = _banks(rows=rows, window=window, frame=frame)
+    _vertical(bank=banks["east"], face=ledge * BELT_HALF_M)
+    _sloped(bank=banks["west"], sign=-1.0)

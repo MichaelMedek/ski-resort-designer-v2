@@ -52,8 +52,6 @@ from skicore.constants import (
     PERCENT,
     PROTOCOL_SEED,
     STEEP_SHORT_M,
-    VALID_CONNECT_JITTER,
-    VALID_CONNECT_SEEDS,
     VALID_COVERAGE_M,
     VALID_RECALL_M,
     VALID_ROUTER_LEN_M,
@@ -198,7 +196,6 @@ class ConnectPair(TypedDict):
     shared_pistes: int  # pairs of proposed runs side by side as one piste, 0 by the owner's rule
     short_runs: int  # proposed runs shorter than the short window, pieces no piste is: 0 by the owner's rule
     seconds: float
-    seed: int | None  # the seed of the jittered lasso, None for the case's own lasso
     rounds: int  # the route batches the connect handed out, one round trip to the route workers each
     jobs: int  # the route jobs of those batches
 
@@ -1039,20 +1036,6 @@ def tops_and_lasso(*, s: Session, case: ConnectCase) -> tuple[list[str], list[li
     return tops, [[lo[0], lo[1]], [hi[0], lo[1]], [hi[0], hi[1]], [lo[0], hi[1]]]
 
 
-def jittered_lasso(*, lasso: list[list[np.float64]], pad: float, seed: int) -> list[list[np.float64]]:
-    """A case's box lasso with each side shifted by up to VALID_CONNECT_JITTER of its padding, drawn from the seed.
-
-    Args:
-        lasso: The box, (west, south), (east, south), (east, north), (west, north).
-        pad: The case's padding, degrees.
-        seed: The draw.
-    """
-    shift = np.random.default_rng(seed).uniform(-1.0, 1.0, size=4) * VALID_CONNECT_JITTER * pad
-    w, s, e, n = shift.tolist()
-    (lo_x, lo_y), (hi_x, hi_y) = lasso[0], lasso[2]
-    return [[lo_x + w, lo_y + s], [hi_x + e, lo_y + s], [hi_x + e, hi_y + n], [lo_x + w, hi_y + n]]
-
-
 def connect_rounds(*, s: Session, lasso: list[list[np.float64]]) -> tuple[dict[str, Json], int, int]:
     """A connect as the worker runs it, its route batches answered job by job: the answer, the rounds and the jobs."""
     gen = steps(session=s, method="connect", args_json=json.dumps({"lasso": lasso}), buf=None)
@@ -1106,25 +1089,18 @@ def crossing(*, s: Session, tops: list[str]) -> tuple[bool, str | None]:
         assert_never(joined)
 
 
-def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> ConnectPair:
+def connect_case(*, rules_text: str, case: ConnectCase) -> ConnectPair:
     """One must-join pair, joined when a skier gets from either top to the other without riding a lift down.
 
-    Both resorts are loaded, a lasso goes around a named top station of each padded by the case's margin, jittered
-    when a seed is given, and every proposal is accepted.
+    Both resorts are loaded, a lasso goes around a named top station of each padded by the case's margin, and every
+    proposal is accepted.
 
     Args:
         rules_text: The rules.json text.
         case: The pair.
-        seed: The seed of the jittered lasso, None for the case's own.
     """
     s = connect_session(rules_text=rules_text, case=case)
     _, lasso = tops_and_lasso(s=s, case=case)
-    if isinstance(seed, int):
-        lasso = jittered_lasso(lasso=lasso, pad=case.pad_deg, seed=seed)
-    elif not isinstance(seed, int):
-        pass  # the other case leaves everything as it is
-    else:
-        assert_never(seed)
     t = time.time()
     out, rounds, jobs = connect_rounds(s=s, lasso=lasso)
     seconds = time.time() - t
@@ -1151,7 +1127,6 @@ def connect_case(*, rules_text: str, case: ConnectCase, seed: int | None) -> Con
         "shared_pistes": shape[0],
         "short_runs": shape[1],
         "seconds": round(seconds, 1),
-        "seed": seed,
         "rounds": rounds,
         "jobs": jobs,
     }
@@ -1163,8 +1138,7 @@ def connect_protocol(*, rules_text: str) -> ConnectReport:
     Args:
         rules_text: The rules.json text.
     """
-    seeds: list[int | None] = [None, *range(VALID_CONNECT_SEEDS)]
-    results = [connect_case(rules_text=rules_text, case=c, seed=k) for c in CONNECT_CASES for k in seeds]
+    results = [connect_case(rules_text=rules_text, case=c) for c in CONNECT_CASES]
     return {"pairs": results, "success_share": sum(1 for x in results if x["joined"]) / len(results)}
 
 

@@ -43,7 +43,7 @@ _MIN_CLOSABLE_VERTICES = 2
 
 @dataclass(frozen=True, eq=False)
 class Lasso:
-    """An admitted lasso: a polygon whose planning grid fits the memory budget, in its own frame."""
+    """An admitted lasso: a polygon in its own frame, an Extend lasso one whose planning grid fits the memory budget."""
 
     ll: F64  # distinct vertices as (lon, lat) rows, without a closing vertex
     frame: LocalFrame
@@ -81,8 +81,8 @@ def admit_lasso(*, model: Model, lasso: F64, rules: Rules, connecting: bool) -> 
         connecting: Whether the lasso is for Connect rather than Extend.
 
     Returns:
-        The lasso, or the refusal of one that is no polygon, of a design without lifts, or of a lasso whose planning
-        grid exceeds the memory budget.
+        The lasso, or the refusal of one that is no polygon, of a design without lifts, or of an Extend lasso whose
+        planning grid exceeds the memory budget.
     """
     ll = distinct_points(lonlat=lasso)
     if len(ll) >= _MIN_CLOSABLE_VERTICES and np.array_equal(ll[0], ll[-1]):
@@ -96,22 +96,26 @@ def admit_lasso(*, model: Model, lasso: F64, rules: Rules, connecting: bool) -> 
     if not polygon:
         return Refusal(reason=empty_reason(connecting=connecting), detail={})
     elif polygon:
-        return _fitting(ll=ll, rules=rules)
+        return _fitting(ll=ll, rules=rules, connecting=connecting)
     else:
         assert_never(polygon)
 
 
-def _fitting(*, ll: F64, rules: Rules) -> Done[Lasso] | Refusal:
-    """The lasso of a polygon, or the refusal of one whose planning grid exceeds the memory budget."""
+def _fitting(*, ll: F64, rules: Rules, connecting: bool) -> Done[Lasso] | Refusal:
+    """The lasso of a polygon, or the refusal of an Extend lasso whose planning grid exceeds the memory budget.
+
+    Owner rule: Connect refuses a lasso only where it holds nodes of fewer than two resorts or not even a placed lift
+    fits, so a Connect lasso beyond the budget plans on no cell and joins by its placed lifts alone.
+    """
     frame = frame_for(lonlat=ll)
     lasso_xy = frame.xy_of(lonlat=ll)
-    fits = lasso_fits(lasso_xy=lasso_xy, rules=rules)
-    if not fits:
+    admitted = connecting or lasso_fits(lasso_xy=lasso_xy, rules=rules)
+    if not admitted:
         return Refusal(reason=RefusalReason.LASSO_TOO_LARGE, detail={})
-    elif fits:
+    elif admitted:
         return Done(value=Lasso(ll=ll, frame=frame, xy=lasso_xy))
     else:
-        assert_never(fits)
+        assert_never(admitted)
 
 
 def _context(*, inputs: LassoInputs, connecting: bool) -> Done[Ctx] | Refusal:
@@ -122,14 +126,30 @@ def _context(*, inputs: LassoInputs, connecting: bool) -> Done[Ctx] | Refusal:
         connecting: Whether the lasso is for Connect rather than Extend.
 
     Returns:
-        The context, or the refusal of a lasso that leaves the terrain or touches no network.
+        The context, or the refusal of a lasso that touches no network, or of an Extend lasso that leaves the terrain
+        or holds no planning cell.
     """
-    window, rules = inputs.window, inputs.rules
-    ll, frame, lasso_xy = inputs.lasso.ll, inputs.lasso.frame, inputs.lasso.xy
     empty = empty_reason(connecting=connecting)
-    if points_z(window=window, lonlat=ll) is None:
+    if connecting:
+        # Owner rule: Connect plans a lasso partly off the terrain on its known cells, and one without a planning cell
+        # by its placed lifts alone, so it refuses only a lasso with nothing to connect or room for no placed lift.
+        return _anchored(inputs=inputs, pg=_grid_of(inputs=inputs), empty=empty)
+    elif not connecting:
+        return _extending(inputs=inputs, empty=empty)
+    else:
+        assert_never(connecting)
+
+
+def _grid_of(*, inputs: LassoInputs) -> PlanGrid:
+    """The planning grid of an admitted lasso."""
+    return plan_grid(window=inputs.window, frame=inputs.lasso.frame, lasso_xy=inputs.lasso.xy, rules=inputs.rules)
+
+
+def _extending(*, inputs: LassoInputs, empty: RefusalReason) -> Done[Ctx] | Refusal:
+    """The planning context of an Extend lasso, or the refusal of one that leaves the terrain or holds no cell."""
+    if points_z(window=inputs.window, lonlat=inputs.lasso.ll) is None:
         return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
-    elif (pg := plan_grid(window=window, frame=frame, lasso_xy=lasso_xy, rules=rules)).n == 0:
+    elif (pg := _grid_of(inputs=inputs)).n == 0:
         return Refusal(reason=empty, detail={})
     elif pg.n != 0:
         return _anchored(inputs=inputs, pg=pg, empty=empty)
@@ -139,7 +159,7 @@ def _context(*, inputs: LassoInputs, connecting: bool) -> Done[Ctx] | Refusal:
 
 
 def _anchored(*, inputs: LassoInputs, pg: PlanGrid, empty: RefusalReason) -> Done[Ctx] | Refusal:
-    """The planning context of a lasso on terrain with a planning grid, or the refusal of one touching no network."""
+    """The planning context of a lasso, or the refusal of one touching no network."""
     model, window, rules = inputs.model, inputs.window, inputs.rules
     frame, lasso_xy = inputs.lasso.frame, inputs.lasso.xy
     networks = design_networks(model=model, window=window, rules=rules)

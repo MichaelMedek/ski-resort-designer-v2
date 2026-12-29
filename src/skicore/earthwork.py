@@ -3,8 +3,9 @@
 
 A level piste whose centreline stays on the terrain cuts its inner edge and fills its outer edge by c W / 200; where the
 terrain allows less than the class's narrowest piste, building that piste cuts deeper than the limit. Drawn, the belt's
-cut and fill banks run out at the norm bank slope until they meet the terrain, as the ski simulator draws every piste
-and station platform; the drawing judges nothing.
+cut and fill banks run out at the norm bank slope until they meet the terrain, or stand vertical at the belt's edge
+where the terrain beyond it is at least as steep, as the ski simulator draws every piste and station platform; the
+drawing judges nothing.
 """
 
 import math
@@ -220,21 +221,40 @@ def _beyond(*, window: DemWindow, frame: LocalFrame, rays: Rays, rise: F64, u: F
     return np.asarray(np.sign(rise[:, None]) * (terrain - rays.level[:, None]) - BANK_SLOPE * u)
 
 
-def _meeting(*, g: F64, step: float, done: int) -> tuple[NDArray[np.bool_], F64, NDArray[np.bool_]]:
-    """Which banks meet the terrain or its end within a batch, how far out they were last beyond it, and where it.
+@dataclass(frozen=True)
+class _Ends:
+    """How the banks searched in a batch end: which end in it, how far out each was last beyond the terrain, and how."""
 
-    A bank that met the terrain itself meets it within one step beyond that distance, m; one that met the end of the
-    loaded terrain ends there.
+    ended: NDArray[np.bool_]
+    below: F64  # the last distance out at which each bank had not met the terrain, m
+    met: NDArray[np.bool_]  # it meets the terrain itself within one step beyond that distance
+    sheer: NDArray[np.bool_]  # the terrain beyond its edge is at least as steep as the bank: it stands vertical
+
+
+def _meeting(*, g: F64, edge: F64, step: float, done: int) -> _Ends:
+    """Which banks end within a batch, how far out they were last beyond the terrain, and how each ends.
+
+    A bank meets the terrain, meets the end of the loaded terrain, or finds the terrain beyond it at least as far from
+    it as at its edge: seen from the edge the terrain rises or falls there at least as steeply as the norm slope, so
+    the bank would close on it only by running on into or off rock, and it stands vertical at its edge instead.
 
     Args:
         g: Per bank how far the terrain lies beyond it at the batch's samples, the last sample before them first.
+        edge: Per bank how far the terrain lies beyond it at its edge, m.
         step: The distance between two samples, m.
         done: The samples searched before the batch.
     """
-    ends = ~(g[:, 1:] > 0)
+    steep = g[:, 1:] >= edge[:, None]
+    ends = ~(g[:, 1:] > 0) | steep
     j = np.argmax(ends, axis=1)
-    met = np.isfinite(g[np.arange(len(g)), j + 1])
-    return np.asarray(ends.any(axis=1), dtype=np.bool_), np.asarray(step * (done + j), dtype=np.float64), met
+    k = np.arange(len(g))
+    sheer = steep[k, j]
+    return _Ends(
+        ended=np.asarray(ends.any(axis=1), dtype=np.bool_),
+        below=np.asarray(step * (done + j), dtype=np.float64),
+        met=np.asarray(np.isfinite(g[k, j + 1]) & ~sheer, dtype=np.bool_),
+        sheer=np.asarray(sheer, dtype=np.bool_),
+    )
 
 
 def _toe(*, beyond_at: Callable[[F64], F64], below: F64, step: float) -> F64:
@@ -256,11 +276,12 @@ def _toe(*, beyond_at: Callable[[F64], F64], below: F64, step: float) -> F64:
 
 
 def bank_reach(*, window: DemWindow, frame: LocalFrame, rays: Rays, fills: bool, step: float) -> tuple[F64, F64]:
-    """Per ray, how far the bank from the edge of a level belt runs out until it meets the terrain, and its rise.
+    """Per ray, how far the bank from the edge of a level belt runs out until it meets the terrain, and its toe height.
 
     A bank rises at the norm slope where the terrain at its start lies above the belt (a cut) and, on a belt that fills,
     falls at it where the terrain lies below (a fill); it ends where it first meets the terrain, or at its last sample
-    on known terrain where the loaded terrain ends first, so no bank reaches beyond the loaded terrain.
+    on known terrain where the loaded terrain ends first, so no bank reaches beyond the loaded terrain. Where the
+    terrain beyond the edge is at least as steep before they meet, the bank stands vertical at the edge (_meeting).
 
     Args:
         window: The loaded terrain.
@@ -270,8 +291,8 @@ def bank_reach(*, window: DemWindow, frame: LocalFrame, rays: Rays, fills: bool,
         step: The distance between two samples, m.
 
     Returns:
-        The run-out of each bank from its start, m, and its rise per metre: the norm slope for a cut, its negative for a
-        fill, 0 for no bank.
+        The run-out of each bank from its start, m, 0 for a vertical bank or none, and its toe's height, m: on the norm
+        slope from the belt, the terrain at the edge for a vertical bank, the belt's level for none.
     """
     ground = drape(frame=frame, window=window, xy=rays.start)
     rise = np.zeros(len(ground))
@@ -279,7 +300,9 @@ def bank_reach(*, window: DemWindow, frame: LocalFrame, rays: Rays, fills: bool,
     rise[(ground < rays.level) & fills] = -BANK_SLOPE
     reach = np.zeros(len(ground))
     met = np.zeros(len(ground), dtype=np.bool_)
-    lead = np.abs(ground - rays.level)
+    sheer = np.zeros(len(ground), dtype=np.bool_)
+    edge = np.abs(ground - rays.level)
+    lead = edge.copy()
     todo = np.flatnonzero(rise != 0)
     done = 0
     while todo.size > 0:
@@ -287,16 +310,18 @@ def bank_reach(*, window: DemWindow, frame: LocalFrame, rays: Rays, fills: bool,
         beyond = _beyond(
             window=window, frame=frame, rays=rays.take(rows=todo), rise=rise[todo], u=np.tile(u, (todo.size, 1))
         )
-        hit, below, on_terrain = _meeting(g=np.column_stack((lead[todo], beyond)), step=step, done=done)
-        reach[todo[hit]] = below[hit]
-        met[todo[hit]] = on_terrain[hit]
+        ends = _meeting(g=np.column_stack((lead[todo], beyond)), edge=edge[todo], step=step, done=done)
+        hit = todo[ends.ended]
+        reach[hit] = np.where(ends.sheer, 0.0, ends.below)[ends.ended]
+        met[hit] = ends.met[ends.ended]
+        sheer[hit] = ends.sheer[ends.ended]
         lead[todo] = beyond[:, -1]
-        todo = todo[~hit]
+        todo = todo[~ends.ended]
         done += BANK_BATCH_STEPS
     found = np.flatnonzero(met)
     beyond_at = partial(_beyond, window=window, frame=frame, rays=rays.take(rows=found), rise=rise[found])
     reach[found] = _toe(beyond_at=lambda u: beyond_at(u=u), below=reach[found], step=step)
-    return reach, rise
+    return reach, np.where(sheer, ground, rays.level + rise * reach)
 
 
 def _belt_rays(*, xy: F64, z: F64, half: F64) -> tuple[Rays, F64, F64]:
@@ -321,8 +346,8 @@ def graded_rows(*, window: DemWindow, line: F64, half: F64, fills: bool, step: f
     """The graded surface of a belt level across its line: per vertex its two edges and the toes of its banks.
 
     The belt lies level across at the line's height over its half width either side; from each edge, and from the
-    edges of both ends along the line, a bank at the norm slope runs out to the terrain (bank_reach); an edge on
-    unknown terrain has none.
+    edges of both ends along the line, a bank at the norm slope runs out to the terrain or stands vertical at the edge
+    (bank_reach); an edge on unknown terrain has none.
 
     Args:
         window: The loaded terrain.
@@ -338,8 +363,8 @@ def graded_rows(*, window: DemWindow, line: F64, half: F64, fills: bool, step: f
     frame = frame_for(lonlat=line[:, :2])
     z = line[:, 2]
     rays, left, right = _belt_rays(xy=frame.xy_of(lonlat=line), z=z, half=half)
-    reach, rise = bank_reach(window=window, frame=frame, rays=rays, fills=fills, step=step)
-    toes = np.column_stack((frame.lonlat_of(xy=rays.start + reach[:, None] * rays.out), rays.level + rise * reach))
+    reach, toe = bank_reach(window=window, frame=frame, rays=rays, fills=fills, step=step)
+    toes = np.column_stack((frame.lonlat_of(xy=rays.start + reach[:, None] * rays.out), toe))
     edges = [np.column_stack((frame.lonlat_of(xy=edge), z)) for edge in (left, right)]
     return _assembled(toes=toes, edges=edges)
 

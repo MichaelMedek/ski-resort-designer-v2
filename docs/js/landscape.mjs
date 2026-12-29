@@ -568,7 +568,7 @@ const segmentClearing = ([lon0, lat0], [lon1, lat1], half) => {
 };
 
 /**
- * The clearings of the loaded landscape where no tree stands: every piece of the planner's earthwork, a piste with its banks, a station platform or the cut under a rope leaving a station, every lift's lane, each segment of its line a strip its half width either side, so no carrier or rope passes through a crown, and every lake's water.
+ * The clearings of the loaded landscape where no tree stands: every piece of the planner's earthwork, a piste with its banks, a tunnel portal's or a station's platform or the cut under a rope leaving a station, every lift's lane, each segment of its line a strip its half width either side, so no carrier or rope passes through a crown, and every lake's water.
  * @param {readonly {rows: readonly (readonly (readonly number[])[])[]}[]} pieces - the planner's earthwork, each piece's rows of four points across it from bank to bank
  * @param {readonly Lane[]} lanes - every lift's lane
  * @param {readonly SkiLake[]} lakes - the planner's lakes
