@@ -9,6 +9,7 @@ import pytest
 from backtest import CONNECT_CASES, call, connect_session, tops_and_lasso
 from conftest import call as call_api
 from conftest import load_area, load_window, loaded_session
+from numpy.typing import NDArray
 
 from skicore.api import Session
 from skicore.constants import BANK_SLOPE, DEM_CELL_ARCSEC, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, WIDTH_BAND, WidthBand
@@ -278,9 +279,12 @@ def test_a_level_piste_along_a_crest_fills_both_edges_and_on_a_planar_sidehill_c
     assert gully == pytest.approx(crest)
 
 
-# A synthetic sidehill of DEM cells round its centre cell, and a level belt due south along its contour through it.
+# A synthetic sidehill of DEM cells round its centre cell, and a level belt due south along its contour through it,
+# a vertex at the centre of each cell row up to its rows either side of the centre.
 HILL_ROW0, HILL_COL0, HILL_HALF_CELLS = 5000, 10000, 20
-HILL_BASE_M, BELT_HALF_M = 2000.0, 15.0
+HILL_BASE_M, BELT_HALF_M, BELT_ROWS = 2000.0, 15.0, 4
+# The cell row of each vertex of the belt, counted south from the centre's.
+BELT_K = np.arange(-BELT_ROWS, BELT_ROWS + 1)
 
 
 def _hill_cell(*, i: int, j: int) -> F64:
@@ -290,11 +294,12 @@ def _hill_cell(*, i: int, j: int) -> F64:
     return np.asarray((lon, lat), dtype=np.float64)
 
 
-def _contour_belt(*, east: Callable[[F64], F64], rules: Rules) -> tuple[F64, DemWindow, LocalFrame]:
+def _contour_belt(*, east: Callable[[F64, NDArray[np.int_]], F64], rules: Rules) -> tuple[F64, DemWindow, LocalFrame]:
     """The graded rows of a level belt due south along the contour of a sidehill level from north to south.
 
     Args:
-        east: The terrain's height over the centre at x metres east of it, m.
+        east: The terrain's height over the centre at x metres east of it in the cell row k rows south of the centre's,
+            m; each vertex's banks run out along its cell row's centre, so they see that row alone.
         rules: The planner rules, for the bank's sample step.
 
     Returns:
@@ -304,16 +309,16 @@ def _contour_belt(*, east: Callable[[F64], F64], rules: Rules) -> tuple[F64, Dem
     frame = LocalFrame(lon0=centre.item(0), lat0=centre.item(1))
     side = 2 * HILL_HALF_CELLS + 1
     x = frame.xy_of(lonlat=np.asarray([_hill_cell(i=HILL_HALF_CELLS, j=j) for j in range(side)]))[:, 0]
-    values = np.tile(HILL_BASE_M + east(x), (side, 1))
+    k = np.arange(side) - HILL_HALF_CELLS
+    values = np.broadcast_to(HILL_BASE_M + east(x[None, :], k[:, None]), (side, side))
     window = DemWindow(rects=(DemRect(values=values.astype(np.float32), row0=HILL_ROW0, col0=HILL_COL0),))
-    y = np.linspace(200.0, -200.0, 9)
-    line = np.column_stack((frame.lonlat_of(xy=np.column_stack((np.zeros_like(y), y))), np.full(y.size, HILL_BASE_M)))
+    lonlat = np.asarray([_hill_cell(i=HILL_HALF_CELLS + int(b), j=HILL_HALF_CELLS) for b in BELT_K])
     rows = graded_rows(
-        window=window,
-        line=line,
-        half=np.full(y.size, BELT_HALF_M),
+        line=np.column_stack((lonlat, np.full(BELT_K.size, HILL_BASE_M))),
+        half=np.full(BELT_K.size, BELT_HALF_M),
         fills=True,
-        step=rules.calibration.learn_gradient_m,
+        end_banks=(True, True),
+        on=(window, rules.calibration.learn_gradient_m),
     )
     return rows, window, frame
 
@@ -351,17 +356,17 @@ def test_a_bank_stands_vertical_at_its_belts_edge_where_the_terrain_beyond_is_st
     """Owner rule: a bank whose terrain beyond its belt's edge is steeper than the norm slope stands vertical.
 
     It would never meet the terrain, or meet it only by running on into or off rock, so it is a rock cut or a retaining
-    wall at the edge, and a bank that meets the terrain on gentler ground is unchanged. Regression (owner, the
+    wall at the edge, and a bank that meets the terrain on gentler ground all along is unchanged. Regression (owner, the
     Ischgl and Scuol join in the ski view): such a cut bank ran on hundreds of metres into the rock as a canyon beside
     its slope, and such a fill bank off a cliff as a ledge in the air.
     """
     steep = 1.0  # a sidehill of 45 degrees, steeper than the norm bank slope
-    rows, window, frame = _contour_belt(east=lambda x: steep * x, rules=rules)
+    rows, window, frame = _contour_belt(east=lambda x, _k: steep * x, rules=rules)
     banks = _banks(rows=rows, window=window, frame=frame)
     _vertical(bank=banks["east"], face=steep * BELT_HALF_M)
     _vertical(bank=banks["west"], face=-steep * BELT_HALF_M)
     gentle = 0.3  # gentler than the norm bank slope: both banks meet the terrain as before
-    rows, window, frame = _contour_belt(east=lambda x: gentle * x, rules=rules)
+    rows, window, frame = _contour_belt(east=lambda x, _k: gentle * x, rules=rules)
     banks = _banks(rows=rows, window=window, frame=frame)
     for name, sign in (("east", 1.0), ("west", -1.0)):
         _sloped(bank=banks[name], sign=sign)
@@ -371,8 +376,46 @@ def test_a_bank_stands_vertical_at_its_belts_edge_where_the_terrain_beyond_is_st
     # foot, so it would run on up the cliff, and it stands vertical; the fill bank down the even ledge meets it.
     ledge, cliff, foot = 0.6, 1.5, 60.0
     rows, window, frame = _contour_belt(
-        east=lambda x: np.where(x < foot, ledge * x, ledge * foot + cliff * (x - foot)), rules=rules
+        east=lambda x, _k: np.where(x < foot, ledge * x, ledge * foot + cliff * (x - foot)), rules=rules
     )
     banks = _banks(rows=rows, window=window, frame=frame)
     _vertical(bank=banks["east"], face=ledge * BELT_HALF_M)
     _sloped(bank=banks["west"], sign=-1.0)
+
+
+def _at(*, bank: tuple[F64, F64, F64], rows: NDArray[np.bool_]) -> tuple[F64, F64, F64]:
+    """A side's banks at some of its vertices."""
+    run, rise, off = bank
+    return run[rows], rise[rows], off[rows]
+
+
+def test_a_bank_stands_vertical_or_runs_out_along_its_whole_length_so_its_outer_edge_never_zigzags(
+    rules: Rules,
+) -> None:
+    """Regression (Sölden's tunnel portals and the Ischgl and Scuol join in the ski view): a sawtooth beside a belt.
+
+    Decided at each vertex alone, a bank on terrain alternating about the norm slope along its belt stood vertical at
+    one vertex and ran out at the norm slope at the next, and each pair drew a triangle from the wall's top down to the
+    belt's edge and out to the far toe, a sawtooth along the piste. The criterion, geometric: along one bank, a cut or a
+    fill unbroken along an edge of its belt, the toes lie all on the belt's edge, a wall whose top runs on the terrain
+    there, or all out on the terrain at the norm slope, so its outer edge never steps between the belt's edge and the
+    terrain from one vertex to the next; banks of the two senses along one edge are each decided on their own.
+    """
+    steep, gentle = 1.0, 0.3  # steeper and gentler than the norm bank slope, row by row along the belt
+    rows, window, frame = _contour_belt(east=lambda x, k: np.where(k % 2 == 0, steep, gentle) * x, rules=rules)
+    banks = _banks(rows=rows, window=window, frame=frame)
+    face = np.where(BELT_K % 2 == 0, steep, gentle) * BELT_HALF_M
+    for name, sign in (("east", 1.0), ("west", -1.0)):
+        run, rise, off = banks[name]
+        assert np.all(run < 1e-6), name
+        assert np.allclose(rise, sign * face, atol=0.01), name
+        assert np.allclose(off, 0.0, atol=0.01), name
+    # Steeper in the north and falling gently to the east in the south: on each edge a cut and a fill meet where the
+    # edge crosses the terrain, the steep one a wall, the gentle one a bank at the norm slope, each along its length.
+    rows, window, frame = _contour_belt(east=lambda x, k: np.where(k < 0, steep, -gentle) * x, rules=rules)
+    banks = _banks(rows=rows, window=window, frame=frame)
+    north = BELT_K < 0
+    _vertical(bank=_at(bank=banks["east"], rows=north), face=steep * BELT_HALF_M)
+    _sloped(bank=_at(bank=banks["east"], rows=~north), sign=-1.0)
+    _vertical(bank=_at(bank=banks["west"], rows=north), face=-steep * BELT_HALF_M)
+    _sloped(bank=_at(bank=banks["west"], rows=~north), sign=1.0)

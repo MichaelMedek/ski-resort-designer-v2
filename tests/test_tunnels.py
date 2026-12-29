@@ -158,13 +158,21 @@ def _beyond_portals(*, line: F64, portals: F64) -> F64:
 
 
 def _assert_run_reaches_its_platforms(*, belts: list[F64], platforms: list[F64], frame: LocalFrame) -> None:
-    """Where the run runs on out of a portal, it reaches the platform's front at the platform's level."""
+    """Where the run runs on out of a portal, it reaches the platform's front at the platform's level.
+
+    Neither has an end bank where they meet: each end row there repeats its vertex's row. Regression: the platform's
+    front ran a fill bank tens of metres out over the run, a spike beside the portal.
+    """
     fronts = np.vstack([_middles(rows=r, at=(-2,)) for r in platforms])
     ends = np.vstack([_middles(rows=r, at=(1, -2)) for r in belts])
     gaps = _apart(a=frame.xy_of(lonlat=fronts[:, :2]), b=frame.xy_of(lonlat=ends[:, :2]))
     front, end = np.nonzero(gaps < PLAN_TOL_M)
     assert front.size > 0
     assert np.allclose(ends[end, 2], fronts[front, 2], atol=HEIGHT_TOL_M)
+    for f, e in zip(front.tolist(), end.tolist(), strict=True):
+        assert np.allclose(platforms[f][-1], platforms[f][-2])
+        row, vertex = ((0, 1), (-1, -2))[e % 2]
+        assert np.allclose(belts[e // 2][row], belts[e // 2][vertex])
 
 
 def test_each_soelden_portal_stands_on_a_level_platform_and_no_earthwork_digs_over_the_tunnel(

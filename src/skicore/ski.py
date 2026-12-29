@@ -644,7 +644,11 @@ def _notch(*, geo: LiftGeometry, top: bool, levels: tuple[float, float], window:
     floor = rope_heights(geo=geo, at=at, levels=levels) - LIFT_PARAMS[geo.lift_type].station_height
     line = np.column_stack([np.interp(at, geo.along, geo.cable[:, k]) for k in (0, 1)] + [floor])
     return graded_rows(
-        window=window, line=line, half=np.full(at.size, STATION_PLAN[geo.lift_type].half), fills=False, step=step
+        line=line,
+        half=np.full(at.size, STATION_PLAN[geo.lift_type].half),
+        fills=False,
+        end_banks=(True, True),
+        on=(window, step),
     )
 
 

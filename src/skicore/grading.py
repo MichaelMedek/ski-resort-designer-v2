@@ -189,6 +189,11 @@ def outward(*, n: int, portal: Portal) -> tuple[int, int]:
         assert_never(ahead)
 
 
+def _runs_on(*, n: int, portal: Portal) -> bool:
+    """Whether a line of n vertices goes on out of a tunnel at its portal, rather than ending there."""
+    return outward(n=n, portal=portal)[0] == portal.vertex
+
+
 @dataclass(frozen=True)
 class SlopeRows:
     """The graded rows of a slope: of every stretch of it on the surface, and of the platform before every portal."""
@@ -227,26 +232,30 @@ def slope_rows(
         for portal in pair
         if _on_surface(under=rock.under, portal=portal)
     }
-    window, step = on
     belts: list[F64] = []
     for a, b in surface_runs(under=rock.under):
         ends = [(p, k) for p, k in ((Portal(vertex=a, way=1), 0), (Portal(vertex=b, way=-1), -1)) if p in platforms]
         stretch = line[a : b + 1].copy()
         for portal, k in ends:
             stretch[k] = platforms[portal][1]
-        rows = graded_rows(window=window, line=stretch, half=half[a : b + 1], fills=True, step=step)
         at_rock = (a == 0 and rock.ends[0], b == len(line) - 1 and rock.ends[1])
-        for k in {k for _portal, k in ends} | {k for k, end in zip((0, -1), at_rock, strict=True) if end}:
-            rows[k] = rows[_BELT_ROW[k]]
-        belts.append(rows)
+        flush = {k for _portal, k in ends}
+        belts.append(
+            graded_rows(
+                line=stretch,
+                half=half[a : b + 1],
+                fills=True,
+                end_banks=(0 not in flush and not at_rock[0], -1 not in flush and not at_rock[1]),
+                on=on,
+            )
+        )
     return SlopeRows(
         belts=belts,
-        portals=[_portal_rows(line=c, half=float(half[portal.vertex]), on=on) for portal, c in platforms.items()],
+        portals=[
+            _portal_rows(line=c, half=float(half[portal.vertex]), runs_on=_runs_on(n=len(line), portal=portal), on=on)
+            for portal, c in platforms.items()
+        ],
     )
-
-
-# The row of a stretch's first and last vertex in its graded rows, by the index of its end bank's row there.
-_BELT_ROW: dict[int, int] = {0: 1, -1: -2}
 
 
 def _on_surface(*, under: NDArray[np.bool_], portal: Portal) -> bool:
@@ -267,7 +276,7 @@ def _portal_line(*, line: F64, xy: F64, half: F64, portal: Portal) -> F64:
     """
     a, b = outward(n=len(xy), portal=portal)
     length = float(np.hypot(*(xy[b] - xy[a])))
-    runs_on = a == portal.vertex
+    runs_on = _runs_on(n=len(xy), portal=portal)
     if runs_on:
         reach = min(float(half[portal.vertex]), length / HALVES)
     elif not runs_on:
@@ -279,33 +288,35 @@ def _portal_line(*, line: F64, xy: F64, half: F64, portal: Portal) -> F64:
     return np.array([at, [*front, at[2]]])
 
 
-def _portal_rows(*, line: F64, half: float, on: tuple[DemWindow, float]) -> F64:
+def _portal_rows(*, line: F64, half: float, runs_on: bool, on: tuple[DemWindow, float]) -> F64:
     """The graded rows of a portal's platform, level as a station's, with no end bank behind the portal.
 
-    Behind its back edge at the portal the tunnel runs on under the ground, so no earthwork reaches over its line.
+    Behind its back edge at the portal the tunnel runs on under the ground, so no earthwork reaches over its line, and
+    where the run goes on from its front, neither has an end bank there.
 
     Args:
         line: The platform's centre line from the portal to its front, (2, 3) lon, lat, z.
         half: Its half width, the run's at the portal, m.
+        runs_on: Whether the run goes on from the platform's front.
         on: The loaded terrain and the distance between two samples of a bank, m.
     """
-    rows = _level_rows(ends=line[:, :2], level=float(line[0, 2]), half=half, on=on)
-    rows[0] = rows[1]
-    return rows
+    return _level_rows(ends=line[:, :2], level=float(line[0, 2]), half=half, end_banks=(False, not runs_on), on=on)
 
 
-def _level_rows(*, ends: F64, level: float, half: float, on: tuple[DemWindow, float]) -> F64:
+def _level_rows(
+    *, ends: F64, level: float, half: float, end_banks: tuple[bool, bool], on: tuple[DemWindow, float]
+) -> F64:
     """The graded rows of a level platform, a station's or a portal's: a belt between two ends at one level.
 
     Args:
         ends: Its centre line's two ends, (2, 2) lon, lat.
         level: Its level, m.
         half: Its half width, m.
+        end_banks: Whether a bank runs out from its first and from its second end.
         on: The loaded terrain and the distance between two samples of a bank, m.
     """
-    window, step = on
     return graded_rows(
-        window=window, line=np.column_stack((ends, np.full(2, level))), half=np.full(2, half), fills=True, step=step
+        line=np.column_stack((ends, np.full(2, level))), half=np.full(2, half), fills=True, end_banks=end_banks, on=on
     )
 
 
@@ -322,7 +333,7 @@ def platform_rows(*, geo: LiftGeometry, top: bool, level: float, on: tuple[DemWi
     frame = frame_for(lonlat=geo.cable[:, :2])
     station, d = station_axis(geo=geo, top=top, frame=frame)
     ends = frame.lonlat_of(xy=np.vstack((station - plan.back * d, station + plan.front * d)))
-    return _level_rows(ends=ends, level=level, half=plan.half, on=on)
+    return _level_rows(ends=ends, level=level, half=plan.half, end_banks=(True, True), on=on)
 
 
 def track_rows(*, geo: LiftGeometry, on: tuple[DemWindow, float]) -> F64:
@@ -339,11 +350,11 @@ def track_rows(*, geo: LiftGeometry, on: tuple[DemWindow, float]) -> F64:
     lonlat = geo.bottom[:2] + share[:, None] * (geo.top[:2] - geo.bottom[:2])
     z = elevation(window=window, lon=lonlat[:, 0], lat=lonlat[:, 1])
     return graded_rows(
-        window=window,
         line=np.column_stack((lonlat, z)),
         half=np.full(share.size, STATION_PLAN[geo.lift_type].half),
         fills=True,
-        step=step,
+        end_banks=(True, True),
+        on=on,
     )
 
 
