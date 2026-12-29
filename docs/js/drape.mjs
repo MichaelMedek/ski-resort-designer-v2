@@ -217,7 +217,7 @@ export const drapeOf = (tile, heightAt) => {
 export const SKI_TERRAIN_ZOOMS = Object.freeze({ shallow: 15, deep: 16 });
 // CHOICE drawing: the final smoothing pass over the groomed area as a whole, damped Jacobi relaxation of its Laplacian, set in passes over the shallower ski zoom's pixels and the same in metres at every zoom: after n passes a height has spread by h√n/2 over pixels h metres wide, so each level deeper takes four times the passes. Each pass carries a pixel's height one pixel on, so the grid holds that many pixels round the tile at the shallower ski zoom and the same metres at every zoom, fourteen times the smoothing's spread, where a seam's two tiles agree to far below a float's precision; half the step to the neighbours' mean damps the finest ripples too.
 const SMOOTH = Object.freeze({ passes: 48, damping: 0.5 });
-// CHOICE drawing: a vertical bank, a rock cut or a retaining wall, is drawn as a face out from its belt's edge over one pixel of the shallower ski zoom, the same metres at every zoom. A face of no width falls between the pixel centres, so along an edge that runs across the pixels it stood as a staircase of whole pixels; over a pixel each row's pixels climb it where it really lies.
+// CHOICE drawing: a vertical bank, a rock cut or a retaining wall, is drawn as a face out from its belt's edge over one pixel of the shallower ski zoom, the same metres at every zoom, and so is the rim of a lake's basin out from its floor (basinRimAt). A face of no width falls between the pixel centres, so along an edge that runs across the pixels it stood as a staircase of whole pixels; over a pixel each row's pixels climb it where it really lies.
 const FACE = Object.freeze({ zoom: SKI_TERRAIN_ZOOMS.shallow, pixels: 1 });
 // The four neighbours of a pixel in the graded grid, west, east, north and south, as column and row steps, and the mark of a neighbour that takes no part.
 /** @type {ReadonlyArray<readonly [number, number]>} */
@@ -303,10 +303,33 @@ const layerOf = (kind) => {
 
 /**
  * A point in the tiles of the zoom a vertical bank's face is measured in, as a fractional column and row.
- * @param {GradePoint} point - lon, lat, z
+ * @param {readonly [number, number, ...number[]]} point - lon and lat, and any height
  * @returns {[number, number]} the column and the row
  */
-const faceTiles = ([lon, lat]) => [tileX(lon, FACE.zoom), tileY(lat, FACE.zoom)];
+export const faceTiles = ([lon, lat]) => [tileX(lon, FACE.zoom), tileY(lat, FACE.zoom)];
+
+/**
+ * A point of the face's tiles in lon and lat, the inverse of faceTiles.
+ * @param {number} column - its fractional column
+ * @param {number} row - its fractional row
+ * @returns {[number, number]} lon and lat
+ */
+export const faceLonLat = (column, row) => [tileLon(column, FACE.zoom), tileLat(row, FACE.zoom)];
+
+/**
+ * The rim of a lake's basin as a tile draws it, in the face's tiles: how far round its water the basin lies at its floor, and the width of the face its rim rises over beyond.
+ * @typedef {{flat: number, face: number}} BasinRim
+ */
+
+/**
+ * The rim of a lake's basin in a tile of a zoom, in the face's tiles. The basin lies at its floor within a pixel's diagonal of its water, so all four samples the ground over any point of the water is interpolated from lie there and the water shows whole, a pixel of the tile but never finer than one of the face's zoom, so both ski zooms sink the same metres; beyond, its rim rises to the terrain as a vertical bank's face does, over the face's pixels, so on every tile at least as deep as the face's zoom it follows the water's rounded outline instead of standing as a staircase of whole pixels.
+ * @param {number} z - the tile's zoom
+ * @returns {BasinRim} the rim
+ */
+export const basinRimAt = (z) => ({
+  flat: (Math.SQRT2 * TILE_SPLIT ** Math.max(FACE.zoom - z, 0)) / TILE_PX,
+  face: FACE.pixels / TILE_PX,
+});
 
 /**
  * A bank's toe as the ski scene draws it. A vertical bank, its toe at its edge in plan and off the belt's level, has its foot carried out along its way over the face's pixels, at the terrain there but never nearer the belt's level than its own toe, so its face runs from the belt's edge to the terrain without a step whatever the terrain does beyond the edge; every other toe stays as built, and so does a vertical one whose foot would lie beyond the loaded terrain.
@@ -318,8 +341,7 @@ const drawnToe = ({ toe, edge, way }, heightAt) => {
   const isVertical = toe[0] === edge[0] && toe[1] === edge[1] && toe[2] !== edge[2];
   if (isVertical) {
     const [column, row] = faceTiles(edge);
-    const lon = tileLon(column + (FACE.pixels * way[0]) / TILE_PX, FACE.zoom);
-    const lat = tileLat(row + (FACE.pixels * way[1]) / TILE_PX, FACE.zoom);
+    const [lon, lat] = faceLonLat(column + (FACE.pixels * way[0]) / TILE_PX, row + (FACE.pixels * way[1]) / TILE_PX);
     const ground = heightAt(lon, lat);
     // +1 for a cut, which rises from the belt, -1 for a fill, which falls.
     const sense = Math.sign(toe[2] - edge[2]);

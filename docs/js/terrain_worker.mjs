@@ -26,6 +26,7 @@ import {
   SKI_TERRAIN_ZOOMS,
   TILE_PX,
   TERRAIN_MAXZOOM,
+  basinRimAt,
   boundedHeights,
   drapeOf,
   earthworkRange,
@@ -35,13 +36,9 @@ import {
   meshHeights,
   tileBounds,
   tileHeights,
-  tileLat,
-  tileLon,
   widerRange,
 } from "./drape.mjs";
 import {
-  basinFloor,
-  basinFloorNear,
   basinRange,
   cellsOver,
   cellsUnder,
@@ -50,11 +47,12 @@ import {
   isLake,
   lakeIndexOf,
   lakeSheets,
-  lakesReach,
+  lakesNear,
   openGround,
   landscapePixels,
   parseCell,
   parseLandscapeIndex,
+  sunkGround,
 } from "./landscape.mjs";
 import { messageOf, present, unreachable } from "./strict.mjs";
 import { CHANNEL_MAX } from "./state.mjs";
@@ -328,17 +326,16 @@ const encodePixel = (rgba, pixel, height) => {
 const elevation = (lon, lat) => sampleMosaic(session.current, lon, lat);
 
 /**
- * The ground the ski scene's earthwork is graded on in a graded tile: the current mosaic, sunk first just below every lake's level under its water and within one of the tile's pixels of it.
+ * The ground the ski scene's earthwork is graded on in a graded tile: the current mosaic, sunk first just below every lake's level under its water and round it, its rim rising to the terrain as the tile's zoom draws it.
  * @param {{z: number, x: number, y: number}} tileId - the tile
  * @returns {(lon: number, lat: number) => number} its height at a point, NaN without data
  */
 const sunkUnder = (tileId) => {
-  const reaches = lakesReach(session.basins, gradedBounds(tileId));
+  const rim = basinRimAt(tileId.z);
+  const near = lakesNear(session.basins, rim, gradedBounds(tileId));
+  const reaches = near.lakes.length > 0;
   if (reaches) {
-    const { z, x, y } = tileId;
-    /** @type {[number, number]} */
-    const pixel = [(tileLon(x + 1, z) - tileLon(x, z)) / TILE_PX, (tileLat(y, z) - tileLat(y + 1, z)) / TILE_PX];
-    return (lon, lat) => Math.min(elevation(lon, lat), basinFloorNear(session.basins, pixel, lon, lat));
+    return sunkGround(near, rim, elevation);
   } else if (!reaches) {
     return elevation;
   } else {
@@ -535,7 +532,7 @@ const layLandscape = (lanes) => {
 };
 
 /**
- * The ski scene's trees, rocks and bushes near a point: the trees on the forest the landscape it holds marks, the rocks and bushes on the open ground beside it, each on the drawn terrain, sunk under the lakes, off every clearing.
+ * The ski scene's trees, rocks and bushes near a point: the trees on the forest the landscape it holds marks, the rocks and bushes on the open ground beside it, each on the drawn terrain, sunk under the lakes as its deepest tiles draw it, off every clearing.
  * @param {{lon: number, lat: number}} at - the point
  * @returns {OpResult} the trees, rocks and bushes
  */
@@ -543,8 +540,7 @@ const treesNear = ({ lon, lat }) => {
   /** @type {import("./landscape.mjs").Ground} */
   const ground = {
     at: [lon, lat],
-    heightAt: (pointLon, pointLat) =>
-      Math.min(elevation(pointLon, pointLat), basinFloor(session.basins, pointLon, pointLat)),
+    heightAt: sunkGround(session.basins, basinRimAt(session.zoom), elevation),
     clearings: session.clearings,
   };
   const trees = forestTrees({ cells: session.cells, ...ground });

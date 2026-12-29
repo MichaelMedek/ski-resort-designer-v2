@@ -5,8 +5,6 @@ import {
   LANDSCAPE_MAXZOOM,
   MASK_SIDE,
   TREE_LOOK,
-  basinFloor,
-  basinFloorNear,
   basinRange,
   cellsOver,
   cellsUnder,
@@ -15,13 +13,24 @@ import {
   isLake,
   lakeIndexOf,
   lakeSheets,
-  lakesReach,
+  lakesNear,
   openGround,
   landscapePixels,
   parseCell,
   parseLandscapeIndex,
+  sunkGround,
 } from "../../../docs/js/landscape.mjs";
-import { TILE_PX, drapeOf, tileX, tileY } from "../../../docs/js/drape.mjs";
+import {
+  SKI_TERRAIN_ZOOMS,
+  TILE_PX,
+  basinRimAt,
+  drapeOf,
+  gradedHeights,
+  tileLat,
+  tileLon,
+  tileX,
+  tileY,
+} from "../../../docs/js/drape.mjs";
 import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG } from "../../../docs/js/state.mjs";
 import { ContractError } from "../../../docs/js/hf.mjs";
 import { FIXTURE_HF } from "../e2e/routes.mjs";
@@ -371,18 +380,47 @@ const SQUARE_LAKE = Object.freeze({
   edge: [[10.1, 47.1, 10.105, 47.1, 10.105, 47.105, 10.1, 47.105, 10.1, 47.1]],
 });
 
-await test("a lake sinks the scene's drawn terrain just below its level inside its water only, and a coarse tile's range holds its floor", () => {
+// A pixel of the shallower ski zoom at the square lake's latitude, degrees of longitude.
+const FACE_DEG = 360 / (TILE_PX * 2 ** SKI_TERRAIN_ZOOMS.shallow);
+
+await test("a lake sinks the scene's drawn terrain just below its level under its water and round it, its rim rising to the terrain beyond, and a coarse tile's range holds its floor", () => {
   const index = lakeIndexOf([SQUARE_LAKE, { level: 1600, water: [], edge: [] }]);
   const floor = SQUARE_LAKE.level - LAKE_LOOK.sinkM;
-  assert.equal(basinFloor(index, 10.102, 47.102), floor, "inside the water");
-  assert.equal(basinFloor(index, 10.106, 47.102), Infinity, "beside it");
-  assert.equal(basinFloor(index, 10.3, 47.2), Infinity, "far from it");
-  // A tile's ground sinks within one of its pixels of the water too, so the mesh never rises above the level inside the shore.
-  const pixel = /** @type {const} */ ([0.0002, 0.0002]);
-  assert.equal(basinFloorNear(index, pixel, 10.1051, 47.102), floor, "a fraction of a pixel beside the water");
-  assert.equal(basinFloorNear(index, pixel, 10.1055, 47.102), Infinity, "two pixels beside it");
-  assert.ok(lakesReach(index, { west: 10.104, south: 47.104, east: 10.2, north: 47.2 }));
-  assert.ok(!lakesReach(index, { west: 10.2, south: 47.104, east: 10.3, north: 47.2 }));
+  const plain = SQUARE_LAKE.level + 4;
+  const rim = basinRimAt(SKI_TERRAIN_ZOOMS.shallow);
+  const ground = sunkGround(index, rim, () => plain);
+  // The rim's flat reach and its face, in pixels of the shallower ski zoom.
+  const [flat, face] = [rim.flat * TILE_PX, rim.face * TILE_PX];
+  assert.equal(ground(10.102, 47.102), floor, "inside the water");
+  // The ground sinks within a pixel's diagonal of the water too, so the mesh never rises above the level inside the shore.
+  assert.equal(ground(10.105 + 0.9 * flat * FACE_DEG, 47.102), floor, "within the flat reach beside the water");
+  const onFace = ground(10.105 + (flat + face / 2) * FACE_DEG, 47.102);
+  assert.ok(onFace > floor && onFace < plain, "the rim's face climbs from the floor to the terrain");
+  assert.equal(ground(10.105 + (flat + face + 0.1) * FACE_DEG, 47.102), plain, "beyond the rim the terrain shows");
+  assert.equal(ground(10.3, 47.2), plain, "far from it");
+  assert.equal(sunkGround(index, rim, () => floor - 10)(10.102, 47.102), floor - 10, "a basin only sinks the terrain");
+  assert.ok(Number.isNaN(sunkGround(index, rim, () => NaN)(10.102, 47.102)), "no terrain stays no terrain");
+  // A tile looks only at the lakes whose basin with its rim reaches into it.
+  const reaching = (/** @type {{west: number, south: number, east: number, north: number}} */ box) =>
+    lakesNear(index, rim, box).lakes.length;
+  assert.equal(reaching({ west: 10.104, south: 47.104, east: 10.2, north: 47.2 }), 1);
+  assert.equal(reaching({ west: 10.105 + flat * FACE_DEG, south: 47.104, east: 10.2, north: 47.2 }), 1);
+  assert.equal(reaching({ west: 10.2, south: 47.104, east: 10.3, north: 47.2 }), 0);
+  // North of the water too: a face pixel spans this many degrees of latitude there.
+  const faceLatDeg = FACE_DEG * Math.cos(47.105 * RAD_PER_DEG);
+  assert.equal(reaching({ west: 10.1, south: 47.105 + flat * faceLatDeg, east: 10.105, north: 47.2 }), 1);
+  assert.equal(reaching({ west: 10.1, south: 47.105 + 2 * (flat + face) * faceLatDeg, east: 10.105, north: 47.2 }), 0);
+  // Where two lakes' rims meet the lower basin prevails, and neither sinks the other's water.
+  const gap = (flat + face) * FACE_DEG;
+  const east = 10.105 + gap;
+  const lower = {
+    level: SQUARE_LAKE.level - 2,
+    water: [[east, 47.1, 10.11, 47.1, 10.11, 47.105, east, 47.105]],
+    edge: [[east, 47.1, 10.11, 47.1, 10.11, 47.105, east, 47.105, east, 47.1]],
+  };
+  const pair = sunkGround(lakeIndexOf([SQUARE_LAKE, lower]), rim, () => plain);
+  assert.equal(pair(10.105 + gap / 2, 47.102), lower.level - LAKE_LOOK.sinkM, "between them the lower floor");
+  assert.equal(pair(10.102, 47.102), floor, "the higher lake keeps its own floor");
   // A lake whose water every belt covers draws none and sinks nothing.
   assert.equal(index.lakes.length, 1);
   const range = basinRange(index, { west: 10, south: 47, east: 10.25, north: 47.25 });
@@ -393,6 +431,84 @@ await test("a lake sinks the scene's drawn terrain just below its level inside i
   const [lon, lat] = basinRange(index, corner).low.at;
   assert.ok(within(corner, lon, lat) && within(LAKE_BOX, lon, lat));
   assert.equal(basinRange(index, { west: 10.2, south: 47.2, east: 10.25, north: 47.25 }).low.height, Infinity);
+});
+
+// The round lake: its centre in the middle of a tile of the deeper ski zoom, so the lake with its rim lies inside the tiles of both ski zooms, its radius, m, the points of its shore, the plain round it, as high above its level as the uphill shore of a lake on a slope, m, and the degrees of latitude per metre.
+const ROUND = Object.freeze({
+  lon: tileLon(34_643.5, SKI_TERRAIN_ZOOMS.deep),
+  lat: tileLat(23_050.5, SKI_TERRAIN_ZOOMS.deep),
+  radiusM: 40,
+  points: 360,
+  riseM: 6,
+});
+const ROUND_M_PER_DEG = EARTH_CIRCUMFERENCE_M / 360;
+const ROUND_KX = ROUND_M_PER_DEG * Math.cos(ROUND.lat * RAD_PER_DEG);
+// How far the shore's straight segments lie inside its circle at most, m.
+const ROUND_SAGITTA_M = ROUND.radiusM * (1 - Math.cos(Math.PI / ROUND.points));
+
+/**
+ * A round lake as the planner sends it: its water one fan through its shore's points, which lie on its circle, and its shore round it with the water on its left.
+ * @returns {import("../../../docs/js/protocol.mjs").SkiLake} the lake
+ */
+const roundLake = () => {
+  const shore = Array.from({ length: ROUND.points }, (_unused, k) => {
+    const turn = (2 * Math.PI * k) / ROUND.points;
+    return [
+      ROUND.lon + (ROUND.radiusM * Math.cos(turn)) / ROUND_KX,
+      ROUND.lat + (ROUND.radiusM * Math.sin(turn)) / ROUND_M_PER_DEG,
+    ];
+  });
+  return { level: 2000, water: [shore.flat()], edge: [[...shore, itemAt(shore, 0)].flat()] };
+};
+
+await test("a round lake's sunk basin rim climbs from its floor to the terrain over one pixel of the shallower ski zoom at both ski zooms, never as a staircase of whole pixels, and holds the water whole", () => {
+  // Regression (Ischgl, the lake beside the Piz Davo Lais lift): the basin sank every sample within one pixel of the water and none beyond, so its rim jumped from the floor to the terrain between two pixel centres and stood as a staircase of whole pixels beside the water sheet's rounded outline.
+  // Criterion, at both ski zooms: no two neighbouring pixels of a graded tile differ by more than the face's slope, the rise from the basin's floor to the terrain over one pixel of the shallower zoom, times how far apart from the shore their centres lie, give or take the shore's sagitta; a staircase jumps the whole rise between two centres that lie nearly as far from the shore. Every pixel within one of the tile's pixels of the water in both axes lies at the floor, so the ground the mesh interpolates over the water never rises above its level, and every pixel beyond the rim shows the terrain.
+  const lake = roundLake();
+  const index = lakeIndexOf([lake]);
+  const floor = lake.level - LAKE_LOOK.sinkM;
+  const plain = lake.level + ROUND.riseM;
+  const faceM =
+    (EARTH_CIRCUMFERENCE_M * Math.cos(ROUND.lat * RAD_PER_DEG)) / (TILE_PX * 2 ** SKI_TERRAIN_ZOOMS.shallow);
+  const slope = (plain - floor) / faceM;
+  for (const z of [SKI_TERRAIN_ZOOMS.shallow, SKI_TERRAIN_ZOOMS.deep]) {
+    const tile = { z, x: Math.floor(tileX(ROUND.lon, z)), y: Math.floor(tileY(ROUND.lat, z)) };
+    const rim = basinRimAt(z);
+    const heights = gradedHeights(
+      tile,
+      sunkGround(index, rim, () => plain),
+      [],
+    );
+    const pixelM = faceM / 2 ** (z - SKI_TERRAIN_ZOOMS.shallow);
+    const centres = Array.from({ length: TILE_PX * TILE_PX }, (_unused, pixel) => {
+      const east = (tileLon(tile.x + ((pixel % TILE_PX) + 0.5) / TILE_PX, z) - ROUND.lon) * ROUND_KX;
+      const north = (tileLat(tile.y + (Math.floor(pixel / TILE_PX) + 0.5) / TILE_PX, z) - ROUND.lat) * ROUND_M_PER_DEG;
+      // How far out of the shore the centre lies, 0 inside it, and how far from the water its box of one pixel either way reaches.
+      const out = Math.max(Math.hypot(east, north) - ROUND.radiusM, 0);
+      const box = Math.hypot(Math.max(Math.abs(east) - pixelM, 0), Math.max(Math.abs(north) - pixelM, 0));
+      return { out, isOverWater: box < ROUND.radiusM - ROUND_SAGITTA_M, height: numberAt(heights, pixel) };
+    });
+    const steps = centres.flatMap((here, pixel) =>
+      [1, TILE_PX]
+        .filter((step) => pixel + step < centres.length && (step === TILE_PX || pixel % TILE_PX < TILE_PX - 1))
+        .map((step) => {
+          const next = itemAt(centres, pixel + step);
+          return { rise: Math.abs(next.height - here.height), apart: Math.abs(next.out - here.out) };
+        }),
+    );
+    const steep = steps.filter(({ rise, apart }) => rise > slope * (apart + 2 * ROUND_SAGITTA_M) * 1.001 + 1e-6);
+    assert.deepEqual(steep.slice(0, 5), [], `steps steeper than the face at zoom ${String(z)}`);
+    const risen = centres.filter(({ isOverWater, height }) => isOverWater && height > floor + 1e-9);
+    assert.deepEqual(risen.slice(0, 5), [], `the ground over the water rises at zoom ${String(z)}`);
+    const beyond = (rim.flat + rim.face) * TILE_PX * faceM + ROUND_SAGITTA_M;
+    const changed = centres.filter(({ out, height }) => out > beyond && height !== plain);
+    assert.deepEqual(changed.slice(0, 5), [], `the terrain beyond the rim changes at zoom ${String(z)}`);
+    const onFace = centres.filter(({ height }) => height > floor + 0.05 && height < plain - 0.05);
+    assert.ok(
+      onFace.length > (2 * Math.PI * ROUND.radiusM) / pixelM,
+      `${String(onFace.length)} pixels on the rim's face at zoom ${String(z)}`,
+    );
+  }
 });
 
 await test("a lake's sheet lies flat at its level, looking up, and its edge reaches into the ground facing out of the lake", () => {

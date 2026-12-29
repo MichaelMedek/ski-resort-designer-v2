@@ -3,7 +3,16 @@ The ski simulator's geometry and motion: points along a line, piste poles, carri
 It only reads what the planner returned (the state's lines and widths, and the ways, ropes and glide constants of ski_signs with each lift's line speed, carrier count and dwell); it plans nothing.
 */
 import { COLOUR_HEX, lookup } from "./planner.mjs";
-import { DEGREES_PER_HALF_TURN, METRES_PER_DEGREE, RAD_PER_DEG, pxPerMetreZ0, rgbOf } from "./state.mjs";
+import {
+  DEGREES_PER_HALF_TURN,
+  METRES_PER_DEGREE,
+  RAD_PER_DEG,
+  nearestShare,
+  pxPerMetreZ0,
+  ramp,
+  rgbOf,
+  segmentGap,
+} from "./state.mjs";
 import {
   HANG_M,
   HOOD,
@@ -103,15 +112,6 @@ export function metresBetween(from, to) {
  * @returns {number} metres
  */
 export const distanceBetween = (from, to) => Math.hypot(...metresBetween(from, to));
-
-/**
- * How far a value has come from one bound towards another: 0 up to the first, 1 from the second on.
- * @param {number} value - the value
- * @param {number} from - the first bound
- * @param {number} to - the second bound
- * @returns {number} the share, 0 to 1
- */
-export const ramp = (value, from, to) => Math.min(Math.max((value - from) / (to - from), 0), 1);
 
 /**
  * The shortest turn from one compass heading to another.
@@ -666,13 +666,6 @@ const stripsAt = (index, key) => {
 };
 
 /**
- * The share along a segment, from its start by its run, of the point of its line nearest the origin; a segment of no length has its start nearest.
- * @param {{x0: number, y0: number, dx: number, dy: number}} segment - its start and its run, m
- * @returns {number} the share, unbounded
- */
-const nearestShare = ({ x0, y0, dx, dy }) => -(x0 * dx + y0 * dy) / Math.max(dx * dx + dy * dy, Number.EPSILON);
-
-/**
  * How fully some runs cover a point near the guest: fully inside a run's band, none a cell beyond its edge, fading in between.
  * @param {StripIndex} index - the runs' surface segments near the guest
  * @param {{x: number, y: number, by: (order: number) => boolean}} point - metres east and north of the guest, and which places in the list cover it
@@ -685,8 +678,7 @@ const coverBy = (index, { x, y, by }) =>
       .filter((strip) => by(strip.order))
       .map((strip) => {
         const [x0, y0, dx, dy] = [strip.x0 - x, strip.y0 - y, strip.x1 - strip.x0, strip.y1 - strip.y0];
-        const t = ramp(nearestShare({ x0, y0, dx, dy }), 0, 1);
-        return ramp(strip.half + CORDUROY.cellM - Math.hypot(x0 + t * dx, y0 + t * dy), 0, CORDUROY.cellM);
+        return ramp(strip.half + CORDUROY.cellM - segmentGap({ x0, y0, dx, dy }), 0, CORDUROY.cellM);
       }),
   );
 

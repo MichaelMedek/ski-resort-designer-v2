@@ -31,7 +31,6 @@ import {
   poleOnSnow,
   polesOf,
   pylonsOf,
-  ramp,
   ribbonOf,
   ribbonTop,
   guestPose,
@@ -92,7 +91,17 @@ import {
   towerHeadOf,
   TRAM_WAIT_BEHIND_M,
 } from "./meshes.mjs";
-import { CHANNEL_MAX, MS_PER_S, RAD_PER_DEG, fmtDuration, fmtM, pxPerMetreZ0, rgbOf, ribbonWidth } from "./state.mjs";
+import {
+  CHANNEL_MAX,
+  MS_PER_S,
+  RAD_PER_DEG,
+  fmtDuration,
+  fmtM,
+  pxPerMetreZ0,
+  ramp,
+  rgbOf,
+  ribbonWidth,
+} from "./state.mjs";
 import { COLOUR_HEX, LIFT_EMOJI, lookup } from "./planner.mjs";
 import { EMPTY, MAP_LAYER_IDS, geojsonSource } from "./map.mjs";
 import { defined, itemAt, memo, present, unreachable } from "./strict.mjs";

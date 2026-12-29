@@ -538,6 +538,32 @@ export const liftsByType = (byType) => {
 export const pxPerMetreZ0 = (lat) => WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.cos(lat * RAD_PER_DEG));
 
 /**
+ * How far a value has come from one bound towards another: 0 up to the first, 1 from the second on.
+ * @param {number} value - the value
+ * @param {number} from - the first bound
+ * @param {number} to - the second bound
+ * @returns {number} the share, 0 to 1
+ */
+export const ramp = (value, from, to) => Math.min(Math.max((value - from) / (to - from), 0), 1);
+
+/**
+ * The share along a segment, from its start by its run, of the point of its line nearest the origin; a segment of no length has its start nearest.
+ * @param {{x0: number, y0: number, dx: number, dy: number}} segment - its start and its run, in one plane's units
+ * @returns {number} the share, unbounded
+ */
+export const nearestShare = ({ x0, y0, dx, dy }) => -(x0 * dx + y0 * dy) / Math.max(dx * dx + dy * dy, Number.EPSILON);
+
+/**
+ * How far the origin lies from a segment, from the segment's point nearest it.
+ * @param {{x0: number, y0: number, dx: number, dy: number}} segment - its start and its run, in one plane's units
+ * @returns {number} the distance, in the same units
+ */
+export const segmentGap = (segment) => {
+  const t = ramp(nearestShare(segment), 0, 1);
+  return Math.hypot(segment.x0 + t * segment.dx, segment.y0 + t * segment.dy);
+};
+
+/**
  * One feature per segment of one line in one colour, each carrying its segment's real width.
  * @param {Readonly<{id: string, coords: ReadonlyArray<ReadonlyArray<number>>, width: ReadonlyArray<number>}>} line - the slope or stand-in line, each point lon and lat first
  * @param {string} colour - its colour

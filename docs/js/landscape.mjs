@@ -3,9 +3,18 @@ The dataset's landscape cells: their contract, the masks they hold, the raster t
 The planner's lakes: their basins sunk into the scene's drawn terrain and the flat sheets of their water.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
-import { CHANNEL_MAX, DEGREES_PER_HALF_TURN, METRES_PER_DEGREE, RAD_PER_DEG, XYZ, rgbOf } from "./state.mjs";
+import {
+  CHANNEL_MAX,
+  DEGREES_PER_HALF_TURN,
+  METRES_PER_DEGREE,
+  RAD_PER_DEG,
+  XYZ,
+  ramp,
+  rgbOf,
+  segmentGap,
+} from "./state.mjs";
 import { ContractError, arrayOf, exactKeys, numbersOf } from "./hf.mjs";
-import { TILE_PX, tileHeights, tileLat, tileLon } from "./drape.mjs";
+import { TILE_PX, faceLonLat, faceTiles, tileHeights, tileLat, tileLon } from "./drape.mjs";
 import { itemAt, memo, numberAt, unreachable } from "./strict.mjs";
 
 /**
@@ -357,7 +366,7 @@ const forestShares = (tile, cells) => {
   const soft = Math.min((2 * DEGREES_PER_HALF_TURN * ARCSEC_PER_DEGREE) / (TILE_PX * 2 ** tile.z), 1);
   return Float32Array.from(
     tileHeights(tile, (lon, lat) => maskShare(cells, "forest", lon, lat)),
-    (share) => Math.min(Math.max((share - OUTLINE_SHARE) / soft + OUTLINE_SHARE, 0), 1),
+    (share) => ramp(share, OUTLINE_SHARE * (1 - soft), OUTLINE_SHARE + (1 - OUTLINE_SHARE) * soft),
   );
 };
 
@@ -460,8 +469,12 @@ const BIN_DEG = 0.001;
 const BIN_STRIDE = 1_000_000;
 
 /**
+ * A polygon of points in one plane's coordinates.
+ * @typedef {readonly (readonly [number, number])[]} Polygon
+ */
+/**
  * A clearing where no tree stands: a polygon of lon and lat points.
- * @typedef {readonly (readonly [number, number])[]} Clearing
+ * @typedef {Polygon} Clearing
  */
 /**
  * The clearings of the loaded landscape, binned by place: each bin's polygons.
@@ -528,6 +541,21 @@ const boundsOf = (polygon) => {
 };
 
 /**
+ * The keys of every bin a box reaches.
+ * @param {Box} box - the box
+ * @returns {number[]} their keys
+ */
+const binsOver = ({ west, south, east, north }) => {
+  const keys = [];
+  for (let column = Math.floor(west / BIN_DEG); column <= Math.floor(east / BIN_DEG); column += 1) {
+    for (let row = Math.floor(south / BIN_DEG); row <= Math.floor(north / BIN_DEG); row += 1) {
+      keys.push(binKey(column, row));
+    }
+  }
+  return keys;
+};
+
+/**
  * File an item under every bin its polygon's box reaches.
  * @template T
  * @param {Map<number, T[]>} bins - the bins, which this extends
@@ -535,11 +563,8 @@ const boundsOf = (polygon) => {
  * @param {T} item - the item
  */
 const fileUnder = (bins, polygon, item) => {
-  const { west, south, east, north } = boundsOf(polygon);
-  for (let column = Math.floor(west / BIN_DEG); column <= Math.floor(east / BIN_DEG); column += 1) {
-    for (let row = Math.floor(south / BIN_DEG); row <= Math.floor(north / BIN_DEG); row += 1) {
-      memo(bins, binKey(column, row), () => []).push(item);
-    }
+  for (const key of binsOver(boundsOf(polygon))) {
+    memo(bins, key, () => []).push(item);
   }
 };
 
@@ -605,10 +630,10 @@ export const clearingsOf = (pieces, lanes, lakes) => {
 };
 
 /**
- * Whether a point lies inside a polygon, by the even-odd rule.
- * @param {Clearing} polygon - the polygon
- * @param {number} lon - longitude
- * @param {number} lat - latitude
+ * Whether a point lies inside a polygon, by the even-odd rule, both in lon and lat or both in the same plane coordinates.
+ * @param {Polygon} polygon - the polygon
+ * @param {number} lon - the point's longitude, or its first coordinate
+ * @param {number} lat - its latitude, or its second coordinate
  * @returns {boolean} true inside
  */
 const isInside = (polygon, lon, lat) =>
@@ -845,8 +870,19 @@ const UP = Object.freeze([0, 0, 1]);
  * @typedef {import("./meshes.mjs").Mesh} Mesh
  */
 /**
- * The ski scene's lakes as the terrain worker holds them: every piece of water filed by place with the floor of its lake's basin, and each lake's bounds, floor and the points of its water.
- * @typedef {{bins: Map<number, {polygon: Clearing, floor: number}[]>, lakes: {box: Box, floor: number, points: Clearing}[]}} LakeIndex
+ * @typedef {import("./drape.mjs").BasinRim} BasinRim
+ */
+/**
+ * A piece of a lake's water as its basin is drawn from it: its polygon in the face's tiles (drape's faceTiles), true to scale in every direction, and its bounds in lon and lat.
+ * @typedef {{polygon: Polygon, box: Box}} BasinPiece
+ */
+/**
+ * A lake the scene draws: its bounds, the floor of its basin, the points of its water and every piece of its water filed by place.
+ * @typedef {{box: Box, floor: number, points: Clearing, bins: Map<number, BasinPiece[]>}} LakeBasin
+ */
+/**
+ * The ski scene's lakes as the terrain worker holds them.
+ * @typedef {{lakes: LakeBasin[]}} LakeIndex
  */
 
 /**
@@ -881,78 +917,123 @@ export const isLake = (value) =>
   isFlatLists(value.edge, LINE_LEAST);
 
 /**
- * The lakes the scene draws, filed for the drawn terrain's basins: a lake whose water every belt and platform covers draws none.
+ * The lakes the scene draws, each with its pieces of water filed for its basin: a lake whose water every belt and platform covers draws none.
  * @param {readonly SkiLake[]} lakes - the planner's lakes
- * @returns {LakeIndex} the lakes, binned
+ * @returns {LakeIndex} the lakes
  */
-export const lakeIndexOf = (lakes) => {
-  /** @type {LakeIndex["bins"]} */
-  const bins = new Map();
-  const shown = lakes
+export const lakeIndexOf = (lakes) => ({
+  lakes: lakes
     .filter(({ water }) => water.length > 0)
     .map(({ level, water }) => {
-      const floor = level - LAKE_LOOK.sinkM;
+      /** @type {LakeBasin["bins"]} */
+      const bins = new Map();
       const polygons = water.map((fan) => pairsOf(fan));
       for (const polygon of polygons) {
-        fileUnder(bins, polygon, { polygon, floor });
+        fileUnder(bins, polygon, { polygon: polygon.map((point) => faceTiles(point)), box: boundsOf(polygon) });
       }
       const points = polygons.flat();
-      return { box: boundsOf(points), floor, points };
-    });
-  return { bins, lakes: shown };
+      return { box: boundsOf(points), floor: level - LAKE_LOOK.sinkM, points, bins };
+    }),
+});
+
+/**
+ * The box in lon and lat round a span of the face's tiles, widened by a basin's whole rim.
+ * @param {readonly [number, number]} from - the span's west column and north row
+ * @param {readonly [number, number]} to - its east column and south row
+ * @param {BasinRim} rim - the rim
+ * @returns {Box} the box
+ */
+const boxAround = ([westColumn, northRow], [eastColumn, southRow], { flat, face }) => {
+  const [west, north] = faceLonLat(westColumn - flat - face, northRow - flat - face);
+  const [east, south] = faceLonLat(eastColumn + flat + face, southRow + flat + face);
+  return { west, south, east, north };
 };
 
 /**
- * Whether any lake reaches into a box.
+ * The lakes whose basin with its rim reaches into a box, so a tile's samples look only at the lakes round the tile.
  * @param {LakeIndex} index - the lakes
+ * @param {BasinRim} rim - the rim
  * @param {Box} box - the box
- * @returns {boolean} true where one does
+ * @returns {LakeIndex} the lakes reaching into it, none where none does
  */
-export const lakesReach = (index, box) => index.lakes.some((lake) => overlaps(lake.box, box));
+export const lakesNear = (index, rim, box) => {
+  const wide = boxAround(faceTiles([box.west, box.north]), faceTiles([box.east, box.south]), rim);
+  return { lakes: index.lakes.filter((lake) => overlaps(lake.box, wide)) };
+};
 
 /**
- * The floor of the basin a lake's water lies over at a point, just below its level; infinitely high beyond every lake.
- * @param {LakeIndex} index - the lakes
- * @param {number} lon - longitude
- * @param {number} lat - latitude
- * @returns {number} the floor, m
+ * The pieces of a lake's water filed under a bin.
+ * @param {LakeBasin["bins"]} bins - the lake's bins
+ * @param {number} key - the bin's key
+ * @returns {readonly BasinPiece[]} its pieces, none for a bin its water does not reach
  */
-export const basinFloor = (index, lon, lat) => {
-  const near = index.bins.get(binAt(lon, lat));
+const piecesIn = (bins, key) => {
+  const near = bins.get(key);
   if (near === undefined) {
-    return Infinity;
+    return [];
   } else if (Array.isArray(near)) {
-    return Math.min(Infinity, ...near.filter(({ polygon }) => isInside(polygon, lon, lat)).map(({ floor }) => floor));
+    return near;
   } else {
     throw unreachable(near);
   }
 };
 
-// The eight neighbours of a sample one pixel away, across, along and diagonally.
-const AROUND = Object.freeze([
-  [-1, -1],
-  [0, -1],
-  [1, -1],
-  [-1, 0],
-  [1, 0],
-  [-1, 1],
-  [0, 1],
-  [1, 1],
-]);
+/**
+ * How far a point lies from a polygon, in their coordinates: 0 inside it, else to its nearest edge.
+ * @param {Polygon} polygon - the polygon
+ * @param {number} x - the point's first coordinate
+ * @param {number} y - its second
+ * @returns {number} the distance
+ */
+const distanceTo = (polygon, x, y) => {
+  const isIn = isInside(polygon, x, y);
+  if (isIn) {
+    return 0;
+  } else if (!isIn) {
+    return Math.min(
+      ...polygon.map(([x0, y0], k) => {
+        const [x1, y1] = itemAt(polygon, (k + 1) % polygon.length);
+        return segmentGap({ x0: x0 - x, y0: y0 - y, dx: x1 - x0, dy: y1 - y0 });
+      }),
+    );
+  } else {
+    throw unreachable(isIn);
+  }
+};
 
 /**
- * The floor of the basin under a sample of a tile's ground: the lowest of every lake whose water lies within one of the tile's pixels of it, so the ground meshed between two samples never rises above a lake's level inside its shore and the sheet's own rounded edge is the shore seen at every zoom; infinitely high beyond every lake.
- * @param {LakeIndex} index - the lakes
- * @param {readonly [number, number]} pixel - the tile's pixel, degrees of lon and lat
- * @param {number} lon - longitude
- * @param {number} lat - latitude
- * @returns {number} the floor, m
+ * The height a lake's basin sinks the ground to at a point: its floor within the rim's flat reach of its water, and beyond it climbing to the terrain over the rim's face in proportion to how far out the point lies, the terrain itself beyond the rim; above a terrain that lies below the floor, which the basin never raises (sunkGround).
+ * @param {LakeBasin} lake - the lake
+ * @param {BasinRim} rim - the rim
+ * @param {{terrain: number, at: [number, number], box: Box}} point - the terrain there, the point in the face's tiles and the box of its reach
+ * @returns {number} the ground, m
  */
-export const basinFloorNear = (index, [across, along], lon, lat) =>
-  Math.min(
-    basinFloor(index, lon, lat),
-    ...AROUND.map(([east, north]) => basinFloor(index, lon + Number(east) * across, lat + Number(north) * along)),
-  );
+const basinGround = ({ bins, floor }, { flat, face }, { terrain, at, box }) => {
+  const [column, row] = at;
+  const distance = binsOver(box)
+    .flatMap((key) => piecesIn(bins, key))
+    .filter((piece) => overlaps(piece.box, box))
+    .reduce((nearest, { polygon }) => Math.min(nearest, distanceTo(polygon, column, row)), Infinity);
+  const share = ramp(distance - flat, 0, face);
+  // Weighted at both ends, so the floor and the terrain each hold exactly where the face starts and ends.
+  return floor * (1 - share) + terrain * share;
+};
+
+/**
+ * The drawn ground sunk under the lakes' basins, measured in the face's tiles, true to scale in every direction, so on every tile at least as deep as the face's zoom each rim follows its water's rounded outline: the terrain, sunk to the lowest height any lake's basin sinks it to (basinGround).
+ * @param {LakeIndex} index - the lakes
+ * @param {BasinRim} rim - the rim
+ * @param {(lon: number, lat: number) => number} heightAt - the terrain, NaN without data
+ * @returns {(lon: number, lat: number) => number} the ground, NaN without data
+ */
+export const sunkGround = (index, rim, heightAt) => (lon, lat) => {
+  const terrain = heightAt(lon, lat);
+  const at = faceTiles([lon, lat]);
+  const box = boxAround(at, at, rim);
+  return index.lakes
+    .filter((lake) => overlaps(lake.box, box))
+    .reduce((ground, lake) => Math.min(ground, basinGround(lake, rim, { terrain, at, box })), terrain);
+};
 
 /**
  * A point of a polygon's that lies in a box, its first where none does.
