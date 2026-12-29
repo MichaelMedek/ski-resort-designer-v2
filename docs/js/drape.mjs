@@ -252,8 +252,8 @@ const SIDE_BANKS = Object.freeze([
  * @typedef {{kind: "track" | "slope" | "portal_platform" | "bottom_platform" | "top_platform" | "notch", id: string, rows: (readonly GradePoint[])[]}} GradedPiece
  */
 /**
- * A piece ready for painting: its layer (the surface lifts' tracks first, then the slopes and notches over them, then the bottom and the top platforms over those), whether its belt fills up to itself where the terrain lies below (a notch only digs), its rows and the box of all its points.
- * @typedef {{layer: "track" | "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
+ * A piece ready for painting: its kind, its layer (the surface lifts' tracks first, then the slopes and notches over them, then the bottom and the top platforms over those), whether its belt fills up to itself where the terrain lies below (a notch only digs), its rows as drawn and the box of all its points.
+ * @typedef {{kind: GradedPiece["kind"], layer: "track" | "earth" | "bottom" | "top", fills: boolean, rows: (readonly GradePoint[])[], box: {west: number, south: number, east: number, north: number}}} Grading
  */
 /**
  * Per pixel of a tile's grid of this side: the surface a layer of earthwork lies on, and the highest fill and the lowest cut over it.
@@ -400,6 +400,7 @@ export const gradingOf = (pieces, heightAt) =>
     const lons = points.map((point) => point[0]);
     const lats = points.map((point) => point[1]);
     return {
+      kind,
       ...layerOf(kind),
       rows: drawn,
       box: { west: Math.min(...lons), south: Math.min(...lats), east: Math.max(...lons), north: Math.max(...lats) },

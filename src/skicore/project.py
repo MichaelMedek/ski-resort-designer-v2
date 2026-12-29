@@ -14,7 +14,7 @@ import numpy as np
 
 from skicore.areas import AreaData
 from skicore.capacity import published_valid
-from skicore.constants import CHAIR_SEATS, PROJECT_FORMAT, PROJECT_VERSION
+from skicore.constants import PROJECT_FORMAT, PROJECT_VERSION
 from skicore.errors import ContractError
 from skicore.geo import F64, pair_distance
 from skicore.jsonvalue import (
@@ -27,6 +27,7 @@ from skicore.jsonvalue import (
     json_line,
     json_num,
     json_obj,
+    json_opt_int,
     json_opt_run_class,
     json_opt_str,
     json_str,
@@ -64,7 +65,7 @@ TOP_KEYS = frozenset(
 )
 NODE_KEYS = frozenset({"lon", "lat", "z"})
 SLOPE_KEYS = frozenset({"name", "placeholder", "sources", "nodes", "coords", "sketch", "difficulty"})
-LIFT_KEYS = frozenset({"name", "placeholder", "sources", "type", "bottom", "top", "capacity", "seats", "rides_down"})
+LIFT_KEYS = frozenset({"name", "placeholder", "sources", "type", "bottom", "top", "capacity", "persons", "rides_down"})
 SOURCE_KEYS = frozenset({"id", "line"})
 DELETED_KEYS = frozenset({"kind", "source"})
 COUNTER_KEYS = frozenset(kind.value for kind in ID_PREFIX)
@@ -122,7 +123,7 @@ def save(*, model: Model) -> str:
                 "bottom": x.bottom,
                 "top": x.top,
                 "capacity": x.capacity,
-                "seats": x.seats,
+                "persons": x.persons,
                 "rides_down": x.rides_down,
             }
             for k, x in sorted(model.lifts.items())
@@ -253,27 +254,9 @@ def _typed_lift(*, lid: str, x: dict[str, Json], lift_type: str, bottom: str, to
         bottom=bottom,
         top=top,
         capacity=capacity,
-        seats=_seats(v=x["seats"], lift_type=LiftType(lift_type), where=f"{where}.seats"),
+        persons=json_opt_int(value=x["persons"], where=f"{where}.persons"),  # the lift checks them against its type
         rides_down=json_bool(value=x["rides_down"], where=f"{where}.rides_down"),
     )
-
-
-def _seats(*, v: Json, lift_type: LiftType, where: str) -> int | None:
-    """A chairlift's published or set seats: null, or one of the chair sizes on a chairlift; else a crash."""
-    if v is None:
-        return None
-    elif isinstance(v, JSON_VALUE):
-        value = json_num(value=v, where=where)
-        seated = lift_type == LiftType.CHAIRLIFT and value in CHAIR_SEATS
-        if seated:
-            return int(value)
-        elif not seated:
-            msg = f"{where}: a {lift_type} seats no {value}; only a chairlift seats one of {CHAIR_SEATS} or null"
-            raise ContractError(msg)
-        else:
-            assert_never(seated)
-    else:
-        assert_never(v)
 
 
 def _no_tram_capacity(*, lift_type: LiftType, capacity: float | None, where: str) -> None:

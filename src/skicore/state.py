@@ -8,9 +8,9 @@ from typing import Final, assert_never
 
 import numpy as np
 
-from skicore.capacity import CapacityRange, carriers, held_carriers
+from skicore.capacity import CapacityRange
 from skicore.constants import (
-    CHAIR_SEATS,
+    CARRIER_SIZES,
     COORD_DECIMALS,
     LIFT_PARAMS,
     LINE_SPEED_M_S,
@@ -187,24 +187,11 @@ def _capacity_range(*, span: CapacityRange | None) -> dict[str, float] | None:
         assert_never(span)
 
 
-def _seat_sizes(*, lift_type: LiftType) -> list[int]:
-    """The seats per chair an edit sets on a chairlift, the chair sizes; none for every other type."""
-    chair = lift_type == LiftType.CHAIRLIFT
-    if chair:
-        return list(CHAIR_SEATS)
-    elif not chair:
-        return []
-    else:
-        assert_never(chair)
-
-
 def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
-    """One lift as the main thread draws and inspects it, its capacity, persons, spacing and speed held together."""
+    """One lift as the main thread draws and inspects it, its capacity, persons, spacing and speed as derived."""
     x = model.lifts[lid]
     info = d.lifts[lid]
     g = info.geo
-    persons = carriers(lift_type=x.lift_type, seats=x.seats)
-    held_carriers(lift_type=x.lift_type, capacity=info.capacity, persons=persons, spacing=info.carrier_spacing)
     return {
         "id": lid,
         "name": info.name,
@@ -212,7 +199,7 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
         "type": x.lift_type.value,
         "rides_down": x.rides_down,
         "capacity_range": _capacity_range(span=info.capacity_range),  # none for an aerial tram
-        "seat_sizes": _seat_sizes(lift_type=x.lift_type),  # the chair sizes of a chairlift, none for another type
+        "person_sizes": list(CARRIER_SIZES[x.lift_type]),  # the persons per carrier Edit sets; none on one size
         "bottom": x.bottom,
         "top": x.top,
         "cable": ll(a=g.cable),
@@ -230,7 +217,7 @@ def lift_json(*, lid: str, model: Model, d: Derived) -> dict[str, object]:
             "n_pylons": g.n_pylons,
             "ride_time": r(x=g.ride_time, nd=0),
             "capacity": float(info.capacity),  # a published or set value unchanged, a default or a tram's rounded
-            "persons": persons,  # per chair, cabin, hanger
+            "persons": info.persons,  # per chair, cabin, hanger
             "carrier_spacing": info.carrier_spacing,  # whole m along the rope, as the carriers run; none for a shuttle
             "line_speed": LINE_SPEED_M_S[x.lift_type],  # m/s along the rope
             "gauge": TRACK_GAUGE_M[x.lift_type],

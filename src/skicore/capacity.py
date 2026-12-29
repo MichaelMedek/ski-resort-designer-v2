@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from typing import assert_never
 
 from skicore.constants import (
+    ALPINFANS_TYPE_PERSONS,
     CAPACITY_RANGE_PPH,
     CAPACITY_STEP_PPH,
     CARRIER_PERSONS,
-    CHAIR_SEATS,
+    CARRIER_SIZES,
     LINE_SPEED_M_S,
     TRAM_DWELL_S,
 )
@@ -145,67 +146,90 @@ def published(*, value: float, where: str) -> float | None:
         raise ValueError(msg)
 
 
-def imported_seats(*, lift_type: LiftType, occupancy: float, where: str) -> int | None:
-    """The seats a real lift's chairs hold as the import reads them, a stored fact like a set capacity.
+def imported_persons(*, lift_type: LiftType, af_type: str, occupancy: float, where: str) -> int | None:
+    """The persons a real lift's carriers hold as the import reads them, a stored fact like a set capacity.
 
-    Only a chairlift's published occupancy is read: every other type carries its type's persons whatever it
-    publishes, so it holds none.
+    A lift whose mapped type fixes its persons holds them whatever it publishes, as every surface lift does, a J-bar's
+    one and a T-bar's two; every other lift holds its published occupancy rounded to its type's carrier sizes, as a
+    chairlift its seats, and none where it publishes none or its type has none, as a gondola or an aerial tram.
 
     Args:
         lift_type: The lift's type.
+        af_type: Its mapped alpinfans type.
         occupancy: The published persons per carrier as the data writes it, 0 for unpublished.
         where: The feature, for errors.
     """
-    chair = lift_type == LiftType.CHAIRLIFT
-    if not chair:
-        return None
-    elif chair:
-        return _nearest_chair(occupancy=published(value=occupancy, where=where))
+    fixed = af_type in ALPINFANS_TYPE_PERSONS
+    if fixed:
+        return ALPINFANS_TYPE_PERSONS[af_type]
+    elif not fixed:
+        return _nearest_size(lift_type=lift_type, occupancy=published(value=occupancy, where=where))
     else:
-        assert_never(chair)
+        assert_never(fixed)
 
 
-def _nearest_chair(*, occupancy: float | None) -> int | None:
-    """A chairlift's published occupancy rounded to the nearest chair size, halves up and beyond the largest to it.
+def _nearest_size(*, lift_type: LiftType, occupancy: float | None) -> int | None:
+    """A published persons per carrier as the nearest carrier size of its type, halves up and beyond the most to it.
 
-    None where it publishes none, so it seats its type's.
+    The one rounding of every carrier whose type is built with several sizes; None where none is published or the type
+    is built with one carrier, so its lift carries its type's.
 
     Args:
-        occupancy: The published persons per chair, or None.
+        lift_type: The lift's type.
+        occupancy: The published persons per carrier, or None.
     """
-    if occupancy is None:
+    sizes = CARRIER_SIZES[lift_type]
+    if occupancy is None or not sizes:
         return None
     elif isinstance(occupancy, float):
-        return min(CHAIR_SEATS, key=lambda size: (abs(size - occupancy), -size))
+        return min(sizes, key=lambda size: (abs(size - occupancy), -size))
     else:
         assert_never(occupancy)
 
 
-def carriers(*, lift_type: LiftType, seats: int | None) -> int:
-    """The persons each carrier carries: a chairlift's published or set seats, else its type's carrier size.
+def checked_persons(*, lift_type: LiftType, persons: int | None, where: str) -> int | None:
+    """A lift's published or set persons per carrier as it holds them: none, or one of its type's carrier sizes.
 
-    A gondola, a surface lift and an aerial tram always carry their type's, so they never hold seats.
+    The one check of a chair's seats and a hanger's persons, wherever they are imported, edited, stored or loaded.
 
     Args:
         lift_type: The lift type.
-        seats: A chairlift's published or set seats per chair, or None.
+        persons: Its published or set persons per carrier, or None for its type's.
+        where: The lift, the edit or the file, for errors.
+
+    Raises:
+        ContractError: Persons of none of its type's carrier sizes, any on a gondola or an aerial tram.
+    """
+    held = persons is None or persons in CARRIER_SIZES[lift_type]
+    if held:
+        return persons
+    elif not held:
+        msg = f"{where}: a {lift_type} carries no {persons} per carrier, only one of {CARRIER_SIZES[lift_type]} or none"
+        raise ContractError(msg)
+    else:
+        assert_never(held)
+
+
+def carriers(*, lift_type: LiftType, persons: int | None) -> int:
+    """The persons each carrier carries: a chairlift's or surface lift's published or set persons, else its type's.
+
+    A gondola and an aerial tram always carry their type's, so they never hold persons of their own; persons of none of
+    its type's carrier sizes are a broken contract, as checked_persons states.
+
+    Args:
+        lift_type: The lift type.
+        persons: Its published or set persons per carrier, or None.
 
     Returns:
         Persons per chair, cabin or hanger, a whole number.
-
-    Raises:
-        ContractError: Seats on another type than a chairlift, or seats of no chair size.
     """
-    chair = lift_type == LiftType.CHAIRLIFT
-    if seats is None:
+    held = checked_persons(lift_type=lift_type, persons=persons, where="carriers")
+    if held is None:
         return CARRIER_PERSONS[lift_type]
-    elif chair and seats in CHAIR_SEATS:
-        return seats
-    elif isinstance(seats, int):
-        msg = f"a {lift_type} seats no {seats} per carrier: only a chairlift seats one of {CHAIR_SEATS}"
-        raise ContractError(msg)
+    elif isinstance(held, int):
+        return held
     else:
-        assert_never(seats)
+        assert_never(held)
 
 
 def _tram_capacity(*, ride: float) -> float:
@@ -214,7 +238,7 @@ def _tram_capacity(*, ride: float) -> float:
     Args:
         ride: The ride time, s.
     """
-    n = carriers(lift_type=LiftType.AERIAL_TRAM, seats=None)
+    n = carriers(lift_type=LiftType.AERIAL_TRAM, persons=None)
     return derived_capacity(value=SECONDS_PER_HOUR * n / (ride + TRAM_DWELL_S))
 
 
@@ -267,7 +291,7 @@ def whole_spacing(*, capacity: float, persons: int, speed: float) -> float:
         assert_never(spaced)
 
 
-def carrier_spacing(*, lift_type: LiftType, capacity: float, seats: int | None) -> float | None:
+def carrier_spacing(*, lift_type: LiftType, capacity: float, persons: int | None) -> float | None:
     """The distance between two carriers along the rope, at which the lift's carriers carry its capacity, whole metres.
 
     An aerial tram shuttles two cabins and has none.
@@ -275,7 +299,7 @@ def carrier_spacing(*, lift_type: LiftType, capacity: float, seats: int | None) 
     Args:
         lift_type: The lift type.
         capacity: The capacity, persons per hour.
-        seats: A chairlift's published or set seats per chair, or None.
+        persons: A chairlift's or surface lift's published or set persons per carrier, or None.
 
     Returns:
         The spacing in metres, None for a shuttle.
@@ -284,7 +308,7 @@ def carrier_spacing(*, lift_type: LiftType, capacity: float, seats: int | None) 
     if shuttles:
         return None
     elif not shuttles:
-        n = carriers(lift_type=lift_type, seats=seats)
+        n = carriers(lift_type=lift_type, persons=persons)
         return whole_spacing(capacity=capacity, persons=n, speed=LINE_SPEED_M_S[lift_type])
     else:
         assert_never(shuttles)

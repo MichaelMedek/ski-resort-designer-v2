@@ -36,7 +36,7 @@ import { pisteEdges } from "./ski.mjs";
  * @property {string | null} selectedId - the selected slope or lift
  * @property {ReadonlySet<string>} selectedNodes - the selected nodes
  * @property {number} currentProposal - the index of the current proposal
- * @property {import("./state.mjs").StandIn | null} standIn - the lift or slope a completing click builds, drawn as a current proposal until the planner answers
+ * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, each drawn as a current proposal until the planner answers it
  */
 /**
  * The map and its drawing operations, as createMap resolves them.
@@ -377,15 +377,40 @@ const gradedZoomOf = (ground) => {
 };
 
 /**
- * Serve terrain tiles through the eurodem:// protocol, graded with the planner's earthwork where the URL's version starts with g.
- * @param {(z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>} terrainTile - renders one terrarium tile
+ * The ski scene's tiles its loading screen counts, its graded terrain's and its forest floor's, asked for and answered since the terrain was last graded.
+ * @typedef {{requested: number, answered: number}} TileTally
  */
-const addTerrainProtocol = (terrainTile) => {
+
+/**
+ * Answer one tile of the ski scene, counted on the tally of the grading it was asked for under.
+ * @template T
+ * @param {TileTally} tally - the tally
+ * @param {() => Promise<T>} answer - draws the tile
+ * @returns {Promise<T>} the tile
+ */
+const counted = async (tally, answer) => {
+  tally.requested += 1;
+  const tile = await answer();
+  tally.answered += 1;
+  return tile;
+};
+
+/**
+ * Serve terrain tiles through the eurodem:// protocol, graded with the planner's earthwork where the URL's version starts with g, each graded one counted on the ski scene's tally.
+ * @param {(z: number, x: number, y: number, graded: boolean) => Promise<ImageBitmap>} terrainTile - renders one terrarium tile
+ * @param {{tiles: TileTally}} scene - the ski scene's tally of its current grading
+ */
+const addTerrainProtocol = (terrainTile, scene) => {
   maplibregl.addProtocol("eurodem", async (parameters) => {
     const { z, x, y } = tileOf(parameters.url);
-    return {
-      data: await terrainTile(z, x, y, parameters.url.startsWith(`eurodem://${GRADED_PREFIX}`)),
-    };
+    const isGraded = parameters.url.startsWith(`eurodem://${GRADED_PREFIX}`);
+    if (isGraded) {
+      return { data: await counted(scene.tiles, async () => terrainTile(z, x, y, true)) };
+    } else if (!isGraded) {
+      return { data: await terrainTile(z, x, y, false) };
+    } else {
+      throw unreachable(isGraded);
+    }
   });
 };
 
@@ -463,13 +488,14 @@ const addTopoProtocol = (drape) => {
 };
 
 /**
- * Serve the ski scene's tiles of the forest floor through the landscape:// protocol, which the terrain worker draws on the loaded terrain only; a tile that shows nothing has no image.
+ * Serve the ski scene's tiles of the forest floor through the landscape:// protocol, which the terrain worker draws on the loaded terrain only, each counted on the scene's tally; a tile that shows nothing has no image.
  * @param {(z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>} landscapeTile - draws one landscape tile
+ * @param {{tiles: TileTally}} scene - the ski scene's tally of its current grading
  */
-const addLandscapeProtocol = (landscapeTile) => {
+const addLandscapeProtocol = (landscapeTile, scene) => {
   maplibregl.addProtocol("landscape", async (parameters) => {
     const { z, x, y } = tileOf(parameters.url);
-    const found = await landscapeTile(z, x, y);
+    const found = await counted(scene.tiles, async () => landscapeTile(z, x, y));
     switch (found.kind) {
       case "none": {
         return { data: new ArrayBuffer(0) };
@@ -493,9 +519,12 @@ const addLandscapeProtocol = (landscapeTile) => {
  * @param {(z: number, x: number, y: number) => Promise<import("./landscape.mjs").LandscapeImage>} options.landscapeTile - draws one tile of the ski scene's landscape on the current terrain
  */
 export const createMap = async ({ container, terrainTile, drape, landscapeTile }) => {
-  addTerrainProtocol(terrainTile);
+  // The ski scene's tiles asked for and answered since the terrain was last graded; each grading starts a tally of its own, so a tile asked for before counts on the tally it was asked for under.
+  /** @type {{tiles: TileTally}} */
+  const scene = { tiles: { requested: 0, answered: 0 } };
+  addTerrainProtocol(terrainTile, scene);
   addTopoProtocol(drape);
-  addLandscapeProtocol(landscapeTile);
+  addLandscapeProtocol(landscapeTile, scene);
   const map = new maplibregl.Map({
     container,
     style: STYLE,
@@ -539,8 +568,8 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     /** @type {ReadonlySet<string>} */
     selectedNodes: new Set(),
     currentProposal: 0,
-    /** @type {import("./state.mjs").StandIn | null} */
-    standIn: null,
+    /** @type {readonly import("./state.mjs").StandIn[]} */
+    building: [],
     // A dragged node shows its preview position until the next render puts it back where the state has it.
     isPreviewed: false,
     sketch: "",
@@ -862,12 +891,13 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       map.removeSource(SCENE_LANDSCAPE);
     },
     /**
-     * Grade the mesh with the ground the terrain worker holds for the ski scene, the planner's lakes and earthwork, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay.
+     * Grade the mesh with the ground the terrain worker holds for the ski scene, the planner's lakes and earthwork, or show the planner's own terrain again; a new grading of the graded mesh reloads its tiles, the topo tiles stay, and the scene's tiles are counted anew.
      * @param {{zoom: number} | null} ground - the ski scene's ground with the zoom of its deepest tiles, null for the planner's own terrain
      */
     gradeTerrain(ground) {
       const zoom = gradedZoomOf(ground);
       const isRegraded = zoom !== null && zoom === drawn.gradedZoom;
+      scene.tiles = { requested: 0, answered: 0 };
       drawn.terrainVersion += 1;
       drawn.gradedZoom = zoom;
       if (isRegraded) {
@@ -878,6 +908,11 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
         throw unreachable(isRegraded);
       }
     },
+    /**
+     * The ski scene's graded terrain and forest floor tiles asked for and answered since the terrain was last graded.
+     * @returns {Readonly<TileTally>} the tally
+     */
+    sceneTiles: () => scene.tiles,
     /**
      * The cursor over the map: a pointer over a highlighted edge of the loaded terrain, otherwise the map's grab hand.
      * @param {{isDragging: boolean}} state - whether the map is being dragged
@@ -925,7 +960,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
      * @param {import("./protocol.mjs").State} state - the planner state
      * @param {MapSelection} selection - what is highlighted
      */
-    render(state, { selectedId, selectedNodes, currentProposal, standIn }) {
+    render(state, { selectedId, selectedNodes, currentProposal, building }) {
       const isNewState = state !== drawn.state;
       const isNewNodeSelection = [...selectedNodes].join("\n") !== [...drawn.selectedNodes].join("\n");
       // Each source with whether its inputs changed and how it is drawn; only the changed ones are drawn again.
@@ -956,12 +991,12 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
           },
         },
         {
-          isStale: isNewState || currentProposal !== drawn.currentProposal || standIn !== drawn.standIn,
+          isStale: isNewState || currentProposal !== drawn.currentProposal || building !== drawn.building,
           draw: () => {
             const { slopes } = proposalLines({
               state,
               currentProposal,
-              standIn,
+              building,
               colour: INK,
               heightAt: shownHeight(map),
             });
@@ -977,7 +1012,7 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       drawn.selectedId = selectedId;
       drawn.selectedNodes = new Set(selectedNodes);
       drawn.currentProposal = currentProposal;
-      drawn.standIn = standIn;
+      drawn.building = building;
     },
     /**
      * A dragged node follows the mouse until the worker answers the move.

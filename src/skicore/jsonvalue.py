@@ -229,6 +229,21 @@ def json_opt_num(*, value: Json, where: str) -> float | None:
         assert_never(value)
 
 
+def json_opt_int(*, value: Json, where: str) -> int | None:
+    """Narrow to an integer or null, a whole count left unset.
+
+    Args:
+        value: The parsed value.
+        where: The location named in the error.
+    """
+    if value is None:
+        return None
+    elif isinstance(value, JSON_VALUE):
+        return json_int(value=value, where=where)
+    else:
+        assert_never(value)
+
+
 def json_strs(*, value: Json, where: str) -> list[str]:
     """Narrow to an array of strings, such as ids.
 

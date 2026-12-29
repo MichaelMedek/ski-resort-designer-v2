@@ -1,5 +1,5 @@
-// Building a lift or a slope never waits: the completing click draws the clicked line as a proposal at once, and the planner's reply replaces it.
-import { STAND_IN_ID, proposalLines } from "../../../docs/js/state.mjs";
+// Building never waits: the completing click hands its stand-in to a background build at once, the proposal layers draw every build in the queue, and the planner's reply replaces each.
+import { STAND_IN_ID, offeredProposals, proposalLines } from "../../../docs/js/state.mjs";
 import assert from "node:assert/strict";
 import { itemAt } from "../../../docs/js/strict.mjs";
 import { liftMode } from "../../../docs/js/modes/lift.mjs";
@@ -35,77 +35,57 @@ const clickAt = ([lng, lat]) =>
   );
 
 /**
- * A stand-in app whose action records the stand-in its first render shows and whose planner answers only once the test lets it.
+ * A stand-in app whose actions run their work at once, record whether it finished without waiting, and whose builds record what they were handed.
  * @param {LonLat[]} sketch - the clicked points or the first station
- * @returns {{app: App, rendered: unknown[], answer: () => void, done: Promise<void>[]}} the app, the stand-in each action's first render showed, the planner's answer and the running actions
+ * @returns {{app: App, builds: unknown[], waited: boolean[]}} the app, each build's stand-in, method and arguments, and whether each action waited on anything
  */
 const fakeApp = (sketch) => {
   /** @type {unknown[]} */
-  const rendered = [];
-  /** @type {Promise<void>[]} */
-  const done = [];
-  /** @type {{answer: () => void}} */
-  const reply = {
-    answer: () => {
-      assert.fail("no request was sent");
-    },
-  };
+  const builds = [];
+  /** @type {boolean[]} */
+  const waited = [];
   const app = {
     sketch,
-    standIn: null,
     liftType: "gondola",
     view: {
       map: {
         project: (/** @type {LonLat} */ [lon, lat]) => ({ x: lon * PX_PER_DEGREE, y: lat * PX_PER_DEGREE }),
       },
     },
-    act: async (/** @type {() => Promise<void>} */ work) => {
-      // The action renders before its work starts, so this is what the completing click shows.
-      rendered.push(app.standIn);
-      const running = work();
-      done.push(running);
-      await running;
+    act: async (/** @type {() => Promise<void> | undefined} */ work) => {
+      waited.push(work() !== undefined);
+      await Promise.resolve();
     },
-    request: async () =>
-      /** @type {Promise<{state: object}>} */ (
-        new Promise((resolve) => {
-          reply.answer = () => {
-            resolve({ state: {} });
-          };
-        })
-      ),
-  };
-  return {
-    app: /** @type {App} */ (/** @type {unknown} */ (app)),
-    rendered,
-    answer: () => {
-      reply.answer();
+    build: (/** @type {unknown[]} */ ...handed) => {
+      builds.push(handed);
     },
-    done,
   };
+  return { app: /** @type {App} */ (/** @type {unknown} */ (app)), builds, waited };
 };
 
-await test("the second station's click draws the lift as its straight line at once, and the planner's state replaces it", async () => {
-  const { app, rendered, answer, done } = fakeApp([TOP]);
+await test("the second station's click builds the lift in the background from its straight line, so the next lift is placed at once", () => {
+  const { app, builds, waited } = fakeApp([TOP]);
   const click = liftMode.click;
   assert.ok(click !== undefined);
   click(app, clickAt(BOTTOM));
-  assert.deepEqual(rendered, [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }]);
-  assert.deepEqual(app.standIn, { kind: "lift", type: "gondola", line: [TOP, BOTTOM] });
-  answer();
-  await Promise.all(done);
-  assert.equal(app.standIn, null);
+  click(app, clickAt(TOP));
+  click(app, clickAt(BOTTOM));
+  assert.deepEqual(builds, [
+    [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }, "place_lift", { a: TOP, b: BOTTOM, type: "gondola" }],
+    [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }, "place_lift", { a: TOP, b: BOTTOM, type: "gondola" }],
+  ]);
+  // No action waits on the planner: each completes as soon as its stand-in is handed over.
+  assert.deepEqual(waited, [false, false, false]);
 });
 
-await test("the double-click that finishes a sketch draws the slope as its sketched polyline at once, and the planner's state replaces it", async () => {
-  const { app, rendered, answer, done } = fakeApp([TOP]);
+await test("the double-click that finishes a sketch builds the slope in the background from its sketched polyline", () => {
+  const { app, builds, waited } = fakeApp([TOP]);
   const dblclick = slopeMode.dblclick;
   assert.ok(dblclick !== undefined);
   dblclick(app, clickAt(BOTTOM));
-  assert.deepEqual(rendered, [{ kind: "slope", line: [TOP, BOTTOM] }]);
-  answer();
-  await Promise.all(done);
-  assert.equal(app.standIn, null);
+  assert.deepEqual(builds, [[{ kind: "slope", line: [TOP, BOTTOM] }, "route_slope", { sketch: [TOP, BOTTOM] }]]);
+  assert.deepEqual(app.sketch, []);
+  assert.deepEqual(waited, [false]);
 });
 
 /**
@@ -153,7 +133,7 @@ await test("a slope's stand-in is drawn by the proposal layers' own code, after 
   const { slopes, cables } = proposalLines({
     state: proposed(),
     currentProposal: 0,
-    standIn: { kind: "slope", line: [TOP, BOTTOM] },
+    building: [{ kind: "slope", line: [TOP, BOTTOM] }],
     colour: INK_HEX,
     heightAt: mountain,
   });
@@ -186,7 +166,7 @@ await test("a lift's stand-in runs at its station height over the terrain under 
   const { cables } = proposalLines({
     state,
     currentProposal: 0,
-    standIn: { kind: "lift", type: "gondola", line: [TOP, BOTTOM] },
+    building: [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }],
     colour: INK_HEX,
     heightAt: mountain,
   });
@@ -202,7 +182,7 @@ await test("a lift's stand-in runs at its station height over the terrain under 
   const nowhere = proposalLines({
     state,
     currentProposal: 0,
-    standIn: { kind: "lift", type: "gondola", line: [TOP, BOTTOM] },
+    building: [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }],
     colour: INK_HEX,
     heightAt: () => null,
   });
@@ -215,4 +195,29 @@ await test("a lift's stand-in runs at its station height over the terrain under 
       k: 0,
     },
   ]);
+});
+
+await test("an accept in the planner's queue takes its proposals out of the offered ones and draws them as its stand-in, the current one", () => {
+  const open = itemAt(proposed().proposals, 0);
+  const first = { ...open, id: "p1", depends_on: [] };
+  const second = { ...open, id: "p2", depends_on: ["p1"] };
+  const state = { ...proposed(), proposals: [first, second, { ...open, id: "p3", depends_on: [] }] };
+  const building = [{ kind: /** @type {const} */ ("accept"), ids: ["p2", ...second.depends_on] }];
+  assert.deepEqual(
+    offeredProposals(state, building).map((proposal) => proposal.id),
+    ["p3"],
+  );
+  const { slopes, cables } = proposalLines({
+    state,
+    currentProposal: 0,
+    building,
+    colour: INK_HEX,
+    heightAt: mountain,
+  });
+  // The offered proposal first, at index 0, then the accepted ones as the stand-in, all drawn as the current proposal.
+  assert.deepEqual(
+    cables.map((cable) => cable.k),
+    [0, null, null],
+  );
+  assert.ok(slopes.every((segment) => segment.properties.current === true));
 });

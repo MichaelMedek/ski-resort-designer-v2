@@ -58,6 +58,7 @@ const waitingStart = (app) => {
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const routeMode = {
+  picks: true,
   /**
    * A click on a node picks the start, the next the end, which plans the routes.
    * @param {import("../main.mjs").App} app - the app

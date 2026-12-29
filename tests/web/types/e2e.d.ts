@@ -51,8 +51,9 @@ interface PlannerLift {
   source_id: string | null;
   rides_down: boolean;
   capacity_range: { least: number; greatest: number; step: number } | null;
-  seat_sizes: number[];
+  person_sizes: number[];
   cable: PlannerCoord[];
+  pylons: unknown[];
   stats: { length: number; capacity: number; persons: number; carrier_spacing: number | null; line_speed: number };
 }
 
@@ -61,6 +62,7 @@ interface PlannerLift {
  */
 interface PlannerProposal {
   id: string;
+  depends_on: string[];
   slopes: PlannerSlope[];
   lifts: PlannerLift[];
   ridden_down: boolean;
@@ -76,6 +78,7 @@ interface PlannerState {
   slopes: PlannerSlope[];
   lifts: PlannerLift[];
   proposals: PlannerProposal[];
+  undo_depth: number;
   dem_window: { rects: PlannerRect[] } | null;
   summary: PlannerSummary | null;
 }
@@ -154,15 +157,16 @@ type PlannerRoutes = Record<string, Record<string, PlannerRoute | null>>;
  */
 interface HarnessApp {
   busy: boolean;
-  drawing: boolean;
+  drawing: number;
+  building: readonly unknown[];
   selectedId: string | null;
   selectedNodes: Set<string>;
   mode: string | null;
   state: PlannerState;
   routes: PlannerRoutes | null;
-  proposalTool: "connect" | "extend";
   view: { map: import("maplibre-gl").Map; hit: (point: ScreenPoint, layers: string[]) => unknown[] };
   skier: {
+    phase: () => { kind: "idle" | "skiing" | "riding" | "flying" | "falling" };
     skier: () => { at: [number, number, number]; heading: number; velocity: number };
     riding: () => {
       clock: number;

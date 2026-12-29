@@ -74,17 +74,15 @@ export const followFrom = (held) => (app, event) => {
 export const followPointer = followFrom((app) => app.sketch);
 
 /**
- * Build a lift or slope from its completing click: its stand-in is drawn as a proposal at once, in the action's first render, so building never waits on a loading screen, and it gives way to the planner's state with the built object, or to the refusal the right panel names.
+ * Build a lift or slope from its completing click: one action that draws its stand-in as a proposal at once and queues its request in the planner, so the next lift or slope can be placed at once while the planner builds this one in the background.
  * @param {App} app - the app
  * @param {import("../state.mjs").StandIn} standIn - the clicked line
  * @param {"place_lift" | "route_slope"} method - the planner request that builds it
  * @param {import("../rpc.mjs").Arguments} args - its arguments
  */
 export const buildFromClick = (app, standIn, method, args) => {
-  app.standIn = standIn;
-  void app.act(async () => {
-    await app.request(method, args, null);
-    app.standIn = null;
+  void app.act(() => {
+    app.build(standIn, method, args);
   });
 };
 

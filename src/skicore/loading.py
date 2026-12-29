@@ -17,7 +17,7 @@ from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, cKDTree
 
 from skicore.areas import AreaData, RealLift, RealRun, base_id, importable, run_grade
-from skicore.capacity import imported_seats, published_capacity
+from skicore.capacity import imported_persons, published_capacity
 from skicore.constants import ALPINFANS_DIFFICULTY, METRES_PER_DEG, STITCH_TOL_M
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, ball_pairs, frame_for, pair_distance, row_blocks
@@ -47,7 +47,7 @@ class Piece:
     lift_type: LiftType | None
     difficulty: RunClass | None  # a run's published class; None for a lift
     capacity: float | None  # a circulating lift's published capacity; None when unpublished, for a tram or a run
-    seats: int | None  # a chairlift's published seats per chair, rounded to a chair size; None otherwise
+    persons: int | None  # a chair's published seats as a chair size or a hanger's by its mapped type; else None
 
 
 def identity(*, kind: Kind, source_id: str, line: F64) -> Identity:
@@ -182,7 +182,7 @@ def _run_piece(*, run: RealRun, window: DemWindow, rules: Rules) -> Piece:
         lift_type=None,
         difficulty=ALPINFANS_DIFFICULTY[run_grade(run=run)],  # every imported run is a confirmed piste with its grade
         capacity=None,
-        seats=None,
+        persons=None,
     )
 
 
@@ -211,7 +211,9 @@ def _lift_piece(*, lift: RealLift, window: DemWindow, rules: Rules) -> Piece:
         capacity=published_capacity(
             lift_type=lift.lift_type, value=lift.capacity, where=f"lift {lift.source_id} capacity"
         ),
-        seats=imported_seats(lift_type=lift.lift_type, occupancy=lift.occupancy, where=f"lift {lift.source_id}"),
+        persons=imported_persons(
+            lift_type=lift.lift_type, af_type=lift.af_type, occupancy=lift.occupancy, where=f"lift {lift.source_id}"
+        ),
     )
 
 
@@ -1025,7 +1027,7 @@ def _add_lift(*, b: Builder, p: Piece, source: Source, start: str, end: str) -> 
             bottom=start,
             top=end,
             capacity=p.capacity,
-            seats=p.seats,
+            persons=p.persons,
             rides_down=False,  # the data publishes no lift direction: the way-back check sets it after the walks
         )
     else:

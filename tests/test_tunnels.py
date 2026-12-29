@@ -110,7 +110,7 @@ def test_soelden_ski_tunnel_is_a_blue_run_through_the_rock(rules_text: str) -> N
     assert isinstance(stats, dict)
     assert stats["tunnel"] == round(tunnel.length)
     assert abs(tunnel.length - 192) < 10  # alpinfans maps the tunnel 192 m long
-    signs = ski_signs(model=s.model, derived=d, window=s.win(), rules=s.rules, masks=[])
+    signs = ski_signs(model=s.model, derived=d, land=(s.win(), []), rules=s.rules, progress=s.progress)
     tunnels = signs["tunnels"]
     assert isinstance(tunnels, list)
     assert [t["slope"] for t in tunnels] == [sid]

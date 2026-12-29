@@ -2,7 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no"
+    />
     <meta name="referrer" content="no-referrer" />
     <meta
       http-equiv="Content-Security-Policy"
@@ -23,7 +26,13 @@
         <button class="pill" id="fold" aria-expanded="true" title="Hide the menu" aria-label="Hide the menu">▴</button>
       </div>
       <div class="search">
-        <input id="search" type="search" placeholder="🔍 Search a resort, Enter loads it" autocomplete="off" spellcheck="false" />
+        <input
+          id="search"
+          type="search"
+          placeholder="🔍 Search a resort, Enter loads it"
+          autocomplete="off"
+          spellcheck="false"
+        />
         <ul id="matches"></ul>
       </div>
       <section>
@@ -64,7 +73,10 @@
       <h2>👋 Start with a resort</h2>
       <p>The map stays empty until a resort is loaded.</p>
       <ol>
-        <li><strong>🔍 Search a resort</strong> in the menu and choose a match (click it or press Enter): its terrain, lifts and slopes load by themselves.</li>
+        <li>
+          <strong>🔍 Search a resort</strong> in the menu and choose a match (click it or press Enter): its terrain,
+          lifts and slopes load by themselves.
+        </li>
         <li><strong>🤝 Load several resorts</strong> to join them with Connect.</li>
         <li><strong>🗺️ Click an edge</strong> of the loaded terrain to load more of the map beyond it.</li>
       </ol>
@@ -99,12 +111,24 @@
     </div>
 
     <footer id="attribution" class="floating">
-      Lifts and slopes ©
-      <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>,
-      <a href="https://openskimap.org" target="_blank" rel="noopener">OpenSkiMap</a> and
-      <a href="https://alpinfans.com" target="_blank" rel="noopener">alpinfans</a> (ODbL) · Map ©
-      <a href="https://opentopomap.org" target="_blank" rel="noopener">OpenTopoMap</a> (CC-BY-SA) · Terrain EuroDEM ©
-      <a href="https://eurogeographics.org" target="_blank" rel="noopener">EuroGeographics</a>
+      <button
+        class="attribution-info"
+        type="button"
+        aria-expanded="false"
+        aria-controls="credits"
+        title="Credits"
+        aria-label="Credits"
+      >
+        ⓘ
+      </button>
+      <span id="credits">
+        Lifts and slopes ©
+        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>,
+        <a href="https://openskimap.org" target="_blank" rel="noopener">OpenSkiMap</a> and
+        <a href="https://alpinfans.com" target="_blank" rel="noopener">alpinfans</a> (ODbL) · Map ©
+        <a href="https://opentopomap.org" target="_blank" rel="noopener">OpenTopoMap</a> (CC-BY-SA) · Terrain EuroDEM ©
+        <a href="https://eurogeographics.org" target="_blank" rel="noopener">EuroGeographics</a>
+      </span>
     </footer>
   </body>
 </html>

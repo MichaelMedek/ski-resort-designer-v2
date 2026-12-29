@@ -14,13 +14,16 @@ import {
   countdownOf,
   cumulative,
   drawnLine,
+  FLY_M_S,
+  fallOn,
+  flyOn,
   guestPose,
+  liftOffSpeed,
   hangOf,
   hasArrived,
   housingFit,
   ropesOf,
   lipMesh,
-  metresBetween,
   offersNear,
   passedThrough,
   plinthTopOf,
@@ -42,12 +45,19 @@ import {
 } from "../../../docs/js/ski.mjs";
 import {
   KEY_CONTROL,
+  MIDDLE_ZOOM,
   SPEEDS,
+  SPEED_KEY_STEP,
   boardLength,
   countdownLine,
+  flapped,
   isSunlit,
+  poseIn,
+  shareOfZoom,
   signBoards,
   snowNormal,
+  steppedSpeed,
+  zoomAtShare,
 } from "../../../docs/js/skier.mjs";
 import {
   HALL_M,
@@ -58,6 +68,7 @@ import {
   LIFT_LOOK,
   SIGNPOST_M,
   SKIER_CARRY_MESH,
+  TOW_BARS,
   carrierHalf,
   carrierMeshes,
   chairOf,
@@ -77,7 +88,7 @@ import {
 import { boundedHeights, gradedHeights, gradingOf } from "../../../docs/js/drape.mjs";
 import { mosaicRange } from "../../../docs/js/eurodem.mjs";
 import { COLOUR_HEX, LIFT_TYPES } from "../../../docs/js/planner.mjs";
-import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG } from "../../../docs/js/state.mjs";
+import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG, metresBetween } from "../../../docs/js/state.mjs";
 import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -472,19 +483,63 @@ await test("only the rides out of the stations within the reach are offered for 
   const nodes = Object.fromEntries(
     Array.from({ length: 30 }, (_unused, k) => {
       const way = wayAt(itemAt(["lift", "lift_down", "slope"], k % 3), `w${String(k)}`, 10 * (30 - k));
-      return [`n${String(k)}`, { at: itemAt(way.coords, 0), ways: [way] }];
+      return [`n${String(k)}`, { at: itemAt(way.coords, 0), ways: [way], against: [] }];
     }),
   );
-  const offered = boardingsNear(nodes, { at: [10, 47, 2000], reach: 95 });
-  assert.ok(offered.every(({ way }) => way.kind !== "slope"));
+  const near = (/** @type {number} */ reach) => offersNear({ nodes, tunnels: [], board_m: reach }, [10, 47, 2000]);
+  const offered = near(95);
+  assert.ok(offered.every((offer) => "way" in offer && offer.way.kind !== "slope" && offer.allowed));
   assert.ok(offered.every(({ distance }) => distance <= 95));
   assert.deepEqual(
     offered.map(({ distance }) => distance),
     offered.map(({ distance }) => distance).toSorted((a, b) => a - b),
   );
   assert.equal(offered.length, 6);
-  assert.equal(boardingsNear(nodes, { at: [10, 47, 2000], reach: 1000 }).length, MOST_BOARDINGS);
-  assert.deepEqual(boardingsNear(nodes, { at: [10, 47, 2000], reach: 5 }), []);
+  assert.equal(near(1000).length, MOST_BOARDINGS);
+  assert.deepEqual(near(5), []);
+});
+
+/**
+ * What a numbered button offers, by the id of its lift or of its tunnel's slope.
+ * @param {import("../../../docs/js/ski.mjs").Offer} offer - the offer
+ * @returns {string} the id
+ */
+const offerId = (offer) => {
+  if ("way" in offer) {
+    return offer.way.id;
+  } else if ("tunnel" in offer) {
+    return offer.tunnel.slope;
+  } else {
+    throw new Error("unreachable: an offer is a lift or a tunnel");
+  }
+};
+
+await test("the boardings the design allows come first and the rides down of lifts it rides up only after them, each closest first, numbered on through both up to nine", () => {
+  // Owner: a guest may ride any lift down; what the design allows is listed first, highlighted, the other rides down after it.
+  const ups = Array.from({ length: 4 }, (_unused, k) => wayAt("lift", `up${String(k)}`, 40 - 10 * k));
+  const twoWay = wayAt("lift_down", "both", 35);
+  const downs = Array.from({ length: 7 }, (_unused, k) => wayAt("lift_down", `down${String(k)}`, 3 * k));
+  const nodes = {
+    bottoms: { at: itemAt(itemAt(ups, 0).coords, 0), ways: [...ups, wayAt("slope", "run", 0)], against: [] },
+    tops: { at: itemAt(twoWay.coords, 0), ways: [twoWay], against: downs },
+  };
+  const offered = offersNear({ nodes, tunnels: [], board_m: 60 }, [10, 47, 2000]);
+  // The allowed ones closest first, though every plain ride down stands nearer than all of them, then the plain ones closest first, cut at nine.
+  assert.deepEqual(
+    offered.map((offer) => offerId(offer)),
+    ["up3", "up2", "up1", "both", "up0", "down0", "down1", "down2", "down3"],
+  );
+  assert.deepEqual(
+    offered.map((offer) => offer.allowed),
+    [true, true, true, true, true, false, false, false, false],
+  );
+  assert.equal(offered.length, MOST_BOARDINGS);
+  // Without the allowed ones the plain ones number from one.
+  const only = offersNear({ nodes: { tops: { ...nodes.tops, ways: [] } }, tunnels: [], board_m: 60 }, [10, 47, 2000]);
+  assert.deepEqual(
+    only.map((offer) => offerId(offer)),
+    downs.map((way) => way.id),
+  );
 });
 
 await test("a tunnel's portal within the reach is offered as a lift is, and passing through stands the guest at the other portal facing out", () => {
@@ -499,7 +554,11 @@ await test("a tunnel's portal within the reach is offered as a lift is, and pass
     length: 200,
   };
   const lift = wayAt("lift", "l1", 30);
-  const signs = { nodes: { n1: { at: itemAt(lift.coords, 0), ways: [lift] } }, tunnels: [tunnel], board_m: 40 };
+  const signs = {
+    nodes: { n1: { at: itemAt(lift.coords, 0), ways: [lift], against: [] } },
+    tunnels: [tunnel],
+    board_m: 40,
+  };
   const offered = offersNear(signs, [10, 47, 2000]);
   assert.deepEqual(
     offered.map((offer) => offer.distance),
@@ -541,14 +600,14 @@ const straightLift = (lengthM, headway) => {
       cable,
       along,
       ground: along.map((s) => 1490 + s / 4),
-      seats: 6,
+      persons: 6,
       speed: 5,
       station_speed: 1,
       speed_change: [8.5, 16],
       headway,
       gauge: 5,
       plan: { back: 5, front: 16, half: 5, top: 8 },
-      station_height: 5,
+      hang: 5,
       exit_towers: [],
       exit_along: [],
       pylon_holds: [],
@@ -909,6 +968,50 @@ await test("the carriers near a point are exactly those of all the planner's car
   assert.ok(placed.every((place) => Math.abs(place.s - 1000) <= 302 && all.includes(placeKey(place))));
 });
 
+// The frames of a ride sampled at each simulation speed, the frames of a 60 Hz display, and how near the guest a carrier is drawn, m.
+const RIDE_FRAMES = 40;
+const FRAMES_PER_S = 60;
+const DRAWN_NEAR_M = 50;
+
+// Regression: the guest seemed out of sync with its carrier at high simulation speeds; at every frame it rides exactly where one of the carriers drawn round it is.
+await test("a guest rides exactly where its carrier is drawn at every frame of every simulation speed, on every lift type, up and down", () => {
+  const circulating = straightLift(1000, HEADWAY_S);
+  const lifts = [
+    .../** @type {const} */ (["surface_lift", "chairlift", "gondola"]).map((type) => ({ ...circulating, type })),
+    {
+      ...circulating,
+      type: /** @type {const} */ ("aerial_tram"),
+      station_speed: 5,
+      speed_change: /** @type {[number, number]} */ ([0, 0]),
+      headway: null,
+      dwell: 40,
+    },
+  ];
+  const steps = SPEEDS.filter((speed) => speed > 0).map((speed) => speed / FRAMES_PER_S);
+  for (const lift of lifts) {
+    for (const down of [false, true]) {
+      for (const step of steps) {
+        const ride = boardAt(lift, { down, clock: 77.7 });
+        const frames = Math.floor(countdownOf(ride, ride.departs).seconds / step);
+        for (const j of Array.from({ length: RIDE_FRAMES }, (_unused, k) => k + 1)) {
+          const clock = ride.departs + Math.ceil((j * frames) / (RIDE_FRAMES + 1)) * step;
+          const guest = riderAt(ride, clock).at;
+          const drawn = carrierPlacesNear(lift, clock, { at: guest, reach: DRAWN_NEAR_M }).map(
+            (place) => carrierAt(lift, place).at,
+          );
+          const label = `${lift.type} ${String(down)} ×${String(step * FRAMES_PER_S)} at ${String(clock)}`;
+          assert.ok(
+            drawn.some(
+              (at) => Math.hypot(...metresBetween(at, guest)) < TOLERANCE_M && Math.abs(at[2] - guest[2]) < TOLERANCE_M,
+            ),
+            label,
+          );
+        }
+      }
+    }
+  }
+});
+
 await test("the markers stand in pairs at each step, the right one looking downhill orange-topped, and a plate shows the run's name alone", () => {
   const poles = polesOf(
     {
@@ -1020,12 +1123,12 @@ await test("a tram cabin hanging its station height below its track rope passes 
 const HOODED_PLAN = Object.freeze({ back: 5.5, front: 17.6, half: 5.75, top: 8 });
 
 /**
- * A lift of a type on the planner's gauge and station plan with one tower, its chairs seating some persons, as the simulator rides it.
- * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its chair sizes, none but a chairlift's
- * @param {{seats: number, half: number}} carriers - the persons each carrier seats and its station plan's half width, m
+ * A lift of a type on the planner's gauge and station plan with one tower, its carriers carrying some persons, as the simulator rides it.
+ * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its carrier sizes, a chairlift's and a surface lift's, none on a gondola or a tram
+ * @param {{persons: number, half: number}} carriers - the persons each carrier carries and its station plan's half width, m
  * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
  */
-const planLift = ({ type, gauge, sizes }, { seats, half }) =>
+const planLift = ({ type, gauge, sizes }, { persons, half }) =>
   skiLift(
     /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (
       /** @type {unknown} */ ({
@@ -1033,20 +1136,20 @@ const planLift = ({ type, gauge, sizes }, { seats, half }) =>
         type,
         pylons: [[10, 47, 1500, 1510]],
         stats: { gauge },
-        seat_sizes: sizes,
+        person_sizes: sizes,
         plan: { ...HOODED_PLAN, half },
       })
     ),
-    /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ seats })),
+    /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ persons })),
   );
 
 /**
- * A lift of a type on the planner's gauge and shared station plan with one tower, its chairs seating some persons, as the simulator rides it.
- * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its chair sizes, none but a chairlift's
- * @param {number} seats - the persons each carrier seats
+ * A lift of a type on the planner's gauge and shared station plan with one tower, its carriers carrying some persons, as the simulator rides it.
+ * @param {{type: import("../../../docs/js/planner.mjs").LiftType, gauge: number, sizes: number[]}} lift - its type, its planner's gauge, m, and its carrier sizes, a chairlift's and a surface lift's, none on a gondola or a tram
+ * @param {number} persons - the persons each carrier carries
  * @returns {import("../../../docs/js/ski.mjs").SkiLift} the lift
  */
-const toweredLift = (lift, seats) => planLift(lift, { seats, half: HOODED_PLAN.half });
+const toweredLift = (lift, persons) => planLift(lift, { persons, half: HOODED_PLAN.half });
 
 await test("a chair hangs from its grip by one middle bar down to a bar as wide as its seat above it, whose ends come down to the seat", () => {
   for (const seats of [2, 4, 6, 8]) {
@@ -1063,22 +1166,100 @@ await test("a chair hangs from its grip by one middle bar down to a bar as wide 
   }
 });
 
-await test("every carrier passes its tower's column on its drawn gauge, one for every chairlift and gondola sized for the widest chair, and a chair of no chair size is a crash", () => {
+// The planner's hang of a chair's point and a gondola cabin's floor below the rope, and its hood's rope height above the platform, m.
+const DETACHABLE = Object.freeze({ hang: 5.15, station: 6 });
+// Where a chair's yoke and a gondola cabin's roof stand above their point, the rod's foot, m.
+const BODY_TOP_M = 2.15;
+
+/**
+ * How far across each point of a mesh stands from its axis, m.
+ * @param {number[][]} points - the mesh's points
+ * @returns {number[]} each point's x
+ */
+const acrossOf = (points) => points.map((point) => itemAt(point, 0));
+
+/**
+ * How high each point of a mesh stands, m.
+ * @param {number[][]} points - the mesh's points
+ * @returns {number[]} each point's z
+ */
+const heightsOf = (points) => points.map((point) => itemAt(point, 2));
+
+await test("a chair and a gondola cabin hang from their grip by a 3 m rod above their body, so they ride above their platform", () => {
+  const chair = meshPoints(chairOf(6, "raised", DETACHABLE.hang));
+  const cabin = meshPoints(LIFT_LOOK.gondola.carrier(10, DETACHABLE.hang).body);
+  // Owner rule: the rod is 3 m.
+  assert.ok(Math.abs(DETACHABLE.hang - BODY_TOP_M - 3) < TOLERANCE_M);
+  for (const points of [chair, cabin]) {
+    const zs = points.map((point) => itemAt(point, 2));
+    // The grip is centred on the rope, the planner's hang above the carrier's point.
+    assert.ok(Math.abs(Math.max(...zs) - DETACHABLE.hang - 0.08) < 0.01);
+    // Above the body only the rod and its grip rise, on the carrier's middle.
+    const above = points.filter((point) => itemAt(point, 2) > BODY_TOP_M + 0.1);
+    assert.ok(above.length > 0 && above.every((point) => Math.abs(itemAt(point, 0)) < 0.1));
+  }
+  // The hood keeps its rope height, so a carrier boards above its platform rather than on it.
+  assert.ok(DETACHABLE.station - DETACHABLE.hang > 0.5);
+});
+
+await test("a surface lift's hanger is a T-bar for two and a J-bar for one, both hang no lower than the planner's stowed drop, and no other hanger is drawn", () => {
+  // The planner's hang of a hanger's point below the rope and its stowed drop, which the cable's clearance holds, m.
+  const [hang, stowedDrop] = [3, 1.5];
+  const tbar = meshPoints(LIFT_LOOK.surface_lift.carrier(2, hang).body);
+  const jbar = meshPoints(LIFT_LOOK.surface_lift.carrier(1, hang).body);
+  // The T-bar's crossbar reaches out either side of its stem, the J-bar is the same hanger with a small round plate instead.
+  assert.ok(Math.min(...acrossOf(tbar)) < -0.4 && Math.max(...acrossOf(tbar)) > 0.4);
+  const plate = jbar.filter((point) => itemAt(point, 2) < Math.min(...heightsOf(jbar)) + 0.05);
+  assert.ok(plate.every((point) => Math.hypot(itemAt(point, 0), itemAt(point, 1)) < 0.1 + TOLERANCE_M));
+  assert.ok(plate.some((point) => Math.hypot(itemAt(point, 0), itemAt(point, 1)) > 0.09));
+  // Above its foot a J-bar is a T-bar: the same grip, recoil box, cord and stem.
+  const rodTop = (/** @type {number[][]} */ points) =>
+    points
+      .filter((point) => itemAt(point, 2) > Math.min(...heightsOf(points)) + 0.05)
+      .map((point) => point.join(","))
+      .toSorted((a, b) => a.localeCompare(b));
+  assert.deepEqual(rodTop(jbar), rodTop(tbar));
+  for (const points of [tbar, jbar]) {
+    // Its grip is centred on the rope and, stowed, it hangs no lower below the rope than the planner's stowed drop.
+    assert.ok(Math.abs(Math.max(...heightsOf(points)) - hang - 0.08) < 0.01);
+    assert.ok(hang - Math.min(...heightsOf(points)) <= stowedDrop);
+  }
+  assert.throws(() => LIFT_LOOK.surface_lift.carrier(3, hang), /unknown hanger/u);
+  // The guest's own hanger reaches down to it with the bar of every size the simulator draws.
+  assert.deepEqual(
+    TOW_BARS.map(({ persons }) => persons),
+    [1, 2],
+  );
+});
+
+await test("a surface lift's round towers are thinner than a chairlift's or a gondola's, and every one of them wears its red pad", () => {
+  assert.ok(LIFT_LOOK.surface_lift.columnShare < LIFT_LOOK.chairlift.columnShare);
+  assert.equal(LIFT_LOOK.chairlift.columnShare, LIFT_LOOK.gondola.columnShare);
+  assert.deepEqual(
+    LIFT_TYPES.map((type) => LIFT_LOOK[type].pads),
+    ["every", "piste", "piste", "piste"],
+  );
+  // The thinner column leaves a T-bar more room on the surface lift's gauge than a chairlift's column would.
+  const tbar = LIFT_LOOK.surface_lift.carrier(2, 3).body;
+  assert.ok(towerClearance("surface_lift", tbar, 2) > towerClearance("chairlift", tbar, 2));
+});
+
+await test("every carrier passes its tower's column on its drawn gauge, one for every chairlift and gondola sized for the widest chair, and a chair or hanger of no carrier size is a crash", () => {
   // The regression: an 8-seat chair overlapped the column of a 5 m chairlift gauge; the planner's gauges, m, and chair sizes.
   assert.ok(towerClearance("chairlift", chairOf(8, "raised", 3), 5) < 0);
   const chairSizes = [2, 4, 6, 8];
   const lifts = [
-    { type: /** @type {const} */ ("surface_lift"), gauge: 2, sizes: [], persons: [2] },
+    { type: /** @type {const} */ ("surface_lift"), gauge: 2, sizes: [1, 2], persons: [1, 2] },
     { type: /** @type {const} */ ("chairlift"), gauge: 5, sizes: chairSizes, persons: chairSizes },
     { type: /** @type {const} */ ("gondola"), gauge: 5, sizes: [], persons: [10] },
     { type: /** @type {const} */ ("aerial_tram"), gauge: 10, sizes: [], persons: [100] },
   ];
-  for (const { persons, ...lift } of lifts) {
-    for (const seats of persons) {
-      const drawn = toweredLift(lift, seats).gauge;
+  for (const { persons: sizes, ...lift } of lifts) {
+    for (const persons of sizes) {
+      const drawn = toweredLift(lift, persons).gauge;
       assert.ok(drawn >= lift.gauge);
-      for (const mesh of carrierMeshes(lift.type, seats)) {
-        assert.ok(towerClearance(lift.type, mesh, drawn) > 0, `${lift.type} of ${String(seats)} seats`);
+      for (const mesh of carrierMeshes(lift.type, persons)) {
+        assert.ok(towerClearance(lift.type, mesh, drawn) > 0, `${lift.type} of ${String(persons)} persons`);
       }
     }
   }
@@ -1089,6 +1270,7 @@ await test("every carrier passes its tower's column on its drawn gauge, one for 
   ];
   assert.equal(new Set(gauges).size, 1);
   assert.throws(() => toweredLift({ type: "chairlift", gauge: 5, sizes: chairSizes }, 5));
+  assert.throws(() => toweredLift({ type: "surface_lift", gauge: 2, sizes: [1, 2] }, 3));
 });
 
 await test("a hood is as wide along its whole length as the planner's plan, never wider, and two 8-seat chairs pass each other and its centre supports", () => {
@@ -1099,9 +1281,9 @@ await test("a hood is as wide along its whole length as the planner's plan, neve
   // The planner's plan holds the ropes and the 8-seat chairs outside them, clear; a narrower one is a broken contract.
   const needed = gauge / 2 + carrierHalf("chairlift", 8) + 0.05;
   assert.ok(HOODED_PLAN.half >= needed);
-  assert.throws(() => planLift(chairlift, { seats: 8, half: needed - 0.1 }), /narrower than/u);
-  assert.throws(() => planLift({ type: "gondola", gauge: 5, sizes: [] }, { seats: 10, half: needed - 0.1 }));
-  assert.equal(planLift(chairlift, { seats: 2, half: needed }).gauge, gauge);
+  assert.throws(() => planLift(chairlift, { persons: 8, half: needed - 0.1 }), /narrower than/u);
+  assert.throws(() => planLift({ type: "gondola", gauge: 5, sizes: [] }, { persons: 10, half: needed - 0.1 }));
+  assert.equal(planLift(chairlift, { persons: 2, half: needed }).gauge, gauge);
   const plan = HOODED_PLAN;
   const ring = meshPoints(hoodOf(plan)).filter((point) => Math.abs(itemAt(point, 2) - HOOD.stripeFrom) < TOLERANCE_M);
   assert.ok(Math.abs(Math.max(...ring.map((point) => Math.abs(itemAt(point, 0)))) - plan.half) < TOLERANCE_M);
@@ -1204,15 +1386,16 @@ await test("the speed slider's stops are the simulation speeds only, slowest fir
   assert.ok(SPEEDS.slice(1).every((speed, k) => speed > itemAt(SPEEDS, k)));
 });
 
-await test("every control has its letter and its arrow key, and no key has two controls", () => {
+await test("every steering control has its letter and its arrow key, the flight the space bar, and no key has two controls", () => {
   const codes = Object.keys(KEY_CONTROL);
   assert.equal(new Set(codes).size, codes.length);
-  /** @type {Record<string, [string, string]>} */
+  /** @type {Record<string, string[]>} */
   const expected = {
     left: ["KeyA", "ArrowLeft"],
     right: ["KeyD", "ArrowRight"],
     forward: ["KeyW", "ArrowUp"],
     brake: ["KeyS", "ArrowDown"],
+    fly: ["Space"],
   };
   for (const [control, keys] of Object.entries(expected)) {
     assert.deepEqual(
@@ -1221,6 +1404,33 @@ await test("every control has its letter and its arrow key, and no key has two c
     );
   }
   assert.equal(codes.length, Object.values(expected).flat().length);
+});
+
+await test("minus and plus step the simulation speed one stop down and up, held at the pause and the fastest, on no key that steers or boards", () => {
+  assert.equal(steppedSpeed(1, 1), itemAt(SPEEDS, 2));
+  assert.equal(steppedSpeed(1, -1), 0);
+  assert.equal(steppedSpeed(0, -1), 0);
+  assert.equal(steppedSpeed(itemAt(SPEEDS, -1), 1), itemAt(SPEEDS, -1));
+  assert.deepEqual(SPEED_KEY_STEP, { "-": -1, "+": 1, "=": 1 });
+  // The characters the steering letters, the space bar, the arrows and the boarding digits type are none of them.
+  const digits = Array.from({ length: MOST_BOARDINGS }, (_unused, k) => String(k + 1));
+  const typed = [
+    "a",
+    "d",
+    "w",
+    "s",
+    "A",
+    "D",
+    "W",
+    "S",
+    " ",
+    "ArrowLeft",
+    "ArrowRight",
+    "ArrowUp",
+    "ArrowDown",
+    ...digits,
+  ];
+  assert.ok(typed.every((key) => !Object.hasOwn(SPEED_KEY_STEP, key)));
 });
 
 /**
@@ -1376,8 +1586,8 @@ await test("a guest takes its skis off and holds them upright for a gondola or a
   assert.ok(Math.max(...points.map((point) => itemAt(point, 2))) >= 1.65);
 });
 
-await test("a tram's hall has no floor plate: its cabin docks with its bottom on the hall's snow and the guest waits on the snow just behind it", () => {
-  // The planner's tram hall, station height and track gauge, m.
+await test("a tram's hall has no floor plate: its cabin docks with its floor just above the hall's snow and the guest waits on the snow just behind it", () => {
+  // The planner's tram hall, the hang of its cabin below the rope and its track gauge, m.
   const plan = { back: 9, front: 8, half: 9, top: 24.4 };
   const [hang, gauge] = [10, 10];
   const { hall, footing } = hallOf(plan);
@@ -1387,9 +1597,9 @@ await test("a tram's hall has no floor plate: its cabin docks with its bottom on
     (point) => Math.abs(Math.abs(itemAt(point, 0)) - gauge / 2) < 2 && Math.abs(itemAt(point, 1)) < plan.front,
   );
   assert.deepEqual(berths, []);
-  // A tram's cabin hangs its station height below the rope, its bottom at its carrier's point on the snow.
+  // A tram's cabin hangs the planner's hang below the rope, its bottom at its carrier's point, which the planner's station height holds just above the snow.
   const tram = /** @type {import("../../../docs/js/ski.mjs").SkiLift} */ (
-    /** @type {unknown} */ ({ type: "aerial_tram", station_height: hang })
+    /** @type {unknown} */ ({ type: "aerial_tram", hang })
   );
   assert.equal(hangOf(tram), hang);
   const cabin = meshPoints(LIFT_LOOK.aerial_tram.carrier(150, hang).body);
@@ -1456,7 +1666,11 @@ await test("a surface lift's bull wheel lies level: its rim stays within its own
 await test("each lift to board shows its distance to its own station, which may stand moved along its line from the shared node", () => {
   // Regression (Ischgl, Pardatschgrat top): both lifts of a shared node showed the guest's distance to the node, though the Pardatschgratbahn's own station stands 35 m along its line.
   const own = wayAt("lift_down", "moved", 35);
-  const node = { at: itemAt(wayAt("lift_down", "here", 0).coords, 0), ways: [wayAt("lift_down", "here", 0), own] };
+  const node = {
+    at: itemAt(wayAt("lift_down", "here", 0).coords, 0),
+    ways: [wayAt("lift_down", "here", 0), own],
+    against: [],
+  };
   const offered = boardingsNear({ n: node }, { at: [10, 47 - 18 * NORTH_DEG, 2000], reach: 40 });
   assert.deepEqual(
     offered.map(({ way }) => way.id),
@@ -1742,4 +1956,121 @@ await test("a silhouette lies on the plane of the snow its caster stands on, nev
     !isSunlit(grazed),
     "a face the sun's rays graze takes none, which would stretch the silhouette without bound",
   );
+});
+
+await test("a guest set down in the air falls straight to the snow under it, as fast as gravity and the upright air's drag let it, and lands at rest", () => {
+  const level = fallingNorth(0);
+  const terminal = Math.sqrt((2 * GLIDE.gravity) / GLIDE.drag);
+  // A second after it lets go, it falls nearly as fast as a free fall does, and it never falls faster than the air lets it.
+  const second = fallOn({ at: [10, 47, 3000], heading: 30, velocity: 0 }, { dt: 1, glide: GLIDE, snow: level });
+  assert.ok(second.velocity > 0.95 * GLIDE.gravity && second.velocity < GLIDE.gravity);
+  assert.deepEqual(second.at.slice(0, 2), [10, 47]);
+  assert.equal(second.heading, 30);
+  const long = fallOn({ at: [10, 47, 5000], heading: 30, velocity: 0 }, { dt: 40, glide: GLIDE, snow: level });
+  assert.ok(Math.abs(long.velocity - terminal) < 0.01 * terminal);
+  assert.ok(long.at[2] > 2000);
+  // Once it reaches the snow it stands on it at rest, where it let go.
+  const landed = fallOn({ at: [10, 47, 2030], heading: 30, velocity: 0 }, { dt: 10, glide: GLIDE, snow: level });
+  assert.deepEqual(landed, { at: [10, 47, 2000], heading: 30, velocity: 0 });
+  // Where no snow is drawn under it, it hangs where it is.
+  const unseen = fallOn(
+    { at: [10, 47, 2030], heading: 30, velocity: 0 },
+    { dt: 1, glide: GLIDE, snow: () => -Infinity },
+  );
+  assert.deepEqual(unseen.at, [10, 47, 2030]);
+});
+
+/**
+ * A flight from the test point 100 m above level snow for some time with some controls held.
+ * @param {{steer: number, forward: boolean, brake: boolean, dt: number, climb: number}} flight - the controls, the seconds and the climb, degrees
+ * @returns {import("../../../docs/js/ski.mjs").Skiing} the flight after the time
+ */
+const flown = ({ steer, forward, brake, dt, climb }) =>
+  flyOn(
+    { at: [10, 47, 2100], heading: 0, velocity: 0 },
+    { asked: { steer, forward, brake, kicks: 0 }, glide: GLIDE, dt, climb, snow: fallingNorth(0) },
+  );
+
+await test("a flight flies forward or back along its heading at the flight speed, climbing as the view looks up, turns only its heading, hovers with neither held and never sinks below the snow", () => {
+  const level = flown({ steer: 0, forward: true, brake: false, dt: 2, climb: 0 });
+  assert.ok(Math.abs((level.at[1] - 47) / NORTH_DEG - 2 * FLY_M_S) < 1e-6);
+  assert.ok(Math.abs(level.at[0] - 10) < 1e-12);
+  assert.ok(Math.abs(level.at[2] - 2100) < 1e-9);
+  assert.equal(level.velocity, 0);
+  const back = flown({ steer: 0, forward: false, brake: true, dt: 2, climb: 0 });
+  assert.ok(Math.abs((back.at[1] - 47) / NORTH_DEG + 2 * FLY_M_S) < 1e-6);
+  const climbing = flown({ steer: 0, forward: true, brake: false, dt: 1, climb: 30 });
+  assert.ok(Math.abs(climbing.at[2] - 2100 - FLY_M_S / 2) < 1e-6);
+  // Diving into the snow, it flies on along the snow and never under it.
+  const dived = flown({ steer: 0, forward: true, brake: false, dt: 10, climb: -60 });
+  assert.equal(dived.at[2], 2000);
+  assert.ok(dived.at[1] > 47);
+  // Left and right turn it on the spot, and with neither forward nor backward held it hovers.
+  const turned = flown({ steer: 1, forward: false, brake: false, dt: 1, climb: 0 });
+  assert.ok(turned.heading > 0);
+  assert.deepEqual(turned.at, [10, 47, 2100]);
+  assert.equal(turned.velocity, 0);
+  // Where no snow is drawn ahead it stops where it is.
+  const edge = flyOn(
+    { at: [10, 47, 2100], heading: 0, velocity: 0 },
+    {
+      asked: { steer: 0, forward: true, brake: false, kicks: 0 },
+      glide: GLIDE,
+      dt: 1,
+      climb: 0,
+      snow: () => -Infinity,
+    },
+  );
+  assert.deepEqual(edge.at, [10, 47, 2100]);
+});
+
+await test("two presses of the fly control close together lift the view into a flight or end it, one alone or two far apart do not", () => {
+  const first = flapped({ flaps: 1, flapAt: -Infinity }, 1000);
+  assert.deepEqual(first, { flies: false, flapAt: 1000 });
+  assert.deepEqual(flapped({ flaps: 1, flapAt: first.flapAt }, 1200), { flies: true, flapAt: -Infinity });
+  assert.deepEqual(flapped({ flaps: 1, flapAt: first.flapAt }, 2000), { flies: false, flapAt: 2000 });
+  assert.deepEqual(flapped({ flaps: 2, flapAt: -Infinity }, 1000), { flies: true, flapAt: -Infinity });
+  assert.deepEqual(flapped({ flaps: 0, flapAt: 1000 }, 1100), { flies: false, flapAt: 1000 });
+});
+
+await test("the zoom slider runs continuously from the farthest zoom to the nearest, its middle the middle zoom every entry starts at", () => {
+  assert.ok(Math.abs(zoomAtShare(0.5) - MIDDLE_ZOOM) < 1e-12);
+  assert.ok(zoomAtShare(0) > MIDDLE_ZOOM && MIDDLE_ZOOM > zoomAtShare(1));
+  assert.ok(Math.abs(MIDDLE_ZOOM ** 2 - zoomAtShare(0) * zoomAtShare(1)) < 1e-12);
+  for (const share of [0, 0.25, 0.5, 0.8, 1]) {
+    assert.ok(Math.abs(shareOfZoom(zoomAtShare(share)) - share) < 1e-12);
+  }
+});
+
+await test("a flying guest holds its skis upright beside it as it does in a gondola, and a falling or skiing one stands on its skis", () => {
+  assert.equal(poseIn({ kind: "flying" }, { ride: null, clock: 0 }), "carrying");
+  assert.equal(poseIn({ kind: "falling" }, { ride: null, clock: 0 }), "skis");
+  assert.equal(poseIn({ kind: "skiing", way: null }, { ride: null, clock: 0 }), "skis");
+});
+
+await test("a guest lifting off into a flight holds its skis at once and rises smoothly from where it stood, never sinking, to rest the lift height up, as a fall mirrored", () => {
+  assert.equal(poseIn({ kind: "flying" }, { ride: null, clock: 0 }), "carrying");
+  const height = 30;
+  // Frame after frame from the snow, as the simulator flies it, with no control held.
+  /** @type {import("../../../docs/js/ski.mjs").Skiing[]} */
+  const frames = [{ at: [10, 47, 2000], heading: 0, velocity: liftOffSpeed(height, GLIDE) }];
+  for (let frame = 0; frame < 300; frame += 1) {
+    frames.push(
+      flyOn(itemAt(frames, -1), {
+        asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+        glide: GLIDE,
+        dt: 1 / 60,
+        climb: 0,
+        snow: fallingNorth(0),
+      }),
+    );
+  }
+  const heights = frames.map((frame) => frame.at[2]);
+  assert.ok(heights.every((z, k) => k === 0 || z >= itemAt(heights, k - 1)));
+  // The first frame moves it only a little, so it never jumps out of its camera's view.
+  assert.ok(itemAt(heights, 1) - 2000 < 1);
+  const top = itemAt(frames, -1);
+  assert.ok(Math.abs(top.at[2] - 2000 - height) < 0.1);
+  assert.equal(top.velocity, 0);
+  assert.deepEqual(top.at.slice(0, 2), [10, 47]);
 });

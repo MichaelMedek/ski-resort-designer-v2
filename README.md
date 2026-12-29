@@ -1,16 +1,30 @@
 # Ski Resort Designer v2
 
-Design your dream ski resort on real Alpine terrain in your browser: load real resorts, sketch slopes, place lifts, and let the planner join or extend them.
+Plan your dream ski resort on real Alpine terrain, then ski it as a guest, all in your browser.
 
 ![Ischgl extended into the Fimbatal by 🪄 Extend](documentation/images/extend-fimbatal.jpg)
 
-*Ischgl extended over the Fimbatal by 🪄 Extend.*
+*🗺️ **Plan:** Ischgl extended over the Fimbatal by 🪄 Extend, every new lift with its own slopes back down.*
 
-**Open the app:** **https://michaelmedek.github.io/ski-resort-designer-v2/** in a desktop browser; no install, no account.
+![Skiing down to the Seebenalp lakes in Flumserberg](documentation/images/ski-hero.jpg)
 
-## What it can do
+*🏂 **Ski:** a guest on the Seebenpiste in Flumserberg, above the Seebenalp lakes and the Seeben chairlift.*
 
-Each example is one lasso on real resorts, every proposal accepted.
+**Open the app:** **https://michaelmedek.github.io/ski-resort-designer-v2/**; no install, no account.
+
+## 🗺️ The planner
+
+Load any number of real Alpine resorts onto a 3D terrain map and build on them: the planner routes every slope, measures its difficulty and width from the terrain, and lays out every lift's pylons, cable and capacity.
+
+- 🔍 **Load real resorts:** search a resort and choose it; its lifts, slopes and terrain load. Click an edge of the loaded terrain to load more.
+- ⛷️ **Sketch a slope:** click points along the line you want to ski and double-click the last; the planner routes a realistic run near your clicks.
+- 🎿 💺 🚡 🚠 **Place a lift:** choose a type and click its two stations.
+- 🤝 **Connect resorts** or 🪄 **extend one:** click a lasso around the terrain and browse the proposals one at a time with ◀ ▶, then ✅ Accept or 🗑️ Discard each; every proposed lift has its own slope back down.
+- 🔗 **Edit everything:** drag nodes, merge and cut them, and set names, difficulties, capacities, seats and whether a lift rides down with ✏️ Edit.
+- 🧭 **Plan routes** between two nodes by the hardest difficulty you want to ski, and ↩️ undo any step.
+- 💾 **Save** your design as a file; the browser also keeps it across reloads, and nothing is stored online.
+
+Each example below is one lasso on real resorts, every proposal accepted.
 
 | | |
 |---|---|
@@ -23,13 +37,29 @@ Each example is one lasso on real resorts, every proposal accepted.
 
 Every other join is by blue and red slopes skiers cross both ways.
 
-- 🏔️ **Start from real resorts:** load any number of Alpine resorts onto a 3D terrain map; click a terrain edge to load more.
-- ⛷️ **Sketch a slope:** the planner routes a realistic run near your clicks, its difficulty and width from the terrain.
-- 🚡 **Build a lift:** pick a type and click two stations; pylons, cable and capacity are computed.
-- 🤝 **Connect resorts** and 🪄 **extend a resort** inside a lasso, every lift with its own slope back down.
-- 🔗 **Edit everything**, 🧭 **plan routes** by difficulty, 🏂 **ski** your design as a guest, and 💾 **save** it as a file; the browser keeps your design across reloads, and nothing is stored online.
+## 🏂 The ski simulator
 
-The [User Guide](documentation/DETAILS_UI.md) explains every screen and tool, and [Algorithms](documentation/ALGORITHM.md) the mathematics behind them.
+Click **🏂 Ski** and a node, and the map turns into a snow scene of your design: groomed pistes with edge poles and signposts at every fork, every lift with its stations, towers and moving chairs, cabins and T-bars, and the forests, rocks and lakes of the real landscape.
+Ski anywhere on the loaded terrain, board any lift near its station, ride it up or down, and fly over the map to look at your resort from above.
+
+| Control | Keyboard | Touch screen |
+|---|---|---|
+| Turn left or right | **A** **D** or **←** **→** | **◀** **▶** |
+| Push off, or hold to tuck | **W** or **↑** | **▲** |
+| Brake to a stop | **S** or **↓** | **▼** |
+| Board a lift near its station | **1** to **9** | its button |
+| Look around and zoom | drag and wheel | drag or the look joystick, and pinch |
+| Fly and land | the **space bar** twice | a double tap on the look joystick |
+| Simulation speed, ×0 pausing | **−** and **+** | the speed slider |
+
+| | |
+|---|---|
+| ![Riding the Seeben chairlift](documentation/images/ski-chairlift.jpg) | ![Flying over the Seebenalp](documentation/images/ski-flying.jpg) |
+| **💺 Riding a chairlift**, the panel counting down to the top station. | **🦅 Flying** over the forest and the chairlift's line, holding the skis. |
+| ![Boarding at the Seeben bottom station](documentation/images/ski-boarding.jpg) | ![Skiing the Fimbatal extension](documentation/images/ski-fimbatal.jpg) |
+| **🔢 Boarding by choice:** every lift to board nearby, closest first. | **⛷️ Skiing your own design:** the Fimbatal extension from the top of a new lift. |
+
+The [User Guide](documentation/DETAILS_UI.md) explains every screen, tool and control, and [Algorithms](documentation/ALGORITHM.md) the mathematics behind them.
 
 ## Data
 
@@ -43,7 +73,7 @@ Version 2 keeps the workflow and engineering rules of [ski-resort-designer](http
 
 ## For developers
 
-The app is static files with no build step: MapLibre GL and deck.gl draw the map, and the Python planner `skicore` (numpy + scipy) runs in the browser through Pyodide in a Web Worker.
+The app is static files with no build step: MapLibre GL and deck.gl draw the map and the ski scene, and the Python planner `skicore` (numpy + scipy) runs in the browser through Pyodide in a Web Worker.
 Read [CLAUDE.md](CLAUDE.md) before contributing.
 
 ```text
@@ -81,7 +111,7 @@ pytest                                   # the suite without the slow cases
 pytest -m slow                           # backtest regression and real-resort network cases
 (cd tests/web && npm test)               # web unit tests
 (cd tests/web && npm run e2e)            # Playwright on local fixtures; LIVE=1 adds the live-network smoke test
-(cd tests/web && node screenshots.mjs)   # retakes the documentation images
+(cd tests/web && node screenshots.mjs)   # retakes the documentation images, the ski views too
 ```
 
 **4. Build and upload the data by hand, when needed.** The build prints the `curl` command of every OpenStreetMap extract missing from `data/src/osm`.

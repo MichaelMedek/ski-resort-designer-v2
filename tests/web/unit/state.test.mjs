@@ -1,7 +1,6 @@
 // View-model helpers: sentences, resort choice, search and renderer geometry.
 import {
   areasToFetch,
-  canAccept,
   colourOf,
   extremaOf,
   hubLinkFeatures,
@@ -148,7 +147,6 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     no_route: { why: "separate" },
     same_node: {},
     no_valid_extension: {},
-    proposal_depends: {},
     nothing_to_undo: {},
     invalid_capacity: { capacity: 2050, least: 500, greatest: 2000, step: 100 },
     tram_capacity: { capacity: 1200 },
@@ -157,8 +155,8 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     no_lift_fits: {},
     lasso_too_large: {},
     too_steep: { steep: 47.3, cap: 43.5 },
-    design_changed: {},
     drop_not_followed: {},
+    proposal_closed: {},
   };
   // Every reason of the planner's enum, and no other, has a sentence and a case here.
   const reasons = pythonEnum("RefusalReason").toSorted(byCodeUnits);
@@ -292,15 +290,6 @@ await test("choosing a resort fetches exactly that resort, never an overlapping 
   } else {
     throw new Error("unreachable: the fixture index holds Grünten or not");
   }
-});
-
-await test("a proposal can be accepted once nothing it depends on is pending", () => {
-  const first = { id: "p1", depends_on: [] };
-  const second = { id: "p2", depends_on: ["p1"] };
-  const proposals = [first, second];
-  assert.ok(canAccept(first, proposals));
-  assert.ok(!canAccept(second, proposals));
-  assert.ok(canAccept(second, [second]));
 });
 
 await test("slopes become one feature per segment carrying that segment's real width in zoom-0 pixels", () => {

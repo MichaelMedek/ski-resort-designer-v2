@@ -19,12 +19,12 @@ from scipy.stats import binom
 
 from skicore import state
 from skicore.classify import classify
-from skicore.commonness import log_low, log_type_posterior, log_upper
+from skicore.commonness import log_low, log_upper, types_by_posterior
 from skicore.constants import COORD_STEP_M, M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
 from skicore.derive import DeriveCache, measure_slope, memoized
 from skicore.earthwork import graded_share
 from skicore.edits import nearest_node, snapped_measure
-from skicore.errors import ContractError, Done, Refusal
+from skicore.errors import ContractError
 from skicore.fields import (
     PlanGrid,
     RunField,
@@ -64,7 +64,6 @@ from skicore.kinds import (
     LiftType,
     Outcome,
     Pattern,
-    RefusalReason,
     RunClass,
     Stage,
     StationRole,
@@ -326,7 +325,7 @@ def gen_lift(*, lid: str, lift: GenLift, bottom: str, top: str) -> Lift:
         bottom=bottom,
         top=top,
         capacity=None,
-        seats=None,
+        persons=None,
         rides_down=lift.rides_down,
     )
 
@@ -1466,11 +1465,7 @@ def _posteriors_of(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType, f
     )
     masks = preferred_masks(lines=lines, rules=ctx.rules)
     ok = [t for t in GENERATABLE if bool(masks[t].item(0))]
-    post = {
-        t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=ctx.rules).item(0)
-        for t in ok
-    }
-    return {t: post[t] for t in sorted(ok, key=lambda t: (-post[t], GENERATABLE.index(t)))}
+    return types_by_posterior(types=ok, length=lines.length, vertical=lines.rise, rules=ctx.rules)
 
 
 def log_mix(*, rules: Rules, lift_type: LiftType, counts: dict[LiftType, int]) -> float:
@@ -4158,51 +4153,36 @@ def rename_system(*, sys: System, pid: str) -> tuple[dict[str, Node], tuple[GenR
     return nodes, runs, lift
 
 
-def _closure(*, ctx: Ctx, ids: set[str]) -> list[Proposal]:
-    """The earlier proposals of `ids` with every proposal they depend on, in admission order.
+def with_dependencies(*, proposals: list[Proposal], ids: set[str]) -> set[str]:
+    """The given proposals and every proposal they build on, also through others: what is accepted with them.
 
     Args:
-        ctx: The extension state.
-        ids: Ids of earlier proposals.
-
-    Returns:
-        The proposals accepted before any of them can be, and they themselves.
+        proposals: The proposals.
+        ids: The ids of some of them.
     """
     need = set(ids)
-    # Latest first, and `need` grows while the loop runs, so a dependency of a dependency is reached too.
-    for p in reversed(ctx.proposals):
-        needed = p.id in need
-        if needed:
-            need |= set(p.depends_on)
-        elif not needed:
-            pass  # a proposal nothing needs adds no dependency
-        else:
-            assert_never(needed)
-    return [p for p in ctx.proposals if p.id in need]
+    grew = True
+    while grew:
+        more = {d for p in proposals if p.id in need for d in p.depends_on} - need
+        grew = bool(more)
+        need |= more
+    return need
 
 
-def _without(*, ctx: Ctx, kept: list[Proposal], drop: set[str]) -> list[Proposal]:
-    """The kept proposals but those of `drop` and every proposal that depends on one of them.
+def with_dependants(*, proposals: list[Proposal], ids: set[str]) -> set[str]:
+    """The given proposals and every proposal built on one of them, also through others: what goes with them.
 
     Args:
-        ctx: The extension state.
-        kept: Earlier proposals, closed under their dependencies.
-        drop: The ids of the proposals to leave out.
-
-    Returns:
-        The rest, closed under their dependencies again.
+        proposals: The proposals.
+        ids: The ids of some of them.
     """
-    gone = set(drop)
-    # In admission order, and `gone` grows while the loop runs, so a dependent of a dependent goes too.
-    for p in ctx.proposals:
-        dependent = bool(gone & set(p.depends_on))
-        if dependent:
-            gone.add(p.id)
-        elif not dependent:
-            pass  # a proposal built on nothing that goes stays
-        else:
-            assert_never(dependent)
-    return [p for p in kept if p.id not in gone]
+    gone = set(ids)
+    grew = True
+    while grew:
+        more = {p.id for p in proposals if p.id not in gone and gone & set(p.depends_on)}
+        grew = bool(more)
+        gone |= more
+    return gone
 
 
 def depends(*, ctx: Ctx, prop: Proposal) -> tuple[str, ...]:
@@ -4219,7 +4199,8 @@ def depends(*, ctx: Ctx, prop: Proposal) -> tuple[str, ...]:
         The ids of the proposals it depends on, in admission order.
     """
     refs = node_refs(prop=prop)
-    used = _closure(ctx=ctx, ids={p.id for p in ctx.proposals if refs & set(p.nodes)})
+    need = with_dependencies(proposals=ctx.proposals, ids={p.id for p in ctx.proposals if refs & set(p.nodes)})
+    used = [p for p in ctx.proposals if p.id in need]
     alone = reaches_network(ctx=ctx, proposals=[*used, prop])
     if alone:
         return tuple(p.id for p in used)
@@ -4253,7 +4234,8 @@ def _dropped(
     if not group:
         return kept
     elif group:
-        trial = _without(ctx=ctx, kept=kept, drop=set(group))
+        gone = with_dependants(proposals=ctx.proposals, ids=set(group))
+        trial = [p for p in kept if p.id not in gone]
         fits = all(u in trial for u in used) and reaches_network(ctx=ctx, proposals=[*trial, prop])
         if fits:
             return trial
@@ -4846,45 +4828,33 @@ def resolve(*, ref: str, mapping: dict[str, str]) -> str:
 
 
 def accept(
-    *, model: Model, proposals: list[Proposal], ids: list[str], accepted: dict[str, str]
-) -> Done[tuple[Model, dict[str, str]]] | Refusal:
-    """Turn proposals into normal objects; a proposal can only follow the proposals it depends on.
+    *, model: Model, proposals: list[Proposal], ids: set[str], accepted: dict[str, str]
+) -> tuple[Model, dict[str, str]]:
+    """Turn proposals into normal objects in admission order, each after every proposal it builds on.
 
     Args:
         model: The design.
-        proposals: Every current proposal.
-        ids: The ids of the proposals to accept.
+        proposals: Every open proposal, each after the proposals it builds on.
+        ids: The ids of the proposals to accept, with every open proposal they build on (`with_dependencies`).
         accepted: The mapping of earlier accepts.
 
     Returns:
-        The design with the proposals and the extended mapping, or a refusal when a dependency is missing.
-
-    Raises:
-        ContractError: An id names no proposal.
+        The design with the proposals and the extended mapping.
     """
-    by_id = {p.id: p for p in proposals}
-    unknown = set(ids) - set(by_id)
-    if unknown:
-        msg = f"unknown proposal ids {sorted(unknown)}"
-        raise ContractError(msg)
-    elif not unknown:
-        done = {k.split(":", 1)[0] for k in accepted}
-        mapping = dict(accepted)
-        b = Builder.of(model=model)
-        order = [p.id for p in proposals if p.id in ids]
-        for k, pid in enumerate(order):
-            p = by_id[pid]
-            if not set(p.depends_on) <= done | set(order[:k]):
-                return Refusal(reason=RefusalReason.PROPOSAL_DEPENDS, detail={"proposal": pid})
-            elif set(p.depends_on) <= done | set(order[:k]):
-                _build_proposal(b=b, p=p, mapping=mapping)
-            else:
-                msg = "unreachable: a proposal's dependencies are accepted or not"
-                raise ValueError(msg)
-        return Done(value=(b.done(), mapping))
-    else:
-        msg = "unreachable: an id names no proposal or every id names one"
-        raise ValueError(msg)
+    done = {k.split(":", 1)[0] for k in accepted}
+    mapping = dict(accepted)
+    b = Builder.of(model=model)
+    for p in (p for p in proposals if p.id in ids):
+        on = set(p.depends_on) <= done
+        if on:
+            _build_proposal(b=b, p=p, mapping=mapping)
+            done.add(p.id)
+        elif not on:
+            msg = f"unreachable: proposal {p.id} is built before {sorted(set(p.depends_on) - done)} it builds on"
+            raise ValueError(msg)
+        else:
+            assert_never(on)
+    return b.done(), mapping
 
 
 def _build_proposal(*, b: Builder, p: Proposal, mapping: dict[str, str]) -> None:
@@ -4902,13 +4872,14 @@ def _build_proposal(*, b: Builder, p: Proposal, mapping: dict[str, str]) -> None
     mapping[f"{p.id}:accepted"] = p.id
 
 
-def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
+def proposal_json(*, p: Proposal, builds_on: list[str], rules: Rules) -> dict[str, object]:
     """A proposal for the app: its slopes with class, geometry and width, and its lifts with type and line.
 
     Each lift is a straight cable between its stations: its pylons are laid out once it is accepted (owner rule).
 
     Args:
         p: The proposal.
+        builds_on: Every open proposal it builds on, also through others: what its accept takes with it.
         rules: The planner parameters.
     """
     slopes = []
@@ -4948,7 +4919,7 @@ def proposal_json(*, p: Proposal, rules: Rules) -> dict[str, object]:
         )
     return {
         "id": p.id,
-        "depends_on": list(p.depends_on),
+        "depends_on": builds_on,
         "slopes": slopes,
         "lifts": lifts,
         "ridden_down": p.ridden_down,

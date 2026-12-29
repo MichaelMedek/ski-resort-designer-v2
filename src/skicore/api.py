@@ -17,7 +17,6 @@ from numpy.typing import NDArray
 
 from skicore import edits, extension, landing, project
 from skicore.areas import AreaData, validate
-from skicore.constants import CHAIR_SEATS
 from skicore.cores import NameInputs, core_names
 from skicore.derive import DeriveCache, Derived, derive, new_cache, own_name, renamed, with_names
 from skicore.errors import ContractError, Done, Refusal
@@ -29,6 +28,7 @@ from skicore.jsonvalue import (
     json_nums,
     json_obj,
     json_opt_bool,
+    json_opt_int,
     json_opt_num,
     json_opt_run_class,
     json_opt_str,
@@ -51,7 +51,15 @@ from skicore.places import (
     object_names,
 )
 from skicore.progress import CallbackProgress, Progress
-from skicore.propose import Proposal, RouteBatch, accept, node_refs, proposal_json
+from skicore.propose import (
+    Proposal,
+    RouteBatch,
+    accept,
+    node_refs,
+    proposal_json,
+    with_dependants,
+    with_dependencies,
+)
 from skicore.route_plan import Criterion, Route, plan
 from skicore.router import class_path
 from skicore.rules import Rules, load_rules
@@ -80,7 +88,6 @@ class Session:
     version: int
     index: IndexPlaces  # the places the search index names, kept from boot
     core_memo: "CoreMemo | None"  # the core names of the last derivation and loaded areas they were given for
-    pending: "PendingEdit | None"  # the edit that waits for the user to confirm the proposals it discards
 
     # --- internals ------------------------------------------------------------------------------------------------
 
@@ -144,13 +151,15 @@ class Session:
         A load adds objects and moves none, so the open proposals it touches nothing of stay open.
         """
         named, derived = self._derive_named(model=model, areas=areas)
-        self._keep(model=named, derived=derived, undoable=undoable, proposals=self._untouched(after=named))
+        kept = self._untouched(after=named)
+        self._keep(model=named, derived=derived, undoable=undoable, proposals=kept, accepted=self.accepted)
 
     def _commit_edit(self, *, model: Model, then: "Callable[[], Response]") -> Response:
         """Commit a user's edit and answer with `then`, or refuse it when it leaves a slope no piste may be.
 
         A slope steeper over 300 m than black's cap is no piste of any class, so no edit makes one steeper than it was;
-        the session stays unchanged. Slopes the edit did not change are not judged here.
+        the session stays unchanged. Slopes the edit did not change are not judged here. An edit discards, without
+        asking (owner rule), the open proposals it touches; its undo brings them back.
         """
         named, derived = self._derive_named(model=model, areas=self.areas)
         steep = edits.beyond_black(
@@ -165,26 +174,11 @@ class Session:
         if isinstance(steep, Refusal):
             return self._refused(r=steep)
         elif steep is None:
-            return self._unless_discarding(model=named, derived=derived, then=then)
-        else:
-            assert_never(steep)
-
-    def _unless_discarding(self, *, model: Model, derived: Derived, then: "Callable[[], Response]") -> Response:
-        """Keep an edit that leaves every open proposal as it was; one that discards some first asks the user.
-
-        Discarding proposals is destructive, so the edit waits, unapplied, until confirm_edit applies it.
-        """
-        kept = self._untouched(after=model)
-        discards = len(self.proposals) - len(kept)
-        asks = discards > 0
-        if asks:
-            self.pending = PendingEdit(model=model, derived=derived, kept=kept, then=then, version=self.version)
-            return {"confirm": {"discards": discards}}
-        elif not asks:
-            self._keep(model=model, derived=derived, undoable=True, proposals=kept)
+            kept = self._untouched(after=named)
+            self._keep(model=named, derived=derived, undoable=True, proposals=kept, accepted=self.accepted)
             return then()
         else:
-            assert_never(asks)
+            assert_never(steep)
 
     def _untouched(self, *, after: Model) -> list[Proposal]:
         """The open proposals an edit leaves as they were, with none of the proposals they build on discarded.
@@ -197,8 +191,10 @@ class Session:
         gone = with_dependants(proposals=self.proposals, ids=hit)
         return [p for p in self.proposals if p.id not in gone]
 
-    def _keep(self, *, model: Model, derived: Derived, undoable: bool, proposals: list[Proposal]) -> None:
-        """Make a named model and its derivation the session's design, with the proposals that stay open."""
+    def _keep(
+        self, *, model: Model, derived: Derived, undoable: bool, proposals: list[Proposal], accepted: dict[str, str]
+    ) -> None:
+        """Make a named model and its derivation the session's design, with the proposals that stay open on it."""
         if undoable:
             self.undo_stack.append(
                 UndoStep(model=self.model, areas=dict(self.areas), proposals=self.proposals, accepted=self.accepted)
@@ -208,8 +204,7 @@ class Session:
         else:
             assert_never(undoable)
         self.model, self.derived = model, derived
-        self._open(proposals=proposals, accepted=self.accepted)
-        self.pending = None
+        self._open(proposals=proposals, accepted=accepted)
         self.version += 1
 
     def _open(self, *, proposals: list[Proposal], accepted: dict[str, str]) -> None:
@@ -289,10 +284,18 @@ class Session:
                 version=self.version,
                 undo_depth=len(self.undo_stack),
                 area_ids=sorted(self.areas),
-                proposals=[proposal_json(p=p, rules=self.rules) for p in self.proposals],
+                proposals=[
+                    proposal_json(p=p, builds_on=self._builds_on(proposal_id=p.id), rules=self.rules)
+                    for p in self.proposals
+                ],
                 core_names=self._core_names(),
             ),
         )
+
+    def _builds_on(self, *, proposal_id: str) -> list[str]:
+        """Every open proposal a proposal builds on, also through others, in admission order: what its accept takes."""
+        taken = with_dependencies(proposals=self.proposals, ids={proposal_id})
+        return [p.id for p in self.proposals if p.id in taken and p.id != proposal_id]
 
     def _edit_ctx(self, *, window: DemWindow) -> edits.EditContext:
         return edits.EditContext(window=window, rules=self.rules, cache=self.cache)
@@ -452,7 +455,7 @@ class Session:
         return self._commit_model(res=res)
 
     def edit(self, *, object_id: str, asked: edits.PropertyEdit) -> Response:
-        """Set an object's name, and a slope's difficulty or a lift's capacity, seats and riding down; None keeps each.
+        """Set an object's name, and a slope's difficulty or a lift's capacity, persons and riding down; None keeps it.
 
         A name comes only once typed, so a stale one never replaces the background naming's; a rename always succeeds,
         also beside a refused capacity or riding down.
@@ -472,7 +475,7 @@ class Session:
         if name is None:
             return self._refused(r=refused)
         elif isinstance(name, str):
-            props = edits.PropertyEdit(name=name, difficulty=None, capacity=None, seats=None, rides_down=None)
+            props = edits.PropertyEdit(name=name, difficulty=None, capacity=None, persons=None, rides_down=None)
             named = edits.edit(model=self.model, object_id=object_id, props=props)
             return {**self._commit_named(res=named, object_id=object_id), **self._refused(r=refused)}
         else:
@@ -488,7 +491,9 @@ class Session:
                 # A name feeds no other derived quantity, so the derivation is kept and only the name changes.
                 name = own_name(name=_object(model=res.value, object_id=object_id).name, object_id=object_id)
                 derived = renamed(derived=self.der(), names={object_id: name})
-                self._keep(model=res.value, derived=derived, undoable=True, proposals=self.proposals)
+                self._keep(
+                    model=res.value, derived=derived, undoable=True, proposals=self.proposals, accepted=self.accepted
+                )
                 return self._ok()
             elif not name_only:
                 return self._commit_edit(model=res.value, then=self._ok)
@@ -503,7 +508,8 @@ class Session:
             return edited.slopes[object_id].difficulty == self.model.slopes[object_id].difficulty
         elif object_id not in edited.slopes:  # edits.edit has checked that the object is a slope or a lift
             after, before = edited.lifts[object_id], self.model.lifts[object_id]
-            return (after.capacity, after.seats, after.rides_down) == (before.capacity, before.seats, before.rides_down)
+            kept = (before.capacity, before.persons, before.rides_down)
+            return (after.capacity, after.persons, after.rides_down) == kept
         else:
             msg = f"unreachable: {object_id} is a slope or not"
             raise ValueError(msg)
@@ -670,7 +676,7 @@ class Session:
         if res.kind == Outcome.REFUSED:
             return self._refused(r=res)
         elif res.kind == Outcome.DONE:
-            self.proposals, self.accepted = res.value, {}
+            self._open(proposals=res.value, accepted={})
             self.version += 1
             return self._ok()
         else:
@@ -695,19 +701,18 @@ class Session:
             assert_never(known)
 
     def accept(self, *, proposal_ids: list[str]) -> Response:
-        """Turn proposals into normal objects; the open ones follow the nodes the crossing merged their nodes into."""
+        """Turn proposals into normal objects, each with every open proposal it builds on, in one undo step.
+
+        Owner rule: any proposal can be accepted first. The open ones follow the nodes the crossing merged theirs into.
+        Accepts queue as fast as they are clicked, so one whose proposal an accept before it closed is refused.
+        """
         known = set(proposal_ids) <= {p.id for p in self.proposals}
         if not known:
-            msg = f"unknown proposal ids {sorted(set(proposal_ids) - {p.id for p in self.proposals})}"
-            raise ContractError(msg)
+            return self._refused(r=Refusal(reason=RefusalReason.PROPOSAL_CLOSED, detail={}))
         elif known:
-            res = accept(model=self.model, proposals=list(self.proposals), ids=proposal_ids, accepted=self.accepted)
-            if res.kind == Outcome.REFUSED:
-                return self._refused(r=res)
-            elif res.kind == Outcome.DONE:
-                return self._accepted(res=res.value, ids=frozenset(proposal_ids))
-            else:
-                assert_never(res)
+            taken = with_dependencies(proposals=self.proposals, ids=set(proposal_ids))
+            built = accept(model=self.model, proposals=self.proposals, ids=taken, accepted=self.accepted)
+            return self._accepted(res=built, ids=frozenset(taken))
         else:
             assert_never(known)
 
@@ -723,8 +728,7 @@ class Session:
         # Each accepted object holds a placeholder at once; name_objects names it after this answer, never before.
         named = with_names(model=crossed, names=_placeholder_names(model=crossed))
         derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
-        self._keep(model=named, derived=derived, undoable=True, proposals=open_props)
-        self._open(proposals=open_props, accepted=accepted)
+        self._keep(model=named, derived=derived, undoable=True, proposals=open_props, accepted=accepted)
         return self._ok()
 
     def name_objects(self) -> Response:
@@ -733,11 +737,13 @@ class Session:
         return self._ok()
 
     def discard_proposals(self, *, proposal_ids: list[str]) -> Response:
-        """Drop the given proposals and every proposal built on one of them, which could no longer be accepted."""
+        """Drop the given proposals and every proposal built on one of them, which could no longer be accepted.
+
+        A discard queued behind an accept that closed its proposal is refused, as such an accept is.
+        """
         known = {p.id for p in self.proposals}
         if not set(proposal_ids) <= known:
-            msg = f"unknown proposals {sorted(set(proposal_ids) - known)}"
-            raise ContractError(msg)
+            return self._refused(r=Refusal(reason=RefusalReason.PROPOSAL_CLOSED, detail={}))
         elif set(proposal_ids) <= known:
             gone = with_dependants(proposals=self.proposals, ids=set(proposal_ids))
             self._open(proposals=[p for p in self.proposals if p.id not in gone], accepted=self.accepted)
@@ -746,6 +752,23 @@ class Session:
         else:
             msg = f"unreachable: proposals {sorted(proposal_ids)} are known or not"
             raise ValueError(msg)
+
+    def close_proposals(self) -> Response:
+        """Discard every open proposal, unasked, as the user leaves their lasso tool.
+
+        Owner rule: proposals live only while their tool is open, so no undo brings one back after it either; every
+        undo step keeps its design and forgets the proposals open then.
+        """
+        held = bool(self.proposals) or any(step.proposals for step in self.undo_stack)
+        if held:
+            self._open(proposals=[], accepted={})
+            self.undo_stack = [replace(step, proposals=[], accepted={}) for step in self.undo_stack]
+            self.version += 1
+        elif not held:
+            pass  # no proposal is open or kept for an undo, so the state stays the same version
+        else:
+            assert_never(held)
+        return self._ok()
 
     def route_plan(self, *, start: str, end: str) -> Response:
         """The best routes between two nodes, per difficulty cap and criterion."""
@@ -767,7 +790,9 @@ class Session:
                 them; a broken one is a broken contract.
         """
         masks = water_masks(docs=water)
-        return ski_signs(model=self.model, derived=self.der(), window=self.win(), rules=self.rules, masks=masks)
+        return ski_signs(
+            model=self.model, derived=self.der(), land=(self.win(), masks), rules=self.rules, progress=self.progress
+        )
 
     def _routes_json(
         self, *, derived: Derived, plans: dict[RunClass, dict[Criterion, Route | None]]
@@ -792,33 +817,6 @@ class Session:
                     assert_never(route)
         return routes
 
-    def confirm_edit(self) -> Response:
-        """Apply the edit the user confirmed, discarding the proposals it touches; refused if the design moved on.
-
-        The background naming may change the design while the user is asked; the edit was planned on the design
-        before, so it is refused and the user repeats it.
-        """
-        pending = self.pending
-        if pending is None:
-            msg = "confirm_edit: no edit waits for confirmation"
-            raise ContractError(msg)
-        elif isinstance(pending, PendingEdit):
-            return self._apply_pending(pending=pending)
-        else:
-            assert_never(pending)
-
-    def _apply_pending(self, *, pending: "PendingEdit") -> Response:
-        """The confirmed edit applied on the design it was planned on, or refused on a design that changed since."""
-        current = pending.version == self.version
-        if current:
-            self._keep(model=pending.model, derived=pending.derived, undoable=True, proposals=pending.kept)
-            return pending.then()
-        elif not current:
-            self.pending = None
-            return self._refused(r=Refusal(reason=RefusalReason.DESIGN_CHANGED, detail={}))
-        else:
-            assert_never(current)
-
     def undo(self) -> Response:
         """Restore the design before the last undoable action."""
         if not self.undo_stack:
@@ -829,8 +827,10 @@ class Session:
             derived = derive(
                 model=step.model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress
             )
-            self._keep(model=step.model, derived=derived, undoable=False, proposals=step.proposals)
-            self._open(proposals=step.proposals, accepted=step.accepted)  # the proposals open before the action
+            # The proposals open before the action, on the nodes accepted then.
+            self._keep(
+                model=step.model, derived=derived, undoable=False, proposals=step.proposals, accepted=step.accepted
+            )
             return self._ok()
         else:
             msg = "unreachable: the undo stack is empty or not"
@@ -882,7 +882,7 @@ class Session:
             raise ContractError(msg)
         elif not filled:
             self.window, self.model, self.derived = None, stored, None
-            self.areas, self.undo_stack, self.proposals, self.accepted, self.pending = {}, [], [], {}, None
+            self.areas, self.undo_stack, self.proposals, self.accepted = {}, [], [], {}
             self.version += 1
             return self._ok()
         else:
@@ -1015,18 +1015,9 @@ class Args:
         """A number argument or null."""
         return json_opt_num(value=self._get(key=key), where=self._where(key=key))
 
-    def opt_seats(self, *, key: str) -> int | None:
-        """A chair's seats or null: one of the chair sizes, as Edit offers them; any other number is a crash."""
-        v = self.opt_number(key=key)
-        if v is None:
-            return None
-        elif v in CHAIR_SEATS:
-            return int(v)
-        elif isinstance(v, float):
-            msg = f"{self._where(key=key)}: {v} seats, expected one of {CHAIR_SEATS} or null"
-            raise ContractError(msg)
-        else:
-            assert_never(v)
+    def opt_count(self, *, key: str) -> int | None:
+        """A whole number or null, such as a carrier's persons, which the edit checks against the lift's type."""
+        return json_opt_int(value=self._get(key=key), where=self._where(key=key))
 
     def texts(self, *, key: str) -> list[str]:
         """A list of text, such as ids."""
@@ -1104,7 +1095,7 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
                 name=q.opt_text(key="name"),
                 difficulty=q.opt_run_class(key="difficulty"),
                 capacity=q.opt_number(key="capacity"),
-                seats=q.opt_seats(key="seats"),
+                persons=q.opt_count(key="persons"),
                 rides_down=q.opt_bool(key="rides_down"),
             ),
         )
@@ -1125,9 +1116,9 @@ METHODS: dict[str, Callable[[Session, Args], Response]] = {
     "accept": lambda s, q: q.call(fn=partial(s.accept, proposal_ids=q.texts(key="proposal_ids"))),
     "name_objects": lambda s, q: q.call(fn=s.name_objects),
     "discard_proposals": lambda s, q: q.call(fn=partial(s.discard_proposals, proposal_ids=q.texts(key="proposal_ids"))),
+    "close_proposals": lambda s, q: q.call(fn=s.close_proposals),
     "route_plan": lambda s, q: q.call(fn=partial(s.route_plan, start=q.text(key="start"), end=q.text(key="end"))),
     "ski_signs": lambda s, q: q.call(fn=partial(s.ski_signs, water=q.objects(key="water"))),
-    "confirm_edit": lambda s, q: q.call(fn=s.confirm_edit),
     "undo": lambda s, q: q.call(fn=s.undo),
     "save": lambda s, q: q.call(fn=s.save),
     "design_summary": lambda s, q: q.call(fn=partial(s.design_summary, project_json=q.text(key="project_json"))),
@@ -1166,7 +1157,6 @@ def new_session(*, rules_json: str, progress: Callable[[str, float], None]) -> S
         version=0,
         index=IndexPlaces(places=(), own={}),
         core_memo=None,
-        pending=None,
     )
 
 
@@ -1217,17 +1207,6 @@ class UndoStep:
     areas: dict[str, AreaData]
     proposals: list[Proposal]
     accepted: dict[str, str]
-
-
-@dataclass(frozen=True, eq=False)
-class PendingEdit:
-    """An edit that discards open proposals, planned on the design of one version and held until the user confirms."""
-
-    model: Model
-    derived: Derived
-    kept: list[Proposal]  # the open proposals the edit leaves as they were
-    then: Callable[[], Response]
-    version: int
 
 
 def renamed_nodes(*, before: Model, after: Model) -> dict[str, str]:
@@ -1326,17 +1305,6 @@ def disturbed_nodes(*, before: Model, after: Model) -> set[str]:
         or (x.bottom, x.top, x.lift_type) != (after.lifts[k].bottom, after.lifts[k].top, after.lifts[k].lift_type)
     ]
     return moved | {n for s in slopes for n in s.nodes} | {n for x in lifts for n in (x.bottom, x.top)}
-
-
-def with_dependants(*, proposals: list[Proposal], ids: set[str]) -> set[str]:
-    """The given proposals and every proposal built on one of them, which could no longer be accepted."""
-    gone = set(ids)
-    grew = True
-    while grew:
-        more = {p.id for p in proposals if p.id not in gone and gone & set(p.depends_on)}
-        grew = bool(more)
-        gone |= more
-    return gone
 
 
 @dataclass(frozen=True, eq=False)

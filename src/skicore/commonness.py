@@ -11,7 +11,7 @@ import numpy as np
 
 from skicore.constants import COMMON_EXTREME_PCT, COMMON_PERCENTILES, COMMON_TAIL_PCT, JOINT_MEASURES
 from skicore.geo import F64, row_blocks
-from skicore.kinds import RANGE_MEASURES, LiftMeasure, LiftType
+from skicore.kinds import GENERATABLE, RANGE_MEASURES, LiftMeasure, LiftType
 from skicore.rules import LineSample, Quantiles, Rules, generated_share, joint_points
 
 _TOP = COMMON_PERCENTILES - 1  # the p100 entry of a table
@@ -122,6 +122,19 @@ def log_type_posterior(*, lift_type: LiftType, length: F64, vertical: F64, rules
     """
     density = log_joint_density(sample=rules.commonness.joint[lift_type], length=length, vertical=vertical)
     return np.asarray(math.log(generated_share(rules=rules, lift_type=lift_type)) + density, dtype=np.float64)
+
+
+def types_by_posterior(*, types: list[LiftType], length: F64, vertical: F64, rules: Rules) -> dict[LiftType, float]:
+    """Types of one line, best first, with their log posteriors; of equal ones the earlier generatable type first.
+
+    Args:
+        types: Generatable types.
+        length: The line's horizontal length, (1,) m, > 0.
+        vertical: Its vertical, (1,) m.
+        rules: The learned rules.
+    """
+    post = {t: log_type_posterior(lift_type=t, length=length, vertical=vertical, rules=rules).item(0) for t in types}
+    return {t: post[t] for t in sorted(types, key=lambda t: (-post[t], GENERATABLE.index(t)))}
 
 
 def log_low(*, x: F64, q: Quantiles) -> F64:

@@ -4,8 +4,9 @@ The lasso is the box around a named top station of each resort; the extension fi
 */
 import { HAS_DEM, LOCAL_HF } from "./routes.mjs";
 import {
-  act,
+  acceptEach,
   appState,
+  closeLassoTool,
   expectHealthy,
   lassoBox,
   loadRow,
@@ -122,7 +123,7 @@ for (const { ends, pad_deg: PAD_DEG } of CASES) {
     ];
     const elapsed = await lassoBox(page, "🤝 Connect", box, TIMEOUT_BUDGETS * BUDGET_MS);
     expect((await appState(page)).proposals.length).toBeGreaterThan(0);
-    await act(page, async () => page.getByRole("button", { name: "✅ Accept all" }).click());
+    await acceptEach(page);
 
     const directions = await routesBothWays(page, topA, topB);
     for (const routes of directions) {
@@ -160,5 +161,6 @@ test("a lasso from the Zugspitze to Ehrwald finds no slope and joins them by lif
   expect(proposals.every((proposal) => proposal.ridden_down)).toBe(true);
   test.info().annotations.push({ type: "connect ms", description: String(elapsed) });
   expect(elapsed).toBeLessThanOrEqual(BUDGET_MS);
+  await closeLassoTool(page);
   await expectHealthy(page, errors);
 });

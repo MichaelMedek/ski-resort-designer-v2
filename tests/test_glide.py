@@ -197,7 +197,7 @@ def _valley() -> tuple[Model, dict[str, LineMeasure]]:
                 bottom="C",
                 top="A",
                 capacity=None,
-                seats=None,
+                persons=None,
                 rides_down=False,
             )
         },

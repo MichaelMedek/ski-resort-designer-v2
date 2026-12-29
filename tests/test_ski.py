@@ -16,6 +16,7 @@ from test_graph import ISCHGL, app_load
 from skicore.api import Session
 from skicore.capacity import carrier_spacing
 from skicore.constants import (
+    CARRIER_HANG_M,
     CARRIER_PERSONS,
     EXIT_TOWER_M,
     GLIDE_FRICTION,
@@ -39,9 +40,10 @@ from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
 from skicore.graph import EdgeKind
 from skicore.junctions import slope_arc
-from skicore.kinds import LiftType, RefusalReason, RunClass
+from skicore.kinds import LiftType, RefusalReason, RunClass, Stage
 from skicore.lifts import LiftGeometry
 from skicore.polyline import points_at
+from skicore.progress import Recorder
 from skicore.rules import Rules
 from skicore.stations import lifts_frame, plans_overlap, station_plan
 
@@ -282,10 +284,13 @@ def test_a_sign_stands_in_its_fork_off_every_piste_its_left_runs_to_the_left_and
         assert judged > 0, node
 
 
-def test_a_guest_skis_rides_up_and_rides_down_only_a_two_way_lift_and_never_walks_a_walk(hochzeiger: Session) -> None:
-    """A guest boards a lift down at its top only where it rides down: as the import's way-back check or Edit set it.
+def test_a_guest_rides_a_two_way_lift_down_as_designed_any_other_lift_down_apart_and_never_walks(
+    hochzeiger: Session,
+) -> None:
+    """The ways a design allows ride a lift down at its top only where it rides down, as the import or Edit set it.
 
-    One chairlift set to ride down and the gondola set not to; every other lift keeps the one it was imported with.
+    Every other lift's ride down leaves its top apart, which a guest may ride all the same. One chairlift set to ride
+    down and the gondola set not to; every other lift keeps the one it was imported with.
     """
     chair, gondola = (
         next(k for k, x in sorted(hochzeiger.model.lifts.items()) if x.lift_type == t)
@@ -298,19 +303,24 @@ def test_a_guest_skis_rides_up_and_rides_down_only_a_two_way_lift_and_never_walk
             "name": None,
             "difficulty": None,
             "capacity": None,
-            "seats": None,
+            "persons": None,
             "rides_down": down,
         }
         assert "state" in call(session=hochzeiger, method="edit", args=args, buf=None)
     signs = _signs(s=hochzeiger)
     kinds = {w["kind"].text for node in sorted(signs.keys()) for w in signs[node]["ways"]}
     assert kinds <= {"slope", "lift", "lift_down"}
+    assert {w["kind"].text for node in sorted(signs.keys()) for w in signs[node]["against"]} == {"lift_down"}
     for lift in decoded(text=json.dumps(hochzeiger.state()), where="state")["lifts"]:
-        tops = [w for node in sorted(signs.keys()) if node == lift["top"].text for w in signs[node]["ways"]]
-        downs = [w for w in tops if w["kind"].text == "lift_down" and w["id"].text == lift["id"].text]
+        top = signs[lift["top"].text]
+        downs = [w for w in top["ways"] if w["kind"].text == "lift_down" and w["id"].text == lift["id"].text]
+        apart = [w for w in top["against"] if w["id"].text == lift["id"].text]
         assert lift["rides_down"].value is expected[lift["id"].text]
         assert len(downs) == int(lift["rides_down"].value is True)
-        assert all(w["to"].text == lift["bottom"].text for w in downs)
+        assert len(apart) == int(lift["rides_down"].value is False)
+        assert all(w["to"].text == lift["bottom"].text for w in downs + apart)
+        up = next(w for w in signs[lift["bottom"].text]["ways"] if w["id"].text == lift["id"].text)
+        assert all(np.array_equal(w["coords"].floats, up["coords"].floats[::-1]) for w in downs + apart)
 
 
 def test_the_guest_skis_by_the_glide_model_and_poles_at_a_surface_lifts_design_line_speed(
@@ -322,6 +332,20 @@ def test_the_guest_skis_by_the_glide_model_and_poles_at_a_surface_lifts_design_l
     assert glide["push"].num == LINE_SPEED_M_S[LiftType.SURFACE_LIFT]
     board = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["board_m"]
     assert board.num == rules.hubs.merge_m
+
+
+def test_the_signs_report_their_progress_step_by_step_up_to_their_end(hochzeiger: Session) -> None:
+    """The ski scene's loading bar moves through the signs: one step per fork signed and per further part, to 100 %.
+
+    Regression: the signs reported nothing, so the bar stood still through the longest step of a large resort's entry.
+    """
+    rec = Recorder(events=[])
+    hochzeiger.progress = rec
+    signs = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["signs"]
+    steps = [(done, total) for stage, done, total in rec.events if stage == Stage.SIGNS]
+    (total,) = {total for _, total in steps}
+    assert [done for done, _ in steps] == list(range(1, total + 1))
+    assert total > len(signs) > 1
 
 
 def test_a_tucked_guest_tops_out_at_the_owner_speeds_on_the_typical_grades(hochzeiger: Session, rules: Rules) -> None:
@@ -337,9 +361,9 @@ def test_a_tucked_guest_tops_out_at_the_owner_speeds_on_the_typical_grades(hochz
 
 def test_carriers_hang_as_far_apart_as_their_persons_need_at_the_capacity() -> None:
     """D = round(v 3600 n / Q): a double chair at its 6 m/s carrying 1200 persons per hour hangs every 36 m."""
-    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, seats=2)
+    spacing = carrier_spacing(lift_type=LiftType.CHAIRLIFT, capacity=1200.0, persons=2)
     assert spacing == pytest.approx(36.0)
-    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, seats=None)
+    tram = carrier_spacing(lift_type=LiftType.AERIAL_TRAM, capacity=1200.0, persons=None)
     assert tram is None
 
 
@@ -374,7 +398,7 @@ def test_every_rope_is_sampled_densely_on_its_cable_through_every_pylon_head(hoc
         cable, along, ground = rope["cable"].floats, rope["along"].floats, rope["ground"].floats
         assert cable.shape == (along.size, 3)
         assert ground.shape == (along.size,)
-        assert rope["seats"].num >= 1
+        assert rope["persons"].num >= 1
         assert np.all(np.diff(along) > 0)
         assert np.array_equal(along, np.round(along, ROPE_ALONG_DECIMALS))
         assert np.array_equal(cable[:, 2], np.round(cable[:, 2], ROPE_Z_DECIMALS))
@@ -472,7 +496,7 @@ def test_a_tram_seats_the_cabin_its_panel_shows_and_its_capacity_is_never_set(ho
             "name": "Tram",
             "difficulty": None,
             "capacity": 2400,
-            "seats": None,
+            "persons": None,
             "rides_down": None,
         },
         buf=None,
@@ -481,7 +505,38 @@ def test_a_tram_seats_the_cabin_its_panel_shows_and_its_capacity_is_never_set(ho
     cabin = next(x for x in out["state"]["lifts"] if x["id"].text == lid)["stats"]["persons"].num
     assert cabin == CARRIER_PERSONS[LiftType.AERIAL_TRAM]
     ropes = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"]
-    assert ropes[lid]["seats"].num == cabin
+    assert ropes[lid]["persons"].num == cabin
+
+
+def test_a_tram_cabin_floats_as_high_over_its_hall_as_a_gondola_cabin_over_its_hood_platform(
+    hochzeiger: Session,
+) -> None:
+    """Owner rule: a chair's and a cabin's rod is 3 m, so they board above the platform, and a tram's rope rises along.
+
+    The ropes hand every lift's hang below its rope to the simulator, and a tram's station height less its cabin's hang
+    is the height a gondola cabin's floor and a chair's point stand above their platform.
+    """
+    b = hochzeiger.win().bounds()
+    a = [b.west + 0.3 * (b.east - b.west), b.south + 0.3 * (b.north - b.south)]
+    call(
+        session=hochzeiger,
+        method="place_lift",
+        args={"a": [a[0], a[1] + 0.012], "b": a, "type": "aerial_tram"},
+        buf=None,
+    )
+    heights = decoded(text=json.dumps(hochzeiger.state()), where="state")["station_heights"]
+    ropes, lifts = _ropes_and_lifts(s=hochzeiger)
+    floors: dict[LiftType, float] = {}
+    for lift in lifts:
+        kind = LiftType(lift["type"].text)
+        hang = ropes[lift["id"].text]["hang"].num
+        assert hang == CARRIER_HANG_M[kind]
+        floors[kind] = heights[kind.value].num - hang
+    assert {LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM} <= set(floors)
+    gap = floors[LiftType.GONDOLA]
+    assert gap > 0
+    assert floors[LiftType.CHAIRLIFT] == gap
+    assert floors[LiftType.AERIAL_TRAM] == pytest.approx(gap)
 
 
 def test_a_rope_leaves_each_station_level_to_its_exit_tower_and_a_tram_runs_on_its_cable(

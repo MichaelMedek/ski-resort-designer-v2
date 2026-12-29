@@ -161,7 +161,7 @@ def net(
             bottom=ids[a],
             top=ids[c],
             capacity=None,
-            seats=None,
+            persons=None,
             rides_down=False,
         )
     return b.done(), ids

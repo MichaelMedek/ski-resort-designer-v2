@@ -21,9 +21,11 @@ export const STAGE_LABEL = Object.freeze({
   candidates: "Evaluating candidates",
   rounds: "Building systems",
   connect: "Connecting resorts",
-  landscape: "Forests and lakes",
-  signs: "Signposts and lakes",
-  scene: "Building the scene",
+  landscape: "Downloading forests and lakes",
+  signs: "Planning signposts, earthwork, lakes and piste markers",
+  pistes: "Laying the pistes, placing trees, rocks and snow cannons",
+  view: "Drawing the lifts and signposts, flying to the guest",
+  tiles: "Grading the terrain and drawing the forest floor",
 });
 
 /**
@@ -60,10 +62,10 @@ export const LASSO_STAGES = Object.freeze({
  */
 export const GROW_STAGES = ["terrain", ...DERIVE_STAGES];
 /**
- * The stages of entering the ski scene: its landscape's download, the planner's signs, and the scene's graded terrain tiles, pistes and models.
+ * The stages of entering the ski scene: its landscape's download, then the planner's signs and earthwork, then the parts of the scene, which load at once and are listed in the order they finish: its pistes with its trees, rocks and snow cannons, its models with the camera's flight to the guest, and last, the longest, its graded terrain tiles with the forest floor.
  * @type {readonly Stage[]}
  */
-export const SKI_STAGES = ["landscape", "signs", "scene"];
+export const SKI_STAGES = ["landscape", "signs", "pistes", "view", "tiles"];
 
 /**
  * Whether a reported stage name is a known stage.

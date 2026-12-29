@@ -9,6 +9,8 @@
   --black: #111111;
   --lift: #7b3fe4;
   --glass: rgba(255, 255, 255, 0.88);
+  /* The room the ski simulator's on-screen controls take above the map's bottom, which the simulator keeps, none while they are hidden. */
+  --ski-controls: 0px;
   font-family:
     Inter,
     system-ui,
@@ -26,11 +28,14 @@
   box-sizing: border-box;
 }
 
+/* The page is the app's one screen: it never zooms, scrolls, bounces or pulls to refresh on a touch screen, as the map and the ski view take every gesture themselves. */
 html,
 body {
   margin: 0;
   height: 100%;
   overflow: hidden;
+  overscroll-behavior: none;
+  touch-action: none;
   background: var(--bg);
 }
 
@@ -53,7 +58,7 @@ body {
   top: 12px;
   left: 12px;
   width: 340px;
-  max-height: calc(100% - 60px);
+  max-height: min(calc(100% - 60px), calc(100% - 24px - var(--ski-controls)));
   overflow-y: auto;
   padding: 14px 16px;
 }
@@ -62,7 +67,7 @@ body {
   top: 12px;
   right: 12px;
   width: 380px;
-  max-height: calc(100% - 60px);
+  max-height: min(calc(100% - 60px), calc(100% - 24px - var(--ski-controls)));
   overflow-y: auto;
   padding: 14px 16px;
 }
@@ -142,6 +147,9 @@ section h2 {
   padding: 6px 14px;
   font: inherit;
   cursor: pointer;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .pill:hover:not(:disabled) {
@@ -267,6 +275,15 @@ section h2 {
   flex: 1;
 }
 
+/* The ski simulator's card folded to its head, as narrow as the menu folded. */
+#panel:has(.ski-fold[aria-expanded="false"]) {
+  width: auto;
+}
+
+#panel:has(.ski-fold[aria-expanded="false"]) .panel-head {
+  margin-bottom: 0;
+}
+
 .badge {
   border-radius: 999px;
   padding: 2px 10px;
@@ -321,16 +338,57 @@ section h2 {
   background: #fff;
 }
 
-.edit label.edit-check {
+/* The app's one kind of on and off control: a checkbox drawn as a sliding switch, its label after it. */
+label.switch {
+  display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  margin: 6px 0;
+  color: var(--ink);
+  cursor: pointer;
 }
 
-.edit input[type="checkbox"] {
-  width: auto;
+label.switch input[role="switch"] {
+  appearance: none;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
   padding: 0;
-  accent-color: var(--accent);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--border);
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+label.switch input[role="switch"]::before {
+  content: "";
+  position: absolute;
+  top: 1px;
+  left: 1px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(21, 37, 29, 0.3);
+  transition: transform 0.15s;
+}
+
+label.switch input[role="switch"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+label.switch input[role="switch"]:checked::before {
+  transform: translateX(16px);
+}
+
+label.switch input[role="switch"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 table.stats {
@@ -525,6 +583,40 @@ ul.warnings li {
   color: var(--accent);
 }
 
+/* In the ski scene the credits fold to an ⓘ in the corner, which opens their full line. */
+#attribution .attribution-info {
+  display: none;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+#attribution.compact {
+  left: auto;
+  right: 8px;
+  transform: none;
+  padding: 4px 8px;
+}
+
+#attribution.compact .attribution-info {
+  display: inline;
+}
+
+#attribution.compact:not(.open) #credits {
+  display: none;
+}
+
+#attribution.compact.open {
+  max-width: calc(100% - 16px);
+  white-space: normal;
+  border-radius: 12px;
+}
+
 .segments {
   margin: 6px 0;
   color: var(--muted);
@@ -541,33 +633,54 @@ ul.warnings li {
   overflow-y: auto;
 }
 
-/* A phone: the menu fits the width and the tool card sits at the bottom, so neither covers the other. */
+/* A phone: the menu fits the width and the tool card sits at the bottom above the ski controls, each at most half the height they leave, so none covers another. */
 @media (max-width: 760px) {
   #sidebar {
     width: calc(100% - 24px);
-    max-height: 45%;
+    max-height: min(45%, calc((100% - 36px - var(--ski-controls)) / 2));
   }
 
   #panel {
     top: auto;
-    bottom: 36px;
+    bottom: max(36px, calc(var(--ski-controls) + 12px));
     left: 12px;
     right: 12px;
     width: auto;
-    max-height: 40%;
+    max-height: min(40%, calc((100% - 36px - var(--ski-controls)) / 2));
+  }
+
+  /* Nothing reaches past the screen's edge, so the page never shrinks to fit it. */
+  #attribution:not(.compact) {
+    width: calc(100% - 24px);
+    white-space: normal;
+    text-align: center;
+    border-radius: 12px;
   }
 }
 
-/* The ski simulator's on-screen controls: the lifts to board above, then the buttons that turn, push on and brake for touch screens, laid out like a keyboard's arrow keys, and the speed slider. */
+/* With the panel's switch off the keys steer, and of the on-screen controls only the lifts to board show. */
+#ski-controls.keys-only :is(.ski-pad, .ski-sliders, .ski-speed, .ski-zoom, .ski-look) {
+  display: none;
+}
+
+/* The ski simulator's on-screen controls along the bottom, none of them selecting text or opening a menu when held: the lifts to board at the right above the rest, the arrows at the left, laid out like a keyboard's, and the speed and zoom sliders beside the look joystick at the right, clear of the guest in the middle. */
 #ski-controls {
   position: absolute;
   bottom: 48px;
-  left: 0;
-  right: 0;
-  display: flex;
-  justify-content: center;
+  left: 12px;
+  right: 12px;
+  display: grid;
+  grid-template-columns: auto 1fr auto auto;
+  grid-template-areas:
+    "boards boards boards boards"
+    "pad . sliders look";
+  align-items: end;
+  gap: 8px 12px;
   pointer-events: none;
   z-index: 2;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
 
 #ski-controls .ski-row {
@@ -578,29 +691,65 @@ ul.warnings li {
 
 /* The arrows as a keyboard's: forward on top, centred over left, backward and right. */
 #ski-controls .ski-pad {
+  grid-area: pad;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
 }
 
-/* The speed slider beside the arrows' lower row, its stops wide apart and its label after it. */
-#ski-controls .ski-speed {
+/* The speed slider over the zoom slider, as tall together as the arrows, each with its label after it. */
+#ski-controls .ski-sliders {
+  grid-area: sliders;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+#ski-controls :is(.ski-speed, .ski-zoom) {
   display: flex;
   align-items: center;
   gap: 10px;
 }
 
-#ski-controls .ski-speed input {
+#ski-controls :is(.ski-speed, .ski-zoom) input {
   width: 160px;
   accent-color: var(--accent);
 }
 
-/* The lifts to board: a column of small buttons at the right, clear of the guest in the middle. */
-#ski-boards {
+#ski-controls :is(.ski-speed-value, .ski-zoom-value) {
+  min-width: 2.2em;
+  text-align: center;
+}
+
+/* The look joystick: a round pad whose knob, held out towards the finger or the mouse, turns the view, and springs back when let go. */
+#ski-controls .ski-look {
+  grid-area: look;
+  position: relative;
+  width: 104px;
+  height: 104px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+#ski-controls .ski-knob {
+  --x: 0;
+  --y: 0;
   position: absolute;
-  right: 16px;
-  bottom: 0;
+  top: 30%;
+  left: 30%;
+  width: 40%;
+  height: 40%;
+  border-radius: 50%;
+  background: var(--accent);
+  transform: translate(calc(var(--x) * 31px), calc(var(--y) * 31px));
+  pointer-events: none;
+}
+
+/* The lifts to board: a column of small buttons at the right, above the rest. */
+#ski-boards {
+  grid-area: boards;
+  justify-self: end;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -619,4 +768,23 @@ ul.warnings li {
   min-height: 48px;
   font-size: 20px;
   font-weight: 600;
+}
+
+/* Upright on a phone: the sliders get their own row above the arrows at the left and the look joystick at the right, so everything fits the width. */
+@media (max-width: 760px) {
+  #ski-controls {
+    grid-template-columns: auto 1fr auto;
+    grid-template-areas:
+      "boards boards boards"
+      "sliders sliders sliders"
+      "pad . look";
+  }
+
+  #ski-controls .ski-sliders {
+    justify-self: center;
+  }
+
+  #ski-controls .ski-pad .pill {
+    min-width: 56px;
+  }
 }

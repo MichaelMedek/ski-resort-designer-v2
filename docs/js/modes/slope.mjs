@@ -5,6 +5,7 @@ import { addPoint, buildFromClick, followPointer, sketchClick } from "./common.m
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const slopeMode = {
+  picks: false,
   click: sketchClick,
   mousemove: followPointer,
   /**

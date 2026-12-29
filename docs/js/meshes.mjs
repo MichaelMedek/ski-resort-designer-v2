@@ -1324,13 +1324,13 @@ export const SKIER_CARRY_MESH = joinedMesh([
   uprightSki(1),
 ]);
 
-// --- chairs, cabins and T-bars ------------------------------------------------------------------------------------
+// --- chairs, cabins, T-bars and J-bars -------------------------------------------------------------------------
 
-// A carrier's point hangs this far below its rope, unless its lift hangs it its station height below, m.
+// The hang below its rope at which a lift type's look measures its carrier across and frames it for the ride camera, m; on its line every carrier hangs the planner's hang of its type below the rope.
 export const HANG_M = 3;
 // A skier on a chair sits on its seat, this far above the chair's point, m.
 export const SEAT_M = 0.5;
-// CHOICE rendering: a chair 0.6 m wide per seat, its point 3 m below the grip: one seat box 0.45 m deep and 8 cm thick, one back box 0.45 m tall behind it, an armrest bar of 6 cm tube on each side this high above the seat, its frame of 8 cm tube, a horizontal bar this high above its point and as wide as its seat behind its back, from whose two ends the frame comes down on both sides to the seat's back corners, one middle hanger bar of 10 cm tube from that bar's middle up to the grip, and a safety bar that is one tube loop on pivots at the back's top, m.
+// CHOICE rendering: a chair 0.6 m wide per seat: one seat box 0.45 m deep and 8 cm thick, one back box 0.45 m tall behind it, an armrest bar of 6 cm tube on each side this high above the seat, its frame of 8 cm tube, a horizontal bar, its yoke, this high above its point and as wide as its seat behind its back, from whose two ends the frame comes down on both sides to the seat's back corners, one middle hanger bar of 10 cm tube from that bar's middle up to the grip, the rod the planner's hang leaves above the yoke, and a safety bar that is one tube loop on pivots at the back's top, m.
 const CHAIR_M = Object.freeze({
   seat: 0.6,
   tube: 0.03,
@@ -1346,7 +1346,6 @@ const CHAIR_M = Object.freeze({
   frame: 0.04,
   yoke: 2.15,
   hanger: 0.05,
-  grip: 3,
 });
 const CHAIR_BACK_Z1 = CHAIR_M.padZ1 + CHAIR_M.backTall;
 // CHOICE rendering: a carrier's grip on the haul rope is one dark cube this wide centred on the rope, on every lift type, m.
@@ -1439,7 +1438,7 @@ export const chairOf = (seats, bar, hang) =>
     chairMesh(seats, lookup(SAFETY_BAR, bar, "safety bar"), hang),
   );
 
-// CHOICE rendering: a gondola cabin 2.0 m across, 1.6 m along and 2.15 m tall, a yellow box with its vertical edges rounded to 0.4 m and its floor and roof edges rounded in, one band of tinted glass round it from the waist up, hanging from a straight post to its grip 3 m above its floor, m.
+// CHOICE rendering: a gondola cabin 2.0 m across, 1.6 m along and 2.15 m tall, a yellow box with its vertical edges rounded to 0.4 m and its floor and roof edges rounded in, one band of tinted glass round it from the waist up, hanging from a straight post, the rod the planner's hang leaves above its roof, to its grip, m.
 const GONDOLA_M = Object.freeze({
   x: 1,
   y: 0.8,
@@ -1454,7 +1453,6 @@ const GONDOLA_M = Object.freeze({
   roof: 2.15,
   roofIn: 0.3,
   hanger: 0.035,
-  grip: 3,
 });
 const GONDOLA_OUTLINE = roundedRect({
   x: GONDOLA_M.x,
@@ -1648,9 +1646,8 @@ const tramCabinOf = (hang) =>
 // The tram cabin's body alone, which the ride camera frames, its hanger reaching up to the rope however far it hangs.
 const TRAM_FRAMED = meshOf(tramParts().body);
 
-// CHOICE rendering: a T-bar hangs from its grip on the rope 3 m above its carrier point: a recoil box this wide and tall under the grip, its cord drawn in this far, and the bar this wide and thick across the top of a stem this long, the bar this high above the snow when it tows a skier, m.
-const TBAR_M = Object.freeze({
-  rope: 3,
+// CHOICE rendering: a surface lift's hanger hangs from its grip on the rope: a recoil box this wide and tall under the grip, its cord drawn in this far, and a stem this long, at whose foot a T-bar carries its crossbar this wide either side and a J-bar, the very same hanger, a small round plate this large instead, which its one skier takes between the legs; every bar and plate this thick and this high above the snow while it tows a skier, m.
+const HANGER_M = Object.freeze({
   box: 0.18,
   boxTall: 0.45,
   cord: 0.4,
@@ -1658,77 +1655,87 @@ const TBAR_M = Object.freeze({
   half: 0.5,
   thick: 0.03,
   stem: 0.3,
+  plate: 0.1,
   hip: 0.7,
 });
-// Where the recoil box hangs below the grip and the bar's stem ends above the carrier point, m.
-export const TBAR_BOX_M = TBAR_M.rope - GRIP_M / 2 - TBAR_M.boxTall;
-const TBAR_STOWED_M = TBAR_BOX_M - TBAR_M.cord;
+// How far below the rope a hanger's recoil box ends, where its cord comes out, m.
+export const HANGER_BOX_BELOW_M = GRIP_M / 2 + HANGER_M.boxTall;
 /**
- * A T-bar's bar: the crossbar across the bottom of its stem, the stem's top at a height.
- * @param {number} top - the stem's top, m
- * @returns {Partial<Parts>} the bar
+ * A hanger's foot under its stem by the persons it tows, its top at a height: a J-bar's small round plate for one, a T-bar's crossbar either side for two.
+ * @type {Readonly<Record<string, (bottom: number) => Partial<Parts>>>}
  */
-const tbarParts = (top) => ({
-  boxes: [
-    centredBox(
-      {
-        x: TBAR_M.half,
-        y: TBAR_M.thick,
-        z0: top - TBAR_M.stem - TBAR_M.thick,
-        z1: top - TBAR_M.stem,
-      },
+const HANGER_FEET = Object.freeze({
+  1: (bottom) =>
+    columnParts(
+      { x: 0, r0: HANGER_M.plate, r1: HANGER_M.plate, z0: bottom - HANGER_M.thick, z1: bottom, capped: true },
       COLOUR.metal,
     ),
-    centredBox({ x: TBAR_M.thick, y: TBAR_M.thick, z0: top - TBAR_M.stem, z1: top }, COLOUR.metal),
+  2: (bottom) => ({
+    boxes: [centredBox({ x: HANGER_M.half, y: HANGER_M.thick, z0: bottom - HANGER_M.thick, z1: bottom }, COLOUR.metal)],
+  }),
+});
+// The persons a surface lift's hanger tows, one per hanger the simulator draws, which the planner's carrier sizes name.
+export const HANGER_SIZES = Object.freeze(Object.keys(HANGER_FEET).map(Number));
+/**
+ * A hanger's stem and its foot by the persons it tows, the stem's top at a height.
+ * @param {number} persons - the persons it tows, one on a J-bar, two on a T-bar
+ * @param {number} top - the stem's top, m
+ * @returns {Partial<Parts>} the stem and its foot
+ */
+const towBarParts = (persons, top) =>
+  parts([
+    { boxes: [centredBox({ x: HANGER_M.thick, y: HANGER_M.thick, z0: top - HANGER_M.stem, z1: top }, COLOUR.metal)] },
+    lookup(HANGER_FEET, String(persons), "hanger")(top - HANGER_M.stem),
+  ]);
+/**
+ * A hanger's grip on the rope at a height and its recoil box under it.
+ * @param {number} rope - the rope's height above the hanger's point, m
+ * @returns {Partial<Parts>} the head
+ */
+const towHeadParts = (rope) => ({
+  boxes: [
+    gripBox(rope, 0),
+    centredBox(
+      { x: HANGER_M.box / 2, y: HANGER_M.box / 2, z0: rope - HANGER_BOX_BELOW_M, z1: rope - GRIP_M / 2 },
+      COLOUR.metal,
+    ),
   ],
 });
-// A T-bar's grip on the rope and its recoil box under it, from the carrier point.
-const TBAR_HEAD = {
-  boxes: [
-    gripBox(TBAR_M.rope, 0),
-    centredBox(
-      {
-        x: TBAR_M.box / 2,
-        y: TBAR_M.box / 2,
-        z0: TBAR_BOX_M,
-        z1: TBAR_M.rope - GRIP_M / 2,
-      },
-      COLOUR.metal,
-    ),
-  ],
-};
-// A T-bar waiting for a skier: its head with the bar hanging close under the box on its drawn-in cord.
-const TBAR_MESH = meshOf(
-  parts([
-    TBAR_HEAD,
-    {
-      limbs: [
-        rod([0, 0, TBAR_BOX_M], [0, 0, TBAR_STOWED_M], {
-          r: TBAR_M.cordR,
-          colour: COLOUR.frame,
-        }),
-      ],
-    },
-    tbarParts(TBAR_STOWED_M),
-  ]),
+// The waiting hangers built so far by the persons they tow and their hang, as each lift's hangers are first drawn.
+/** @type {Map<string, Mesh>} */
+const HANGERS = new Map();
+
+/**
+ * A surface lift's hanger waiting for a skier, hanging from its grip on the rope a height above its point: its head with its T-bar or J-bar close under the box on its drawn-in cord; the persons are one of the hanger sizes the state names, checked as the lift is ridden.
+ * @param {number} persons - the persons it tows
+ * @param {number} hang - how far below the rope its point hangs, m
+ * @returns {Mesh} the hanger
+ */
+export const hangerOf = (persons, hang) =>
+  memo(HANGERS, `${String(persons)}:${String(hang)}`, () => {
+    const stowed = hang - HANGER_BOX_BELOW_M - HANGER_M.cord;
+    const cord = rod([0, 0, hang - HANGER_BOX_BELOW_M], [0, 0, stowed], { r: HANGER_M.cordR, colour: COLOUR.frame });
+    return meshOf(parts([towHeadParts(hang), { limbs: [cord] }, towBarParts(persons, stowed)]));
+  });
+// The guest's own hanger: its head from the grip on the rope, placed at the rope, and its T-bar or J-bar at the guest's hips on the snow by the persons it tows, its cord drawn out between them.
+export const TOW_HEAD_MESH = meshOf(towHeadParts(0));
+export const TOW_BARS = Object.freeze(
+  HANGER_SIZES.map((persons) => ({ persons, mesh: meshOf(towBarParts(persons, HANGER_M.hip + HANGER_M.stem)) })),
 );
-// The guest's own T-bar: its head on the rope, and its bar at the guest's hips on the snow, its cord drawn out between them.
-export const TBAR_HEAD_MESH = meshOf(TBAR_HEAD);
-export const TBAR_BAR_MESH = meshOf(tbarParts(TBAR_M.hip + TBAR_M.stem));
-export const TBAR_CORD = Object.freeze({
-  r: TBAR_M.cordR,
+export const TOW_CORD = Object.freeze({
+  r: HANGER_M.cordR,
   hex: COLOUR.frame,
-  end: TBAR_M.hip + TBAR_M.stem,
+  end: HANGER_M.hip + HANGER_M.stem,
 });
 
 // --- towers ---------------------------------------------------------------------------------------------------------
 
-// CHOICE rendering: a tower's round column tapering from 0.9 m at its foot to 0.6 m at its top, of 1 m, which its layer stretches up to its crossarm, and every carrier passing a tower, column or lattice, at least this far clear, m.
+// CHOICE rendering: a tower's round column tapering from 0.9 m at its foot to 0.6 m at its top, of 1 m, which its layer stretches up to its crossarm and draws at its type's share of this thickness, and every carrier passing a tower, column or lattice, at least this far clear, m.
 const COLUMN_M = Object.freeze({ foot: 0.45, top: 0.3, clear: 0.05 });
 export const COLUMN_MESH = meshOf(
   columnParts({ x: 0, r0: COLUMN_M.foot, r1: COLUMN_M.top, z0: 0, z1: 1, capped: true }, COLOUR.column),
 );
-// CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower on a piste, from the snow up, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
+// CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower on a piste and of every surface lift's tower, from the snow up, drawn at its tower's share of this thickness, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
 const PLINTH_M = Object.freeze({ half: 0.6, sink: 50 });
 const PAD_M = Object.freeze({ r: 0.95, tall: 2.4 });
 
@@ -2737,26 +2744,92 @@ export const meshRoom = (mesh) =>
     };
   });
 
+// --- the snow cannon ------------------------------------------------------------------------------------------------
+
+// CHOICE rendering: a fan-gun snow cannon of the ski scene in metres, a comic model of three parts facing along its own y axis: a square yellow post this half wide from this far in the ground up into its drum; a yellow drum this long along the line and this wide either side, its bottom this high at its back, this tall, rising this much to its front; and the dark opening of its fan in its front, inset this far from the drum's sides, top and bottom and reaching from this far inside the drum to this far beyond its front.
+const CANNON = Object.freeze({
+  postHalf: 0.16,
+  postFrom: -0.6,
+  postTo: 2.2,
+  halfLong: 0.9,
+  halfWide: 0.62,
+  bottom: 1.55,
+  tall: 1.25,
+  rise: 0.84,
+  inset: 0.12,
+  inside: 0.08,
+  beyond: 0.05,
+  hex: Object.freeze({ post: "#e0a019", drum: "#f3c516", opening: "#2a2f33" }),
+});
+
+/**
+ * The height of the bottom of the cannon's drum at a distance along its line, rising from its back to its front.
+ * @param {number} y - the distance along the line from the post, m
+ * @returns {number} the height, m
+ */
+const drumBottomAt = (y) => CANNON.bottom + ((y + CANNON.halfLong) * CANNON.rise) / (2 * CANNON.halfLong);
+
+/**
+ * A snow cannon, three plain parts on the prisms every station's parts are built of: its post, its drum tilted up towards its front, and the dark opening in the drum's front.
+ */
+export const CANNON_MESH = meshOf({
+  boxes: [
+    centredBox({ x: CANNON.postHalf, y: CANNON.postHalf, z0: CANNON.postFrom, z1: CANNON.postTo }, CANNON.hex.post),
+  ],
+  prisms: [
+    alongPrism(
+      {
+        y0: -CANNON.halfLong,
+        y1: CANNON.halfLong,
+        z0: [drumBottomAt(-CANNON.halfLong), drumBottomAt(CANNON.halfLong)],
+        z1: [drumBottomAt(-CANNON.halfLong) + CANNON.tall, drumBottomAt(CANNON.halfLong) + CANNON.tall],
+        w0: -CANNON.halfWide,
+        w1: CANNON.halfWide,
+      },
+      CANNON.hex.drum,
+    ),
+    alongPrism(
+      {
+        y0: CANNON.halfLong - CANNON.inside,
+        y1: CANNON.halfLong + CANNON.beyond,
+        z0: [
+          drumBottomAt(CANNON.halfLong - CANNON.inside) + CANNON.inset,
+          drumBottomAt(CANNON.halfLong + CANNON.beyond) + CANNON.inset,
+        ],
+        z1: [
+          drumBottomAt(CANNON.halfLong - CANNON.inside) + CANNON.tall - CANNON.inset,
+          drumBottomAt(CANNON.halfLong + CANNON.beyond) + CANNON.tall - CANNON.inset,
+        ],
+        w0: CANNON.inset - CANNON.halfWide,
+        w1: CANNON.halfWide - CANNON.inset,
+      },
+      CANNON.hex.opening,
+    ),
+  ],
+});
+
 // --- each lift type's look ------------------------------------------------------------------------------------------
 
 /**
  * How a lift type looks.
  * @typedef {object} LiftLook
- * @property {(seats: number, hang: number) => {body: Mesh, glass: Mesh | null}} carrier - its carrier's body and glass for the persons it seats and how far below the rope it hangs, no glass for an open carrier
+ * @property {(persons: number, hang: number) => {body: Mesh, glass: Mesh | null}} carrier - its carrier's body and glass for the persons it carries and how far below the rope it hangs, no glass for an open carrier
  * @property {number} floor - how far above the carrier's point the guest stands or sits, m
  * @property {{height: number, middle: number}} frame - the height of its carrier and of its middle, which the ride camera frames
  * @property {boolean} towed - whether its guest stands on the snow, towed by its carrier
  * @property {"worn" | "carried"} skis - whether its guest keeps its skis on or takes them off and holds them upright beside it in the station and the carrier
  * @property {"wheel" | "housing" | "hall"} station - its stations: an open bull wheel on a column, the closed housing of a detachable lift or a hall its cabin drives into
  * @property {"column" | "lattice"} tower - its towers: a round steel column under a T head, or a steel lattice tower under a girder
+ * @property {number} columnShare - the share of the full column and of its red pad its round towers are drawn at, a surface lift's thinner than a chairlift's or a gondola's, whole on a type of lattice towers, which have neither
+ * @property {"every" | "piste"} pads - which of its round towers wear the red pad round their foot: every one, as a surface lift's groomed track is skied like a slope, or each one on a piste
  * @property {number} plinth - how high its towers' concrete plinths stand above the snow under them, where their steel starts, none for a lift whose towers show none, m
  * @property {Mesh | null} carriage - its carrier's carriage on the rope, drawn apart and turned along the rope's slope over it while the carrier hangs plumb, none where the carrier's grip is part of it
  * @property {number} ropeM - its rope's diameter, m
  */
 
 /**
- * The look of a carrier: its body and glass by the persons it seats, the guest's floor in it and the frame its body sets, which its persons leave as it is.
- * @param {(seats: number, hang: number) => {body: Mesh, glass: Mesh | null}} carrier - its body and glass by its seats and its hang
+ * The look of a carrier: its body and glass by the persons it carries, the guest's floor in it and the frame its body sets, which its persons leave as it is.
+ * @param {(persons: number, hang: number) => {body: Mesh, glass: Mesh | null}} carrier - its body and glass by its persons and its hang
  * @param {number} floor - the guest's floor above its point, m
  * @param {Mesh} framed - the carrier as the ride camera frames it
  * @returns {Pick<LiftLook, "carrier" | "floor" | "frame">} the look
@@ -2767,22 +2840,28 @@ const carrierLook = (carrier, floor, framed) => ({
   frame: meshHeight(framed),
 });
 
-// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's track ropes, m; owner rule: the fixed design height of its towers' plinths above the snow, none for a surface lift, whose column starts at the snow, m.
+// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's track ropes, m, and a surface lift's round towers half as thick as a chairlift's or a gondola's; owner rule: the fixed design height of its towers' plinths above the snow, none for a surface lift, whose column starts at the snow, m, and a surface lift's every tower padded.
 /** @type {Readonly<Record<import("./planner.mjs").LiftType, LiftLook>>} */
 export const LIFT_LOOK = Object.freeze({
   surface_lift: {
-    ...carrierLook(() => ({ body: TBAR_MESH, glass: null }), 0, TBAR_MESH),
+    ...carrierLook(
+      (persons, hang) => ({ body: hangerOf(persons, hang), glass: null }),
+      0,
+      hangerOf(Math.max(...HANGER_SIZES), HANG_M),
+    ),
     towed: true,
     skis: "worn",
     station: "wheel",
     tower: "column",
+    columnShare: 0.5,
+    pads: "every",
     plinth: 0,
     carriage: null,
     ropeM: 0.04,
   },
   chairlift: {
     ...carrierLook(
-      (seats, hang) => ({ body: chairOf(seats, "raised", hang), glass: null }),
+      (persons, hang) => ({ body: chairOf(persons, "raised", hang), glass: null }),
       SEAT_M,
       chairOf(1, "raised", HANG_M),
     ),
@@ -2790,26 +2869,32 @@ export const LIFT_LOOK = Object.freeze({
     skis: "worn",
     station: "housing",
     tower: "column",
+    columnShare: 1,
+    pads: "piste",
     plinth: 2,
     carriage: null,
     ropeM: 0.045,
   },
   gondola: {
-    ...carrierLook((_seats, hang) => ({ body: cabinOf(hang), glass: CABIN_GLASS_MESH }), 0, cabinOf(HANG_M)),
+    ...carrierLook((_persons, hang) => ({ body: cabinOf(hang), glass: CABIN_GLASS_MESH }), 0, cabinOf(HANG_M)),
     towed: false,
     skis: "carried",
     station: "housing",
     tower: "column",
+    columnShare: 1,
+    pads: "piste",
     plinth: 2,
     carriage: null,
     ropeM: 0.04,
   },
   aerial_tram: {
-    ...carrierLook((_seats, hang) => tramCabinOf(hang), TRAM_M.floor, TRAM_FRAMED),
+    ...carrierLook((_persons, hang) => tramCabinOf(hang), TRAM_M.floor, TRAM_FRAMED),
     towed: false,
     skis: "carried",
     station: "hall",
     tower: "lattice",
+    columnShare: 1,
+    pads: "piste",
     plinth: 5,
     carriage: TRAM_CARRIAGE_MESH,
     ropeM: 0.05,
@@ -2832,15 +2917,15 @@ if (!looksAgree) {
 const halfAcross = (mesh) => Math.max(...valuesAlong(mesh, 0).map((x) => Math.abs(x)));
 
 /**
- * How far a lift type's towers reach across from their axis where its carriers pass them: a column's radius at its foot, or a lattice tower's legs' outer side at its knee, down to which its carriers hang, m.
+ * How far a lift type's towers reach across from their axis where its carriers pass them: a column's radius at its foot as thick as its type draws it, or a lattice tower's legs' outer side at its knee, down to which its carriers hang, m.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
  * @returns {number} metres
  */
 const towerHalf = (type) => {
-  const { tower } = lookup(LIFT_LOOK, type, "lift type");
+  const { tower, columnShare } = lookup(LIFT_LOOK, type, "lift type");
   switch (tower) {
     case "column": {
-      return COLUMN_M.foot;
+      return columnShare * COLUMN_M.foot;
     }
     case "lattice": {
       return latticeHalf(LATTICE_M.knee, LATTICE_M.knee) + LATTICE_M.leg;
@@ -2861,17 +2946,17 @@ const towerHalf = (type) => {
 export const towerClearance = (type, carrier, gauge) => gauge / 2 - halfAcross(carrier) - towerHalf(type);
 
 /**
- * Every mesh of a lift's carrier that passes its towers: a chair of its seats with its bar raised and lowered, or its type's body and glass.
+ * Every mesh of a lift's carrier that passes its towers: a chair of its seats with its bar raised and lowered, or its type's body and glass for the persons it carries.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
- * @param {number} seats - the persons each carrier seats
+ * @param {number} persons - the persons each carrier carries
  * @returns {Mesh[]} the meshes
  */
-export const carrierMeshes = (type, seats) => {
+export const carrierMeshes = (type, persons) => {
   const isChair = type === "chairlift";
   if (isChair) {
-    return [chairOf(seats, "raised", HANG_M), chairOf(seats, "lowered", HANG_M)];
+    return [chairOf(persons, "raised", HANG_M), chairOf(persons, "lowered", HANG_M)];
   } else if (!isChair) {
-    const { body, glass } = lookup(LIFT_LOOK, type, "lift type").carrier(seats, HANG_M);
+    const { body, glass } = lookup(LIFT_LOOK, type, "lift type").carrier(persons, HANG_M);
     return [body, glass].filter((mesh) => mesh !== null);
   } else {
     throw unreachable(isChair);
@@ -2881,16 +2966,16 @@ export const carrierMeshes = (type, seats) => {
 /**
  * How far a lift's carrier reaches across from the rope it hangs under at its widest, m.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
- * @param {number} seats - the persons each carrier seats
+ * @param {number} persons - the persons each carrier carries
  * @returns {number} metres
  */
-export const carrierHalf = (type, seats) => Math.max(...carrierMeshes(type, seats).map((mesh) => halfAcross(mesh)));
+export const carrierHalf = (type, persons) => Math.max(...carrierMeshes(type, persons).map((mesh) => halfAcross(mesh)));
 
 // The widest chair a chairlift seats, the planner's largest chair size, which with a gondola's cabin sets the one gauge of every chairlift and gondola.
 const WIDEST_CHAIR_SEATS = 8;
 
 /**
- * How far a lift type's widest carrier reaches across from its rope: for a chairlift and a gondola, which share one gauge, the wider of the widest chair and the cabin; for every other type its one carrier.
+ * How far a lift type's widest carrier reaches across from its rope: for a chairlift and a gondola, which share one gauge, the wider of the widest chair and the cabin; for a surface lift the wider of its T-bar and its J-bar; for an aerial tram its one cabin.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
  * @returns {number} metres
  */
@@ -2900,7 +2985,9 @@ const widestHalf = (type) => {
     case "housing": {
       return Math.max(carrierHalf("chairlift", WIDEST_CHAIR_SEATS), carrierHalf("gondola", 1));
     }
-    case "wheel":
+    case "wheel": {
+      return Math.max(...HANGER_SIZES.map((persons) => carrierHalf(type, persons)));
+    }
     case "hall": {
       return carrierHalf(type, 1);
     }

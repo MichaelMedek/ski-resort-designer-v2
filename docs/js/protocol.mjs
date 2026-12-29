@@ -128,7 +128,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {import("./planner.mjs").LiftType} type - lift type
  * @property {boolean} rides_down - whether riders also ride it down: up only unless the import's or a lasso tool's way-back check or ✏️ Edit set it to ride down
  * @property {CapacityRange | null} capacity_range - the capacities ✏️ Edit may set, null for an aerial tram, whose capacity follows from its length
- * @property {number[]} seat_sizes - the seats per chair ✏️ Edit may set on a chairlift, none on another type, whose carriers always carry its type's persons
+ * @property {number[]} person_sizes - the persons per carrier ✏️ Edit may set, a chairlift's seats per chair or a surface lift's persons per hanger, none on a gondola or an aerial tram, whose carriers always carry its type's persons
  * @property {string} bottom - bottom station node id
  * @property {string} top - top station node id
  * @property {LonLatZ[]} cable - the cable line
@@ -165,7 +165,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * An extension proposal.
  * @typedef {object} Proposal
  * @property {string} id - proposal id
- * @property {string[]} depends_on - the proposals it builds on
+ * @property {string[]} depends_on - every proposal it builds on, also through others, which its accept takes with it
  * @property {ProposalSlope[]} slopes - its slopes
  * @property {ProposalLift[]} lifts - its lifts
  * @property {boolean} ridden_down - whether skiers also ride one of its lifts down: the way-back check finds no blue or red way from its top back to its bottom, as in Connect's join where no lift with its own slope fits
@@ -301,9 +301,9 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{routes: Routes}} RoutesReply
  */
 /**
- * One way a guest leaves a node: a run stretch, a lift ride up or the ride down of a lift that runs both ways.
+ * One way a guest leaves a node: a run stretch, a lift ride up or a lift ride down.
  * @typedef {object} SkiWay
- * @property {"slope" | "lift" | "lift_down"} kind - what the way is: a run, a ride up, or the ride down of a lift that runs both ways
+ * @property {"slope" | "lift" | "lift_down"} kind - what the way is: a run, a ride up, or a ride down
  * @property {string} id - the slope or lift id
  * @property {string} to - the node it arrives at
  * @property {LonLatZ[]} coords - its line in the direction of travel
@@ -322,8 +322,8 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {"support" | "compression" | "combined"} TowerHold
  */
 /**
- * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers seats; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; the time between two circulating carriers, which leave its bottom station that often and so run exactly its carrier spacing apart along the rope, s (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; its rope's height above a station's platform, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
- * @typedef {{cable: LonLatZ[], along: number[], ground: number[], seats: number, speed: number, station_speed: number, speed_change: [number, number], headway: number | null, dwell: number | null, plan: StationPlan, station_height: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
+ * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers carries; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; the time between two circulating carriers, which leave its bottom station that often and so run exactly its carrier spacing apart along the rope, s (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; how far its carriers hang below the rope, from their grip down to the point they are drawn from, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
+ * @typedef {{cable: LonLatZ[], along: number[], ground: number[], persons: number, speed: number, station_speed: number, speed_change: [number, number], headway: number | null, dwell: number | null, plan: StationPlan, hang: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
  */
 /**
  * The plan of a lift's stations, which the simulator draws each station over and the planner's earthwork levels: how far it reaches behind the line's end and along the line, its half width and its roof's height above its platform, m.
@@ -350,8 +350,12 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{cell: string, bbox: number[], water: string}} WaterCell
  */
 /**
+ * A node a guest leaves: its position, the ways the design allows out of it, and the rides down of the lifts the design rides up only whose top it is, which a guest may ride all the same.
+ * @typedef {{at: LonLatZ, ways: SkiWay[], against: SkiWay[]}} SkiNode
+ */
+/**
  * The reply of ski_signs: every node a guest leaves, with its position and ways, the sign of every junction where slopes part, and every lift's densely sampled rope, the constants the guest skis by, how near a station in plan the guest boards there, m,, the graded rows of every slope, tunnel portal's and station's platform and notch under a rope leaving a station, every lake, per slope the stretches of its left and right edge, looking downhill, that lie on no other slope's belt and outside its tunnels, where its piste markers stand, and every tunnel a slope passes through.
- * @typedef {{nodes: Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], markers: Readonly<Record<string, SkiMarkers>>, tunnels: SkiTunnel[]}} SkiSigns
+ * @typedef {{nodes: Readonly<Record<string, SkiNode>>, signs: Readonly<Record<string, SkiSign>>, ropes: Readonly<Record<string, SkiRope>>, glide: SkiGlide, board_m: number, earthwork: import("./drape.mjs").GradedPiece[], lakes: SkiLake[], markers: Readonly<Record<string, SkiMarkers>>, tunnels: SkiTunnel[]}} SkiSigns
  */
 /**
  * The ground the ski scene's terrain is graded with: the planner's earthwork and its lakes, whose basins the drawn terrain sinks under first, and the zoom of its deepest tiles, chosen on entry by the device's memory budget.
@@ -370,10 +374,6 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
 /**
  * The reply of a refused action: the state is unchanged.
  * @typedef {{refused: Refusal}} RefusedReply
- */
-/**
- * The reply of an edit that would discard open proposals: it waits, unapplied, until confirm_edit applies it.
- * @typedef {{confirm: {discards: number}}} ConfirmReply
  */
 /**
  * The reply of an edit applied in part: the new name is set and the state carries it, the capacity is refused.
@@ -405,9 +405,9 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {StateReply} accept - accept proposals
  * @property {StateReply} name_objects - rename every object holding a placeholder after its place
  * @property {DiscardReply} discard_proposals - discard proposals
+ * @property {StateReply} close_proposals - discard every open proposal as the user leaves their lasso tool
  * @property {RoutesReply} route_plan - plan a route
  * @property {SkiSigns} ski_signs - the guest's ways out of every node and the lifts each leads to next
- * @property {StateReply} confirm_edit - apply the edit the user confirmed, with the reply of that edit
  * @property {StateReply} undo - undo
  * @property {SaveReply} save - save the design
  * @property {DesignSummary} design_summary - the resorts and stored lines of a design file

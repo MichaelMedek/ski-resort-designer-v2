@@ -20,6 +20,8 @@ import {
   findObject,
   lineBoxes,
   lineOf,
+  nodeById,
+  offeredProposals,
   pad,
   refusalSentence,
   union,
@@ -31,7 +33,7 @@ import { ROUTE_CRITERIA, isLiftType } from "./planner.mjs";
 import { createMap } from "./map.mjs";
 import { createOverlay, createSceneLandscape } from "./layers.mjs";
 import { createSidebar } from "./ui/sidebar.mjs";
-import { itemAt, present, unreachable } from "./strict.mjs";
+import { defined, itemAt, present, unreachable } from "./strict.mjs";
 import { liftMode } from "./modes/lift.mjs";
 import { nodesMode } from "./modes/nodes.mjs";
 import { routeMode } from "./modes/route.mjs";
@@ -80,8 +82,8 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string | null} name - its new name, null when the user left the name field untouched
  * @property {string | null} difficulty - a slope's new difficulty
  * @property {number | null} capacity - a lift's new capacity
- * @property {number | null} seats - a chairlift's new seats per chair, null when the user left its choice untouched
- * @property {boolean | null} rides_down - whether a lift rides down, null when the user left its checkbox untouched
+ * @property {number | null} persons - a chairlift's new seats per chair or a surface lift's new persons per hanger, null when the user left its choice untouched
+ * @property {boolean | null} rides_down - whether a lift rides down, null when the user left its switch untouched
  */
 /**
  * The open edit of a slope or lift: only what the user typed or chose, kept across every render until Apply or until the edit closes; an untouched field holds null and shows the object as it is now, so the edit never shows a value the object no longer has.
@@ -89,8 +91,8 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string} id - the edited object
  * @property {string | null} name - the typed name, null while untouched, so the name the background naming gives meanwhile stays
  * @property {string | null} value - the chosen difficulty or the typed capacity, null while untouched; once changed it sets the value even to the derived one shown
- * @property {number | null} seats - the chairlift's chosen seats per chair, null while untouched; once changed it sets the seats even to those shown
- * @property {boolean | null} ridesDown - whether the lift's rides-down checkbox is ticked, null while untouched; once changed it sets the riding down even to the one shown; a slope shows none
+ * @property {number | null} persons - the chosen seats per chair or persons per hanger, null while untouched; once changed it sets them even to those shown
+ * @property {boolean | null} ridesDown - whether the lift's rides-down switch is on, null while untouched; once changed it sets the riding down even to the one shown; a slope shows none
  */
 /**
  * Every user action of the sidebar and the panel.
@@ -105,7 +107,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {() => void} close - close the object panel
  * @property {(id: string) => void} select - select a slope or lift, as a click on it on the map does
  * @property {(id: string) => void} centre - fly the map to a slope or lift so it fills the free part of the screen
- * @property {() => void} leaveMode - leave the active tool
+ * @property {() => void} leaveMode - leave the active tool, which discards its open proposals
  * @property {() => void} startEdit - open the edit of the selected object
  * @property {(args: EditArgs) => void} edit - apply an edit
  * @property {(id: string) => void} deleteObject - delete a slope or lift
@@ -115,9 +117,8 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(cap: string) => void} routeCap - show the routes up to a difficulty
  * @property {(step: number) => void} routeBrowse - show the next or previous route criterion
  * @property {(step: number) => void} proposalBrowse - show the next or previous proposal
- * @property {(ids: string[]) => void} accept - accept proposals
- * @property {(ids: string[]) => void} discard - discard proposals
- * @property {(ids: string[]) => void} discardAll - discard every proposal after confirmation
+ * @property {(id: string) => void} accept - accept the shown proposal, with every proposal it builds on
+ * @property {(id: string) => void} discard - discard the shown proposal, with every proposal built on it
  */
 /**
  * The input handlers of one mode; a handler it lacks ignores that input.
@@ -130,6 +131,11 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(app: App, event: MapTouchEvent) => void} [touchstart] - a finger down
  * @property {(app: App, event: MapTouchEvent) => void} [touchmove] - a finger move
  * @property {(app: App, event: MapTouchEvent) => void} [touchend] - a finger up
+ * @property {boolean} picks - whether its input picks what the map draws, so it waits until every build still in the planner's queue is drawn
+ */
+/**
+ * A request that builds in the background: placing a lift, sketching a slope, changing a lift's type or accepting a proposal.
+ * @typedef {"place_lift" | "route_slope" | "change_lift_type" | "accept"} BuildMethod
  */
 /**
  * The app: what the boot loaded, the last planner state, the interaction state and the actions.
@@ -138,7 +144,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {IndexRow[] | null} index - the search index, set at boot
  * @property {State | null} state - the last planner state, set at boot
  * @property {boolean} busy - whether an action is in flight
- * @property {boolean} drawing - whether the map is still drawing the result of the last action, while map input waits for it
+ * @property {number} drawing - how many results the map is still drawing, while map input waits for them
  * @property {Mode | null} mode - the active mode
  * @property {LiftType | null} liftType - the type of lifts the lift mode places
  * @property {string | null} selectedId - the selected slope or lift
@@ -147,10 +153,9 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {string | null} message - the refusal sentence of the last action
  * @property {string[]} detached - the names of the slopes the last node move detached
  * @property {LonLat[]} sketch - the clicked sketch or lasso points
- * @property {import("./state.mjs").StandIn | null} standIn - the lift or slope a completing click builds, drawn as a proposal until the planner's reply arrives, null otherwise
+ * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, in order, each drawn as its stand-in until its reply arrives; a new list on every change, so the map sees the change
  * @property {string[]} routeEnds - the start and end node of the route planner
  * @property {Routes | null} routes - the planned routes
- * @property {LassoTool} proposalTool - the lasso tool whose proposals are open
  * @property {string} routeCap - the difficulty cap of the shown route
  * @property {number} routeCriterion - the index of the shown route criterion
  * @property {number} proposal - the index of the shown proposal
@@ -158,6 +163,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {ReturnType<typeof createSkier> | null} skier - the ski simulator, set at boot
  * @property {Actions} actions - the actions
  * @property {(work: () => Promise<void> | undefined) => Promise<void>} act - run one user action
+ * @property {(standIn: import("./state.mjs").StandIn, method: BuildMethod, args: Arguments) => void} build - build in the background behind every request sent before
  * @property {<M extends Method>(method: M, args: Arguments, buf: Float32Array | null) => Promise<Replies[M] | null>} request - one planner request
  * @property {(method: LassoTool, lasso: LonLat[]) => Promise<Replies[LassoTool] | null>} lassoTool - one lasso request with its progress bar
  * @property {(id: string) => string} nameOf - the name of a slope or lift
@@ -181,9 +187,9 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the terrain, as the planner does for a design without terrain
  * @property {{args: {z: number, x: number, y: number}, result: import("./landscape.mjs").LandscapeImage}} landscape - the ski scene's tile of the forest floor of the landscape the worker holds
  * @property {{args: Record<string, never>, result: import("./protocol.mjs").WaterCell[]}} enter - the ski scene's entry: download the landscape under the loaded terrain, hold it for the scene's tiles and trees and answer the water of its cells, which the planner shapes into lakes
- * @property {{args: {lanes: readonly import("./landscape.mjs").Lane[]}, result: import("./meshes.mjs").Mesh}} lay - lay the landscape out on the graded ground: no tree stands on the planner's earthwork, in a lift's lane or in a lake, and the answer is the sheets of the lakes' water
+ * @property {{args: import("./landscape.mjs").Layout, result: import("./meshes.mjs").Mesh}} lay - lay the landscape out on the graded ground: nothing stands on the planner's earthwork, in a lift's lane or in a lake, the snow cannons stand at the slopes' corners where nothing else does, and the answer is the sheets of the lakes' water
  * @property {{args: Record<string, never>, result: Record<string, never>}} leave - the ski scene's exit: forget the landscape
- * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Scatter}} trees - the ski scene's trees, rocks and bushes near a point
+ * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Scatter}} trees - the ski scene's trees, snow cannons, rocks and bushes near a point
  */
 
 const MOUSE_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);
@@ -238,7 +244,7 @@ const app = {
   index: null,
   state: null,
   busy: false,
-  drawing: false,
+  drawing: 0,
   mode: null,
   liftType: null,
   selectedId: null,
@@ -247,10 +253,9 @@ const app = {
   message: null,
   detached: [],
   sketch: [],
-  standIn: null,
+  building: [],
   routeEnds: [],
   routes: null,
-  proposalTool: "extend",
   routeCap: itemAt(ROUTE_CAPS, -1),
   routeCriterion: 0,
   proposal: 0,
@@ -258,6 +263,7 @@ const app = {
   skier: null,
   actions: createActions(),
   act,
+  build,
   request,
   lassoTool,
   nameOf,
@@ -367,7 +373,7 @@ const rpc = createRpc({
 // --- state and rendering ----------------------------------------------------------------------------------------
 
 /**
- * Drop every selection a new state no longer holds: the selected object, selected nodes and a proposal past the end.
+ * Drop every selection a new state, or a new build, no longer holds: the selected object, selected nodes and a proposal past the end of the offered ones.
  * @param {State} state - the new state
  */
 const dropGone = (state) => {
@@ -391,7 +397,7 @@ const dropGone = (state) => {
       throw new Error("unreachable: a selected node is gone or not");
     }
   }
-  const isPastEnd = app.proposal >= state.proposals.length;
+  const isPastEnd = app.proposal >= offeredProposals(state, app.building).length;
   if (isPastEnd) {
     app.proposal = 0;
   } else if (!isPastEnd) {
@@ -502,6 +508,43 @@ const isDesignEmpty = () => {
 };
 
 /**
+ * Open or close the full line of the credits behind their ⓘ.
+ * @param {boolean} isOpen - whether it shows
+ */
+const openCredits = (isOpen) => {
+  const credits = requireElement(document, "#attribution", HTMLElement);
+  credits.classList.toggle("open", isOpen);
+  requireElement(credits, ".attribution-info", HTMLButtonElement).setAttribute("aria-expanded", String(isOpen));
+};
+
+/**
+ * Show the credits as the map has them, the full line, or in the ski scene as an ⓘ that opens it: the map showed the full line before every entry into the scene, which stays one tap away there, as the OpenStreetMap attribution guidelines allow once the user interacts with the map.
+ * @param {boolean} isCompact - whether the scene shows
+ */
+const compactCredits = (isCompact) => {
+  const credits = requireElement(document, "#attribution", HTMLElement);
+  const wasCompact = credits.classList.contains("compact");
+  credits.classList.toggle("compact", isCompact);
+  if (wasCompact && !isCompact) {
+    openCredits(false);
+  } else if (!wasCompact || isCompact) {
+    // Entering the scene shows the ⓘ closed, and inside it the credits stay as the ⓘ left them.
+  } else {
+    throw new Error("unreachable: the credits leave the scene or not");
+  }
+};
+
+/**
+ * The ⓘ of the credits in the ski scene opens and closes their full line.
+ */
+const wireCredits = () => {
+  const credits = requireElement(document, "#attribution", HTMLElement);
+  requireElement(credits, ".attribution-info", HTMLButtonElement).addEventListener("click", () => {
+    openCredits(!credits.classList.contains("open"));
+  });
+};
+
+/**
  * Draw the sidebar, the panel, the map and the overlay from the app state.
  */
 const render = () => {
@@ -515,11 +558,12 @@ const render = () => {
   });
   requireElement(document, "#panel", HTMLElement).hidden =
     content.length === 0 && requireElement(document, "#work", HTMLElement).hidden;
+  compactCredits(present(app.skier, "the skier").isInScene());
   const view = {
     selectedId: app.selectedId,
     selectedNodes: app.selectedNodes,
     currentProposal: app.proposal,
-    standIn: app.standIn,
+    building: app.building,
   };
   const state = present(app.state, "the state");
   const map = present(app.view, "the map");
@@ -529,10 +573,22 @@ const render = () => {
 };
 
 /**
- * Whether map input and actions wait: a request is in flight, the map draws the last result, or the app crashed.
+ * Whether map input and actions are ignored: a request is in flight or the app crashed. A build is no request in flight: it runs in the background.
+ * @returns {boolean} true while ignored
+ */
+const isIgnored = () => app.busy || isCrashed();
+
+/**
+ * Whether map input waits: the map draws a result, or the active mode picks what the map draws while a build in the planner's queue will still change it.
+ * @returns {boolean} true while held
+ */
+const isHeld = () => app.drawing > 0 || (activeHandlers().picks && app.building.length > 0);
+
+/**
+ * Whether map input neither runs nor highlights anything now: it is ignored or held.
  * @returns {boolean} true while fenced
  */
-const isFenced = () => app.busy || app.drawing || isCrashed();
+const isFenced = () => isIgnored() || isHeld();
 
 /**
  * Count one completed action, naming after an accept, landscape laid out or scene loaded on <body> for the end-to-end tests.
@@ -548,18 +604,18 @@ const tally = (counter) => {
  * @param {() => Promise<void> | undefined} work - the action
  */
 async function act(work) {
-  const isOpen = !isFenced();
+  const isOpen = !isIgnored();
   if (!isOpen) {
-    // Input while a request is in flight or the map draws is ignored.
+    // Input while a request is in flight is ignored.
   } else if (isOpen) {
     await runAction(work);
   } else {
-    throw new Error("unreachable: input is fenced or open");
+    throw new Error("unreachable: input is ignored or open");
   }
 }
 
 /**
- * Run one action that is not fenced: it clears the previous refusal, waits until the map draws its result and counts as done.
+ * Run one action that is not ignored: it clears the previous refusal, waits until the map draws its result and counts as done.
  * @param {() => Promise<void> | undefined} work - the action
  */
 async function runAction(work) {
@@ -574,18 +630,51 @@ async function runAction(work) {
     return;
   }
   app.busy = false;
-  app.drawing = true;
-  render();
-  // Map input that arrives until the geometry sources show the action's result waits for them, so it picks what is drawn, never the features before.
-  await present(app.view, "the map").settled();
-  app.drawing = false;
-  // Held input that starts the next action does so before this one counts as done, so a completed action never leaves input waiting unseen.
-  replayInput();
+  await drawResult();
   tally("done");
 }
 
 /**
- * Hand the map input held while the map drew to the active mode, in order, until one of them starts an action; the rest waits for that action's result.
+ * Draw the app state and wait until the map shows it: map input that arrives meanwhile waits, so it picks what is drawn, never the features before, and once no draw is pending the held input goes on, before the caller counts as done, so a completed action never leaves input waiting unseen.
+ */
+async function drawResult() {
+  app.drawing += 1;
+  render();
+  await present(app.view, "the map").settled();
+  app.drawing -= 1;
+  replayInput();
+}
+
+/**
+ * Build in the background: the stand-in shows at once and the request queues in the planner behind every request sent before, so the next lift, slope, type change or accept starts at once while the planner finishes each in turn; its reply turns the stand-in into the built object, or names its refusal in the right panel.
+ * @param {import("./state.mjs").StandIn} standIn - what is built
+ * @param {BuildMethod} method - the request that builds it
+ * @param {Arguments} args - its arguments
+ */
+function build(standIn, method, args) {
+  app.building = [...app.building, standIn];
+  dropGone(present(app.state, "the state"));
+  void builtInBackground(standIn, request(method, args, null));
+}
+
+/**
+ * Take a build's reply once the planner sends it, then draw the built object in place of its stand-in.
+ * @param {import("./state.mjs").StandIn} standIn - what is built
+ * @param {Promise<unknown>} reply - the reply, which the request has taken into the state already
+ */
+async function builtInBackground(standIn, reply) {
+  try {
+    await reply;
+  } catch (error) {
+    crashFor(error);
+    return;
+  }
+  app.building = app.building.filter((other) => other !== standIn);
+  await drawResult();
+}
+
+/**
+ * Hand the map input held while the map drew, or while a build changed what the active mode picks, to the active mode, in order, until one of them starts an action or must wait again; the rest waits on.
  */
 function replayInput() {
   const held = heldInput.splice(0);
@@ -617,13 +706,6 @@ const isRefused = (reply) => "refused" in reply;
 const hasState = (reply) => "state" in reply;
 
 /**
- * Whether a reply asks to confirm an edit that discards open proposals.
- * @param {import("./rpc.mjs").Reply} reply - the reply
- * @returns {reply is import("./protocol.mjs").ConfirmReply} true for the question
- */
-const isConfirmation = (reply) => "confirm" in reply;
-
-/**
  * The sentence for one thing or for several.
  * @param {number} amount - how many
  * @param {string} one - the sentence for one
@@ -641,59 +723,26 @@ const byAmount = (amount, one, many) => {
 };
 
 /**
- * One planner request; a refusal leaves the state unchanged, names the reason in the panel and returns null. An edit that would discard open proposals is applied only once the user confirms it; declining changes nothing and returns null.
+ * One planner request; a refusal leaves the state unchanged, names the reason in the panel and returns null. An edit that touches where an open proposal attaches discards that proposal unasked, as every discard of proposals is.
  * @template {Method} M
  * @param {M} method - the planner method
  * @param {Arguments} args - its arguments
  * @param {Float32Array | null} buf - the terrain buffer
- * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal or a declined edit
+ * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal
  */
 async function request(method, args, buf) {
-  return confirmedReply(method, await rpc.call(method, args, buf));
+  return settledReply(method, await rpc.call(method, args, buf));
 }
 
 /**
- * The reply of a request as the app takes it: an edit that would discard open proposals is applied once the user confirms it, and its reply is then the edit's own.
- * @template {Method} M
- * @param {M} method - the planner method
- * @param {import("./rpc.mjs").Reply} result - its reply
- * @returns {Promise<Replies[M] | null>} the reply, or null for a refusal or a declined edit
- */
-async function confirmedReply(method, result) {
-  if (isConfirmation(result)) {
-    const { discards } = result.confirm;
-    const isDeclined = !confirm(
-      byAmount(
-        discards,
-        "This edit touches where an open proposal attaches and discards it. Apply the edit?",
-        `This edit touches where ${discards} open proposals attach and discards them. Apply the edit?`,
-      ),
-    );
-    if (isDeclined) {
-      return null;
-    } else if (!isDeclined) {
-      return settledReply(method, await rpc.call("confirm_edit", {}, null));
-    } else {
-      throw new Error("unreachable: the user confirms or declines");
-    }
-  } else if (!isConfirmation(result)) {
-    return settledReply(method, result);
-  } else {
-    throw new Error("unreachable: a reply asks for confirmation or not");
-  }
-}
-
-/**
- * A reply that asks nothing: a refusal names its reason in the panel and gives null, every other reply carries its state, which the app takes.
+ * A reply as the app takes it: a refusal names its reason in the panel and gives null, every other reply carries its state, which the app takes.
  * @template {Method} M
  * @param {M} method - the planner method
  * @param {import("./rpc.mjs").Reply} result - its reply
  * @returns {Replies[M] | null} the reply, or null for a refusal
  */
 function settledReply(method, result) {
-  if (isConfirmation(result)) {
-    throw new Error(`${method} asked for a confirmation twice`);
-  } else if (isRefused(result) && hasState(result)) {
+  if (isRefused(result) && hasState(result)) {
     // An edit applied in part: its name is set, its capacity refused.
     setState(result.state, false);
     app.message = refusalSentence(result.refused);
@@ -709,7 +758,7 @@ function settledReply(method, result) {
     setState(result.state, false);
     return /** @type {Replies[M]} */ (result);
   } else {
-    throw new Error("unreachable: a reply asks, is refused, read-only, without a state or with one");
+    throw new Error("unreachable: a reply is refused, read-only, without a state or with one");
   }
 }
 
@@ -734,31 +783,13 @@ const onCard = async (card, stages, work) => {
 };
 
 /**
- * A lasso tool (connect or extend), with the panel's progress bar driven by the planner's stages.
- * Only a new proposal set has a new tool: a refusal keeps the open proposals, and with them their tool.
+ * A lasso tool (connect or extend), with the panel's progress bar driven by the planner's stages. A new lasso's proposals replace the open ones unasked; a refusal keeps them.
  * @param {LassoTool} method - the lasso tool
  * @param {LonLat[]} lasso - the closed lasso
- * @returns {Promise<Replies[LassoTool] | null>} the reply, or null for a refusal or when the user keeps the open proposals
+ * @returns {Promise<Replies[LassoTool] | null>} the reply, or null for a refusal
  */
 async function lassoTool(method, lasso) {
-  const open = present(app.state, "the state").proposals.length;
-  // A new lasso's proposals replace the open ones, which is a discard of all of them, so it is confirmed first.
-  const isDeclined = open > 0 && !confirm(`Discard all ${String(open)} open proposals for the new lasso?`);
-  if (isDeclined) {
-    return null;
-  } else if (!isDeclined) {
-    const reply = await onCard(workCard, LASSO_STAGES[method], async () => request(method, { lasso }, null));
-    if (reply !== null) {
-      app.proposalTool = method;
-    } else if (reply === null) {
-      // The other case leaves everything as it is.
-    } else {
-      throw new Error("unreachable: the condition holds or not");
-    }
-    return reply;
-  } else {
-    throw new Error("unreachable: the user keeps the open proposals or not");
-  }
+  return onCard(workCard, LASSO_STAGES[method], async () => request(method, { lasso }, null));
 }
 
 /**
@@ -862,10 +893,20 @@ async function keepDesign() {
 // --- actions ----------------------------------------------------------------------------------------------------
 
 /**
- * Enter a mode, or none, with a fresh sketch and no selection.
+ * Enter a mode, or none, with a fresh sketch and no selection. Leaving a lasso tool, by ✖️ Close, its button again or another tool's button, discards every proposal still open, unasked, and no undo brings one back: proposals live only while their tool is open.
+ * Regression: ✖️ Close in the Connect card left the proposals open and the card on screen, so it did nothing.
  * @param {Mode | null} mode - the mode
+ * @returns {Promise<void>} once the mode is entered
  */
-const enterMode = (mode) => {
+const enterMode = async (mode) => {
+  const isLeavingLasso = app.mode === "connect" || app.mode === "extend";
+  if (isLeavingLasso) {
+    await request("close_proposals", {}, null);
+  } else if (!isLeavingLasso) {
+    // No other mode holds proposals.
+  } else {
+    throw new Error("unreachable: the active mode is a lasso tool or not");
+  }
   app.mode = mode;
   app.sketch = [];
   app.routeEnds = [];
@@ -1053,7 +1094,7 @@ const loadDesign = async (text) => {
     if (result === null) {
       throw new Error("load_project was refused");
     } else if (result !== null) {
-      enterMode(null);
+      await enterMode(null);
       present(ui.sidebar, "the sidebar").forgetCore();
       // A design saved before its names arrived holds placeholders, which are named again now.
       void nameInBackground();
@@ -1106,11 +1147,12 @@ const run = (work) => {
 /**
  * Leave 🏂 Ski before an action outside its own controls, as another tool's button does, so the scene never meets a change of the map's terrain or design.
  * Regression: a search while skiing loaded new terrain under the running scene and crashed on its sources.
+ * @returns {Promise<void>} once 🏂 Ski is left
  */
-const leaveSki = () => {
+const leaveSki = async () => {
   const isSkiing = app.mode === "ski";
   if (isSkiing) {
-    enterMode(null);
+    await enterMode(null);
   } else if (!isSkiing) {
     // Outside 🏂 Ski there is nothing to leave.
   } else {
@@ -1143,13 +1185,13 @@ const nodesRequest = (method) => {
 };
 
 /**
- * Discard proposals; the right panel names how many proposals built on them went with them.
- * @param {string[]} ids - the proposals
+ * Discard the shown proposal, unasked; the right panel names how many proposals built on it went with it.
+ * @param {string} id - the proposal
  */
-const discardProposals = (ids) => {
+const discardProposal = (id) => {
   run(async () => {
-    const reply = present(await app.request("discard_proposals", { proposal_ids: ids }, null), "the discard reply");
-    app.proposal = Math.min(app.proposal, Math.max(present(app.state, "the state").proposals.length - 1, 0));
+    // The new state's dropGone already moved the shown proposal back to the first where it ran past the end.
+    const reply = present(await app.request("discard_proposals", { proposal_ids: [id] }, null), "the discard reply");
     const hasDependants = reply.dependants > 0;
     if (hasDependants) {
       // A proposal that built on a discarded one could no longer be accepted, so it went with it.
@@ -1159,10 +1201,49 @@ const discardProposals = (ids) => {
         `Also discarded ${String(reply.dependants)} proposals built on it.`,
       );
     } else if (!hasDependants) {
-      // Only the chosen proposals went.
+      // Only the shown proposal went.
     } else {
       throw new Error("unreachable: a discard took dependants or none");
     }
+  });
+};
+
+/**
+ * The type a lift has once every type change of it in the planner's queue is built: the last one's, else its own.
+ * @param {import("./protocol.mjs").Lift} lift - the lift
+ * @returns {LiftType} its type
+ */
+const builtType = (lift) => {
+  const last = app.building.findLast((standIn) => standIn.kind === "retype" && standIn.lift === lift.id);
+  if (last === undefined) {
+    return lift.type;
+  } else if (last.kind === "retype") {
+    return last.type;
+  } else {
+    throw new Error(`unreachable: the last type change of ${lift.id} is a ${last.kind}`);
+  }
+};
+
+/**
+ * Rebuild a lift as another type in the background: from the click it stands as its straight line between its stations at the new type's station height, with no pylons, until the planner has rebuilt it.
+ * @param {import("./protocol.mjs").Lift} lift - the lift
+ * @param {LiftType} type - its new type
+ */
+const retype = (lift, type) => {
+  const nodes = nodeById(present(app.state, "the state"));
+  /**
+   * A station's place.
+   * @param {string} id - its node
+   * @returns {LonLat} [lon, lat]
+   */
+  const station = (id) => {
+    const node = defined(nodes.get(id), `the station node ${id}`);
+    return [node.lon, node.lat];
+  };
+  /** @type {[LonLat, LonLat]} */
+  const line = [station(lift.bottom), station(lift.top)];
+  run(() => {
+    app.build({ kind: "retype", lift: lift.id, type, line }, "change_lift_type", { lift_id: lift.id, type });
   });
 };
 
@@ -1172,19 +1253,16 @@ const discardProposals = (ids) => {
  */
 const pressLiftButton = (type) => {
   const found = selectedObject();
-  if (found !== null && found.kind === "lift" && found.obj.type !== type) {
-    const liftId = found.obj.id;
+  if (found !== null && found.kind === "lift" && builtType(found.obj) !== type) {
+    retype(found.obj, type);
+  } else if (found === null || found.kind !== "lift" || builtType(found.obj) === type) {
     run(async () => {
-      await app.request("change_lift_type", { lift_id: liftId, type }, null);
-    });
-  } else if (found === null || found.kind !== "lift" || found.obj.type === type) {
-    run(() => {
       const isActive = app.mode === "lift" && app.liftType === type;
       const isInactive = !isActive;
       if (isActive) {
-        enterMode(null);
+        await enterMode(null);
       } else if (isInactive) {
-        enterMode("lift");
+        await enterMode("lift");
         app.liftType = type;
       } else {
         throw new Error("unreachable: a lift type is active or not");
@@ -1196,7 +1274,7 @@ const pressLiftButton = (type) => {
 };
 
 /**
- * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, discarding all proposals, clearing the app); declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
+ * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, clearing the app), while discarding proposals never asks; declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
  * @param {string} question - the question
  * @param {() => void} action - the action
  */
@@ -1241,13 +1319,13 @@ function createActions() {
         throw new Error(`unknown mode ${name}`);
       } else if (isMode(name)) {
         const mode = name;
-        run(() => {
+        run(async () => {
           const isActive = app.mode === mode;
           const isInactive = !isActive;
           if (isActive) {
-            enterMode(null);
+            await enterMode(null);
           } else if (isInactive) {
-            enterMode(mode);
+            await enterMode(mode);
           } else {
             throw new Error("unreachable: a mode is active or not");
           }
@@ -1267,7 +1345,7 @@ function createActions() {
     },
     loadResort: (row) => {
       run(async () => {
-        leaveSki();
+        await leaveSki();
         await onCard(loadCard, LOAD_STAGES, async () => loadAreas(row));
         present(app.view, "the map").flyTo(bboxOf(row[5]));
       });
@@ -1279,7 +1357,7 @@ function createActions() {
         // Declining keeps the current design.
       } else if (!isKept) {
         run(async () => {
-          leaveSki();
+          await leaveSki();
           await loadDesign(await file.text());
         });
       } else {
@@ -1288,13 +1366,13 @@ function createActions() {
     },
     undo: () => {
       run(async () => {
-        leaveSki();
+        await leaveSki();
         await app.request("undo", {}, null);
       });
     },
     save: () => {
       run(async () => {
-        leaveSki();
+        await leaveSki();
         download(await savedDesign());
       });
     },
@@ -1302,14 +1380,14 @@ function createActions() {
       clearApp();
     },
     select: (id) => {
-      run(() => {
-        leaveSki();
+      run(async () => {
+        await leaveSki();
         selectOne(id);
       });
     },
     centre: (id) => {
-      run(() => {
-        leaveSki();
+      run(async () => {
+        await leaveSki();
         const points = lineOf(present(findObject(present(app.state, "the state"), id), `the object ${id}`));
         present(app.view, "the map").flyTo(
           union(points.map(([lon, lat]) => ({ west: lon, south: lat, east: lon, north: lat }))),
@@ -1323,8 +1401,8 @@ function createActions() {
       });
     },
     leaveMode: () => {
-      run(() => {
-        enterMode(null);
+      run(async () => {
+        await enterMode(null);
       });
     },
     startEdit: () => {
@@ -1375,29 +1453,23 @@ function createActions() {
     },
     proposalBrowse: (step) => {
       run(() => {
-        const count = present(app.state, "the state").proposals.length;
+        const count = offeredProposals(present(app.state, "the state"), app.building).length;
         app.proposal = (app.proposal + step + count) % count;
       });
     },
-    accept: (ids) => {
-      run(async () => {
-        const reply = await app.request("accept", { proposal_ids: ids }, null);
-        if (reply !== null) {
-          void nameInBackground();
-        } else if (reply === null) {
-          // The other case leaves everything as it is.
-        } else {
-          throw new Error("unreachable: the condition holds or not");
-        }
+    accept: (id) => {
+      run(() => {
+        // Any proposal can be accepted first, the ones it builds on with it; the next is offered at once while the planner builds this one, and the naming queues right behind it.
+        const proposal = defined(
+          present(app.state, "the state").proposals.find((open) => open.id === id),
+          `the proposal ${id}`,
+        );
+        app.build({ kind: "accept", ids: [id, ...proposal.depends_on] }, "accept", { proposal_ids: [id] });
+        void nameInBackground();
       });
     },
-    discard: (ids) => {
-      discardProposals(ids);
-    },
-    discardAll: (ids) => {
-      whenConfirmed(`Discard all ${ids.length} proposals?`, () => {
-        discardProposals(ids);
-      });
+    discard: (id) => {
+      discardProposal(id);
     },
   };
 }
@@ -1407,6 +1479,7 @@ function createActions() {
  * @type {ModeHandlers}
  */
 const selectMode = {
+  picks: true,
   click: (_app, event) => {
     run(async () => {
       // Cables hang above the draped slopes on screen, so a lift under the mouse wins.
@@ -1433,7 +1506,7 @@ const selectMode = {
  * The input handlers of the active mode, or of the selection outside every mode.
  * @returns {ModeHandlers} the handlers
  */
-const activeHandlers = () => {
+function activeHandlers() {
   if (app.mode === null) {
     return selectMode;
   } else if (typeof app.mode === "string") {
@@ -1441,21 +1514,21 @@ const activeHandlers = () => {
   } else {
     throw unreachable(app.mode);
   }
-};
+}
 
 /**
- * Take one map input: ignored while a request is in flight, held while the map draws, else handed to the active mode.
+ * Take one map input: ignored while a request is in flight, held while the map draws or, where it picks what the map draws, while a build is still in the planner's queue, else handed to the active mode.
  * @param {MapInput} input - the input
  */
 function receive(input) {
-  if (app.busy || isCrashed()) {
+  if (isIgnored()) {
     // Input while a request is in flight is ignored.
-  } else if (app.drawing) {
+  } else if (isHeld()) {
     heldInput.push(input);
-  } else if (!app.drawing) {
+  } else if (!isHeld()) {
     dispatchInput(input);
   } else {
-    throw new Error("unreachable: the map draws or not");
+    throw new Error("unreachable: map input is held or not");
   }
 }
 
@@ -1612,9 +1685,10 @@ const boot = async () => {
       void crashing(terrain("grade", { ground }));
       view.gradeTerrain(ground);
     },
+    tiles: () => view.sceneTiles(),
     landscape: createSceneLandscape(view, {
       enter: async () => crashing(terrain("enter", {})),
-      lay: async (lanes) => crashing(terrain("lay", { lanes })),
+      lay: async (layout) => crashing(terrain("lay", layout)),
       leave: async () => crashing(terrain("leave", {})),
       trees: async (lon, lat) => crashing(terrain("trees", { lon, lat })),
       laid: () => {
@@ -1636,6 +1710,7 @@ const boot = async () => {
     progress.active = null;
     // The boot ends in its first action, the restore of the kept design: map input is ignored while it runs and held until its result is drawn, so it never picks against features not drawn yet.
     routeMapEvents(view.map);
+    wireCredits();
     await runAction(restoreKept);
   } else {
     throw new Error("unreachable: boot answers with a state or without");

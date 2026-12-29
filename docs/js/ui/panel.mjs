@@ -2,7 +2,6 @@
 import { CLASS_CHOICES, COLOURS, COLOUR_EMOJI, LIFT_EMOJI, ROUTE_CRITERIA, colourLabel, lookup } from "../planner.mjs";
 import {
   CHANNEL_MAX,
-  canAccept,
   colourOf,
   extremaOf,
   findObject,
@@ -16,6 +15,7 @@ import {
   nodeById,
   noteSentence,
   objectWarnings,
+  offeredProposals,
   segmentRows,
   slopeWarnings,
   routeBestFor,
@@ -24,6 +24,7 @@ import {
 } from "../state.mjs";
 import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
+import { showFold } from "./sidebar.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
@@ -248,16 +249,18 @@ const header = (title, badge, app) =>
   );
 
 /**
- * The head of a tool's card: its title and the Close that leaves the tool.
+ * The head of a tool's card: its title, any buttons of its own, and the Close that leaves the tool.
  * @param {string} title - the title
  * @param {App} app - the app
+ * @param {readonly HTMLButtonElement[]} own - the card's own buttons, before Close
  * @returns {HTMLDivElement} the head
  */
-const modeHeader = (title, app) =>
+const headWith = (title, app, own) =>
   h(
     "div",
     { class: "panel-head" },
     h("h2", {}, title),
+    ...own,
     button(
       "✖️ Close",
       () => {
@@ -266,6 +269,14 @@ const modeHeader = (title, app) =>
       false,
     ),
   );
+
+/**
+ * The head of a tool's card: its title and the Close that leaves the tool.
+ * @param {string} title - the title
+ * @param {App} app - the app
+ * @returns {HTMLDivElement} the head
+ */
+const modeHeader = (title, app) => headWith(title, app, []);
 
 /**
  * What an edit field shows: what the user typed or chose there, else the object's current value, so an untouched field always shows the object as it is now, also once an undo or a type change changed it beneath the open edit.
@@ -369,51 +380,77 @@ const capacityFields = (lift, draft) => {
 };
 
 /**
- * The labelled seats choice of a chairlift's edit, its chair sizes; every other type carries its type's persons and has none.
+ * A surface lift's hanger by the persons it tows, as ✏️ Edit names it and the simulator draws it: a J-bar for one, a T-bar for two.
+ * @type {Readonly<Record<string, string>>}
+ */
+const HANGER_NAMES = Object.freeze({ 1: "1 person · J-bar", 2: "2 persons · T-bar" });
+/**
+ * How ✏️ Edit words the persons per carrier of each lift type that sets them: the choice's label and each size's name, a chair by its seats and a hanger by the carrier it is drawn as.
+ * @type {Readonly<Record<string, {label: string, size: (persons: number) => string}>>}
+ */
+const PERSONS_WORDING = Object.freeze({
+  chairlift: { label: "Seats per chair", size: (persons) => `${String(persons)} seats` },
+  surface_lift: { label: "Persons per bar", size: (persons) => lookup(HANGER_NAMES, String(persons), "hanger") },
+});
+
+/**
+ * The labelled persons choice of a lift's edit, its type's carrier sizes the state names: a chairlift's seats per chair or a surface lift's persons per hanger; a gondola and an aerial tram carry their type's persons and have none.
  * @param {Lift} lift - the lift
  * @param {EditDraft} draft - the open edit
  * @returns {HTMLLabelElement[]} the choice, or none
  */
-const seatsFields = (lift, draft) => {
-  const sizes = lift.seat_sizes;
-  const isChair = sizes.length > 0;
-  if (isChair) {
-    const select = h("select", { class: "edit-seats", "aria-label": "Seats per chair" });
-    const chosen = shown(draft.seats, lift.stats.persons);
+const personsFields = (lift, draft) => {
+  const sizes = lift.person_sizes;
+  const isSized = sizes.length > 0;
+  if (isSized) {
+    const { label, size: named } = lookup(PERSONS_WORDING, lift.type, "lift type with carrier sizes");
+    const select = h("select", { class: "edit-persons", "aria-label": label });
+    const chosen = shown(draft.persons, lift.stats.persons);
     for (const size of sizes) {
-      const option = h("option", { value: String(size) }, `${String(size)} seats`);
+      const option = h("option", { value: String(size) }, named(size));
       option.selected = size === chosen;
       select.append(option);
     }
     select.addEventListener("change", () => {
-      draft.seats = Number(select.value);
+      draft.persons = Number(select.value);
     });
-    return [h("label", {}, "Seats per chair", select)];
-  } else if (!isChair) {
+    return [h("label", {}, label, select)];
+  } else if (!isSized) {
     return [];
   } else {
-    throw unreachable(isChair);
+    throw unreachable(isSized);
   }
 };
 
 /**
- * The rides-down checkbox of a lift's edit, offered for every lift of every type.
+ * A switch, the app's one kind of on and off control, in a form whose Apply sets it as in one that takes it at once: a checkbox drawn as a sliding switch, its label after it.
+ * @param {string} label - its label, which names it
+ * @param {{cls: string, isOn: boolean, flip: (isOn: boolean) => void}} what - its class, whether it is on, and what flipping it does
+ * @returns {HTMLLabelElement} the labelled switch
+ */
+const switchControl = (label, { cls, isOn, flip }) => {
+  const box = h("input", { type: "checkbox", role: "switch", class: cls });
+  box.checked = isOn;
+  box.addEventListener("change", () => {
+    flip(box.checked);
+  });
+  return h("label", { class: "switch" }, box, label);
+};
+
+/**
+ * The rides-down switch of a lift's edit, offered for every lift of every type.
  * @param {Lift} lift - the lift
  * @param {EditDraft} draft - the open edit
- * @returns {HTMLInputElement} the checkbox
+ * @returns {HTMLLabelElement} the switch
  */
-const ridesDownBox = (lift, draft) => {
-  const box = h("input", {
-    type: "checkbox",
-    class: "edit-rides-down",
-    "aria-label": "Rides down",
+const ridesDownSwitch = (lift, draft) =>
+  switchControl("Rides down", {
+    cls: "edit-rides-down",
+    isOn: shown(draft.ridesDown, lift.rides_down),
+    flip: (isOn) => {
+      draft.ridesDown = isOn;
+    },
   });
-  box.checked = shown(draft.ridesDown, lift.rides_down);
-  box.addEventListener("change", () => {
-    draft.ridesDown = box.checked;
-  });
-  return box;
-};
 
 /**
  * Press a button when Enter is pressed in a field; a disabled button ignores it, exactly as it ignores a click.
@@ -437,7 +474,7 @@ const onEnter = (field, target) => {
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @returns {EditDraft} the draft
  */
-export const newDraft = (found) => ({ id: found.obj.id, name: null, value: null, seats: null, ridesDown: null });
+export const newDraft = (found) => ({ id: found.obj.id, name: null, value: null, persons: null, ridesDown: null });
 
 /**
  * Whether a draft can be applied: an object needs a name.
@@ -448,7 +485,7 @@ export const newDraft = (found) => ({ id: found.obj.id, name: null, value: null,
 const isApplicable = (found, draft) => shown(draft.name, found.obj.name).trim() !== "";
 
 /**
- * The value fields of an edit, each labelled: a slope's difficulty choice, or a lift's capacity field and its rides-down checkbox.
+ * The value fields of an edit, each labelled: a slope's difficulty choice, or a lift's capacity field, its persons per carrier and its rides-down switch.
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @param {EditDraft} draft - the open edit
  * @returns {HTMLLabelElement[]} the labelled fields
@@ -457,11 +494,7 @@ const editFields = (found, draft) => {
   if (found.kind === "slope") {
     return [h("label", {}, "Difficulty", difficultyChoice(found.obj, draft))];
   } else if (found.kind === "lift") {
-    return [
-      ...capacityFields(found.obj, draft),
-      ...seatsFields(found.obj, draft),
-      h("label", { class: "edit-check" }, ridesDownBox(found.obj, draft), "Rides down"),
-    ];
+    return [...capacityFields(found.obj, draft), ...personsFields(found.obj, draft), ridesDownSwitch(found.obj, draft)];
   } else {
     throw new Error("unreachable: an object is a slope or a lift");
   }
@@ -505,7 +538,7 @@ const editedName = (draft) => {
 };
 
 /**
- * The one edit of an object's properties: its name, and a slope's difficulty or a lift's capacity and whether it rides down. A difficulty, capacity or riding down is sent only once the user changed its field, so saving a new name never freezes the terrain's difficulty, the sized capacity or the type's riding down, and re-entering the derived value shown sets it.
+ * The one edit of an object's properties: its name, and a slope's difficulty or a lift's capacity and whether it rides down. A difficulty, capacity or riding down is sent only once the user changed its field, so saving a new name never freezes the terrain's difficulty, the type's capacity or riding down, and re-entering the derived value shown sets it.
  * @param {App} app - the app
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @param {EditDraft} draft - the open edit, which every field writes to, so a render keeps what was typed
@@ -525,7 +558,7 @@ const editBlock = (app, found, draft, busy) => {
       object_id: draft.id,
       name: editedName(draft),
       ...editedValue(found, draft),
-      seats: draft.seats,
+      persons: draft.persons,
       rides_down: draft.ridesDown,
     });
   };
@@ -539,7 +572,7 @@ const editBlock = (app, found, draft, busy) => {
     onEnter(field, apply);
   }
   // A fresh edit takes the keyboard; a render of a draft already typed in leaves the focus where the user put it.
-  const isFresh = draft.name === null && draft.value === null && draft.seats === null && draft.ridesDown === null;
+  const isFresh = draft.name === null && draft.value === null && draft.persons === null && draft.ridesDown === null;
   if (isFresh) {
     queueMicrotask(() => {
       name.focus();
@@ -792,24 +825,6 @@ const routePrompt = (app) => {
 };
 
 /**
- * The lasso tool the panel shows: the tool of the open proposals, otherwise the active mode.
- * @param {App} app - the app
- * @param {number} proposals - the number of open proposals
- * @returns {App["mode"] | App["proposalTool"]} the tool
- */
-const lassoTool = (app, proposals) => {
-  const isOpen = proposals > 0;
-  const isNone = !isOpen;
-  if (isOpen) {
-    return app.proposalTool;
-  } else if (isNone) {
-    return app.mode;
-  } else {
-    throw new Error("unreachable: proposals are open or not");
-  }
-};
-
-/**
  * The node editor.
  * @param {App} app - the app
  * @param {boolean} busy - whether an action is in flight
@@ -1014,7 +1029,7 @@ const skiingLine = (skier, way) => {
 };
 
 /**
- * What the skier does now: the prompt before the start, the run it skis, or the ride it rides with its live countdown to its carrier's departure and then to its arrival.
+ * What the skier does now: the prompt before the start, the run it skis, the ride it rides with its live countdown to its carrier's departure and then to its arrival, its flight or its fall from it.
  * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
  * @returns {Element[]} the lines
  */
@@ -1037,20 +1052,67 @@ const skierStatus = (skier) => {
         skier.countdown(),
       ];
     }
+    case "flying": {
+      return [h("p", { class: "info" }, "🦅 Flying over the map")];
+    }
+    case "falling": {
+      return [h("p", { class: "info" }, "🪂 Falling to the snow")];
+    }
     default: {
       throw unreachable(phase);
     }
   }
 };
 
+// The title of the ski simulator's card.
+const SKI_TITLE = "🏂 Ski as a guest";
+
 /**
- * The ski simulator: what the skier does now, and its speed and elevation; the on-screen controls show how to steer.
+ * The triangle that folds the ski simulator's card in the 3D view to its head, the menu's fold triangle.
+ * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
+ * @returns {HTMLButtonElement} the button
+ */
+const foldButton = (skier) => {
+  const onclick = () => {
+    skier.fold();
+  };
+  const triangle = h("button", { class: "pill ski-fold", onclick });
+  showFold(triangle, { isFolded: skier.isFolded(), what: "panel" });
+  return triangle;
+};
+
+/**
+ * The switch of the 3D view that shows or hides the arrow buttons and the sliders.
+ * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
+ * @returns {HTMLLabelElement} the switch
+ */
+const controlsSwitch = (skier) =>
+  switchControl("On-screen controls", {
+    cls: "ski-controls-switch",
+    isOn: skier.showsControls(),
+    flip: (isOn) => {
+      skier.showControls(isOn);
+    },
+  });
+
+/**
+ * The ski simulator: what the skier does now, and its speed and elevation; in the 3D view also the switch of the on-screen controls, and a triangle that folds the card to its head.
  * @param {App} app - the app
  * @returns {Element[]} its content
  */
 const skiView = (app) => {
   const skier = present(app.skier, "the skier");
-  return [modeHeader("🏂 Ski as a guest", app), ...skierStatus(skier), skier.readout()];
+  const isInView = skier.isInView();
+  const status = [...skierStatus(skier), skier.readout()];
+  if (isInView && skier.isFolded()) {
+    return [headWith(SKI_TITLE, app, [foldButton(skier)])];
+  } else if (isInView) {
+    return [headWith(SKI_TITLE, app, [foldButton(skier)]), ...status, controlsSwitch(skier)];
+  } else if (!isInView) {
+    return [modeHeader(SKI_TITLE, app), ...status];
+  } else {
+    throw unreachable(isInView);
+  }
 };
 
 /**
@@ -1105,48 +1167,31 @@ const ridingDown = (proposal) => {
 };
 
 /**
- * The Accept and Discard buttons of the proposals.
+ * The Accept and Discard buttons of the shown proposal, the only ones: each proposal is judged on its own, any of them can be accepted first and takes the proposals it builds on with it, and leaving the tool discards the rest.
  * @param {App} app - the app
  * @param {import("../protocol.mjs").Proposal} proposal - the shown proposal
  * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLDivElement} the buttons
  */
-const proposalButtons = (app, proposal, busy) => {
-  const { proposals } = present(app.state, "the state");
-  const allIds = proposals.map((other) => other.id);
-  return h(
+const proposalButtons = (app, proposal, busy) =>
+  h(
     "div",
     { class: "row" },
     button(
       "✅ Accept",
       () => {
-        app.actions.accept([proposal.id]);
-      },
-      busy || !canAccept(proposal, proposals),
-    ),
-    button(
-      "✅ Accept all",
-      () => {
-        app.actions.accept(allIds);
+        app.actions.accept(proposal.id);
       },
       busy,
     ),
     button(
-      "✖️ Discard",
+      "🗑️ Discard",
       () => {
-        app.actions.discard([proposal.id]);
-      },
-      busy,
-    ),
-    button(
-      "🗑️ Discard all",
-      () => {
-        app.actions.discardAll(allIds);
+        app.actions.discard(proposal.id);
       },
       busy,
     ),
   );
-};
 
 /**
  * The shown proposal with its browse buttons, lines, warnings and accept and discard buttons.
@@ -1193,24 +1238,6 @@ const lassoContent = (app, [title, prompt], proposals, busy) => {
     return proposalContent(app, proposals, busy, out);
   } else {
     throw new Error("unreachable: a lasso tool has open proposals or none");
-  }
-};
-
-/**
- * The lasso tools and their proposals.
- * @param {App} app - the app
- * @param {boolean} busy - whether an action is in flight
- * @returns {Element[]} its content
- */
-const extendView = (app, busy) => {
-  const { proposals } = present(app.state, "the state");
-  const tool = lassoTool(app, proposals.length);
-  if (tool !== "connect" && tool !== "extend") {
-    throw new Error(`the lasso panel shows for the mode ${String(tool)}`);
-  } else if (tool === "connect" || tool === "extend") {
-    return lassoContent(app, LASSO_VIEW[tool], proposals, busy);
-  } else {
-    throw unreachable(tool);
   }
 };
 
@@ -1282,18 +1309,34 @@ const drawingContent = (app) => {
  * @returns {Element[]} its content
  */
 const modeContent = (app, busy) => {
-  if (app.mode === "ski") {
-    return skiView(app);
-  } else if (app.mode === "nodes") {
-    return nodesView(app, busy);
-  } else if (app.mode === "route") {
-    return routeView(app, busy);
-  } else if (app.mode === "extend" || app.mode === "connect" || present(app.state, "the state").proposals.length > 0) {
-    return extendView(app, busy);
-  } else if (app.mode === "slope" || app.mode === "lift" || app.mode === null) {
-    return drawingContent(app);
-  } else {
-    throw new Error("unreachable: a mode has its content or none");
+  switch (app.mode) {
+    case "ski": {
+      return skiView(app);
+    }
+    case "nodes": {
+      return nodesView(app, busy);
+    }
+    case "route": {
+      return routeView(app, busy);
+    }
+    case "extend":
+    case "connect": {
+      // Proposals are open only while their tool is: leaving it discards them.
+      return lassoContent(
+        app,
+        LASSO_VIEW[app.mode],
+        offeredProposals(present(app.state, "the state"), app.building),
+        busy,
+      );
+    }
+    case "slope":
+    case "lift":
+    case null: {
+      return drawingContent(app);
+    }
+    default: {
+      throw unreachable(app.mode);
+    }
   }
 };
 

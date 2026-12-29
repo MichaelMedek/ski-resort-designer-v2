@@ -240,6 +240,15 @@ def loaded_session(*, rules_text: str, areas: list[dict[str, Json]], win: DemWin
     return s
 
 
+def pair_session(*, rules_text: str) -> Session:
+    """The two neighbouring fixture resorts, Lermoos and Biberwier, loaded on the terrain round both."""
+    return loaded_session(
+        rules_text=rules_text,
+        areas=[load_area(name="lermoos"), load_area(name="biberwier")],
+        win=load_window(name="pair"),
+    )
+
+
 @pytest.fixture
 def hochzeiger(rules_text: str) -> Session:
     return loaded_session(

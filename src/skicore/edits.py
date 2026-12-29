@@ -10,8 +10,8 @@ from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import CapacityRange, capacity_range
-from skicore.constants import CHAIR_SEATS, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
+from skicore.capacity import CapacityRange, capacity_range, checked_persons
+from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
 from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
@@ -51,7 +51,7 @@ from skicore.terrain import DemWindow, elevation, gradient_at
 SKETCH_MIN_POINTS: Final = 2  # a sketch needs two distinct points
 SOLE_SEGMENT_NODES: Final = 2  # a slope of one segment has its two end nodes only
 Named = TypeVar("Named", Slope, Lift)  # an object that carries a name
-Kept = TypeVar("Kept")  # a lift's value an edit sets or keeps: its capacity, its seats or its riding down
+Kept = TypeVar("Kept")  # a lift's value an edit sets or keeps: its capacity, its persons per carrier or its riding down
 
 
 @dataclass(frozen=True, eq=False)
@@ -611,7 +611,7 @@ def _new_lift(
         bottom=bottom,
         top=top,
         capacity=None,
-        seats=None,
+        persons=None,
         rides_down=False,  # a placed lift rides up only until Edit sets it to ride down (owner rule)
     )
     return Done(value=EditResult(model=bld.done(), new_id=lid, detached=()))
@@ -661,13 +661,13 @@ def _reestimated(*, old: Lift, new: Lift, before: Mapping[str, Node], after: Map
 
 
 def _retyped(*, lift: Lift, lift_type: LiftType) -> Lift:
-    """A lift as another type: its published or set seats and its riding down hold until its type changes.
+    """A lift as another type: its published or set persons and its riding down hold until its type changes.
 
     Then the new type's carrier size applies and it rides up only; retyped to its own type, it keeps them.
     """
     retyped = lift_type != lift.lift_type
     if retyped:
-        return replace(lift, lift_type=lift_type, seats=None, rides_down=False)
+        return replace(lift, lift_type=lift_type, persons=None, rides_down=False)
     elif not retyped:
         return lift
     else:
@@ -761,16 +761,17 @@ class PropertyEdit:
     name: str | None
     difficulty: RunClass | None  # a slope's
     capacity: float | None  # a lift's, persons per hour
-    seats: int | None  # a chairlift's, persons per chair
+    persons: int | None  # a chairlift's seats per chair or a surface lift's persons per hanger
     rides_down: bool | None  # a lift's
 
 
 def edit(*, model: Model, object_id: str, props: PropertyEdit) -> Done[Model] | Refusal:
-    """Set an object's name, and a slope's difficulty or a lift's capacity, seats and whether it rides down.
+    """Set an object's name, and a slope's difficulty or a lift's capacity, persons per carrier and riding down.
 
     A circulating lift's capacity is a whole number of capacity steps within its type's range and an aerial tram has
     none to set; anything else is refused, the only refusals. Any lift of any type may be set to ride down or not. A
-    chairlift's seats are one of the chair sizes, as Edit offers them. A set value holds as the model states.
+    chairlift's seats and a surface lift's persons per hanger are one of their type's carrier sizes, as Edit offers
+    them. A set value holds as the model states.
     """
     b = Builder.of(model=model)
     _known_object(model=model, object_id=object_id)
@@ -791,9 +792,9 @@ def edit(*, model: Model, object_id: str, props: PropertyEdit) -> Done[Model] | 
 
 
 def _edited_slope(*, slope: Slope, props: PropertyEdit) -> Slope:
-    """A slope with the difficulty an edit sets; a capacity, seats or riding down are no slope's, a broken contract."""
-    if props.capacity is not None or props.seats is not None or props.rides_down is not None:
-        msg = "a slope has no capacity, seats or riding down to set"
+    """A slope with the difficulty an edit sets; capacity, persons or riding down are no slope's, a broken contract."""
+    if props.capacity is not None or props.persons is not None or props.rides_down is not None:
+        msg = "a slope has no capacity, persons per carrier or riding down to set"
         raise ContractError(msg)
     elif props.difficulty is None:
         return slope
@@ -804,18 +805,16 @@ def _edited_slope(*, slope: Slope, props: PropertyEdit) -> Slope:
 
 
 def _edited_lift(*, lift: Lift, props: PropertyEdit) -> Lift | Refusal:
-    """A lift with the capacity, seats and riding down an edit sets, or the refusal of one no lift of its type can hold.
+    """A lift with the capacity, persons and riding down an edit sets, or the refusal of one its type cannot hold.
 
-    Seats on another type than a chairlift, or of no chair size, are a broken contract: Edit offers none.
+    Persons of none of its type's carrier sizes, any on a gondola or an aerial tram, are a broken contract: Edit offers
+    none.
     """
-    capacity, seats, down = props.capacity, props.seats, props.rides_down
+    capacity, down = props.capacity, props.rides_down
+    persons = checked_persons(lift_type=lift.lift_type, persons=props.persons, where=f"edit of lift {lift.id}")
     refused = _capacity_refusal(lift_type=lift.lift_type, capacity=capacity)
-    seated = seats is None or (lift.lift_type == LiftType.CHAIRLIFT and seats in CHAIR_SEATS)
     if props.difficulty is not None:
         msg = "a lift has no difficulty to set"
-        raise ContractError(msg)
-    elif not seated:
-        msg = f"a {lift.lift_type} takes no {seats} seats; only a chairlift seats one of {CHAIR_SEATS}"
         raise ContractError(msg)
     elif isinstance(refused, Refusal):
         return refused
@@ -823,7 +822,7 @@ def _edited_lift(*, lift: Lift, props: PropertyEdit) -> Lift | Refusal:
         return replace(
             lift,
             capacity=_set_or_kept(value=capacity, current=lift.capacity),
-            seats=_set_or_kept(value=seats, current=lift.seats),
+            persons=_set_or_kept(value=persons, current=lift.persons),
             rides_down=_set_or_kept(value=down, current=lift.rides_down),
         )
     else:

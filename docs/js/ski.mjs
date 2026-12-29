@@ -7,6 +7,9 @@ import {
   DEGREES_PER_HALF_TURN,
   METRES_PER_DEGREE,
   RAD_PER_DEG,
+  distanceBetween,
+  metresBetween,
+  metresPerLonAt,
   nearestShare,
   pxPerMetreZ0,
   ramp,
@@ -14,7 +17,6 @@ import {
   segmentGap,
 } from "./state.mjs";
 import {
-  HANG_M,
   HOOD,
   LATTICE_DROP_M,
   LIFT_LOOK,
@@ -54,11 +56,11 @@ import { itemAt, memo, present, unreachable } from "./strict.mjs";
  * @typedef {{s: number, strand: number}} CarrierPlace
  */
 /**
- * A carrier: the 3D point its mesh stands on, the compass heading it travels in, how steeply its rope climbs along that heading over it, degrees, which its grip follows, its lift's type, which draws it as a chair, cabin or T-bar, the persons it seats and how far below the rope it hangs, m.
- * @typedef {{at: LonLatZ, heading: number, pitch: number, type: import("./planner.mjs").LiftType, seats: number, hang: number}} Carrier
+ * A carrier: the 3D point its mesh stands on, the compass heading it travels in, how steeply its rope climbs along that heading over it, degrees, which its grip follows, its lift's type, which with the persons it carries draws it as a chair of its seats, a cabin, a T-bar or a J-bar, and how far below the rope it hangs, m.
+ * @typedef {{at: LonLatZ, heading: number, pitch: number, type: import("./planner.mjs").LiftType, persons: number, hang: number}} Carrier
  */
 /**
- * A lift as the simulator rides it: the state's lift on the planner's densely sampled rope, with the persons each of its carriers seats, its line speed, the time between its carriers and the gauge it is drawn with, m.
+ * A lift as the simulator rides it: the state's lift on the planner's densely sampled rope, with the persons each of its carriers carries, its line speed, the time between its carriers and the gauge it is drawn with, m.
  * @typedef {Lift & import("./protocol.mjs").SkiRope & {gauge: number}} SkiLift
  */
 
@@ -93,25 +95,6 @@ const POLES = Object.freeze({
 // A quarter and a whole turn.
 export const QUARTER_TURN_DEG = DEGREES_PER_HALF_TURN / 2;
 const FULL_TURN_DEG = 2 * DEGREES_PER_HALF_TURN;
-
-/**
- * The east and north metres from one point to another, in the plane at the first.
- * @param {readonly number[]} from - [lon, lat, …]
- * @param {readonly number[]} to - [lon, lat, …]
- * @returns {[number, number]} east and north metres
- */
-export function metresBetween(from, to) {
-  const [lon0, lat0, lon1, lat1] = [itemAt(from, 0), itemAt(from, 1), itemAt(to, 0), itemAt(to, 1)];
-  return [(lon1 - lon0) * METRES_PER_DEGREE * Math.cos(lat0 * RAD_PER_DEG), (lat1 - lat0) * METRES_PER_DEGREE];
-}
-
-/**
- * The horizontal distance between two points.
- * @param {readonly number[]} from - [lon, lat, …]
- * @param {readonly number[]} to - [lon, lat, …]
- * @returns {number} metres
- */
-export const distanceBetween = (from, to) => Math.hypot(...metresBetween(from, to));
 
 /**
  * The shortest turn from one compass heading to another.
@@ -224,7 +207,7 @@ export const valueAt = (values, along, distance) => {
  * @returns {LonLatZ} the moved point
  */
 export const moved = ([lon, lat, z], { east, north, up }) => [
-  lon + east / (METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG)),
+  lon + east / metresPerLonAt(lat),
   lat + north / METRES_PER_DEGREE,
   z + up,
 ];
@@ -355,10 +338,16 @@ const towerOf = (lift, [lon, lat, foot, head], { s, hold }) => {
  */
 export const pylonsOf = (lift) => [
   ...lift.pylons.map(([lon, lat, foot, head], k) =>
-    towerOf(lift, [lon, lat, foot, head], { s: itemAt(lift.pylon_along, k), hold: itemAt(lift.pylon_holds, k) }),
+    towerOf(lift, [lon, lat, foot, head], {
+      s: itemAt(lift.pylon_along, k),
+      hold: itemAt(lift.pylon_holds, k),
+    }),
   ),
   ...lift.exit_towers.map((row, k) =>
-    towerOf(lift, row, { s: itemAt(lift.exit_along, k), hold: itemAt(lift.exit_holds, k) }),
+    towerOf(lift, row, {
+      s: itemAt(lift.exit_along, k),
+      hold: itemAt(lift.exit_holds, k),
+    }),
   ),
 ];
 
@@ -370,25 +359,11 @@ export const pylonsOf = (lift) => [
 const isHoodedType = (type) => lookup(LIFT_LOOK, type, "lift type").station === "housing";
 
 /**
- * How far a lift's carriers hang below its rope: a hooded lift's and a tram's its station height, so they swing round under the hood at boarding height and a tram's cabin docks on the snow of its hall, a surface lift's its mesh's.
+ * How far a lift's carriers hang below its rope, from their grip down to the point they are drawn from, as the planner hangs them: a chair and a gondola's cabin on their rod a little less far than their station holds the rope above its platform, so they swing round under the hood just above the snow, a tram's cabin as far above its hall's snow, and a hanger by its grip.
  * @param {SkiLift} lift - the lift
  * @returns {number} metres
  */
-export const hangOf = (lift) => {
-  const kind = lookup(LIFT_LOOK, lift.type, "lift type").station;
-  switch (kind) {
-    case "housing":
-    case "hall": {
-      return lift.station_height;
-    }
-    case "wheel": {
-      return HANG_M;
-    }
-    default: {
-      throw unreachable(kind);
-    }
-  }
-};
+export const hangOf = (lift) => lift.hang;
 
 /**
  * A lift's rope along its line: into a hood straight and level at its station's rope height, fixed to the station, from its front to the line's end, where its bull wheel turns it inside the hood, and on the planner's cable between the hoods' fronts; on the planner's cable all the way to a bull wheel or into a hall, whose saddles take its track ropes on.
@@ -822,7 +797,7 @@ const lineBox = (coords) =>
 const boxReaches = (coords, at, reach) => {
   const [west, south, east, north] = lineBox(coords);
   const lat = reach / METRES_PER_DEGREE;
-  const lon = lat / Math.cos(at[1] * RAD_PER_DEG);
+  const lon = reach / metresPerLonAt(at[1]);
   return at[0] >= west - lon && at[0] <= east + lon && at[1] >= south - lat && at[1] <= north + lat;
 };
 
@@ -1003,8 +978,7 @@ export const ribbonOf = (coords, width) => {
   const lats = coords.map(([, lat]) => lat);
   const north = Math.max(...lats);
   const dLat = half / METRES_PER_DEGREE;
-  const dLon =
-    half / (METRES_PER_DEGREE * Math.cos(Math.max(Math.abs(north), Math.abs(Math.min(...lats))) * RAD_PER_DEG));
+  const dLon = half / metresPerLonAt(Math.max(Math.abs(north), Math.abs(Math.min(...lats))));
   return {
     coords,
     half,
@@ -1198,35 +1172,39 @@ export const plinthTopOf = (pylon, snow) => {
 const dockedRope = (lift, rope) => ({ ...rope, pylon_along: lift.pylon_along });
 
 /**
- * A lift on its rope as the simulator rides it, drawn with its type's gauge, widened on a lift with towers until its type's widest carrier passes their columns clear; a chairlift's chairs seat one of the chair sizes the state names for it, anything else is a broken contract.
+ * A lift on its rope as the simulator rides it, drawn with its type's gauge, widened on a lift with towers until its type's widest carrier passes their columns clear; a chairlift's chairs and a surface lift's hangers carry one of the carrier sizes the state names for it, anything else is a broken contract.
  * @param {Lift} lift - the state's lift
  * @param {import("./protocol.mjs").SkiRope} rope - its rope
  * @returns {SkiLift} the lift
  */
-const seatedLift = (lift, rope) => {
-  const isSeated = lift.seat_sizes.length === 0 || lift.seat_sizes.includes(rope.seats);
+const sizedLift = (lift, rope) => {
+  const isSized = lift.person_sizes.length === 0 || lift.person_sizes.includes(rope.persons);
   const towered = lift.pylons.length > 0;
-  if (isSeated && towered) {
-    return { ...lift, ...dockedRope(lift, rope), gauge: towerGauge(lift.type, lift.stats.gauge) };
-  } else if (isSeated && !towered) {
+  if (isSized && towered) {
+    return {
+      ...lift,
+      ...dockedRope(lift, rope),
+      gauge: towerGauge(lift.type, lift.stats.gauge),
+    };
+  } else if (isSized && !towered) {
     return { ...lift, ...dockedRope(lift, rope), gauge: lift.stats.gauge };
-  } else if (!isSeated) {
+  } else if (!isSized) {
     throw new Error(
-      `the chairlift ${lift.id} seats ${String(rope.seats)}, no chair size of ${lift.seat_sizes.join(", ")}`,
+      `the ${lift.type} ${lift.id} carries ${String(rope.persons)} per carrier, no carrier size of ${lift.person_sizes.join(", ")}`,
     );
   } else {
-    throw new Error("unreachable: a lift seats its chairs or not, with towers or none");
+    throw new Error("unreachable: a lift carries one of its carrier sizes or not, with towers or none");
   }
 };
 
 /**
- * A lift on its rope as the simulator rides it, by seatedLift, whose hooded stations hold its ropes and carriers: a chairlift's or gondola's plan, which its platform and its hood are, must reach the 8-seat chair outside each rope and its clearance beyond, else the planner's plan breaks the contract.
+ * A lift on its rope as the simulator rides it, by sizedLift, whose hooded stations hold its ropes and carriers: a chairlift's or gondola's plan, which its platform and its hood are, must reach the 8-seat chair outside each rope and its clearance beyond, else the planner's plan breaks the contract.
  * @param {Lift} lift - the state's lift
  * @param {import("./protocol.mjs").SkiRope} rope - its rope
  * @returns {SkiLift} the lift
  */
 export const skiLift = (lift, rope) => {
-  const ridden = seatedLift(lift, rope);
+  const ridden = sizedLift(lift, rope);
   const isHooded = isHoodedType(ridden.type);
   const holds = ridden.plan.half >= housedHalf(ridden.gauge);
   if (!isHooded || holds) {
@@ -1247,7 +1225,7 @@ export const skiLift = (lift, rope) => {
  */
 export const laneOf = (lift) => ({
   line: [itemAt(lift.cable, 0), itemAt(lift.cable, -1)].map(([lon, lat]) => /** @type {const} */ ([lon, lat])),
-  half: lift.gauge / 2 + carrierHalf(lift.type, lift.seats) + lift.clearance,
+  half: lift.gauge / 2 + carrierHalf(lift.type, lift.persons) + lift.clearance,
 });
 
 /**
@@ -1285,14 +1263,23 @@ const motionOf = (lift) =>
       .map((knot, k) => {
         const start = itemAt(knots, k);
         const stretch = knot.s - start.s;
-        return { s0: start.s, length: stretch, time: (2 * stretch) / (start.v + knot.v), from: start.v, to: knot.v };
+        return {
+          s0: start.s,
+          length: stretch,
+          time: (2 * stretch) / (start.v + knot.v),
+          from: start.v,
+          to: knot.v,
+        };
       })
       .filter((piece) => piece.length > 0);
     const starts = pieces.reduce(
       (/** @type {number[]} */ times, piece) => [...times, itemAt(times, -1) + piece.time],
       [0],
     );
-    return { stages: pieces.map((piece, k) => ({ ...piece, t0: itemAt(starts, k) })), up: itemAt(starts, -1) };
+    return {
+      stages: pieces.map((piece, k) => ({ ...piece, t0: itemAt(starts, k) })),
+      up: itemAt(starts, -1),
+    };
   });
 
 /**
@@ -1486,7 +1473,7 @@ export const carrierAt = (lift, { s, strand }) => {
     heading: where.heading + ((1 - strand) / 2) * DEGREES_PER_HALF_TURN,
     pitch: strand * ropeClimbAt(lift, s),
     type: lift.type,
-    seats: lift.seats,
+    persons: lift.persons,
     hang: hangOf(lift),
   };
 };
@@ -1521,6 +1508,24 @@ export const stationsOf = (lift) =>
       pillar: lift.speed_change[0],
       speed: lift.speed,
     };
+  });
+
+/**
+ * A station's protected box in plan, where nothing else stands: its plan from its back behind the line's end to the farther of its front and the reach of its box along the line, as wide as its plan, its corners round it, lon and lat.
+ * @param {Pick<Station, "at" | "heading" | "plan" | "box">} station - the station
+ * @returns {[number, number][]} the corners
+ */
+export const stationBox = ({ at, heading, plan, box }) =>
+  [
+    [-plan.back, -plan.half],
+    [-plan.back, plan.half],
+    [Math.max(plan.front, box), plan.half],
+    [Math.max(plan.front, box), -plan.half],
+  ].map(([along, across]) => {
+    // Along the line is a quarter turn left of the right of its heading.
+    const ahead = sideways({ at, heading: heading - QUARTER_TURN_DEG }, Number(along), 0);
+    const [lon, lat] = sideways({ at: ahead, heading }, Number(across), 0);
+    return /** @type {[number, number]} */ ([lon, lat]);
   });
 
 /**
@@ -1725,41 +1730,45 @@ export const alightingOf = (ride) => riderAt(ride, ride.departs + upTime(ride.li
 export const headingOf = (way) => pointAt(way.coords, cumulative(way.coords), 0).heading;
 
 /**
- * A lift a guest may board near it: its way out of the station, the lift's own station and how far the guest is from it on the map, m.
- * @typedef {{way: SkiWay, at: LonLatZ, distance: number}} Boarding
+ * A lift a guest may board near it: its way out of the station, whether the design allows that ride, the lift's own station and how far the guest is from it on the map, m.
+ * @typedef {{way: SkiWay, allowed: boolean, at: LonLatZ, distance: number}} Boarding
  */
 
 // CHOICE controls: at most this many lifts to board are offered at once, one per number key 1 to 9.
 export const MOST_BOARDINGS = 9;
 
 /**
- * The lifts a guest at a point may board: every ride up or down out of a station node whose node or own station lies within the reach, each at its own lift's station, where its line starts, which may stand moved along its line clear of the node's other stations, closest to that station first, at most one per number key.
- * @param {Readonly<Record<string, {at: LonLatZ, ways: SkiWay[]}>>} nodes - the signs' nodes
+ * The lifts a guest at a point may board: every ride up or down the design allows out of a station node, and the ride down of every lift it rides up only out of its top, whose node or own station lies within the reach, each at its own lift's station, where its line starts, which may stand moved along its line clear of the node's other stations.
+ * @param {Readonly<Record<string, import("./protocol.mjs").SkiNode>>} nodes - the signs' nodes
  * @param {{at: LonLatZ, reach: number}} near - the guest and the planner's reach of a station, m
- * @returns {Boarding[]} the lifts, closest first
+ * @returns {Boarding[]} the lifts
  */
 export const boardingsNear = (nodes, { at, reach }) =>
-  Object.values(nodes)
-    .flatMap((node) => {
-      const toNode = distanceBetween(at, node.at);
-      return (
-        node.ways
-          .filter((way) => way.kind !== "slope")
-          .map((way) => {
-            // Regression: every lift of a shared node showed the distance to the node, not to its own moved station.
-            const station = itemAt(way.coords, 0);
-            return { way, at: station, distance: distanceBetween(at, station) };
-          })
-          // A guest at a station moved along its line beyond the reach of the shared node still stands at its station.
-          .filter(({ distance }) => Math.min(toNode, distance) <= reach)
-      );
-    })
-    .toSorted((first, second) => first.distance - second.distance)
-    .slice(0, MOST_BOARDINGS);
+  Object.values(nodes).flatMap((node) => {
+    const toNode = distanceBetween(at, node.at);
+    return (
+      [
+        ...node.ways.filter((way) => way.kind !== "slope").map((way) => ({ way, allowed: true })),
+        ...node.against.map((way) => ({ way, allowed: false })),
+      ]
+        .map(({ way, allowed }) => {
+          // Regression: every lift of a shared node showed the distance to the node, not to its own moved station.
+          const station = itemAt(way.coords, 0);
+          return {
+            way,
+            allowed,
+            at: station,
+            distance: distanceBetween(at, station),
+          };
+        })
+        // A guest at a station moved along its line beyond the reach of the shared node still stands at its station.
+        .filter(({ distance }) => Math.min(toNode, distance) <= reach)
+    );
+  });
 
 /**
- * A tunnel a guest near one of its portals may pass through: the tunnel, the portal the guest stands at, 0 the entry and 1 the exit, that portal and how far the guest is from it on the map, m.
- * @typedef {{tunnel: SkiTunnel, from: number, at: LonLatZ, distance: number}} Passage
+ * A tunnel a guest near one of its portals may pass through, which the design always allows: the tunnel, the portal the guest stands at, 0 the entry and 1 the exit, that portal and how far the guest is from it on the map, m.
+ * @typedef {{tunnel: SkiTunnel, from: number, allowed: true, at: LonLatZ, distance: number}} Passage
  */
 /**
  * What one numbered button offers a guest: a lift to board or a tunnel to pass through.
@@ -1767,22 +1776,39 @@ export const boardingsNear = (nodes, { at, reach }) =>
  */
 
 /**
- * Everything a guest at a point may board or pass through, as a lift is boarded: every lift by boardingsNear and every tunnel whose portal lies within the reach, closest first, at most one per number key.
+ * Offers closest first.
+ * @param {readonly Offer[]} offers - the offers
+ * @returns {Offer[]} the same offers, closest first
+ */
+const closestFirst = (offers) => offers.toSorted((first, second) => first.distance - second.distance);
+
+/**
+ * Everything a guest at a point may board or pass through, as a lift is boarded, at most one per number key: first what the design allows, every lift by boardingsNear and every tunnel whose portal lies within the reach, then the rides down of the lifts it rides up only, each group closest first.
  * @param {Pick<import("./protocol.mjs").SkiSigns, "nodes" | "tunnels" | "board_m">} signs - the signs' nodes, tunnels and the planner's reach of a station, m
  * @param {LonLatZ} at - the guest
- * @returns {Offer[]} the offers, closest first
+ * @returns {Offer[]} the offers in the order of their numbers
  */
-export const offersNear = (signs, at) =>
-  [
+export const offersNear = (signs, at) => {
+  /** @type {Offer[]} */
+  const near = [
     ...boardingsNear(signs.nodes, { at, reach: signs.board_m }),
     ...signs.tunnels
       .flatMap((tunnel) =>
-        tunnel.portals.map((portal, from) => ({ tunnel, from, at: portal, distance: distanceBetween(at, portal) })),
+        tunnel.portals.map((portal, from) => ({
+          tunnel,
+          from,
+          allowed: /** @type {const} */ (true),
+          at: portal,
+          distance: distanceBetween(at, portal),
+        })),
       )
       .filter(({ distance }) => distance <= signs.board_m),
-  ]
-    .toSorted((first, second) => first.distance - second.distance)
-    .slice(0, MOST_BOARDINGS);
+  ];
+  return [
+    ...closestFirst(near.filter((offer) => offer.allowed)),
+    ...closestFirst(near.filter((offer) => !offer.allowed)),
+  ].slice(0, MOST_BOARDINGS);
+};
 
 /**
  * Where a guest passing through a tunnel comes out: on the other portal, facing out of it along the run.
@@ -1791,7 +1817,10 @@ export const offersNear = (signs, at) =>
  */
 export const passedThrough = ({ tunnel, from }) => {
   const out = 1 - from;
-  return { at: itemAt(tunnel.portals, out), heading: itemAt(tunnel.headings, out) };
+  return {
+    at: itemAt(tunnel.portals, out),
+    heading: itemAt(tunnel.headings, out),
+  };
 };
 
 // The half width of the widest run of each list of slope ways measured so far, m.
@@ -1881,6 +1910,27 @@ const brakeOf = (asked) => {
 };
 
 /**
+ * How fast a guest's speed along its way changes: gravity along the way's climb, the snow's friction where the snow carries it, the air's drag, tucked while forward is held, and its brake.
+ * @param {number} velocity - its speed, m/s
+ * @param {{asked: Asked, glide: import("./protocol.mjs").SkiGlide, sin: number, cos: number}} way - the controls, the planner's glide constants, the sine of the way's climb and its cosine, with which the snow carries the guest, none in the air
+ * @returns {number} m/s²
+ */
+const accelOf = (velocity, { asked, glide, sin, cos }) =>
+  // The head's drag decay β per metre is β v² / 2 per second.
+  -glide.gravity * (sin + glide.friction * cos) - (dragOf(asked, glide) * velocity * velocity) / 2 - brakeOf(asked);
+
+/**
+ * A guest after some time in steps short enough that a fast one follows the snow, unchanged where no time passes.
+ * @param {Skiing} start - the guest now
+ * @param {{dt: number, once: (now: Skiing, dt: number) => Skiing}} time - the seconds and one short step of them
+ * @returns {Skiing} the guest after the time
+ */
+const inSteps = (start, { dt, once }) => {
+  const steps = Math.ceil(dt / SKIING.stepS);
+  return Array.from({ length: steps }).reduce((/** @type {Skiing} */ now) => once(now, dt / steps), start);
+};
+
+/**
  * A skiing guest gliding one short step along its turned heading over snow drawn ahead of and behind it: gravity, the snow's friction, the air's drag, tucked while forward is held, and its brake change its speed along that heading; it stops where it is where the snow it would reach is not drawn.
  * @param {{at: LonLatZ, velocity: number}} skiing - where the guest is and its speed
  * @param {{asked: Asked, dt: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number, turned: number, rise: number}} step - the controls, the simulated seconds, the planner's glide constants, the snow's height as drawn, -Infinity where none is, the turned heading and the snow's rise along it, m per m
@@ -1888,10 +1938,7 @@ const brakeOf = (asked) => {
  */
 const glideOnce = ({ at, velocity }, { asked, dt, glide, snow, turned, rise }) => {
   const [cos, sin] = [1 / Math.hypot(1, rise), rise / Math.hypot(1, rise)];
-  // The head's drag decay β per metre is β v² / 2 per second.
-  const drag = (dragOf(asked, glide) * velocity * velocity) / 2;
-  const accel = -glide.gravity * (sin + glide.friction * cos) - drag - brakeOf(asked);
-  const speed = Math.max(velocity + accel * dt, 0);
+  const speed = Math.max(velocity + accelOf(velocity, { asked, glide, sin, cos }) * dt, 0);
   const next = sideways({ at, heading: turned - QUARTER_TURN_DEG }, speed * cos * dt, 0);
   const z = snow(next);
   const isOnSnow = z > -Infinity;
@@ -1944,14 +1991,16 @@ const skiOnce = ({ at, heading, velocity }, { asked, dt, glide, snow }) => {
  * @returns {Skiing} the guest after the time
  */
 export const skiOn = (skiing, { asked, dt, glide, snow }) => {
-  const steps = Math.ceil(dt / SKIING.stepS);
-  const passes = steps > 0;
+  const passes = dt > 0;
   if (passes) {
     // Any number of new presses is one push, none is no push.
     const kicked = Math.min(asked.kicks, 1) * glide.push;
-    return Array.from({ length: steps }).reduce(
-      (/** @type {Skiing} */ now) => skiOnce(now, { asked, dt: dt / steps, glide, snow }),
+    return inSteps(
       { ...skiing, velocity: Math.max(skiing.velocity, kicked) },
+      {
+        dt,
+        once: (now, step) => skiOnce(now, { asked, dt: step, glide, snow }),
+      },
     );
   } else if (!passes) {
     return skiing;
@@ -1959,6 +2008,130 @@ export const skiOn = (skiing, { asked, dt, glide, snow }) => {
     throw unreachable(passes);
   }
 };
+
+// What no control asks, as of a guest on a ride or falling through the air: it neither steers, tucks nor brakes.
+/** @type {Asked} */
+export const UNASKED = Object.freeze({
+  steer: 0,
+  forward: false,
+  brake: false,
+  kicks: 0,
+});
+
+/**
+ * One short step straight up or down through the air, as along a vertical way with no snow to carry the guest: gravity and the upright air's drag change its speed along the way, which comes to rest rather than turns, and how far it moves along it.
+ * @param {number} velocity - its speed along the way, m/s
+ * @param {{glide: import("./protocol.mjs").SkiGlide, dt: number, up: -1 | 1}} way - the planner's glide constants, the seconds and whether the way leads up (1) or down (-1)
+ * @returns {{speed: number, along: number}} its speed after the step, m/s, and how far it moved along the way, m
+ */
+const vertically = (velocity, { glide, dt, up }) => {
+  const speed = Math.max(velocity + accelOf(velocity, { asked: UNASKED, glide, sin: up, cos: 0 }) * dt, 0);
+  return { speed, along: ((velocity + speed) / 2) * dt };
+};
+
+/**
+ * One short step of a guest falling straight down, vertically down: it lands at rest on the snow it reaches and hangs where no snow is drawn under it.
+ * @param {Skiing} falling - where the guest is, its heading and its speed down
+ * @param {{dt: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} step - the simulated seconds, the planner's glide constants and the snow's height as drawn, -Infinity where none is
+ * @returns {Skiing} the guest after the step
+ */
+const fallOnce = ({ at, heading, velocity }, { dt, glide, snow }) => {
+  const ground = snow(at);
+  const { speed, along } = vertically(velocity, { glide, dt, up: -1 });
+  const z = at[2] - along;
+  if (ground === -Infinity) {
+    return { at, heading, velocity: 0 };
+  } else if (z <= ground) {
+    return { at: [at[0], at[1], ground], heading, velocity: 0 };
+  } else if (z > ground) {
+    return { at: [at[0], at[1], z], heading, velocity: speed };
+  } else {
+    throw new Error("unreachable: snow is drawn under the guest and it reaches it or not");
+  }
+};
+
+/**
+ * A guest falling straight down after some simulated time, landing at rest on the snow as drawn under it.
+ * @param {Skiing} falling - where the guest is, its heading and its speed down
+ * @param {{dt: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} time - the simulated seconds, the planner's glide constants and the snow's height as drawn, -Infinity where none is
+ * @returns {Skiing} the guest after the time
+ */
+export const fallOn = (falling, { dt, glide, snow }) =>
+  inSteps(falling, {
+    dt,
+    once: (now, step) => fallOnce(now, { dt: step, glide, snow }),
+  });
+
+// CHOICE controls, after the free cameras of games: a flight moves at this speed while forward or backward is held, m/s, and turns at the standing skier's rate.
+export const FLY_M_S = 30;
+
+/**
+ * The speed straight up that carries a guest lifting off into a flight to rest a height above where it lifts off, against gravity and the upright air's drag, the fall mirrored: from dv/dt = -g - β v² / 2 the height is ln(1 + β v² / 2g) / β.
+ * @param {number} height - the height to rise, m
+ * @param {import("./protocol.mjs").SkiGlide} glide - the planner's glide constants
+ * @returns {number} m/s
+ */
+export const liftOffSpeed = (height, glide) =>
+  Math.sqrt(((2 * glide.gravity) / glide.drag) * Math.expm1(glide.drag * height));
+
+/**
+ * Which way two opposite held controls ask, left and right or backward and forward: the one way (1) or the other (-1) where one alone is held, neither (0) where both or none are.
+ * @param {{less: boolean, more: boolean}} held - whether the control of each way, less and more, is held
+ * @returns {-1 | 0 | 1} the way
+ */
+export const twoWay = ({ less, more }) => {
+  if (more && !less) {
+    return 1;
+  } else if (less && !more) {
+    return -1;
+  } else if (less === more) {
+    return 0;
+  } else {
+    throw new Error("unreachable: one of two opposite controls is held alone, both or neither");
+  }
+};
+
+/**
+ * One short step of a flight: its lift-off carries it on straight up, slowed by gravity and the upright air's drag as a fall is sped up by them, to rest, and the controls turn its heading at the standing skier's rate and fly it forward or back along it at the flight speed, climbing at the climb; it never sinks below the snow drawn under it and stops where no snow is drawn there.
+ * @param {Skiing} flying - where the flight is, its heading and the speed straight up its lift-off still carries it at, none once at rest
+ * @param {{asked: Asked, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} step - the controls, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
+ * @returns {Skiing} the flight after the step
+ */
+const flyOnce = ({ at, heading, velocity }, { asked, glide, dt, climb, snow }) => {
+  const turned = heading + asked.steer * SKIING.stepDegS * dt;
+  const ahead = twoWay({ less: asked.brake, more: asked.forward }) * FLY_M_S * dt;
+  const lift = vertically(velocity, { glide, dt, up: 1 });
+  const next = sideways(
+    { at, heading: turned - QUARTER_TURN_DEG },
+    ahead * Math.cos(climb * RAD_PER_DEG),
+    ahead * Math.sin(climb * RAD_PER_DEG) + lift.along,
+  );
+  const ground = snow(next);
+  const isOverSnow = ground > -Infinity;
+  if (isOverSnow) {
+    return {
+      at: [next[0], next[1], Math.max(next[2], ground)],
+      heading: turned,
+      velocity: lift.speed,
+    };
+  } else if (!isOverSnow) {
+    return { at, heading: turned, velocity: 0 };
+  } else {
+    throw unreachable(isOverSnow);
+  }
+};
+
+/**
+ * A flight after some seconds, its lift-off carrying it up to rest and the controls turning it and flying it forward or back at the climb, only above the snow as drawn.
+ * @param {Skiing} flying - where the flight is, its heading and the speed straight up its lift-off still carries it at, none once at rest
+ * @param {{asked: Asked, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} time - the controls, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
+ * @returns {Skiing} the flight after the time
+ */
+export const flyOn = (flying, { asked, glide, dt, climb, snow }) =>
+  inSteps(flying, {
+    dt,
+    once: (now, step) => flyOnce(now, { asked, glide, dt: step, climb, snow }),
+  });
 
 /**
  * How steeply the snow climbs along a heading at a point, degrees, negative downhill.

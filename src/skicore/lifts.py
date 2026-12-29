@@ -2,7 +2,7 @@
 """Lift build: orientation, minimum length, terrain profile, the pylon layout, the 3D cable.
 
 It also gives the ride time and the typical/extreme notes. The origin decides only what counts as acceptable; capacity
-is estimated elsewhere.
+is the lift's published or set one, else its type's, and never comes from the network.
 """
 
 from dataclasses import dataclass, replace

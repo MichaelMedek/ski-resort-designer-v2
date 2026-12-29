@@ -162,7 +162,7 @@ def test_a_renamed_object_never_names_a_new_one(hochzeiger: Session) -> None:
             "name": "Zauberalmbahn",
             "difficulty": None,
             "capacity": None,
-            "seats": None,
+            "persons": None,
             "rides_down": False,
         },
         buf=None,
@@ -251,7 +251,7 @@ def test_a_generated_name_never_takes_a_name_the_user_set(hochzeiger: Session) -
             "name": name,
             "difficulty": None,
             "capacity": None,
-            "seats": None,
+            "persons": None,
             "rides_down": False,
         }
         assert "state" in call(session=hochzeiger, method="edit", args=args, buf=None)
@@ -376,7 +376,7 @@ def test_the_background_naming_renames_every_placeholder_and_a_user_rename_wins(
         "name": "Meine Bahn",
         "difficulty": None,
         "capacity": None,
-        "seats": None,
+        "persons": None,
         "rides_down": False,
     }
     assert "state" in call(session=s, method="edit", args=args, buf=None)  # renamed before the names arrive
@@ -446,7 +446,7 @@ def test_a_user_name_shaped_like_a_placeholder_is_never_replaced(rules_text: str
         "name": shaped,
         "difficulty": None,
         "capacity": None,
-        "seats": None,
+        "persons": None,
         "rides_down": False,
     }
     assert "state" in call(session=s, method="edit", args=args, buf=None)
@@ -470,7 +470,7 @@ def test_a_value_edit_without_a_typed_name_keeps_the_name_the_naming_gave_meanwh
         "name": None,
         "difficulty": None,
         "capacity": 1500,
-        "seats": None,
+        "persons": None,
         "rides_down": False,
     }
     assert "state" in call(session=s, method="edit", args=args, buf=None)

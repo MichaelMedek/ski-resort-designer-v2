@@ -1,11 +1,12 @@
 /*
-The images of the README and the user guide, taken from the running app with real mouse input on the local data build (HF files from data/hf/, DEM ranges from the cached alps_dem.tif, live OpenTopoMap tiles).
-They tell one story in the same resorts: the guide's steps in Ischgl, the two extensions (the Fimbatal from Ischgl to the Fuorcla Tasna, Flumserberg onto the Spitzmeilen plateau), the three must-join connections and the Zugspitze to Ehrwald, which rock walls part, then the crash screen.
+The images of the README and the user guide, taken from the running app with real mouse and keyboard input on the local data build (HF files from data/hf/, DEM ranges from the cached alps_dem.tif, live OpenTopoMap tiles).
+They tell one story in the same resorts: the guide's interface in Ischgl and its building steps in the empty Fimbatal beside it, the guest's views of 🏂 Ski at the Seebenalp in Flumserberg, the two extensions (the Fimbatal from Ischgl to the Fuorcla Tasna, skied once accepted, and Flumserberg onto the Spitzmeilen plateau), the three must-join connections and the Zugspitze to Ehrwald, which rock walls part, then the crash screen.
 For each extension and connection it prints the resorts, the lifts and slopes built and the seconds from the lasso's closing double-click to the proposals: the facts the captions state.
 Usage: node screenshots.mjs (from tests/web)
 */
 import { LOCAL_HF, TILE_PATTERN, installRoutes } from "./e2e/routes.mjs";
 import {
+  acceptEach,
   act,
   actWithin,
   appState,
@@ -14,7 +15,9 @@ import {
   loadTerrainOver,
   localRow,
   project,
+  sceneCount,
   waitCameraRest,
+  waitScenes,
 } from "./e2e/helpers.mjs";
 import { mkdirSync, readFileSync } from "node:fs";
 import { chromium } from "@playwright/test";
@@ -22,6 +25,7 @@ import connectCases from "../../scripts/connect_cases.json" with { type: "json" 
 import process from "node:process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { itemAt, present } from "../../docs/js/strict.mjs";
+import { distanceBetween } from "../../docs/js/state.mjs";
 import { withServer } from "./lifecycle.mjs";
 import { terrainEdges } from "../../docs/js/eurodem.mjs";
 
@@ -46,6 +50,9 @@ import { terrainEdges } from "../../docs/js/eurodem.mjs";
  * @property {Step} beforeTerrain - the step after the resorts load, before the terrain over the lasso loads
  * @property {Step} beforeClose - the step with the lasso drawn up to its last vertex, before the closing double-click
  * @property {Step} afterAccept - the step after every proposal is accepted and both images are taken
+ */
+/**
+ * @typedef {{ turnPx: number, raisePx: number, wheelPx: number }} SkiLook how a guest's view is set by real input: a sideways drag that turns it round the guest, left for a negative one, a downward drag that raises it to look down onto the guest, up for a negative one, and a wheel that moves it farther away, nearer for a negative one, each in pixels
  */
 
 const PORT = "8128";
@@ -78,32 +85,37 @@ const CLOSE_PITCH = 55;
 const CLOSE_PADDING = { top: 220, bottom: 160, left: 520, right: 560 };
 // Selection tries points along a line from its middle outwards, in tenths of its length.
 const SELECT_FRACTIONS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8];
-// A sketch of four points down the open flank below the Gampen, west into the Fimbatal.
+/*
+The guide builds in the empty Fimbatal south of Ischgl's slopes, where nothing else stands, so what it builds is all there is to see.
+A sketch of four points down the open east flank below the Pass dals Gips, west to the Heidelberger Hütte on the valley floor, and the chairlift back up beside it; their views look east-south-east up the flank, which faces them, far from Ischgl's lifts.
+*/
+const FIMBATAL_BEARING = 100;
 /** @type {LonLat[]} */
 const SKETCH = [
-  [10.296, 46.95],
-  [10.292, 46.951],
-  [10.288, 46.9525],
-  [10.283, 46.954],
+  [10.279, 46.906],
+  [10.275, 46.9075],
+  [10.27, 46.9088],
+  [10.2645, 46.91],
 ];
-// A sketch along the gentle floor of the Paznaun above Ischgl: the run a skier has to push along.
-// Seen from the north, so the valley's south flank does not hide it.
+// A sketch along the nearly level floor of the Fimbatal north of the Heidelberger Hütte: the run a skier has to push along.
+// Seen from the north up the valley to the hut, so the Piz Val Grondabahn on the east flank stays behind the camera.
 const PUSH_SKETCH = {
   points: /** @type {LonLat[]} */ ([
-    [10.276, 47.002],
-    [10.286, 47.008],
+    [10.26, 46.918],
+    [10.2585, 46.924],
+    [10.257, 46.93],
   ]),
-  bearing: 160,
+  bearing: -160,
 };
 const PUSH_WARNING = "Needs pushing";
-// A sketch across the steep south-east flank just below the Piz Ot above Samnaun: a sidehill a piste cuts deep into.
-// The guide's view looks up the flank, which faces it.
+// A sketch across the steep west flank of the Fimbatal below the Bidnerscharte: a sidehill a piste cuts deep into.
+// The view looks west at the flank, which faces it.
 const EARTHWORK_SKETCH = {
   points: /** @type {LonLat[]} */ ([
-    [10.3529, 46.953],
-    [10.3482, 46.9487],
+    [10.247, 46.938],
+    [10.253, 46.944],
   ]),
-  bearing: GUIDE_BEARING,
+  bearing: -80,
 };
 const EARTHWORK_WARNING = "Heavy earthwork";
 const SLOPE_HEADING = "⛷️ Slope";
@@ -121,6 +133,41 @@ const EDGE_VIEW_OFFSET_DEG = 0.012;
 const ROUTE_PADDING = { top: 120, bottom: 120, left: 460, right: 480 };
 const ROUTE_PITCH = 45;
 const AREA_SHARD_LENGTH = 2;
+/*
+The Seebenalp in Flumserberg, where the Seeben chairlift comes down to two lakes in the forest.
+The guest's views start on the Seebenpiste right beside the chairlift's line, facing down to the lakes, and at the chairlift's bottom station.
+*/
+const FLUMS = "Flumserberg";
+const SEEBEN = "Seeben";
+/** @type {LonLat} */
+const SEEBENPISTE = [9.25348, 47.07733];
+// A view's start node lies this near its ground point, m.
+const START_NEAR_M = 10;
+// A start clicks its node seen from straight above at this zoom.
+const START_ZOOM = 15;
+// A drag on the map moves in this many steps, so the app reads it as one gesture.
+const DRAG_STEPS = 20;
+/*
+The guest's views, set by real drags at a third of a degree per pixel and by the wheel; within one entry each view starts from the one before.
+The start looks down the Seebenpiste a little to the left, so the chairlift's line runs down beside the lakes; the flight turns round from over the lakes to look back over the Seebenalp from far behind.
+At the bottom station the view turns round to the guest's face, the hood and its chairs behind it; the ride keeps looking back at the guest, down the line to the station and the lakes.
+The design in the Fimbatal is seen from behind and above the guest at the top of its new lift, down its slopes.
+*/
+const SKI_LOOK = Object.freeze({
+  hero: { turnPx: -40, raisePx: 10, wheelPx: 50 },
+  flying: { turnPx: 600, raisePx: 70, wheelPx: 400 },
+  boarding: { turnPx: -600, raisePx: 40, wheelPx: 350 },
+  riding: { turnPx: 60, raisePx: 40, wheelPx: 300 },
+  design: { turnPx: 100, raisePx: 40, wheelPx: 700 },
+});
+// A flight climbs, looking up by this drag, px, for this long, ms; the space bar's two presses that start it lie this far apart, ms.
+const CLIMB_PX = -60;
+const CLIMB_MS = 5000;
+const FLAP_MS = 80;
+// A ride is pictured this long after its chair has left the station, ms.
+const RIDE_MS = 45_000;
+// The middle of the free map area, where a drag on the guest's view starts.
+const MAP_MIDDLE = { x: (SIDEBAR_PX + VIEW.width - PANEL_PX) / HALF, y: VIEW.height / HALF };
 mkdirSync(OUT, { recursive: true });
 
 /**
@@ -215,7 +262,7 @@ const failOnCrash = async (page) => {
 };
 
 /**
- * Wait until the map rests with every tile drawn and no request is in flight, then let the last tiles fade in.
+ * Wait until the map rests with every tile drawn, no request is in flight and no build is left in the planner's queue, then let the last tiles fade in.
  * @param {Page} page - the app page
  */
 const settle = async (page) => {
@@ -228,9 +275,24 @@ const settle = async (page) => {
         const { harnessApp } =
           /** @type {typeof globalThis & HarnessGlobals} */
           (globalThis);
+        const { map } = harnessApp.view;
+        const isSkiing = harnessApp.mode === "ski";
+        // The 🏂 Ski scene sets its own sources anew every frame, so the map never counts as loaded there: its tiles do.
+        let isDrawn = map.loaded();
+        if (isSkiing) {
+          isDrawn = map.areTilesLoaded();
+        } else if (!isSkiing) {
+          // The design map: every source loaded.
+        } else {
+          throw new Error("unreachable: the app skis or not");
+        }
         return (
           crash.hidden === false ||
-          (!harnessApp.busy && !harnessApp.drawing && harnessApp.view.map.loaded() && !harnessApp.view.map.isMoving())
+          (!harnessApp.busy &&
+            harnessApp.drawing === 0 &&
+            harnessApp.building.length === 0 &&
+            isDrawn &&
+            !map.isMoving())
         );
       } else {
         throw new Error("unreachable: the crash screen is an element or not");
@@ -429,7 +491,7 @@ const isOnScreen = (point) =>
  */
 const visibleSlopes = async (page) => {
   const { slopes } = await appState(page);
-  const centre = { x: (SIDEBAR_PX + VIEW.width - PANEL_PX) / HALF, y: VIEW.height / HALF };
+  const centre = MAP_MIDDLE;
   const candidates = await Promise.all(
     slopes
       .filter((slope) => slope.stats.length > MIN_SLOPE_M)
@@ -477,6 +539,9 @@ const sketchSlope = async (page, sketch, picture) => {
   }
   if (picture !== null) {
     await picture.look();
+    // The mouse heads for the last point, the straight line from the last point clicked running after it.
+    const towards = await screenOf(page, itemAt(sketch, -1));
+    await page.mouse.move(towards.x, towards.y, { steps: DRAG_STEPS });
     await shot(page, picture.name);
     await topDown(page, sketch);
   } else if (picture === null) {
@@ -513,21 +578,28 @@ const warningSketch = async (page, { points, bearing }, { warning, picture }) =>
 };
 
 /**
- * Sketch a slope down the Gampen flank and show the finished slope, then the sketches whose slopes carry a warning.
+ * Sketch a slope down the Fimbatal's east flank and show the finished slope.
  * @param {Page} page - the app page
- * @returns {Promise<PlannerSlope>} the sketched slope down the Gampen flank
+ * @returns {Promise<PlannerSlope>} the sketched slope
  */
 const slopeSteps = async (page) => {
   const made = await sketchSlope(page, SKETCH, {
     name: "slope-sketch.jpg",
-    look: closeLook(page, SKETCH, GUIDE_BEARING),
+    look: closeLook(page, SKETCH, FIMBATAL_BEARING),
   });
-  await select(page, made, made.coords, closeLook(page, groundOf(made.coords), GUIDE_BEARING));
+  await select(page, made, made.coords, closeLook(page, groundOf(made.coords), FIMBATAL_BEARING));
   await shot(page, "slope-finished.jpg");
   await press(page, "✖️ Close");
+  return made;
+};
+
+/**
+ * The sketches whose slopes carry a warning, each picture showing one.
+ * @param {Page} page - the app page
+ */
+const warningSteps = async (page) => {
   await warningSketch(page, PUSH_SKETCH, { warning: PUSH_WARNING, picture: "slope-needs-pushing.jpg" });
   await warningSketch(page, EARTHWORK_SKETCH, { warning: EARTHWORK_WARNING, picture: "slope-earthwork.jpg" });
-  return made;
 };
 
 /**
@@ -536,7 +608,7 @@ const slopeSteps = async (page) => {
  * @param {PlannerSlope} along - the sketched slope the lift serves
  */
 const liftSteps = async (page, along) => {
-  const look = closeLook(page, groundOf(along.coords), GUIDE_BEARING);
+  const look = closeLook(page, groundOf(along.coords), FIMBATAL_BEARING);
   const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
   /** @type {LonLat[]} */
   const stations = [alongLine(along.coords, 1), alongLine(along.coords, 0)];
@@ -544,6 +616,9 @@ const liftSteps = async (page, along) => {
   await act(page, async () => page.getByRole("button", { name: "Chairlift" }).click());
   await clickGround(page, itemAt(stations, 0));
   await look();
+  // The mouse heads for the top station, the straight line of the lift to be running after it.
+  const towards = await screenOf(page, itemAt(stations, 1));
+  await page.mouse.move(towards.x, towards.y, { steps: DRAG_STEPS });
   await shot(page, "lift-place.jpg");
   await topDown(page, stations);
   await clickGround(page, itemAt(stations, 1));
@@ -569,11 +644,11 @@ const liftSteps = async (page, along) => {
 };
 
 /**
- * The guide's steps in Ischgl: loading, search, the interface, slope and lift building, their details and the node editor.
+ * The guide's steps: loading, search, the interface and a real slope's details in Ischgl, then the warning sketches, slope and lift building, their details and the node editor in the empty Fimbatal beside it.
  * @param {Browser} browser - the browser
  */
 const guide = async (browser) => {
-  process.stdout.write("guide: Ischgl\n");
+  process.stdout.write("guide: Ischgl and the Fimbatal\n");
   const page = await open(browser, {});
   await page.waitForFunction((fraction) => {
     const bar = document.querySelector("#loading progress");
@@ -607,7 +682,168 @@ const guide = async (browser) => {
   await shot(page, "slope-details.jpg");
   await press(page, "✖️ Close");
   await page.locator("#sidebar .modes").screenshot({ path: new URL("lift-types.png", OUT).pathname });
+  // The warning sketches come first, so neither their pictures nor those of the slope and lift show the other build.
+  await warningSteps(page);
   await liftSteps(page, await slopeSteps(page));
+  await page.context().close();
+};
+
+/**
+ * The node of the design nearest a ground point, which must lie within START_NEAR_M of it.
+ * @param {PlannerState} state - the planner state
+ * @param {LonLat} point - the ground point
+ * @returns {PlannerNode} the node
+ * @throws {Error} when no node lies that near
+ */
+const nodeAt = (state, point) => {
+  const away = (/** @type {PlannerNode} */ node) => distanceBetween([node.lon, node.lat], point);
+  const nearest = itemAt(
+    state.nodes.toSorted((first, second) => away(first) - away(second)),
+    0,
+  );
+  if (away(nearest) > START_NEAR_M) {
+    throw new Error(`no node within ${String(START_NEAR_M)} m of ${JSON.stringify(point)}`);
+  } else if (away(nearest) <= START_NEAR_M) {
+    return nearest;
+  } else {
+    throw new Error("unreachable: a node lies near the point or not");
+  }
+};
+
+/**
+ * Start 🏂 Ski at a node with a real click, seen from straight above, and wait until its scene has loaded behind its loading screen.
+ * @param {Page} page - the app page, in 🏂 Ski's node prompt
+ * @param {PlannerNode} node - the start node
+ */
+const skiFrom = async (page, node) => {
+  await camera(page, { center: [node.lon, node.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
+  await settle(page);
+  const scenes = await sceneCount(page);
+  await clickGround(page, [node.lon, node.lat]);
+  await waitScenes(page, scenes + 1);
+  await failOnCrash(page);
+  await waitCameraRest(page);
+};
+
+/**
+ * Drag the mouse across the middle of the map, which turns or raises the guest's view.
+ * @param {Page} page - the app page in the 3D view
+ * @param {ScreenPoint} by - the drag, px
+ */
+const dragBy = async (page, by) => {
+  const from = { x: MAP_MIDDLE.x - by.x / HALF, y: MAP_MIDDLE.y - by.y / HALF };
+  await page.mouse.move(from.x, from.y);
+  await page.mouse.down();
+  await page.mouse.move(from.x + by.x, from.y + by.y, { steps: DRAG_STEPS });
+  await page.mouse.up();
+};
+
+/**
+ * Set the guest's view by real input: turn it, raise it and move it away.
+ * @param {Page} page - the app page in the 3D view
+ * @param {SkiLook} look - the drags and the wheel
+ */
+const lookAround = async (page, { turnPx, raisePx, wheelPx }) => {
+  await dragBy(page, { x: turnPx, y: 0 });
+  await dragBy(page, { x: 0, y: raisePx });
+  await page.mouse.move(MAP_MIDDLE.x, MAP_MIDDLE.y);
+  await page.mouse.wheel(0, wheelPx);
+};
+
+/**
+ * Step the simulation speed one stop by its key, − or +, and wait until the speed slider shows the speed.
+ * @param {Page} page - the app page in the 3D view
+ * @param {{ key: "Minus" | "Equal", label: string }} step - the key and the speed it sets
+ */
+const speedStep = async (page, { key, label }) => {
+  await page.keyboard.press(key);
+  await page.locator(".ski-speed-value").filter({ hasText: label }).waitFor();
+};
+
+// Every entry runs at ×1: − pauses the guest and every lift, and + lets them go on again.
+const PAUSE = /** @type {const} */ ({ key: "Minus", label: "×0" });
+const GO_ON = /** @type {const} */ ({ key: "Equal", label: "×1" });
+
+/**
+ * Fold the menu and the 🏂 Ski card to their heads by their triangles, or open them again, so the scene fills the picture.
+ * @param {Page} page - the app page in the 3D view
+ */
+const foldPanels = async (page) => {
+  await page.locator("#fold").click();
+  await page.locator(".ski-fold").click();
+};
+
+/**
+ * Lift the guest into a flight by the space bar pressed twice, climb looking up while forward is held, and wait until it flies.
+ * @param {Page} page - the app page in the 3D view
+ */
+const flyUp = async (page) => {
+  await page.keyboard.press("Space");
+  await sleep(FLAP_MS);
+  await page.keyboard.press("Space");
+  await page.waitForFunction(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.skier.phase().kind === "flying",
+  );
+  await dragBy(page, { x: 0, y: CLIMB_PX });
+  await page.keyboard.down("KeyW");
+  await sleep(CLIMB_MS);
+  await page.keyboard.up("KeyW");
+};
+
+/**
+ * Board a lift near the guest by its numbered button and wait until its chair has carried the guest some way along its line.
+ * @param {Page} page - the app page in the 3D view, the guest near the lift's bottom station
+ * @param {string} lift - the lift's name
+ */
+const rideUp = async (page, lift) => {
+  await page.locator("#ski-boards button", { hasText: lift }).first().click();
+  await page.locator(".ski-countdown").filter({ hasText: "Arrives in" }).waitFor({ timeout: LASSO_MS });
+  await sleep(RIDE_MS);
+};
+
+/**
+ * The guest's views at the Seebenalp in Flumserberg: skiing down to the lakes, flying over them, at the chairlift's bottom station with its button to board, and riding it.
+ * @param {Browser} browser - the browser
+ */
+const skiViews = async (browser) => {
+  process.stdout.write(`ski: ${FLUMS}\n`);
+  const page = await open(browser, {});
+  await booted(page);
+  await loadResorts(page, [FLUMS]);
+  const state = await appState(page);
+  await press(page, "🏂 Ski");
+  await skiFrom(page, nodeAt(state, SEEBENPISTE));
+  await speedStep(page, PAUSE);
+  await lookAround(page, SKI_LOOK.hero);
+  await foldPanels(page);
+  await shot(page, "ski-hero.jpg");
+  await flyUp(page);
+  await lookAround(page, SKI_LOOK.flying);
+  await shot(page, "ski-flying.jpg");
+  await foldPanels(page);
+  await press(page, "🏂 Ski");
+  await press(page, "🏂 Ski");
+  const bottom = defined(
+    state.lifts.find((lift) => lift.source_id !== null && lift.name === SEEBEN),
+    `no real lift ${SEEBEN}`,
+  ).bottom;
+  await skiFrom(
+    page,
+    defined(
+      state.nodes.find((node) => node.id === bottom),
+      `no bottom station of ${SEEBEN}`,
+    ),
+  );
+  await speedStep(page, PAUSE);
+  await lookAround(page, SKI_LOOK.boarding);
+  await shot(page, "ski-boarding.jpg");
+  await speedStep(page, GO_ON);
+  await rideUp(page, SEEBEN);
+  await speedStep(page, PAUSE);
+  await lookAround(page, SKI_LOOK.riding);
+  await shot(page, "ski-chairlift.jpg");
   await page.context().close();
 };
 
@@ -679,7 +915,7 @@ const typeCounts = (lifts) => {
 };
 
 /**
- * One extension or connection: load its resorts, close its lasso, picture its proposals, accept them all and picture the result.
+ * One extension or connection: load its resorts, close its lasso, picture its proposals, accept each of them in turn and picture the result.
  * @param {Browser} browser - the browser
  * @param {Showcase} showcase - the case
  */
@@ -709,7 +945,7 @@ const runShowcase = async (browser, showcase) => {
   } else {
     throw new Error("unreachable: a lasso proposes something or nothing");
   }
-  await press(page, "✅ Accept all");
+  await acceptEach(page);
   await leaveTool(page, showcase.tool);
   const after = await appState(page);
   const oldLifts = new Set(before.lifts.map((lift) => lift.id));
@@ -951,6 +1187,36 @@ const fixedLasso = (polygon) => () => polygon;
  */
 const lassoStep = async (page) => shot(page, "extend-lasso.jpg");
 
+/**
+ * Ski the accepted extension from the top of its highest new lift, looking down its slopes, then leave 🏂 Ski.
+ * @param {Page} page - the app page with every proposal accepted
+ */
+const skiDesignStep = async (page) => {
+  const state = await appState(page);
+  const tops = state.lifts
+    .filter((lift) => lift.source_id === null)
+    .map((lift) =>
+      defined(
+        state.nodes.find((node) => node.id === lift.top),
+        `no top station of ${lift.name}`,
+      ),
+    );
+  await press(page, "🏂 Ski");
+  await skiFrom(
+    page,
+    itemAt(
+      tops.toSorted((first, second) => second.z - first.z),
+      0,
+    ),
+  );
+  await speedStep(page, PAUSE);
+  await lookAround(page, SKI_LOOK.design);
+  await foldPanels(page);
+  await shot(page, "ski-fimbatal.jpg");
+  await foldPanels(page);
+  await press(page, "🏂 Ski");
+};
+
 /** @type {Showcase[]} */
 const SHOWCASE = [
   {
@@ -962,12 +1228,12 @@ const SHOWCASE = [
     zoomIn: SHOWCASE_ZOOM_IN,
     beforeTerrain: edgeStep,
     beforeClose: lassoStep,
-    afterAccept: noStep,
+    afterAccept: skiDesignStep,
   },
   {
     name: "extend-flumserberg",
     tool: "🪄 Extend",
-    resorts: ["Flumserberg"],
+    resorts: [FLUMS],
     lasso: fixedLasso(FLUMSERBERG),
     bearing: -20,
     zoomIn: SHOWCASE_ZOOM_IN,
@@ -1053,6 +1319,7 @@ await withServer(PORT, "ignore", async () => {
   // The browser closes when the work ends, also when it fails, and the server stops after it.
   await using browser = await chromium.launch({ channel: "chrome", headless: true });
   await guide(browser);
+  await skiViews(browser);
   for (const showcase of SHOWCASE) {
     await runShowcase(browser, showcase);
   }

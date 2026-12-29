@@ -1,5 +1,5 @@
 /*
-The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake.
+The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake, and on the open ground beside them the snow cannons at the slopes' corners, then the bushes and then the rocks.
 The planner's lakes: their basins sunk into the scene's drawn terrain and the flat sheets of their water.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
@@ -9,6 +9,9 @@ import {
   METRES_PER_DEGREE,
   RAD_PER_DEG,
   XYZ,
+  distanceBetween,
+  metresBetween,
+  metresPerLonAt,
   ramp,
   rgbOf,
   segmentGap,
@@ -72,8 +75,12 @@ const RGBA = 4;
  * @typedef {{count: number, at: Float64Array, matrix: Float32Array}} Placed
  */
 /**
- * What the ski scene stands on the landscape near the guest: the trees on the forest, and the rocks and bushes on the open ground beside it.
- * @typedef {{trees: Placed, rocks: Placed, bushes: Placed}} Scatter
+ * What the ski scene stands on the landscape near the guest: the trees on the forest, and the snow cannons, rocks and bushes on the open ground beside it.
+ * @typedef {{trees: Placed, cannons: Placed, rocks: Placed, bushes: Placed}} Scatter
+ */
+/**
+ * A snow cannon the scene stands beside a slope's corner: its foot, lon and lat, and the bearing it faces, degrees clockwise from north.
+ * @typedef {{lon: number, lat: number, heading: number}} Cannon
  */
 
 // A cell's name: its column and row of the grid.
@@ -272,7 +279,11 @@ export const parseCell = async (data, key) => {
     const masks = /** @type {Record<MaskLayer, Uint8Array>} */ (
       Object.fromEntries(MASK_LAYERS.map((layer, k) => [layer, itemAt(decoded, k)]))
     );
-    const water = { cell: key, bbox: [box.west, box.south, box.east, box.north], water: textOf(file["water"], where) };
+    const water = {
+      cell: key,
+      bbox: [box.west, box.south, box.east, box.north],
+      water: textOf(file["water"], where),
+    };
     return { key, column, row, box, masks, water };
   } else {
     throw new Error("unreachable: a cell file names its own cell or not");
@@ -486,6 +497,10 @@ const BIN_STRIDE = 1_000_000;
  * @property {readonly (readonly [number, number])[]} line - its line in plan, lon and lat, from station to station
  * @property {number} half - its half width, m
  */
+/**
+ * How the ski scene lays its landscape out: every lift's lane, where no tree stands, what else stands where a snow cannon would, and the planner's merge distance, m, which the cannons keep from every signpost and the rocks and bushes from what was placed before them.
+ * @typedef {{lanes: ReadonlyArray<Lane>, taken: Taken, merge: number}} Layout
+ */
 
 /**
  * The repeatable share of one draw of a pixel's tree.
@@ -537,7 +552,12 @@ const binAt = (lon, lat) => binKey(Math.floor(lon / BIN_DEG), Math.floor(lat / B
 const boundsOf = (polygon) => {
   const lons = polygon.map(([lon]) => lon);
   const lats = polygon.map(([, lat]) => lat);
-  return { west: Math.min(...lons), south: Math.min(...lats), east: Math.max(...lons), north: Math.max(...lats) };
+  return {
+    west: Math.min(...lons),
+    south: Math.min(...lats),
+    east: Math.max(...lons),
+    north: Math.max(...lats),
+  };
 };
 
 /**
@@ -576,8 +596,8 @@ const fileUnder = (bins, polygon, item) => {
  * @returns {Clearing} the quadrilateral
  */
 const segmentClearing = ([lon0, lat0], [lon1, lat1], half) => {
-  const metresPerLon = METRES_PER_DEGREE * Math.cos(lat0 * RAD_PER_DEG);
-  const [east, north] = [(lon1 - lon0) * metresPerLon, (lat1 - lat0) * METRES_PER_DEGREE];
+  const metresPerLon = metresPerLonAt(lat0);
+  const [east, north] = metresBetween([lon0, lat0], [lon1, lat1]);
   const length = Math.max(Math.hypot(east, north), Number.EPSILON);
   // Across the segment, a quarter turn from it.
   const [acrossLon, acrossLat] = [
@@ -611,9 +631,9 @@ export const clearingsOf = (pieces, lanes, lakes) => {
   };
   for (const { rows } of pieces) {
     for (const [k, row] of rows.slice(0, -1).entries()) {
-      const next = itemAt(rows, k + 1);
-      const corners = [itemAt(row, 0), itemAt(row, -1), itemAt(next, -1), itemAt(next, 0)];
-      file(corners.map((point) => /** @type {[number, number]} */ ([numberAt(point, 0), numberAt(point, 1)])));
+      // Out along one row and back along the next: a vertex row's four points lie on one line, and an end row's middle two are its end bank's toes, so the outline holds the end banks too.
+      const outline = [...row, ...itemAt(rows, k + 1).toReversed()];
+      file(outline.map((point) => /** @type {[number, number]} */ ([numberAt(point, 0), numberAt(point, 1)])));
     }
   }
   for (const { line, half } of lanes) {
@@ -708,16 +728,60 @@ const dryPixels = (cell, box, forest) => {
 };
 
 /**
- * The box within the trees' distance of a point.
+ * The box within a reach of a point.
  * @param {readonly [number, number]} at - the point, lon and lat
+ * @param {number} reach - the reach, m
  * @returns {Box} the box
  */
-const nearBox = ([lon, lat]) => {
-  const [reachLon, reachLat] = [
-    TREE_LOOK.nearM / (METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG)),
-    TREE_LOOK.nearM / METRES_PER_DEGREE,
+const reachBox = ([lon, lat], reach) => {
+  const [reachLon, reachLat] = [reach / metresPerLonAt(lat), reach / METRES_PER_DEGREE];
+  return {
+    west: lon - reachLon,
+    south: lat - reachLat,
+    east: lon + reachLon,
+    north: lat + reachLat,
+  };
+};
+
+/**
+ * How far apart two places lie in plan, m.
+ * @param {{lon: number, lat: number}} first - one place
+ * @param {{lon: number, lat: number}} second - the other
+ * @returns {number} metres
+ */
+const metresApart = (first, second) => distanceBetween([first.lon, first.lat], [second.lon, second.lat]);
+
+/**
+ * The places within a distance of a place: the places binned in squares twice as wide as the distance on one scale of longitude, their mean latitude's, so each is measured only against the squares round its own whatever the scale's error over the places.
+ * @template {{lon: number, lat: number}} T
+ * @param {readonly T[]} places - the places
+ * @param {number} reach - the distance, m
+ * @returns {(place: {lon: number, lat: number}) => T[]} the places within the distance of a place
+ */
+const placesNear = (places, reach) => {
+  const side = 2 * reach;
+  const metresPerLon = metresPerLonAt(places.reduce((sum, { lat }) => sum + lat, 0) / Math.max(places.length, 1));
+  /**
+   * The square a place lies in.
+   * @param {{lon: number, lat: number}} place - the place
+   * @returns {[number, number]} its column and row
+   */
+  const squareOf = ({ lon, lat }) => [
+    Math.floor((lon * metresPerLon) / side),
+    Math.floor((lat * METRES_PER_DEGREE) / side),
   ];
-  return { west: lon - reachLon, south: lat - reachLat, east: lon + reachLon, north: lat + reachLat };
+  /** @type {Map<string, T[]>} */
+  const squares = new Map();
+  for (const place of places) {
+    memo(squares, squareOf(place).join(":"), () => []).push(place);
+  }
+  return (place) => {
+    const [column, row] = squareOf(place);
+    return [-1, 0, 1]
+      .flatMap((east) => [-1, 0, 1].map((north) => squares.get(`${String(column + east)}:${String(row + north)}`)))
+      .flatMap((square) => [square].filter((found) => found !== undefined).flat())
+      .filter((other) => metresApart(place, other) <= reach);
+  };
 };
 
 /**
@@ -726,24 +790,35 @@ const nearBox = ([lon, lat]) => {
  */
 
 /**
- * The things of the landscape that stand near a point: those within the trees' distance of it, beyond every clearing, on the loaded terrain, each with the drawn terrain's height under it.
+ * The things of the landscape that stand on the drawn terrain: beyond every clearing, on the loaded terrain, each with the drawn terrain's height under it.
+ * @template {{lon: number, lat: number}} T
+ * @param {readonly T[]} things - the things
+ * @param {Pick<Ground, "heightAt" | "clearings">} ground - the drawn terrain's height, NaN beyond the loaded terrain, and where nothing stands
+ * @returns {(T & {ground: number})[]} the things that stand
+ */
+const grounded = (things, { heightAt, clearings }) =>
+  things
+    .filter((thing) => !isCleared(clearings, thing.lon, thing.lat))
+    .map((thing) => ({ ...thing, ground: heightAt(thing.lon, thing.lat) }))
+    .filter(({ ground }) => !Number.isNaN(ground));
+
+/**
+ * The things within the trees' distance of a point.
+ * @template {{lon: number, lat: number}} T
+ * @param {readonly T[]} things - the things
+ * @param {Readonly<[number, number]>} at - the point, lon and lat
+ * @returns {T[]} the things near it
+ */
+const nearTo = (things, [lon, lat]) => things.filter((thing) => metresApart(thing, { lon, lat }) <= TREE_LOOK.nearM);
+
+/**
+ * The things of the landscape that stand near a point: those near it (nearTo) that stand on the drawn terrain (grounded).
  * @template {{lon: number, lat: number}} T
  * @param {readonly T[]} things - the things
  * @param {Ground} ground - the point, the drawn terrain's height, NaN beyond the loaded terrain, and where nothing stands
  * @returns {(T & {ground: number})[]} the things that stand
  */
-const standing = (things, { at, heightAt, clearings }) => {
-  const [lon, lat] = at;
-  const metresPerLon = METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG);
-  return things
-    .filter(
-      (thing) =>
-        Math.hypot((thing.lon - lon) * metresPerLon, (thing.lat - lat) * METRES_PER_DEGREE) <= TREE_LOOK.nearM &&
-        !isCleared(clearings, thing.lon, thing.lat),
-    )
-    .map((thing) => ({ ...thing, ground: heightAt(thing.lon, thing.lat) }))
-    .filter(({ ground }) => !Number.isNaN(ground));
-};
+const standing = (things, ground) => grounded(nearTo(things, ground.at), ground);
 
 /**
  * The ski scene's trees near a point: on every pixel the mapped forest mask marks, never on water, a few conifers at repeatable places, each standing on the drawn terrain, beyond every clearing and within the trees' distance of the point.
@@ -755,7 +830,7 @@ const standing = (things, { at, heightAt, clearings }) => {
  * @returns {Placed} the trees
  */
 export const forestTrees = ({ cells, at, heightAt, clearings }) => {
-  const box = nearBox(at);
+  const box = reachBox(at, TREE_LOOK.nearM);
   const trees = standing(
     cells
       .filter((cell) => overlaps(cell.box, box))
@@ -771,27 +846,279 @@ export const forestTrees = ({ cells, at, heightAt, clearings }) => {
   );
 };
 
-// CHOICE drawing: on the open ground beside the forest, never on water, a rock stands on this share of the mask's pixels and a bush on this share below this height, m, each at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
+// --- the snow cannons ---------------------------------------------------------------------------------------------
+
+// CHOICE drawing: a snow cannon stands at a corner of a slope's drawn belt, a vertex row where its line turns by more than this, degrees, this far beyond the drawn toe of the bank on the outer side of the turn, m, facing back across the piste; nothing else stands within this reach of its foot, m, judged at its foot and this many places round it, no signpost within the merge distance and no forest within that reach and the widest crown's half width beyond; owner design: no two cannons stand closer than this, m.
+export const CANNON_LOOK = Object.freeze({
+  turnDeg: 30,
+  offM: 4,
+  reachM: 3,
+  ring: 12,
+  apartM: 200,
+});
+// The half width of the widest crown, m, by which a cannon keeps off the forest beyond its reach, as trees stand anywhere inside their pixels.
+const CROWN_HALF_M = (TREE_LOOK.highM * TREE_LOOK.crownShare) / 2;
+// A drawn row holds a belt's left toe, left edge, right edge and right toe, looking along its line; the outer side of a right turn is its left edge and toe, of a left turn its right ones.
+const ROW = Object.freeze({
+  leftToe: 0,
+  leftEdge: 1,
+  rightEdge: 2,
+  rightToe: 3,
+});
+const OUTER_SIDES = Object.freeze([
+  Object.freeze([ROW.leftEdge, ROW.leftToe]),
+  Object.freeze([ROW.rightEdge, ROW.rightToe]),
+]);
+
+/**
+ * What else stands where a snow cannon would: every station's protected box, its corners round it, and the foot of every signpost and every piste marker, lon and lat.
+ * @typedef {{boxes: ReadonlyArray<Polygon>, signs: ReadonlyArray<readonly [number, number]>, poles: ReadonlyArray<readonly [number, number]>}} Taken
+ */
+/**
+ * A corner of a slope where a snow cannon may stand: the cannon's foot and the bearing it faces, and how far the line turns there, degrees.
+ * @typedef {Cannon & {turn: number}} Corner
+ */
+
+/**
+ * The corners of one drawn slope belt where a cannon may stand: at every vertex row inside it where the line turns by more than the corner turn, the offset beyond the toe of the outer side's bank, square to the line there, facing back across the piste.
+ * @param {readonly (readonly import("./drape.mjs").GradePoint[])[]} rows - the belt's drawn rows, its end banks first and last
+ * @returns {Corner[]} the corners, along the line
+ */
+const cornersOf = (rows) => {
+  const body = rows.slice(1, -1);
+  const origin = itemAt(itemAt(body, 0), ROW.leftEdge);
+  const [lon0, lat0] = [numberAt(origin, 0), numberAt(origin, 1)];
+  const metresPerLon = metresPerLonAt(lat0);
+  /**
+   * A point of the belt in metres east and north of its first vertex row's left edge.
+   * @param {import("./drape.mjs").GradePoint} point - the point
+   * @returns {[number, number]} metres east and north
+   */
+  const metres = (point) => metresBetween(origin, point);
+  const centres = body.map((row) => {
+    const [left, right] = [metres(itemAt(row, ROW.leftEdge)), metres(itemAt(row, ROW.rightEdge))];
+    return /** @type {[number, number]} */ ([(left[0] + right[0]) / 2, (left[1] + right[1]) / 2]);
+  });
+  return body.slice(1, -1).flatMap((row, k) => {
+    const [before, here, after] = [itemAt(centres, k), itemAt(centres, k + 1), itemAt(centres, k + 2)];
+    const [into, out] = [
+      [here[0] - before[0], here[1] - before[1]],
+      [after[0] - here[0], after[1] - here[1]],
+    ];
+    // The turn into the next segment, anticlockwise positive.
+    const turn =
+      Math.atan2(
+        numberAt(into, 0) * numberAt(out, 1) - numberAt(into, 1) * numberAt(out, 0),
+        numberAt(into, 0) * numberAt(out, 0) + numberAt(into, 1) * numberAt(out, 1),
+      ) / RAD_PER_DEG;
+    const isCorner = Math.abs(turn) > CANNON_LOOK.turnDeg && Math.hypot(...into) > 0 && Math.hypot(...out) > 0;
+    const outerSide = itemAt(OUTER_SIDES, Number(turn > 0));
+    return [
+      {
+        edge: metres(itemAt(row, itemAt(outerSide, 0))),
+        toe: metres(itemAt(row, itemAt(outerSide, 1))),
+      },
+    ]
+      .filter(() => isCorner)
+      .map((outer) => {
+        const reach = Math.hypot(outer.edge[0] - here[0], outer.edge[1] - here[1]);
+        const away = [(outer.edge[0] - here[0]) / reach, (outer.edge[1] - here[1]) / reach];
+        const [east, north] = [
+          outer.toe[0] + CANNON_LOOK.offM * numberAt(away, 0),
+          outer.toe[1] + CANNON_LOOK.offM * numberAt(away, 1),
+        ];
+        return {
+          lon: lon0 + east / metresPerLon,
+          lat: lat0 + north / METRES_PER_DEGREE,
+          heading: Math.atan2(-numberAt(away, 0), -numberAt(away, 1)) / RAD_PER_DEG,
+          turn: Math.abs(turn),
+        };
+      });
+  });
+};
+
+/**
+ * The places of a cannon's footprint: its foot and the places round it at a reach.
+ * @param {{lon: number, lat: number}} foot - the cannon's foot
+ * @param {number} reach - the reach, m
+ * @returns {[number, number][]} the places, lon and lat
+ */
+const footprintOf = ({ lon, lat }, reach) => [
+  [lon, lat],
+  ...Array.from({ length: CANNON_LOOK.ring }, (_unused, k) => {
+    const angle = (2 * Math.PI * k) / CANNON_LOOK.ring;
+    return /** @type {[number, number]} */ ([
+      lon + (reach * Math.cos(angle)) / metresPerLonAt(lat),
+      lat + (reach * Math.sin(angle)) / METRES_PER_DEGREE,
+    ]);
+  }),
+];
+
+/**
+ * Whether the mapped forest marks a pixel within a reach of a place: any pixel the box of the reach round it touches.
+ * @param {readonly LandscapeCell[]} cells - the loaded cells
+ * @param {{lon: number, lat: number}} place - the place
+ * @param {number} reach - the reach, m
+ * @returns {boolean} true where a forest pixel lies so near
+ */
+const isNearForest = (cells, { lon, lat }, reach) => {
+  const box = reachBox([lon, lat], reach);
+  const [west, east] = [box.west, box.east].map((value) => Math.floor(value * ARCSEC_PER_DEGREE));
+  const [south, north] = [box.south, box.north].map((value) => Math.floor(value * ARCSEC_PER_DEGREE));
+  const pixels = [];
+  for (let column = Number(west); column <= Number(east); column += 1) {
+    for (let row = Number(south); row <= Number(north); row += 1) {
+      pixels.push(maskPixel(cells, "forest", column, row));
+    }
+  }
+  return pixels.includes(1);
+};
+
+/**
+ * The corners kept apart: in their order, each at least the cannon spacing from every corner kept before it.
+ * @param {readonly Corner[]} corners - the corners, in order
+ * @returns {Corner[]} the corners kept
+ */
+const keptApart = (corners) => {
+  /** @type {Corner[]} */
+  const kept = [];
+  for (const corner of corners) {
+    const isApart = kept.every((other) => metresApart(corner, other) >= CANNON_LOOK.apartM);
+    if (isApart) {
+      kept.push(corner);
+    } else if (!isApart) {
+      // A cannon stands too near already.
+    } else {
+      throw unreachable(isApart);
+    }
+  }
+  return kept;
+};
+
+/**
+ * The ski scene's snow cannons, placed before its bushes and rocks: at the corners of the slopes' drawn belts (cornersOf), the sharpest first, each only where its footprint meets no clearing, so no piece of earthwork, lift lane or lake, and no station's protected box, where no piste marker stands within its reach, no signpost within the merge distance and no forest within its reach and the widest crown, and at least the cannon spacing from every cannon before it; a corner where anything stands holds none, and no cannon moves to make room.
+ * @param {object} args - the scene's earthwork and landscape and what else stands there
+ * @param {readonly import("./drape.mjs").Grading[]} args.pieces - the earthwork as drawn
+ * @param {readonly LandscapeCell[]} args.cells - the loaded cells
+ * @param {Clearings} args.clearings - where nothing stands
+ * @param {Taken} args.taken - the stations' protected boxes and the signposts' and piste markers' feet
+ * @param {number} args.merge - the planner's merge distance, m
+ * @returns {Cannon[]} the cannons
+ */
+export const cannonsOf = ({ pieces, cells, clearings, taken, merge }) => {
+  /** @type {Clearings} */
+  const boxes = new Map();
+  for (const box of taken.boxes) {
+    fileUnder(boxes, box, box);
+  }
+  const signs = placesNear(
+    taken.signs.map(([lon, lat]) => ({ lon, lat })),
+    merge,
+  );
+  const poles = placesNear(
+    taken.poles.map(([lon, lat]) => ({ lon, lat })),
+    CANNON_LOOK.reachM,
+  );
+  return keptApart(
+    pieces
+      .filter((piece) => piece.kind === "slope")
+      .flatMap((piece) => cornersOf(piece.rows))
+      .toSorted((first, second) => second.turn - first.turn)
+      .filter(
+        (corner) =>
+          footprintOf(corner, CANNON_LOOK.reachM).every(
+            ([lon, lat]) => !isCleared(clearings, lon, lat) && !isCleared(boxes, lon, lat),
+          ) &&
+          signs(corner).length === 0 &&
+          poles(corner).length === 0 &&
+          !isNearForest(cells, corner, CANNON_LOOK.reachM + CROWN_HALF_M),
+      ),
+  ).map(({ lon, lat, heading }) => ({ lon, lat, heading }));
+};
+
+/**
+ * The ski scene's snow cannons near a point: each standing on the drawn terrain within the trees' distance of the point, facing its bearing.
+ * @param {readonly Cannon[]} cannons - the cannons
+ * @param {Ground} ground - the point, the drawn terrain's height, NaN beyond the loaded terrain, and where nothing stands
+ * @returns {Placed} the cannons
+ */
+export const cannonsNear = (cannons, ground) =>
+  placedOf(
+    standing(cannons, ground).map(({ lon, lat, heading, ground: height }) => ({
+      at: [lon, lat, height],
+      scale: [1, 1, 1],
+      // A yaw turns anticlockwise, a bearing clockwise from north, which the mesh faces unturned.
+      yaw: -heading,
+    })),
+  );
+
+// --- the rocks and bushes -----------------------------------------------------------------------------------------
+
+// CHOICE drawing: on the open ground beside the forest, never on water, a rock and a bush each stand on a share of the mask's pixels that follows the grade of the fall line there, judged this far either way, m: a bush's share falls linearly from its level ground share to none at its gone grade, and a rock's rises linearly from its level ground share to its steep share at its steep grade and holds beyond, so bushes stand the more the flatter and rocks the more the steeper; bushes stand only below this height, m. Each stands at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
 export const OPEN_LOOK = Object.freeze({
-  rockShare: 0.04,
-  bushShare: 0.06,
+  gradeStepM: 10,
+  bushFlat: 0.12,
+  bushGoneGrade: 0.9,
+  rockFlat: 0.01,
+  rockSteep: 0.16,
+  rockSteepGrade: 1.2,
   bushBelowM: 2300,
   rockLow: 0.33,
   bushHeight: 0.25,
   sinkShare: 0.2,
 });
-// The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, the height of the tree it is sized by, its own share of that and its turn.
-const OPEN_SHARES = Object.freeze({ stands: 0, east: 1, south: 2, tree: 3, size: 4, turn: 5 });
+// The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, the height of the tree it is sized by, its own share of that, its turn and its place in its kind's order.
+const OPEN_SHARES = Object.freeze({
+  stands: 0,
+  east: 1,
+  south: 2,
+  tree: 3,
+  size: 4,
+  turn: 5,
+  order: 6,
+});
 const OPEN_DRAW = TREE_LOOK.perPixel * SHARES_PER_TREE;
 const BUSH_DRAW = OPEN_DRAW + Object.keys(OPEN_SHARES).length;
+// Whether a rock stands depends on the bushes within the merge distance of it, and whether those stand on the bushes within the merge distance of them.
+const ORDER_REACH = 2;
 
 /**
- * A thing of the open ground: a rock or a bush at a repeatable place, with its height and turn.
- * @typedef {{kind: "rock" | "bush", lon: number, lat: number, height: number, turn: number}} OpenThing
+ * The shares of the open ground's pixels a rock and a bush stand on where the fall line has a grade: bushes the more the flatter and rocks the more the steeper, each a continuous function of the grade.
+ * @param {number} grade - the fall line's grade, rise over run
+ * @returns {{rock: number, bush: number}} the shares
+ */
+export const openShares = (grade) => ({
+  rock: OPEN_LOOK.rockFlat + (OPEN_LOOK.rockSteep - OPEN_LOOK.rockFlat) * ramp(grade, 0, OPEN_LOOK.rockSteepGrade),
+  bush: OPEN_LOOK.bushFlat * (1 - ramp(grade, 0, OPEN_LOOK.bushGoneGrade)),
+});
+// The most of the pixels each kind ever stands on, at the grade its share is greatest.
+const MOST_SHARES = Object.freeze({
+  rock: Math.max(OPEN_LOOK.rockFlat, OPEN_LOOK.rockSteep),
+  bush: OPEN_LOOK.bushFlat,
+});
+
+/**
+ * The grade of the fall line of the drawn terrain at a point: the steepest rise over run of its central differences east and north, NaN where one of them lies beyond the loaded terrain.
+ * @param {(lon: number, lat: number) => number} heightAt - the drawn terrain's height, NaN beyond the loaded terrain
+ * @param {{lon: number, lat: number}} place - the point
+ * @returns {number} the grade
+ */
+const fallGrade = (heightAt, { lon, lat }) => {
+  const step = OPEN_LOOK.gradeStepM;
+  const [stepLon, stepLat] = [step / metresPerLonAt(lat), step / METRES_PER_DEGREE];
+  return Math.hypot(
+    (heightAt(lon + stepLon, lat) - heightAt(lon - stepLon, lat)) / (2 * step),
+    (heightAt(lon, lat + stepLat) - heightAt(lon, lat - stepLat)) / (2 * step),
+  );
+};
+
+/**
+ * A thing of the open ground: a rock or a bush at a repeatable place, with its height and turn, the draw that decides whether it stands and its place in its kind's order.
+ * @typedef {{kind: "rock" | "bush", lon: number, lat: number, height: number, turn: number, stands: number, order: number}} OpenThing
  */
 
 /**
- * The rock and the bush of one pixel of open ground, where its draws let them stand.
+ * The rock and the bush one pixel of open ground may hold: each whose draw lies below the most of the pixels its kind ever stands on.
  * @param {LandscapeCell} cell - the cell
  * @param {number} column - the pixel's column, west to east
  * @param {number} row - the pixel's row, north to south
@@ -799,10 +1126,10 @@ const BUSH_DRAW = OPEN_DRAW + Object.keys(OPEN_SHARES).length;
  */
 const pixelOpenThings = (cell, column, row) =>
   /** @type {const} */ ([
-    { kind: "rock", draw: OPEN_DRAW, share: OPEN_LOOK.rockShare },
-    { kind: "bush", draw: BUSH_DRAW, share: OPEN_LOOK.bushShare },
+    { kind: "rock", draw: OPEN_DRAW },
+    { kind: "bush", draw: BUSH_DRAW },
   ])
-    .filter(({ draw, share }) => shareOf(column, row, draw + OPEN_SHARES.stands) < share)
+    .filter(({ kind, draw }) => shareOf(column, row, draw + OPEN_SHARES.stands) < MOST_SHARES[kind])
     .map(({ kind, draw }) => {
       const share = (/** @type {number} */ k) => shareOf(column, row, draw + k);
       const tree = TREE_LOOK.lowM + share(OPEN_SHARES.tree) * (TREE_LOOK.highM - TREE_LOOK.lowM);
@@ -816,42 +1143,73 @@ const pixelOpenThings = (cell, column, row) =>
         lat: cell.box.north - (row + share(OPEN_SHARES.south)) / ARCSEC_PER_DEGREE,
         height: sizes[kind],
         turn: share(OPEN_SHARES.turn) * FULL_TURN_DEG,
+        stands: share(OPEN_SHARES.stands),
+        order: share(OPEN_SHARES.order),
       };
     });
 
 /**
- * The ski scene's rocks and bushes near a point: on the open ground the forest and the water masks leave, a sparse scatter at repeatable places, each standing on the drawn terrain beyond every clearing and within the trees' distance of the point, the bushes only below their height.
+ * The things of one kind that stand in the order of placement: none within the merge distance of a thing placed before its kind, and none within it of a thing of its own kind earlier in its order, so whether each stands depends only on the things round it and is the same wherever the guest is.
+ * @template {{lon: number, lat: number, order: number}} T
+ * @param {readonly T[]} things - the things of the kind
+ * @param {readonly {lon: number, lat: number}[]} before - the things placed before the kind
+ * @param {number} merge - the merge distance, m
+ * @returns {T[]} the things that stand
+ */
+const placedInOrder = (things, before, merge) => {
+  const earlier = placesNear(before, merge);
+  const free = things.filter((thing) => earlier(thing).length === 0);
+  const own = placesNear(free, merge);
+  return free.filter((thing) => own(thing).every((other) => other === thing || other.order > thing.order));
+};
+
+/**
+ * The ski scene's rocks and bushes near a point, placed after its snow cannons: on the open ground the forest and the water masks leave, each kind on the share of the pixels the fall line's grade there gives it (openShares), at repeatable places, each standing on the drawn terrain beyond every clearing and within the trees' distance of the point, the bushes only below their height; first the bushes, then the rocks, none within the merge distance of a cannon or of a thing placed before it (placedInOrder).
  * @param {object} args - where and on what they stand
  * @param {readonly LandscapeCell[]} args.cells - the loaded cells
  * @param {readonly [number, number]} args.at - the point, lon and lat
  * @param {(lon: number, lat: number) => number} args.heightAt - the drawn terrain's height, NaN beyond the loaded terrain
  * @param {Clearings} args.clearings - where nothing stands
+ * @param {readonly Cannon[]} args.cannons - the cannons that stand
+ * @param {number} args.merge - the planner's merge distance, m
  * @returns {{rocks: Placed, bushes: Placed}} the rocks and the bushes
  */
-export const openGround = ({ cells, at, heightAt, clearings }) => {
-  const box = nearBox(at);
-  const things = standing(
+export const openGround = ({ cells, at, heightAt, clearings, cannons, merge }) => {
+  const box = reachBox(at, TREE_LOOK.nearM + ORDER_REACH * merge);
+  const drawn = grounded(
     cells
       .filter((cell) => overlaps(cell.box, box))
       .flatMap((cell) => dryPixels(cell, box, 0).flatMap(({ column, row }) => pixelOpenThings(cell, column, row))),
-    { at, heightAt, clearings },
+    { heightAt, clearings },
+  ).filter(
+    (thing) =>
+      thing.stands < openShares(fallGrade(heightAt, thing))[thing.kind] &&
+      (thing.kind === "rock" || thing.ground < OPEN_LOOK.bushBelowM),
+  );
+  const bushes = placedInOrder(
+    drawn.filter((thing) => thing.kind === "bush"),
+    cannons,
+    merge,
+  );
+  const rocks = placedInOrder(
+    drawn.filter((thing) => thing.kind === "rock"),
+    [...cannons, ...bushes],
+    merge,
   );
   /**
-   * The things of one kind, placed.
-   * @param {OpenThing["kind"]} kind - the kind
+   * The things of one kind near the point (nearTo), placed.
+   * @param {readonly (OpenThing & {ground: number})[]} things - the things that stand
    * @returns {Placed} the things
    */
-  const placed = (kind) =>
+  const placed = (things) =>
     placedOf(
-      things
-        .filter((thing) => thing.kind === kind && (kind === "rock" || thing.ground < OPEN_LOOK.bushBelowM))
-        .map(({ lon, lat, height, turn, ground }) => ({
-          at: [lon, lat, ground - OPEN_LOOK.sinkShare * height],
-          scale: [height, height, height * (1 + OPEN_LOOK.sinkShare)],
-          yaw: turn,
-        })),
+      nearTo(things, at).map(({ lon, lat, height, turn, ground }) => ({
+        at: [lon, lat, ground - OPEN_LOOK.sinkShare * height],
+        scale: [height, height, height * (1 + OPEN_LOOK.sinkShare)],
+        yaw: turn,
+      })),
     );
-  return { rocks: placed("rock"), bushes: placed("bush") };
+  return { rocks: placed(rocks), bushes: placed(bushes) };
 };
 
 // --- the lakes ----------------------------------------------------------------------------------------------------
@@ -929,10 +1287,18 @@ export const lakeIndexOf = (lakes) => ({
       const bins = new Map();
       const polygons = water.map((fan) => pairsOf(fan));
       for (const polygon of polygons) {
-        fileUnder(bins, polygon, { polygon: polygon.map((point) => faceTiles(point)), box: boundsOf(polygon) });
+        fileUnder(bins, polygon, {
+          polygon: polygon.map((point) => faceTiles(point)),
+          box: boundsOf(polygon),
+        });
       }
       const points = polygons.flat();
-      return { box: boundsOf(points), floor: level - LAKE_LOOK.sinkM, points, bins };
+      return {
+        box: boundsOf(points),
+        floor: level - LAKE_LOOK.sinkM,
+        points,
+        bins,
+      };
     }),
 });
 
@@ -1069,14 +1435,20 @@ export const basinRange = (index, box) =>
       (/** @type {TerrainRange} */ range, { floor, points }) => {
         const isLower = floor < range.low.height;
         if (isLower) {
-          return { low: { at: pointIn(points, box), height: floor }, high: range.high };
+          return {
+            low: { at: pointIn(points, box), height: floor },
+            high: range.high,
+          };
         } else if (!isLower) {
           return range;
         } else {
           throw unreachable(isLower);
         }
       },
-      { low: { at: [0, 0], height: Infinity }, high: { at: [0, 0], height: -Infinity } },
+      {
+        low: { at: [0, 0], height: Infinity },
+        high: { at: [0, 0], height: -Infinity },
+      },
     );
 
 /**
@@ -1094,8 +1466,7 @@ const edgeCorners = (flat, level) => {
   const line = pairsOf(flat);
   return line.slice(0, -1).flatMap(([lon0, lat0], k) => {
     const [lon1, lat1] = itemAt(line, k + 1);
-    const metresPerLon = METRES_PER_DEGREE * Math.cos(lat0 * RAD_PER_DEG);
-    const [east, north] = [(lon1 - lon0) * metresPerLon, (lat1 - lat0) * METRES_PER_DEGREE];
+    const [east, north] = metresBetween([lon0, lat0], [lon1, lat1]);
     const length = Math.max(Math.hypot(east, north), Number.EPSILON);
     // Out of the lake, a quarter turn to the right of the shore.
     const normal = [north / length, -east / length, 0];
@@ -1107,7 +1478,10 @@ const edgeCorners = (flat, level) => {
       [lon0, lat0, level - LAKE_LOOK.edgeM],
       [lon1, lat1, level - LAKE_LOOK.edgeM],
     ];
-    return [top0, top1, foot1, top0, foot1, foot0].map((at) => ({ at, normal }));
+    return [top0, top1, foot1, top0, foot1, foot0].map((at) => ({
+      at,
+      normal,
+    }));
   });
 };
 
@@ -1128,8 +1502,17 @@ export const lakeSheets = (lakes) => {
     ...edge.flatMap((line) => edgeCorners(line, level)),
   ]);
   return {
-    positions: { value: new Float32Array(corners.flatMap(({ at }) => at)), size: XYZ },
-    normals: { value: new Float32Array(corners.flatMap(({ normal }) => normal)), size: XYZ },
-    colors: { value: new Float32Array(corners.length * XYZ).fill(1), size: XYZ },
+    positions: {
+      value: new Float32Array(corners.flatMap(({ at }) => at)),
+      size: XYZ,
+    },
+    normals: {
+      value: new Float32Array(corners.flatMap(({ normal }) => normal)),
+      size: XYZ,
+    },
+    colors: {
+      value: new Float32Array(corners.length * XYZ).fill(1),
+      size: XYZ,
+    },
   };
 };

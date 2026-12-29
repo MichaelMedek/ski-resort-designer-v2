@@ -11,7 +11,7 @@ from typing import TypeVar, assert_never
 
 import numpy as np
 
-from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, lift_capacity
+from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, carriers, held_carriers, lift_capacity
 from skicore.classify import classify
 from skicore.cores import CoreGroup, core_groups
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
@@ -29,15 +29,7 @@ from skicore.glide import (
     prune_glides,
     slope_passes,
 )
-from skicore.grading import (
-    graded_triangles,
-    node_levels,
-    platform_rows,
-    portal_nodes,
-    rock_of,
-    slope_rows,
-    surface_tracks,
-)
+from skicore.grading import SlopeGrading, StoodLifts, graded_design, graded_triangles
 from skicore.graph import Core, SkiGraph, build_graph, core
 from skicore.kinds import Outcome, Reach, RunClass, Stage
 from skicore.lifts import (
@@ -60,7 +52,7 @@ from skicore.rules import Rules
 from skicore.stations import station_covers, station_levels, station_shifts, stepped_ends
 from skicore.terrain import DemWindow
 from skicore.tunnels import Tunnel, find_tunnels, passed, through_tunnels
-from skicore.width import HALVES, run_widths
+from skicore.width import run_widths
 
 K = TypeVar("K")
 V = TypeVar("V")
@@ -150,6 +142,7 @@ class LiftInfo:
 
     geo: LiftGeometry
     capacity: float  # persons per hour
+    persons: int  # per chair, cabin or hanger: its published or set persons, else its type's
     speed: float  # m/s, the horizontal line speed v = L / T
     carrier_spacing: float | None  # whole m between carriers along the rope; None for a shuttle of two cabins
     capacity_range: CapacityRange | None  # the capacities an edit may set; None for a shuttle, which has none
@@ -333,15 +326,7 @@ class _Builds:
     keys: set[tuple[str, bytes]]
 
 
-@dataclass(frozen=True, eq=False)
-class _Graded:
-    """What grading every slope takes from its derivation: its width per vertex and the tunnels it passes through."""
-
-    widths: Mapping[str, F64]
-    tunnels: Mapping[str, tuple[Tunnel, ...]]
-
-
-def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: _Graded, builds: _Builds) -> _Stood:
+def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: SlopeGrading, builds: _Builds) -> _Stood:
     """Every lift built from its stations moved clear of the others, its cable clearing their tops.
 
     Owner rule: beyond its stations' boxes every cable clears the final shown surface, the terrain raised to every
@@ -370,7 +355,15 @@ def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: _Graded, buil
         }
         levels = station_levels(geos=stepped, merge=builds.rules.hubs.merge_m)
         covers = station_covers(geos=stepped, levels=levels)
-        graded = _graded(model=model, stepped=stepped, levels=levels, slopes=slopes, builds=builds)
+        graded = graded_triangles(
+            rows=graded_design(
+                model=model,
+                lifts=StoodLifts(geos=stepped, levels=levels),
+                slopes=slopes,
+                window=builds.window,
+                rules=builds.rules,
+            ).rows()
+        )
         geos = {
             k: _rebuilt(
                 lift=model.lifts[k],
@@ -385,45 +378,6 @@ def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: _Graded, buil
     else:
         msg = "unreachable: the design has lifts or none"
         raise ValueError(msg)
-
-
-def _graded(
-    *,
-    model: Model,
-    stepped: Mapping[str, LiftGeometry],
-    levels: Mapping[str, tuple[float, float]],
-    slopes: _Graded,
-    builds: _Builds,
-) -> F64:
-    """Every triangle of every surface lift's track and every slope's, portal's and station's platform's rows, as drawn.
-
-    Args:
-        model: The design model.
-        stepped: Every lift built where its stations stand.
-        levels: Each lift's bottom and top platform's level, m.
-        slopes: Every slope's width and tunnels.
-        builds: The terrain and the rules.
-    """
-    on = (builds.window, builds.rules.calibration.learn_gradient_m)
-    at = node_levels(model=model, levels=levels)
-    nodes = portal_nodes(model=model, tunnels=slopes.tunnels, rules=builds.rules)
-    graded = [
-        slope_rows(
-            slope=s,
-            half=slopes.widths[s.id] / HALVES,
-            levels=at,
-            rock=rock_of(slope=s, tunnels=slopes.tunnels[s.id], rules=builds.rules, nodes=nodes),
-            on=on,
-        )
-        for s in model.slopes.values()
-    ]
-    rows = [r for g in graded for r in (*g.belts, *g.portals)]
-    platforms = [
-        platform_rows(geo=g, top=top, level=levels[k][int(top)], on=on)
-        for k, g in stepped.items()
-        for top in (False, True)
-    ]
-    return graded_triangles(rows=[*surface_tracks(geos=stepped, on=on).values(), *rows, *platforms])
 
 
 def _rebuilt(*, lift: Lift, geo: LiftGeometry, line: F64, beneath: Beneath, builds: _Builds) -> LiftGeometry:
@@ -658,10 +612,13 @@ def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: 
     notes, ranges = range_notes(geo=g, rules=rules)
     warnings = ranges + layout_warnings(geo=g)
     capacity = lift_capacity(lift_type=lift.lift_type, capacity=lift.capacity, ride=g.ride_time)
-    spacing = carrier_spacing(lift_type=lift.lift_type, capacity=capacity, seats=lift.seats)
+    persons = carriers(lift_type=lift.lift_type, persons=lift.persons)
+    spacing = carrier_spacing(lift_type=lift.lift_type, capacity=capacity, persons=lift.persons)
+    held_carriers(lift_type=lift.lift_type, capacity=capacity, persons=persons, spacing=spacing)
     return LiftInfo(
         geo=g,
         capacity=capacity,
+        persons=persons,
         speed=g.length / g.ride_time,
         carrier_spacing=spacing,
         capacity_range=capacity_range(lift_type=lift.lift_type),
@@ -704,7 +661,7 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     slopes = list(model.slopes.values())
     measures = _measures(slopes=slopes, window=window, rules=rules, cache=cache, progress=progress)
     classes = {s.id: slope_class(slope=s, m=measures[s.id], rules=rules) for s in slopes}
-    graded = _Graded(
+    graded = SlopeGrading(
         widths=run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs),
         tunnels={
             s.id: line_tunnels(coords=s.coords, sources=s.sources, window=window, rules=rules, cache=cache)

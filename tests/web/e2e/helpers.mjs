@@ -320,7 +320,7 @@ export async function booted(page) {
 }
 
 /**
- * Run one user action and wait until the app counts it as completed, no request is in flight and the map has drawn the result, for at most `ms`; input the app held meanwhile starts its action before the count, so that action is waited for too.
+ * Run one user action and wait until the app counts it as completed, no request is in flight, every build it queued is built and the map has drawn the result, for at most `ms`; input the app held meanwhile starts its action before the count, so that action is waited for too.
  * @param {Page} page - the app page
  * @param {() => Promise<unknown>} action - the user action
  * @param {number} ms - the longest wait
@@ -328,8 +328,18 @@ export async function booted(page) {
 export async function actWithin(page, action, ms) {
   const before = await doneCount(page);
   await action();
+  await waitSettled(page, before, ms);
+}
+
+/**
+ * Wait until the app has completed more than `count` actions, no request is in flight, no build is left in the planner's queue and the map has drawn the result, or the app crashed, for at most `ms`.
+ * @param {Page} page - the app page
+ * @param {number} count - the completed actions to exceed
+ * @param {number} ms - the longest wait
+ */
+export async function waitSettled(page, count, ms) {
   await page.waitForFunction(
-    (count) => {
+    (exceeded) => {
       const crash = document.querySelector("#crash");
       if (!(crash instanceof HTMLElement)) {
         throw new TypeError("the page has no crash screen");
@@ -339,13 +349,16 @@ export async function actWithin(page, action, ms) {
           (globalThis);
         return (
           crash.hidden === false ||
-          (Number(document.body.dataset["done"]) > count && !harnessApp.busy && !harnessApp.drawing)
+          (Number(document.body.dataset["done"]) > exceeded &&
+            !harnessApp.busy &&
+            harnessApp.drawing === 0 &&
+            harnessApp.building.length === 0)
         );
       } else {
         throw new Error("unreachable: the page has a crash screen or not");
       }
     },
-    before,
+    count,
     { timeout: ms },
   );
   await expect(page.locator("#crash")).toBeHidden();
@@ -361,6 +374,18 @@ export async function act(page, action) {
 }
 
 /**
+ * How many confirmation dialogs the page has shown so far.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} the count
+ */
+export const dialogCount = async (page) =>
+  page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessDialogs.length,
+  );
+
+/**
  * The planner state the app holds.
  * @param {Page} page - the app page
  * @returns {Promise<PlannerState>} the state
@@ -371,6 +396,28 @@ export const appState = async (page) =>
       /** @type {typeof globalThis & HarnessGlobals} */
       (globalThis).harnessApp.state,
   );
+
+/**
+ * Accept the shown proposal until none is open, one at a time as the panel offers them: there is no accept of all.
+ * @param {Page} page - the app page
+ */
+export async function acceptEach(page) {
+  while ((await appState(page)).proposals.length > 0) {
+    await act(page, async () => page.getByRole("button", { name: "✅ Accept", exact: true }).click());
+  }
+}
+
+/**
+ * Leave the open lasso tool by ✖️ Close in its card and check that its card went and every proposal still open went with it, unasked.
+ * Regression (owner): ✖️ Close in a lasso tool's card with proposals open left them open and did nothing.
+ * @param {Page} page - the app page
+ */
+export async function closeLassoTool(page) {
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  expect((await appState(page)).proposals).toEqual([]);
+  await expect(page.locator("#panel-body .panel-head")).toHaveCount(0);
+  expect(await dialogCount(page)).toBe(0);
+}
 
 /**
  * Screen position of a ground point of the terrain-draped map.

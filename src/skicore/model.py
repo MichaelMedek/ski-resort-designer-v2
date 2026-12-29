@@ -8,7 +8,7 @@ from typing import Final, TypeVar, assert_never
 
 import numpy as np
 
-from skicore.constants import CHAIR_SEATS
+from skicore.capacity import checked_persons
 from skicore.errors import ContractError
 from skicore.geo import F64, Arr, frame_for
 from skicore.kinds import Kind, LiftOrigin, LiftType, RunClass
@@ -180,10 +180,10 @@ class Slope:
 
 @dataclass(frozen=True)
 class Lift:
-    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and seats.
+    """A lift between two nodes: its type and how it came about, with an optional set name, capacity and persons.
 
-    A published or set capacity holds until an edit changes the lift's geometry or type, and a chairlift's published or
-    set seats and a set riding down until an edit changes its type.
+    A published or set capacity holds until an edit changes the lift's geometry or type, and a chairlift's or surface
+    lift's published or set persons per carrier and a set riding down until an edit changes its type.
     """
 
     id: str
@@ -194,27 +194,21 @@ class Lift:
     bottom: str
     top: str
     capacity: float | None  # published or set by the user, pph; None: its type's default, a tram's from its ride
-    seats: int | None  # a chairlift's published or set seats per chair; None: its type's carrier size
+    persons: int | None  # a chair's or hanger's published or set persons, of its type's sizes; None: its type's
     rides_down: (
         bool  # whether riders also ride it down: as the import's or a lasso tool's way-back check or Edit set it
     )
 
     def __post_init__(self) -> None:
-        """Check the identity and the seats: a real lift is imported from one feature, and only a chairlift seats."""
+        """Check the identity and the persons: a real lift is imported from one feature, its carriers of its type."""
         single = len(self.sources) <= 1
-        seated = self.seats is None or (self.lift_type == LiftType.CHAIRLIFT and self.seats in CHAIR_SEATS)
         if not single:
             msg = f"lift {self.id}: {len(self.sources)} sources, a lift is imported from one feature"
             raise ContractError(msg)
-        elif not seated:
-            msg = (
-                f"lift {self.id}: a {self.lift_type} seats no {self.seats}; only a chairlift seats one of {CHAIR_SEATS}"
-            )
-            raise ContractError(msg)
-        elif seated:
-            return
+        elif single:
+            checked_persons(lift_type=self.lift_type, persons=self.persons, where=f"lift {self.id}")
         else:
-            assert_never(seated)
+            assert_never(single)
 
     @property
     def origin(self) -> LiftOrigin:

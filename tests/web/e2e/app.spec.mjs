@@ -7,6 +7,8 @@ import {
   act,
   appState,
   clickAt,
+  closeLassoTool,
+  dialogCount,
   enterMode,
   expectHealthy,
   lasso,
@@ -396,21 +398,6 @@ async function browseRoutes(page) {
 }
 
 /**
- * Accept all open proposals, when there are any.
- * @param {Page} page - the app page
- * @param {PlannerState} state - the planner state
- */
-async function acceptAllIfAny(page, state) {
-  if (state.proposals.length > 0) {
-    await act(page, async () => page.getByRole("button", { name: "✅ Accept all" }).click());
-  } else if (state.proposals.length === 0) {
-    // The other case leaves everything as it is.
-  } else {
-    throw new Error("unreachable: the condition holds or not");
-  }
-}
-
-/**
  * The ids of a state's slopes and lifts, sorted.
  * @param {PlannerState} state - the planner state
  * @returns {string[]} the ids
@@ -421,45 +408,48 @@ const objectIds = (state) =>
   );
 
 /**
- * The state before the last acceptance an accept of one proposal and then of all the rest performs: the state after the first one when proposals are left, else the state before it.
- * @param {PlannerState} one - the state after accepting one proposal
- * @param {PlannerState} state - the state before it
- * @returns {PlannerState} the state the undo of the last acceptance returns to
+ * The ids of a state's open proposals, in their order.
+ * @param {PlannerState} state - the planner state
+ * @returns {string[]} the ids
  */
-const beforeLastAcceptance = (one, state) => {
-  const hasMore = one.proposals.length > 0;
-  const isLast = !hasMore;
-  if (hasMore) {
-    return one;
-  } else if (isLast) {
-    return state;
-  } else {
-    throw new Error("unreachable: proposals are left or not");
-  }
-};
+const proposalIds = (state) => state.proposals.map((proposal) => proposal.id);
 
 /**
- * Accept one proposal, then all others where any are left, then undo the last acceptance performed: the lasso is over open terrain an extension fills, so it must propose.
+ * Accept the last proposal first and undo it, then accept the shown one and leave the tool by ✖️ Close: the lasso is over open terrain an extension fills, so it must propose.
+ * Regressions (owner): ✅ Accept was disabled on a proposal built on another until that one was accepted, ✖️ Close in a lasso tool's card left its proposals open and did nothing, and discarding proposals asked first.
  * @param {Page} page - the app page
  * @param {PlannerState} state - the state after the lasso
  */
-async function acceptAndUndo(page, state) {
+async function acceptAnyFirstThenClose(page, state) {
   await expect(page.locator(".refusal")).toHaveCount(0);
   expect(state.proposals.length).toBeGreaterThan(0);
+  // ◀ on the first proposal shows the last one; the proposals it builds on are accepted with it.
+  await act(page, async () => page.getByRole("button", { name: "◀" }).click());
+  const last = itemAt(state.proposals, -1);
   await act(page, async () => page.getByRole("button", { name: "✅ Accept", exact: true }).click());
   // The accept answers with placeholders at once; the planner names the new objects right after, in the background.
   await waitNamed(page, 1);
   const one = await appState(page);
   expect(objectIds(one).length).toBeGreaterThan(objectIds(state).length);
+  for (const id of [last.id, ...last.depends_on]) {
+    expect(proposalIds(one)).not.toContain(id);
+  }
   const names = [...one.slopes, ...one.lifts].map((object) => object.name);
   expect(names.filter((name) => PLACEHOLDER.test(name))).toEqual([]);
-  // Regression: a lasso with a single proposal has no second acceptance, so the last one performed is the first.
-  const lastBefore = beforeLastAcceptance(one, state);
-  await acceptAllIfAny(page, one);
+  // Undo reverts the whole acceptance, the proposals it built on included, and brings back the proposals open before it.
   await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
   const undone = await appState(page);
-  // Undo reverts the whole last acceptance, never a part of it: the design is the one before that acceptance.
-  expect(objectIds(undone)).toEqual(objectIds(lastBefore));
+  expect(objectIds(undone)).toEqual(objectIds(state));
+  expect(proposalIds(undone)).toEqual(proposalIds(state));
+  await act(page, async () => page.getByRole("button", { name: "✅ Accept", exact: true }).click());
+  expect(objectIds(await appState(page)).length).toBeGreaterThan(objectIds(state).length);
+  // ✖️ Close leaves the tool and discards every proposal still open, unasked; no undo brings one back.
+  await closeLassoTool(page);
+  await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
+  const closed = await appState(page);
+  expect(objectIds(closed)).toEqual(objectIds(state));
+  expect(closed.proposals).toEqual([]);
+  expect(await dialogCount(page)).toBe(0);
 }
 
 /**
@@ -553,12 +543,15 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   const placed = itemAt((await appState(page)).lifts, -1);
   const [nearLon, nearLat] = itemAt(placed.cable, Math.max(1, Math.round(placed.cable.length * 0.1)));
   await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
-  // Regression (owner): every lift showed the gondola's 🚡; a lift's panel shows its own type's emoji.
-  await expect(page.locator("#panel")).toContainText(`${lookup(LIFT_EMOJI, placed.type, "lift type")} Lift`);
+  // The lifts of every type share this line, so the click selects one of them; its panel shows its own type's emoji.
   const selected = await page.evaluate(
     () =>
       /** @type {typeof globalThis & HarnessGlobals} */
       (globalThis).harnessApp.selectedId,
+  );
+  // Regression (owner): every lift showed the gondola's 🚡; a lift's panel shows its own type's emoji.
+  await expect(page.locator("#panel")).toContainText(
+    `${lookup(LIFT_EMOJI, liftById(await appState(page), selected).type, "lift type")} Lift`,
   );
   const lift = await changeType(page, liftById(await appState(page), selected));
   // Regression: re-entering the derived capacity shown did not set it, since the form compared numbers.
@@ -797,17 +790,21 @@ test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift 
   await expectHealthy(page, errors);
 });
 
-test("lasso extension with progress, then accept and accept all; undo reverts a whole acceptance", async ({ page }) => {
+test("lasso extension with progress: any proposal is accepted first, undo reverts a whole acceptance, ✖️ Close discards the rest unasked", async ({
+  page,
+}) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   // Grünten alone, with its one low practice lift, offers no valid extension; the open terrain around the Zugspitze does.
   await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
-  await acceptAndUndo(page, await appState(page));
+  await acceptAnyFirstThenClose(page, await appState(page));
   await expectHealthy(page, errors);
 });
 
-test("a refused connect keeps the open extension proposals under their own tool", async ({ page }) => {
+test("another tool's button discards the open proposals unasked, and a refused connect leaves its card without any", async ({
+  page,
+}) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   // Grünten alone offers no valid extension; the open terrain around the Zugspitze does.
   await searchAndLoad(page, ZUGSPITZE);
@@ -815,29 +812,17 @@ test("a refused connect keeps the open extension proposals under their own tool"
   await lasso(page);
   const extended = await appState(page);
   expect(extended.proposals.length).toBeGreaterThan(0);
-  await enterMode(page, "🪄 Extend");
-  // Regression: a refused lasso jumped the proposal browser back to the first proposal.
-  await act(page, async () => page.getByRole("button", { name: "▶" }).click());
-  const shown = 1 % extended.proposals.length;
-  // A lasso inside the loaded terrain but clear of every node of the resorts holds no resort to connect.
+  // 🤝 Connect leaves 🪄 Extend, whose proposals live only while it is open. A lasso inside the loaded terrain but clear of every node of the resorts holds no resort to connect.
   await lassoBox(page, "🤝 Connect", EMPTY_CORNER, ACTION_MS);
   await expect(page.locator(".refusal")).toHaveText(
     "Draw the lasso over at least one station or slope end of two resorts to connect them.",
   );
-  await expect(page.locator("#panel-body .browse span")).toHaveText(
-    `Proposal ${String(shown + 1)} of ${String(extended.proposals.length)}`,
-  );
   const after = await appState(page);
-  expect(after.version).toBe(extended.version);
-  expect(after.proposals.map((proposal) => proposal.id)).toEqual(extended.proposals.map((proposal) => proposal.id));
-  await expect(page.locator("#panel-body .panel-head h2")).toHaveText("🪄 Extend");
-  expect(
-    await page.evaluate(
-      () =>
-        /** @type {typeof globalThis & HarnessGlobals} */
-        (globalThis).harnessApp.proposalTool,
-    ),
-  ).toBe("extend");
+  expect(after.proposals).toEqual([]);
+  expect(objectIds(after)).toEqual(objectIds(extended));
+  await expect(page.locator("#panel-body .panel-head h2")).toHaveText("🤝 Connect");
+  await expect(page.locator("#panel-body .browse")).toHaveCount(0);
+  expect(await dialogCount(page)).toBe(0);
   await expectHealthy(page, errors);
 });
 
@@ -1162,17 +1147,17 @@ async function selectLift(page, lift) {
 }
 
 /**
- * Tick or clear the selected lift's rides-down box in its edit and apply it.
+ * Turn the selected lift's rides-down switch on or off in its edit and apply it.
  * @param {Page} page - the app page
  * @param {boolean} isChecked - whether the lift is to ride down
  */
 async function setRidesDown(page, isChecked) {
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await page.getByRole("checkbox", { name: "Rides down" }).setChecked(isChecked);
+  await page.getByRole("switch", { name: "Rides down" }).setChecked(isChecked);
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
 }
 
-test("the rides-down box: a chairlift set to ride down rides down until a type change, and a surface lift's is set and cleared too", async ({
+test("the rides-down switch: a chairlift set to ride down rides down until a type change, and a surface lift's is set and cleared too", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1185,15 +1170,15 @@ test("the rides-down box: a chairlift set to ride down rides down until a type c
   expect(chair.rides_down).toBe(false);
   await selectLift(page, chair);
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.getByRole("checkbox", { name: "Rides down" })).not.toBeChecked();
-  await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeEnabled();
+  await expect(page.getByRole("switch", { name: "Rides down" })).not.toBeChecked();
+  await expect(page.getByRole("switch", { name: "Rides down" })).toBeEnabled();
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
   // Applying an untouched box sets nothing: the lift still rides as it did.
   expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
   await setRidesDown(page, true);
   expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.getByRole("checkbox", { name: "Rides down" })).toBeChecked();
+  await expect(page.getByRole("switch", { name: "Rides down" })).toBeChecked();
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
   expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
   // Any lift of any type may ride down, a surface lift too.
@@ -1227,7 +1212,7 @@ test("a chairlift's seats are set with Edit from the chair sizes, space its chai
     (await appState(page)).lifts.filter((lift) => lift.type === "chairlift"),
     0,
   );
-  expect(chair.seat_sizes).toEqual([2, 4, 6, 8]);
+  expect(chair.person_sizes).toEqual([2, 4, 6, 8]);
   await selectLift(page, chair);
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
   const seats = page.getByRole("combobox", { name: "Seats per chair" });
@@ -1248,9 +1233,9 @@ test("a chairlift's seats are set with Edit from the chair sizes, space its chai
   // A gondola carries its type's cabins and has no seats to set.
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.gondola }).click());
   const gondola = liftById(await appState(page), chair.id);
-  expect(gondola.seat_sizes).toEqual([]);
+  expect(gondola.person_sizes).toEqual([]);
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.locator(".edit-seats")).toHaveCount(0);
+  await expect(page.locator(".edit-persons")).toHaveCount(0);
   await expectHealthy(page, errors);
 });
 
@@ -1551,7 +1536,7 @@ test("a node drag released outside the map puts the node back where the state ha
 
 /**
  * What the map shows the moment the app counts an action as done.
- * @typedef {{busy: boolean, drawing: boolean, loaded: boolean, stale: number, target: boolean}} Completion
+ * @typedef {{busy: boolean, drawing: number, loaded: boolean, stale: number, target: boolean}} Completion
  */
 
 /**
@@ -1571,11 +1556,15 @@ async function watchCompletions(page, target) {
     harness.fenceBreaks = 0;
     harness.completions = [];
     map.on("render", () => {
-      if (!harness.harnessApp.busy && !harness.harnessApp.drawing && geometry.some((id) => !map.isSourceLoaded(id))) {
+      if (
+        !harness.harnessApp.busy &&
+        harness.harnessApp.drawing === 0 &&
+        geometry.some((id) => !map.isSourceLoaded(id))
+      ) {
         harness.fenceBreaks += 1;
       } else if (!(
         !harness.harnessApp.busy &&
-        !harness.harnessApp.drawing &&
+        harness.harnessApp.drawing === 0 &&
         geometry.some((id) => !map.isSourceLoaded(id))
       )) {
         // The other case leaves everything as it is.
@@ -1653,8 +1642,8 @@ test("an action completes once the map draws its geometry, input waits until the
   const record = await completions(page);
   expect(record.fenceBreaks).toBe(0);
   expect(record.completions).toEqual([
-    { busy: false, drawing: false, loaded: true, stale: 0, target: false },
-    { busy: false, drawing: false, loaded: true, stale: 0, target: true },
+    { busy: false, drawing: 0, loaded: true, stale: 0, target: false },
+    { busy: false, drawing: 0, loaded: true, stale: 0, target: true },
   ]);
   // The base-map tiles are still stalled now that the actions completed; they stay so until the page closes.
   expect(stalled.length).toBeGreaterThan(0);

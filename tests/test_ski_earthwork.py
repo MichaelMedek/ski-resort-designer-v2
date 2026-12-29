@@ -195,9 +195,9 @@ def test_a_slope_on_terrain_that_is_not_loaded_raises(hochzeiger: Session) -> No
         ski_signs(
             model=hochzeiger.model,
             derived=hochzeiger.der(),
-            window=load_window(name="nodata"),
+            land=(load_window(name="nodata"), []),
             rules=hochzeiger.rules,
-            masks=[],
+            progress=hochzeiger.progress,
         )
 
 

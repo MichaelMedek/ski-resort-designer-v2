@@ -25,18 +25,11 @@ import {
 import { expect, test } from "@playwright/test";
 import { itemAt, present } from "../../../docs/js/strict.mjs";
 import { LIFT_NAME } from "../../../docs/js/planner.mjs";
-import {
-  boardAt,
-  carrierAt,
-  carrierPlaces,
-  countdownOf,
-  distanceBetween,
-  metresBetween,
-  pointAt,
-  turn,
-} from "../../../docs/js/ski.mjs";
+import { boardAt, carrierAt, carrierPlaces, countdownOf, pointAt, turn } from "../../../docs/js/ski.mjs";
+import { distanceBetween, metresBetween } from "../../../docs/js/state.mjs";
 import { HALL_M, TRAM_WAIT_BEHIND_M, hallRoofAt } from "../../../docs/js/meshes.mjs";
 import { SPEEDS, countdownLine } from "../../../docs/js/skier.mjs";
+import { SKI_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
@@ -223,6 +216,9 @@ const holdKey = async (page, key) => {
 const SPEED_LABELS = SPEEDS.map((speed) => `×${String(speed)}`);
 const THUMB_PX = 16;
 
+// The panel's switch of the on-screen controls, on at every entry on every device.
+const CONTROLS_SWITCH = "On-screen controls";
+
 /**
  * Set the speed slider to a speed by a mouse click on its stop, and wait until its label shows it.
  * @param {Page} page - the app page
@@ -376,6 +372,102 @@ test("a loading screen covers the start of the scene, the guest stands still beh
   await holdKey(page, "KeyW");
   const after = await skierNow(page);
   expect(distanceBetween(before.at, after.at)).toBeGreaterThan(0);
+  await expectHealthy(page, errors);
+});
+
+/**
+ * The loading card as every frame shows it from now on, while it shows an operation after the one it showed last, until it hides again: its bar's value and each step's label and state, done, active or still to come (empty).
+ * @param {Page} page - the app page
+ * @returns {Promise<{value: number, labels: string[], states: string[]}[]>} one entry per frame the card showed
+ */
+const cardFrames = async (page) =>
+  page.evaluate(async () => {
+    const card = document.querySelector("#loading");
+    const bar = document.querySelector("#loading progress");
+    if (!(card instanceof HTMLElement) || !(bar instanceof HTMLProgressElement)) {
+      throw new TypeError("the page has a loading card with its bar");
+    } else if (card instanceof HTMLElement && bar instanceof HTMLProgressElement) {
+      const before = card.dataset["operation"];
+      /** @type {{value: number, labels: string[], states: string[]}[]} */
+      const frames = [];
+      await new Promise((resolve) => {
+        const poll = () => {
+          const isOther = card.dataset["operation"] !== before;
+          const isHidden = card.hidden === true;
+          const steps = [...card.querySelectorAll(":scope [data-steps] li")];
+          if (isOther && isHidden) {
+            resolve(frames);
+          } else if (isOther && !isHidden) {
+            frames.push({
+              value: bar.value,
+              labels: steps.map((step) => step.textContent),
+              states: steps.map((step) => step.className),
+            });
+            requestAnimationFrame(poll);
+          } else if (!isOther) {
+            requestAnimationFrame(poll);
+          } else {
+            throw new Error("unreachable: the card shows another operation or not, shown or hidden");
+          }
+        };
+        poll();
+      });
+      return frames;
+    } else {
+      throw new Error("unreachable: the page has a loading card with its bar or not");
+    }
+  });
+
+/**
+ * A step's state on the card while another step is active: done before it, active itself, and still to come after it.
+ * @param {number} step - the step's position
+ * @param {number} active - the active step's position
+ * @returns {string} its state
+ */
+const stepState = (step, active) => {
+  if (step < active) {
+    return "done";
+  } else if (step === active) {
+    return "active";
+  } else if (step > active) {
+    return "";
+  } else {
+    throw new Error("unreachable: a step comes before, at or after the active one");
+  }
+};
+
+// A bar value whose steps' count times it lies this near a whole number stands on a boundary between two steps.
+const STEP_BOUNDARY_TOL = 1e-9;
+
+test("the loading screen's steps tick one by one in the order the scene loads, each but the last seen before the card closes, and the bar moves within them", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await enterMode(page, "🏂 Ski");
+  const bottom = await liftBottom(page);
+  const scenes = await sceneCount(page);
+  // The card is recorded from before the click, so the download of the landscape, its first step, is seen too.
+  const recording = cardFrames(page);
+  await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
+  const frames = await recording;
+  await waitScenes(page, scenes + 1);
+  const labels = SKI_STAGES.map((stage) => STAGE_LABEL[stage]);
+  const actives = frames.map(({ states }) => states.indexOf("active"));
+  expect(frames.length).toBeGreaterThan(0);
+  for (const [position, frame] of frames.entries()) {
+    expect(frame.labels).toEqual(labels);
+    expect(frame.states).toEqual(labels.map((_, step) => stepState(step, itemAt(actives, position))));
+  }
+  // Regression: the scene's parts ticked only in a fixed order that was not the order they finish in, so the slowest, the graded terrain, held the card on an early step and the steps after it ticked all at once as the card closed.
+  expect(actives).toEqual(actives.toSorted((first, second) => first - second));
+  for (const step of labels.slice(0, -1).keys()) {
+    expect(frames.some(({ states }) => itemAt(states, step) !== "")).toBe(true);
+  }
+  // The bar moves within the steps by their real progress, not only from one step to the next.
+  expect(
+    frames.some(({ value }) => Math.abs(value * labels.length - Math.round(value * labels.length)) > STEP_BOUNDARY_TOL),
+  ).toBe(true);
   await expectHealthy(page, errors);
 });
 
@@ -543,20 +635,48 @@ const startAtNode = async (page, node) => {
 };
 
 /**
- * How many boarding buttons near the guest offer a lift in one direction, once the scene has settled.
+ * @typedef {ReturnType<HarnessApp["skier"]["riding"]>} RideNow
+ * @typedef {import("../../../docs/js/ski.mjs").Ride} Ride
+ */
+
+/**
+ * The guest's ride now, as the simulator reads it.
+ * @param {Page} page - the app page
+ * @returns {Promise<RideNow>} the clock, the ride and the guest
+ */
+const rideNow = async (page) =>
+  page.evaluate(() =>
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessApp.skier.riding(),
+  );
+
+/**
+ * The boarding buttons near the guest that offer a lift in one direction.
  * @param {Page} page - the app page
  * @param {string} name - the lift's name
  * @param {string} arrow - its direction, ↑ or ↓
- * @returns {Promise<number>} the buttons
+ * @returns {import("@playwright/test").Locator} the buttons
+ */
+const boardButtons = (page, name, arrow) =>
+  page.locator("#ski-boards button", { hasText: name }).filter({ hasText: arrow });
+
+/**
+ * How many boarding buttons near the guest offer a lift in one direction once the scene has settled: highlighted, as what the design allows, and plain, as the ride down of a lift it rides up only.
+ * @param {Page} page - the app page
+ * @param {string} name - the lift's name
+ * @param {string} arrow - its direction, ↑ or ↓
+ * @returns {Promise<{highlighted: number, plain: number}>} the buttons
  */
 const offered = async (page, name, arrow) => {
   await pause(page, HOLD_MS);
-  const texts = await page.locator("#ski-boards button").allTextContents();
-  return texts.filter((text) => text.includes(name) && text.includes(arrow)).length;
+  const isHighlighted = await boardButtons(page, name, arrow).evaluateAll((buttons) =>
+    buttons.map((button) => button.classList.contains("primary")),
+  );
+  return { highlighted: isHighlighted.filter(Boolean).length, plain: isHighlighted.filter((is) => !is).length };
 };
 
 /**
- * Set a lift to ride down or not with its rides-down checkbox in ✏️ Edit, the map outside every mode.
+ * Set a lift to ride down or not with its rides-down switch in ✏️ Edit, the map outside every mode.
  * @param {Page} page - the app page
  * @param {PlannerLift} lift - the lift
  * @param {boolean} down - whether it rides down
@@ -571,10 +691,10 @@ const setRidesDown = async (page, lift, down) => {
   await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
 };
 
-test("a lift boards going down at its top exactly while ✏️ Edit sets it to ride down, and always going up at its bottom", async ({
+test("a lift boards going down at its top, highlighted exactly while ✏️ Edit sets it to ride down and plain otherwise, a guest rides it down either way, and it always boards going up at its bottom", async ({
   page,
 }) => {
-  // Regression (owner): a chairlift set to ride down offered no boarding down at its top in 🏂 Ski.
+  // Regression (owner): a chairlift set to ride down offered no boarding down at its top in 🏂 Ski; owner: a guest may ride any lift down, what the design allows listed first and highlighted.
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const run = itemAt(
@@ -602,14 +722,29 @@ test("a lift boards going down at its top exactly while ✏️ Edit sets it to r
   for (const down of [true, false]) {
     await setRidesDown(page, chair, down);
     await startAtNode(page, top);
-    expect(await offered(page, chair.name, "↓")).toBe(Number(down));
+    expect(await offered(page, chair.name, "↓")).toEqual({ highlighted: Number(down), plain: Number(!down) });
     await enterMode(page, "🏂 Ski");
     await waitCameraRest(page);
     await startAtNode(page, bottom);
-    expect(await offered(page, chair.name, "↑")).toBeGreaterThan(0);
+    expect((await offered(page, chair.name, "↑")).highlighted).toBeGreaterThan(0);
     await enterMode(page, "🏂 Ski");
     await waitCameraRest(page);
   }
+  // Riding up only, it carries a guest down all the same: the guest waits for its chair, counts down, rides and steps off at the bottom.
+  await startAtNode(page, top);
+  await boardButtons(page, chair.name, "↓").click();
+  await expect(page.locator("#panel-body")).toContainText(`Riding ${chair.name} down`);
+  await expect(page.locator("#panel-body")).toContainText("⏳");
+  for (const stop of ["×2", "×5", "×10"]) {
+    await page.keyboard.press("Equal");
+    await expect(page.locator(".ski-speed-value")).toHaveText(stop);
+  }
+  // The wait keys on the simulator's ride, never on the panel's text.
+  await expect.poll(async () => (await rideNow(page)).ride).toBeNull();
+  const { at } = await skierNow(page);
+  expect(distanceBetween(at, [bottom.lon, bottom.lat, bottom.z])).toBeLessThan(
+    distanceBetween(at, [top.lon, top.lat, top.z]),
+  );
   await expectHealthy(page, errors);
 });
 
@@ -619,22 +754,6 @@ const TRAM = "Piz Val Grondabahn";
 const FASTEST = "×10";
 const RIDE_POLL_MS = 100;
 const IN_CABIN_M = 0.5;
-
-/**
- * @typedef {ReturnType<HarnessApp["skier"]["riding"]>} RideNow
- * @typedef {import("../../../docs/js/ski.mjs").Ride} Ride
- */
-
-/**
- * The guest's ride now, as the simulator reads it.
- * @param {Page} page - the app page
- * @returns {Promise<RideNow>} the clock, the ride and the guest
- */
-const rideNow = async (page) =>
-  page.evaluate(() =>
-    /** @type {typeof globalThis & HarnessGlobals} */
-    (globalThis).harnessApp.skier.riding(),
-  );
 
 /**
  * Board the tram by the number key of its button, up or down, and read the ride every poll until the guest steps off.
@@ -1222,6 +1341,96 @@ test("every entry into the ski simulator runs at real time, whatever speed the l
   await expectHealthy(page, errors);
 });
 
+test("every entry starts with the arrows and sliders shown, the switch hides them and never the lifts to board, and − and + step the speed one stop, the slider hidden or not", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const bottom = await startAtLiftBottom(page);
+  // Regression (owner): a laptop started without the on-screen controls; every entry shows them on every device.
+  const toggle = page.getByRole("switch", { name: CONTROLS_SWITCH });
+  await expect(toggle).toBeChecked();
+  await expect(page.locator(".ski-pad")).toBeVisible();
+  // The switch hides the arrows and the sliders; the lifts to board always show.
+  await toggle.click();
+  await expect(page.locator(".ski-pad")).toBeHidden();
+  await expect(page.locator(".ski-speed")).toBeHidden();
+  await expect(page.locator("#ski-boards button", { hasText: bottom.name }).first()).toBeVisible();
+  // − and + step the speed one stop, held at the pause and at the fastest.
+  const label = page.locator(".ski-speed-value");
+  for (const [key, shown] of /** @type {const} */ ([
+    ["Equal", "×2"],
+    ["Minus", REAL_TIME],
+    ["Minus", PAUSED],
+    ["Minus", PAUSED],
+    ["Equal", REAL_TIME],
+  ])) {
+    await page.keyboard.press(key);
+    await expect(label).toHaveText(shown);
+  }
+  await page.keyboard.type("+");
+  await expect(label).toHaveText("×2");
+  for (const stop of [...SPEED_LABELS.slice(SPEED_LABELS.indexOf("×2") + 1), FASTEST]) {
+    await page.keyboard.press("Equal");
+    await expect(label).toHaveText(stop);
+  }
+  expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
+  // The next entry shows them again, whatever the switch was left at.
+  await enterMode(page, "🏂 Ski");
+  await waitCameraRest(page);
+  await startAtLiftBottom(page);
+  await expect(page.getByRole("switch", { name: CONTROLS_SWITCH })).toBeChecked();
+  await expect(page.locator(".ski-pad")).toBeVisible();
+  await expectHealthy(page, errors);
+});
+
+test("a triangle folds the ski card to its head in the 3D view only, never on the node-pick preview, and the credits fold to an ⓘ in the scene only", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  const [credits, info, fold] = [
+    page.locator("#credits"),
+    page.locator(".attribution-info"),
+    page.locator(".ski-fold"),
+  ];
+  await expect(credits).toBeVisible();
+  await expect(info).toBeHidden();
+  await enterMode(page, "🏂 Ski");
+  await expect(page.locator("#panel-body")).toContainText("Click a node");
+  await expect(fold).toHaveCount(0);
+  await enterMode(page, "🏂 Ski");
+  await startAtLiftBottom(page);
+  // In the scene the credits are one ⓘ, which opens and closes their full line.
+  await expect(credits).toBeHidden();
+  await info.click();
+  await expect(credits).toBeVisible();
+  await expect(credits).toContainText("OpenStreetMap contributors");
+  await info.click();
+  await expect(credits).toBeHidden();
+  // The triangle folds the card to its head and unfolds it again.
+  const open = present(await page.locator("#panel").boundingBox(), "the open card");
+  await expect(fold).toHaveText("▴");
+  await fold.click();
+  await expect(fold).toHaveText("▾");
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("#panel-body")).not.toContainText(CONTROLS_SWITCH);
+  const folded = present(await page.locator("#panel").boundingBox(), "the folded card");
+  expect(folded.width).toBeLessThan(open.width);
+  expect(folded.height).toBeLessThan(open.height);
+  await fold.click();
+  await expect(page.locator("#panel-body")).toContainText(CONTROLS_SWITCH);
+  // Folded on leaving, the next entry starts unfolded, and the map shows the full credits again.
+  await fold.click();
+  await enterMode(page, "🏂 Ski");
+  await expect(credits).toBeVisible();
+  await expect(info).toBeHidden();
+  await waitCameraRest(page);
+  await startAtLiftBottom(page);
+  await expect(fold).toHaveText("▴");
+  await expectHealthy(page, errors);
+});
+
 // Regression: a signpost stood on the terrain first drawn under it, coarser and not yet graded, so the final terrain buried its boards.
 test("every signpost near the guest stands on the snow drawn under it", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1752,47 +1961,373 @@ for (const grade of ["blue", "red", "black"]) {
   });
 }
 
-test.describe("on a touch screen", () => {
-  test.use({ hasTouch: true });
+// A phone held upright, its screen in CSS pixels, which shows the page at the scale its viewport sets.
+const PHONE = Object.freeze({ viewport: { width: 412, height: 839 }, isMobile: true, hasTouch: true });
+// A finger holds a control this long, past a long press, ms; two taps of a double tap come this far apart, ms; holding the look joystick this far out turns the view by more than this, degrees.
+const LONG_PRESS_MS = 1500;
+const TAP_GAP_MS = 100;
+const STICK_OUT_PX = 40;
+const STICK_TURN_DEG = 20;
+// A flight starts this far above the guest, m, at least, and a second of forward flies it at least this far, m.
+const LIFTED_M = 25;
+const FLOWN_M = 15;
+// While a lift-off rises, which within the camera's own easing time, this many ms, lifts the camera off the snow by more than this, m, the camera stays this near the guest in every frame, m: its chase distance at the middle zoom and some.
+const LIFT_OFF_MS = 1500;
+const CAMERA_RISEN_M = 10;
+const EYE_NEAR_M = 20;
 
-  test("two fingers spreading apart zoom the view in towards the skier", async ({ page }) => {
-    const { errors } = await openApp(page, {
-      overrides: {},
-      hfRoot: FIXTURE_HF,
-    });
-    await searchAndLoad(page, GRUENTEN);
-    await startAtLiftBottom(page);
-    const before = itemAt(await cameraView(page), 2);
-    const box = present(await page.locator("#map canvas").first().boundingBox(), "the map's canvas");
-    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
-    const cdp = await page.context().newCDPSession(page);
-    /**
-     * Two fingers either side of the middle of the map, this far from it.
-     * @param {number} spread - px
-     * @returns {{x: number, y: number, id: number}[]} the touch points
-     */
-    const fingers = (spread) => [
-      { x: x - spread, y, id: 1 },
-      { x: x + spread, y, id: 2 },
-    ];
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchStart",
-      touchPoints: fingers(40),
-    });
-    for (const spread of [60, 90, 120, 160]) {
-      await cdp.send("Input.dispatchTouchEvent", {
-        type: "touchMove",
-        touchPoints: fingers(spread),
-      });
+/**
+ * @typedef {{x: number, y: number, id: number}} TouchPoint
+ * @typedef {import("@playwright/test").CDPSession} Cdp
+ */
+
+/**
+ * Send one touch event of the fingers on the screen, as a real touch screen does.
+ * @param {Cdp} cdp - the page's DevTools session
+ * @param {{type: "touchStart" | "touchMove" | "touchEnd", touchPoints: TouchPoint[]}} event - the event and the fingers on the screen
+ */
+const touch = async (cdp, event) => {
+  await cdp.send("Input.dispatchTouchEvent", event);
+};
+
+/**
+ * The middle of a control on the page.
+ * @param {Page} page - the app page
+ * @param {string} selector - the control
+ * @returns {Promise<{x: number, y: number}>} its middle, px
+ */
+const middleOf = async (page, selector) => {
+  const box = present(await page.locator(selector).boundingBox(), selector);
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+};
+
+/**
+ * Two fingers spreading apart around a point, as a pinch zooming in does.
+ * @param {Cdp} cdp - the page's DevTools session
+ * @param {{x: number, y: number}} at - the pinch's middle, px
+ */
+const pinchOut = async (cdp, { x, y }) => {
+  const fingers = (/** @type {number} */ spread) => [
+    { x: x - spread, y, id: 1 },
+    { x: x + spread, y, id: 2 },
+  ];
+  await touch(cdp, { type: "touchStart", touchPoints: fingers(40) });
+  for (const spread of [60, 90, 120, 160]) {
+    await touch(cdp, { type: "touchMove", touchPoints: fingers(spread) });
+  }
+  await touch(cdp, { type: "touchEnd", touchPoints: [] });
+};
+
+/**
+ * Tap a point twice in quick succession with one finger.
+ * @param {Page} page - the app page
+ * @param {{cdp: Cdp, at: {x: number, y: number}}} tap - the page's DevTools session and the point, px
+ */
+const doubleTap = async (page, { cdp, at }) => {
+  await touch(cdp, { type: "touchStart", touchPoints: [{ ...at, id: 1 }] });
+  await touch(cdp, { type: "touchEnd", touchPoints: [] });
+  await pause(page, TAP_GAP_MS);
+  await touch(cdp, { type: "touchStart", touchPoints: [{ ...at, id: 1 }] });
+  await touch(cdp, { type: "touchEnd", touchPoints: [] });
+};
+
+/**
+ * How the page itself shows: its scale on the screen and how far it reaches past the screen's width and height, px.
+ * @param {Page} page - the app page
+ * @returns {Promise<{scale: number, wider: number, taller: number}>} the page's scale and overflow
+ */
+const pageShown = async (page) =>
+  page.evaluate(() => {
+    const root = document.documentElement;
+    if (visualViewport === null) {
+      throw new Error("the page has a visual viewport");
+    } else if (typeof visualViewport === "object") {
+      return {
+        scale: visualViewport.scale,
+        wider: root.scrollWidth - root.clientWidth,
+        taller: root.scrollHeight - root.clientHeight,
+      };
+    } else {
+      throw new Error("unreachable: the page has a visual viewport or not");
     }
-    await cdp.send("Input.dispatchTouchEvent", {
-      type: "touchEnd",
-      touchPoints: [],
+  });
+
+/**
+ * The zoom slider's share now, 0 at the farthest and 1 at the nearest zoom.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} the share
+ */
+const zoomShare = async (page) => Number(await page.locator(".ski-zoom input").inputValue());
+
+/**
+ * What the guest does now.
+ * @param {Page} page - the app page
+ * @returns {Promise<string>} the phase's kind
+ */
+const phaseNow = async (page) =>
+  page.evaluate(
+    () =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.skier.phase().kind,
+  );
+
+/**
+ * How many of a deck layer's items the simulator draws now: the standing guest's figure in "ski-skier", and the skis on its feet in "ski-skis", none while it holds them upright beside it.
+ * @param {Page} page - the app page
+ * @param {string} id - the layer
+ * @returns {Promise<number>} the count
+ */
+const drawnOf = async (page, id) =>
+  page.evaluate((layerId) => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    const { _controls: controls } =
+      /** @type {{_controls: {_props?: {layers: {id: string, props: {data: unknown[]}}[]}}[]}} */
+      (/** @type {unknown} */ (map));
+    return controls
+      .map((control) => control._props)
+      .filter((props) => props !== undefined)
+      .flatMap((props) => props.layers)
+      .filter((layer) => layer.id === layerId)
+      .reduce((sum, layer) => sum + layer.props.data.length, 0);
+  }, id);
+
+/**
+ * The camera's point and the guest in every frame for a while.
+ * @param {Page} page - the app page
+ * @param {number} ms - how long
+ * @returns {Promise<{eye: [number, number, number] | null, guest: import("../../../docs/js/ski.mjs").Along | null}[]>} the frames
+ */
+const eyeAndGuest = async (page, ms) =>
+  page.evaluate(async (wait) => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    /** @type {{eye: [number, number, number] | null, guest: import("../../../docs/js/ski.mjs").Along | null}[]} */
+    const frames = [];
+    const end = performance.now() + wait;
+    await new Promise((resolve) => {
+      const record = () => {
+        const { eye, guest } = harnessApp.skier.riding();
+        frames.push({ eye, guest });
+        const isOver = performance.now() >= end;
+        if (isOver) {
+          resolve(frames);
+        } else if (!isOver) {
+          requestAnimationFrame(record);
+        } else {
+          throw new Error("unreachable: the time is over or not");
+        }
+      };
+      record();
     });
-    await pause(page, HOLD_MS);
-    expect(itemAt(await cameraView(page), 2)).toBeGreaterThan(before);
+    return frames;
+  }, ms);
+
+/**
+ * How high the guest stands above the terrain under it.
+ * @param {Page} page - the app page
+ * @returns {Promise<number>} m
+ */
+const aboveSnow = async (page) =>
+  page.evaluate(() => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    const [lng, lat, z] = harnessApp.skier.skier().at;
+    const ground = harnessApp.view.map.queryTerrainElevation({ lng, lat });
+    if (ground === null) {
+      throw new Error("the terrain under the guest is loaded");
+    } else if (typeof ground === "number") {
+      return z - ground;
+    } else {
+      throw new Error("unreachable: the terrain under the guest is loaded or not");
+    }
+  });
+
+/**
+ * Start the skier on a phone at the first lift's bottom station, the station in the middle of the map, by a tap, and wait until its scene has loaded.
+ * @param {Page} page - the app page
+ * @returns {Promise<{name: string, lon: number, lat: number}>} the lift's name and its bottom's position
+ */
+const startOnPhone = async (page) => {
+  const bottom = await liftBottom(page);
+  await viewAndSettle(page, { center: [bottom.lon, bottom.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
+  await enterMode(page, "🏂 Ski");
+  const scenes = await sceneCount(page);
+  const station = await project(page, bottom.lon, bottom.lat);
+  await act(page, async () => page.touchscreen.tap(station.x, station.y));
+  await waitScenes(page, scenes + 1);
+  await waitCameraRest(page);
+  return bottom;
+};
+
+/**
+ * Whether two boxes on the page overlap.
+ * @param {{x: number, y: number, width: number, height: number}} a - one box
+ * @param {{x: number, y: number, width: number, height: number}} b - the other
+ * @returns {boolean} true where they overlap
+ */
+const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
+
+test.describe("on a phone held upright", () => {
+  test.use(PHONE);
+
+  test("every control fits the screen clear of the panels, the zoom slider starts at the middle, and a finger holding an arrow turns the skier without selecting text or opening a menu", async ({
+    page,
+  }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await searchAndLoad(page, GRUENTEN);
+    await startOnPhone(page);
+    await expect(page.locator(".ski-pad")).toBeVisible();
+    // Regression: the credits and the controls reached past an upright phone's screen, which shrank the page to show them.
+    expect(await pageShown(page)).toEqual({ scale: 1, wider: 0, taller: 0 });
+    // Regression: the card sat over the controls; it stands above them, and the open menu and the card share the room left.
+    for (const panel of ["#panel", "#sidebar"]) {
+      const panelBox = present(await page.locator(panel).boundingBox(), panel);
+      for (const control of [".ski-pad", ".ski-sliders", ".ski-look", "#ski-boards"]) {
+        const box = present(await page.locator(control).boundingBox(), control);
+        expect(overlaps(panelBox, box), `${panel} covers ${control}`).toBe(false);
+      }
+    }
+    expect(
+      overlaps(
+        present(await page.locator("#panel").boundingBox(), "the card"),
+        present(await page.locator("#sidebar").boundingBox(), "the menu"),
+      ),
+    ).toBe(false);
+    expect(await zoomShare(page)).toBeCloseTo(0.5, 6);
+    // Regression: holding an arrow selected its glyph and opened the browser's copy and search menu.
+    await page.evaluate(() => {
+      /** @type {boolean[]} */
+      const menus = [];
+      Object.assign(globalThis, { harnessMenus: menus });
+      addEventListener("contextmenu", (event) => {
+        menus.push(event.defaultPrevented);
+      });
+    });
+    const before = await skierNow(page);
+    const cdp = await page.context().newCDPSession(page);
+    // The touch screen's own long press, which selects the text under the finger and opens the browser's menu where a page lets it.
+    await cdp.send("Input.synthesizeTapGesture", {
+      ...(await middleOf(page, ".ski-left")),
+      duration: LONG_PRESS_MS,
+      tapCount: 1,
+      gestureSourceType: "touch",
+    });
+    await pause(page, TAP_GAP_MS);
+    expect((await skierNow(page)).heading).toBeLessThan(before.heading - STICK_TURN_DEG);
+    const held = await page.evaluate(() => ({
+      selected: String(getSelection()),
+      menus: /** @type {typeof globalThis & {harnessMenus: boolean[]}} */ (globalThis).harnessMenus,
+    }));
+    expect(held.selected).toBe("");
+    expect(held.menus.length).toBeGreaterThan(0);
+    expect(held.menus.every(Boolean)).toBe(true);
     await expectHealthy(page, errors);
   });
+
+  test("two fingers spreading apart zoom the view in towards the skier and move the zoom slider, never the page, and every entry starts at the middle zoom", async ({
+    page,
+  }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await searchAndLoad(page, GRUENTEN);
+    await startOnPhone(page);
+    const before = itemAt(await cameraView(page), 2);
+    const cdp = await page.context().newCDPSession(page);
+    // The fingers land on the open view between the folded menu above and the card over the controls below.
+    await page.locator("#fold").tap();
+    await expect(page.locator("#search")).toBeHidden();
+    const [menu, card] = [
+      present(await page.locator("#sidebar").boundingBox(), "the menu"),
+      present(await page.locator("#panel").boundingBox(), "the card"),
+    ];
+    await pinchOut(cdp, { x: card.x + card.width / 2, y: (menu.y + menu.height + card.y) / 2 });
+    await pause(page, HOLD_MS);
+    expect(itemAt(await cameraView(page), 2)).toBeGreaterThan(before);
+    expect(await zoomShare(page)).toBeGreaterThan(0.5);
+    // Regression: a pinch zoomed the whole page instead of the view, on the map and on a panel alike.
+    await pinchOut(cdp, await middleOf(page, "#panel"));
+    await pause(page, HOLD_MS);
+    expect(await pageShown(page)).toEqual({ scale: 1, wider: 0, taller: 0 });
+    await page.locator("#fold").tap();
+    await enterMode(page, "🏂 Ski");
+    await startOnPhone(page);
+    expect(await zoomShare(page)).toBeCloseTo(0.5, 6);
+    await expectHealthy(page, errors);
+  });
+
+  test("the look joystick turns the view round the skier without turning it, a double tap on it lifts the guest into a flight, and another lets it fall back to the snow", async ({
+    page,
+  }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await searchAndLoad(page, GRUENTEN);
+    await startOnPhone(page);
+    await page.keyboard.down("KeyS");
+    await pause(page, HOLD_MS);
+    const before = await skierNow(page);
+    const view = await cameraView(page);
+    const cdp = await page.context().newCDPSession(page);
+    const stick = await middleOf(page, ".ski-look");
+    await touch(cdp, { type: "touchStart", touchPoints: [{ ...stick, id: 1 }] });
+    await touch(cdp, { type: "touchMove", touchPoints: [{ x: stick.x + STICK_OUT_PX, y: stick.y, id: 1 }] });
+    await pause(page, HOLD_MS);
+    await touch(cdp, { type: "touchEnd", touchPoints: [] });
+    await page.keyboard.up("KeyS");
+    expect(Math.abs(turn(itemAt(view, 3), itemAt(await cameraView(page), 3)))).toBeGreaterThan(STICK_TURN_DEG);
+    expect((await skierNow(page)).heading).toBe(before.heading);
+    await doubleTap(page, { cdp, at: stick });
+    await expect.poll(async () => phaseNow(page)).toBe("flying");
+    await expect(page.locator("#panel-body")).toContainText("Flying");
+    await doubleTap(page, { cdp, at: stick });
+    await expect.poll(async () => phaseNow(page)).toBe("skiing");
+    await expectHealthy(page, errors);
+  });
+});
+
+test("a double press of the space bar lifts the guest into a flight, holding its skis as in a gondola in its usual view, the keys fly it over the snow, and another drops it to the snow at the speed of a fall", async ({
+  page,
+}) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await startAtLiftBottom(page);
+  expect(await drawnOf(page, "ski-skier")).toBe(1);
+  expect(await drawnOf(page, "ski-skis")).toBe(1);
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Space");
+  // Regression: the guest jumped up to its flight while the camera eased after it, so for a second the view showed the snow without the guest; it rises smoothly, its camera following it in every frame.
+  const frames = await eyeAndGuest(page, LIFT_OFF_MS);
+  expect(await phaseNow(page)).toBe("flying");
+  const gaps = frames.flatMap(({ eye, guest }) =>
+    [eye]
+      .filter((point) => point !== null)
+      .flatMap((point) =>
+        [guest]
+          .filter((where) => where !== null)
+          .map((where) => Math.hypot(distanceBetween(point, where.at), point[2] - where.at[2])),
+      ),
+  );
+  expect(gaps.length).toBeGreaterThan(0);
+  expect(Math.max(...gaps)).toBeLessThan(EYE_NEAR_M);
+  expect(await cameraClearance(page)).toBeGreaterThan(CAMERA_RISEN_M);
+  await expect(page.locator("#panel-body")).toContainText("Flying");
+  // Regression: a flight hid the guest; it stays in its third-person view, its skis held upright beside it.
+  expect(await drawnOf(page, "ski-skier")).toBe(1);
+  expect(await drawnOf(page, "ski-skis")).toBe(0);
+  await expect.poll(async () => aboveSnow(page)).toBeGreaterThan(LIFTED_M);
+  // Forward flies the guest on along its heading, never below the snow.
+  const lifted = await skierNow(page);
+  await holdKey(page, "KeyW");
+  const flown = await skierNow(page);
+  expect(distanceBetween(lifted.at, flown.at)).toBeGreaterThan(FLOWN_M);
+  expect(await aboveSnow(page)).toBeGreaterThanOrEqual(0);
+  // The same double press ends the flight: the guest stands below the camera and falls to the snow, where it skis on.
+  await page.keyboard.press("Space");
+  await page.keyboard.press("Space");
+  await expect.poll(async () => phaseNow(page)).toBe("falling");
+  expect(await drawnOf(page, "ski-skier")).toBe(1);
+  await expect.poll(async () => phaseNow(page)).toBe("skiing");
+  await expect.poll(async () => drawnOf(page, "ski-skis")).toBe(1);
+  const landed = await skierNow(page);
+  expect(distanceBetween(landed.at, flown.at)).toBeLessThan(1);
+  await expectHealthy(page, errors);
 });
 
 // Sölden's ski tunnel between the Rettenbach and Tiefenbach glaciers, which the guest passes through as it boards a lift; after passing it stands this near the tunnel's length from where it started, m, and, set off at rest a moment ago, glides on down the run slower than this, m/s.

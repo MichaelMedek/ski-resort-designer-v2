@@ -185,6 +185,7 @@ const clickBesideNodes = (app, event) => {
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const nodesMode = {
+  picks: true,
   /**
    * A left-button press on any node may become a drag.
    * @param {App} app - the app

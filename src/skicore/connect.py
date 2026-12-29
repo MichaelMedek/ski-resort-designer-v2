@@ -18,7 +18,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from skicore.commonness import line_log_commonness, log_type_posterior
+from skicore.commonness import line_log_commonness, log_type_posterior, types_by_posterior
 from skicore.constants import (
     CONNECT_CHAIN_BATCHES,
     CONNECT_PAIRS_MAX,
@@ -4222,9 +4222,6 @@ def _placed_lift(*, ctx: Ctx, ends: tuple[Node, Node]) -> LiftGeometry | None:
     bottom, top = ends
     length = pair_distance(a=bottom.lonlat[None, :], b=top.lonlat[None, :])
     rise = np.asarray([top.z - bottom.z], dtype=np.float64)
-    post = {
-        t: log_type_posterior(lift_type=t, length=length, vertical=rise, rules=ctx.rules).item(0) for t in TWO_WAY_JOIN
-    }
-    types = sorted(post, key=lambda t: (-post[t], GENERATABLE.index(t)))
+    types = types_by_posterior(types=list(TWO_WAY_JOIN), length=length, vertical=rise, rules=ctx.rules)
     lines = (LiftLine(a=bottom.lonlat, b=top.lonlat, lift_type=t, origin=LiftOrigin.PLACED) for t in types)
     return next((geo for geo in (straight_lift(ctx=ctx, line=line) for line in lines) if geo is not None), None)

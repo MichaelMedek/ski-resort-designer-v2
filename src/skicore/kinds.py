@@ -147,6 +147,7 @@ class Stage(StrEnum):
     CANDIDATES = "candidates"
     ROUNDS = "rounds"
     CONNECT = "connect"
+    SIGNS = "signs"
 
 
 class Outcome(StrEnum):
@@ -171,7 +172,6 @@ class RefusalReason(StrEnum):
     NOT_ADJACENT = "not_adjacent"
     NO_ROUTE = "no_route"
     NO_VALID_EXTENSION = "no_valid_extension"
-    PROPOSAL_DEPENDS = "proposal_depends"
     NOTHING_TO_UNDO = "nothing_to_undo"
     INVALID_CAPACITY = "invalid_capacity"
     LINE_PROFILE = "line_profile"
@@ -184,9 +184,9 @@ class RefusalReason(StrEnum):
     SAME_NODE = "same_node"
     TOO_STEEP = "too_steep"
     SKETCH_TOO_LARGE = "sketch_too_large"
-    DESIGN_CHANGED = "design_changed"
     DROP_NOT_FOLLOWED = "drop_not_followed"
     TRAM_CAPACITY = "tram_capacity"
+    PROPOSAL_CLOSED = "proposal_closed"
 
 
 class PlaceKind(StrEnum):

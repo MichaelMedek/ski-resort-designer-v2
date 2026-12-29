@@ -8,7 +8,7 @@ Ropes, carriers, speeds, dwell and the glide constants come along.
 
 import itertools
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
@@ -18,8 +18,9 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
-from skicore.capacity import carrier_headway, carriers
+from skicore.capacity import carrier_headway
 from skicore.constants import (
+    CARRIER_HANG_M,
     DETACHABLE,
     DETACHED_SPEED_M_S,
     GLIDE_FRICTION,
@@ -52,27 +53,27 @@ from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
 from skicore.grading import (
+    Graded,
     Portal,
+    SlopeGrading,
+    StoodLifts,
     flush_line,
+    graded_design,
     node_levels,
     outward,
-    platform_rows,
-    portal_nodes,
-    rock_of,
     runs_of,
-    slope_rows,
-    surface_tracks,
     tunnel_portals,
     under_rock,
 )
 from skicore.graph import EdgeKind, SkiGraph
 from skicore.junctions import ranks, slope_arc
-from skicore.kinds import LiftType, RunClass
+from skicore.kinds import LiftType, RunClass, Stage
 from skicore.lakes import lakes_json, trace
 from skicore.landscape import Cell
 from skicore.lifts import LiftGeometry, cable_heights
 from skicore.model import Model, Slope
 from skicore.polyline import cumulative_length, points_at, points_to_polyline
+from skicore.progress import Progress
 from skicore.pylons import PylonSolution
 from skicore.route_plan import walk_leg
 from skicore.rules import Rules
@@ -106,11 +107,16 @@ def edge_line(*, model: Model, derived: Derived, edge: int) -> list[list[float]]
     elif kind == EdgeKind.LIFT:
         return ll(a=derived.lifts[g.edge_entity[edge]].geo.cable)
     elif kind == EdgeKind.LIFT_DOWN:
-        return ll(a=derived.lifts[g.edge_entity[edge]].geo.cable[::-1])
+        return _down_line(derived=derived, lift_id=g.edge_entity[edge])
     elif kind == EdgeKind.WALK:
         return ll(a=walk_leg(graph=g, edge=edge))
     else:
         assert_never(kind)
+
+
+def _down_line(*, derived: Derived, lift_id: str) -> list[list[float]]:
+    """The 3D line of a lift's ride down, its cable from the top station to the bottom one, as JSON rows."""
+    return ll(a=derived.lifts[lift_id].geo.cable[::-1])
 
 
 def _stretch(*, derived: Derived, edge: int, cum: F64) -> F64:
@@ -299,19 +305,19 @@ def station_motion(*, lift_type: LiftType, speed: float, length: float) -> tuple
         assert_never(detaches)
 
 
-def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None) -> dict[str, object]:
+def _rope(*, info: LiftInfo, window: DemWindow, dwell: float | None) -> dict[str, object]:
     """A lift's line sampled densely on the curve of its cable: its points, their distances and the ground under them.
 
     The ground is the terrain, and inside each station's plan its platform's level. Also its line speed, the speed its
     carriers pass through a station at and where they change between the two, from a hood's round pillar, which the
     simulator draws there, to its front, the time between its carriers, a shuttle's dwell, its stations' plan, which the
-    simulator draws each station over and the earthwork levels, how each of its towers holds the rope, and its type's
-    clearance h_min, which its lane keeps clear of trees beyond its carriers either side.
+    simulator draws each station over and the earthwork levels, how far its carriers hang below the rope, how each of
+    its towers holds the rope, and its type's clearance h_min, which its lane keeps clear of trees beyond its carriers
+    either side.
 
     Args:
         info: The lift's derived facts.
         window: The loaded terrain.
-        seats: The persons each of its carriers seats.
         dwell: The time a shuttle's cabin stands in each station, s, None for circulating carriers.
     """
     geo = info.geo
@@ -333,14 +339,14 @@ def _rope(*, info: LiftInfo, window: DemWindow, seats: int, dwell: float | None)
         "cable": [[*p, z] for p, z in zip(plan, heights, strict=True)],
         "along": along,
         "ground": ground,
-        "seats": seats,
+        "persons": info.persons,
         "speed": info.speed,
         "station_speed": motion[0],
         "speed_change": list(motion[1]),
         "headway": carrier_headway(lift_type=geo.lift_type, spacing=info.carrier_spacing),
         "dwell": dwell,
         "plan": {"back": station.back, "front": station.front, "half": station.half, "top": station.top},
-        "station_height": LIFT_PARAMS[geo.lift_type].station_height,
+        "hang": CARRIER_HANG_M[geo.lift_type],
         "exit_towers": _towers(geo=geo, window=window, levels=info.levels),
         "exit_along": np.round(towers, ROPE_ALONG_DECIMALS).tolist(),
         "pylon_holds": [h.value for h in tower_holds(geo=geo, at=geo.pylon_s, levels=info.levels)],
@@ -446,27 +452,36 @@ def _glide(*, rules: Rules) -> dict[str, float]:
 
 
 def ski_signs(
-    *, model: Model, derived: Derived, window: DemWindow, rules: Rules, masks: Sequence[tuple[Cell, NDArray[np.bool_]]]
+    *,
+    model: Model,
+    derived: Derived,
+    land: tuple[DemWindow, Sequence[tuple[Cell, NDArray[np.bool_]]]],
+    rules: Rules,
+    progress: Progress,
 ) -> dict[str, object]:
     """Per graph node that a guest leaves, its position and its ways, and a sign at every node where slopes split.
+
+    The signs report their progress fork by fork and then one step per further part, so the loading bar moves.
 
     Args:
         model: The design.
         derived: Its derivation.
-        window: The loaded terrain, under the lifts' ropes.
+        land: The loaded terrain, under the lifts' ropes, and the water mask of every landscape cell under it, rows
+            north to south.
         rules: The learned parameters, for the glide and the merge distance.
-        masks: The water mask of every landscape cell under the loaded terrain, rows north to south.
+        progress: Receives the signs' progress.
 
     Returns:
-        {"nodes": {node id: {"at": [lon, lat, z], "ways": [{kind, id, to, coords, width}]}},
+        {"nodes": {node id: {"at": [lon, lat, z], "ways": [{kind, id, to, coords, width}], "against": [way]}}, the ways
+        the design allows out of each node and, at the top of every lift it rides up only, that lift's ride down,
         "signs": {node id: {"at": [lon, lat, z], "heading": degrees, "left": side, "right": side}}, each side
         {"lifts": [lift id], "runs": [slope id]},
-        "ropes": {lift id: {"cable": [[lon, lat, z]], "along": [m], "ground": [m], "seats": persons per carrier,
+        "ropes": {lift id: {"cable": [[lon, lat, z]], "along": [m], "ground": [m], "persons": per carrier,
         "speed": m/s, "station_speed": m/s, "speed_change": [from, to] m from each station's line end, where a
         carrier changes uniformly between the two, from a hood's round pillar to its front, "headway": s between two
         circulating carriers, which leave its bottom station that often and so run its carrier spacing apart along
         the rope, None for a shuttle, "dwell": s, None for circulating,
-        "plan": {"back", "front", "half", "top"} m, "station_height": H_s, m,
+        "plan": {"back", "front", "half", "top"} m, "hang": m its carriers hang below the rope,
         "exit_towers": [[lon, lat, foot, head]] of a level rope's exit towers, "exit_along": [m],
         "pylon_holds", "exit_holds": ["support" | "compression" | "combined"] per line pylon and exit tower,
         "boxes": [bottom, top] how far each station's protected box reaches along the line, m,
@@ -488,46 +503,58 @@ def ski_signs(
         level of the platform it stands on and facing along the run away from the tunnel, along that platform.
     """
     g = derived.graph
-    kinds = g.edge_kind
-    # A guest boards at every lift's bottom and at the top of a lift that also rides down.
+    # The signs read the boardings the design allows: every lift's bottom and the top of a lift that also rides down.
     ride = g.of_kind(kinds=_RIDES)
     ground = g.of_kind(kinds=_ON_FOOT_OR_SKIS)
     boards = np.flatnonzero(ride)
     names = [g.edge_entity[x] for x in boards]
     reach = _Reach(ground=ground, stations=g.edge_u[boards], lifts=names, titles=[derived.lifts[x].name for x in names])
-    ways: dict[str, list[_Way]] = {}
-    for e in np.flatnonzero(g.of_kind(kinds=_GUEST)).tolist():
-        v = g.edge_v.item(e)
-        coords = edge_line(model=model, derived=derived, edge=e)
-        way = _Way(
-            kind=kinds[e],
-            id=g.edge_entity[e],
-            to=g.node_ids[v],
-            coords=coords,
-            width=_widths(model=model, derived=derived, edge=e, n=len(coords)),
-        )
-        ways.setdefault(g.node_ids[g.edge_u.item(e)], []).append(way)
+    leaving = _leaving(model=model, derived=derived)
     at = ll(a=np.column_stack((g.lonlat, g.z)))
-    return {
-        "nodes": {
-            name: {"at": at[g.index(node_id=name)], "ways": [w.json() for w in out]} for name, out in ways.items()
+    window, masks = land
+    forks = _forks(graph=g)
+    later: tuple[Callable[[], dict[str, object]], ...] = (
+        lambda: {
+            "ropes": {
+                lift_id: _rope(info=info, window=window, dwell=_dwell(info=info))
+                for lift_id, info in derived.lifts.items()
+            }
         },
-        "signs": _signs(model=model, derived=derived, reach=reach),
-        "ropes": {
-            lift_id: _rope(
-                info=info,
-                window=window,
-                seats=carriers(lift_type=model.lifts[lift_id].lift_type, seats=model.lifts[lift_id].seats),
-                dwell=_dwell(info=info),
-            )
-            for lift_id, info in derived.lifts.items()
-        },
+        lambda: _ground(model=model, derived=derived, window=window, rules=rules, masks=masks),
+        lambda: {"markers": _markers(model=model, derived=derived, rules=rules)},
+        lambda: {"tunnels": _tunnels(model=model, derived=derived, rules=rules)},
+    )
+    steps = _Steps(progress=progress, total=len(forks) + len(later), done=0)
+    signs: dict[str, object] = {
+        "nodes": {name: {"at": at[g.index(node_id=name)], **out.json()} for name, out in leaving.items()},
+        "signs": _signs(model=model, derived=derived, reach=reach, forks=forks, steps=steps),
         "glide": _glide(rules=rules),
         "board_m": rules.hubs.merge_m,
-        **_ground(model=model, derived=derived, window=window, rules=rules, masks=masks),
-        "markers": _markers(model=model, derived=derived, rules=rules),
-        "tunnels": _tunnels(model=model, derived=derived, rules=rules),
     }
+    for part in later:
+        signs |= part()
+        steps.advance()
+    return signs
+
+
+@dataclass
+class _Steps:
+    """The signs' progress: one step per fork whose sign stands, then one per further part of the signs.
+
+    Attributes:
+        progress: Receives each step.
+        total: Every step, at least one per further part.
+        done: The steps done so far.
+    """
+
+    progress: Progress
+    total: int
+    done: int
+
+    def advance(self) -> None:
+        """Count one more step done."""
+        self.done += 1
+        self.progress.advance(stage=Stage.SIGNS, done=self.done, total=self.total)
 
 
 def _piece(*, kind: str, piece_id: str, rows: F64) -> dict[str, object]:
@@ -555,38 +582,52 @@ def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rule
     Raises:
         ContractError: Where the terrain under a slope's vertex is not loaded.
     """
-    step = rules.calibration.learn_gradient_m
-    pieces: list[dict[str, object]] = [
-        _piece(kind="track", piece_id=lift_id, rows=rows)
-        for lift_id, rows in surface_tracks(
-            geos={lift_id: info.geo for lift_id, info in derived.lifts.items()}, on=(window, step)
-        ).items()
+    unknown = [
+        sid
+        for sid, slope in model.slopes.items()
+        if not np.all(np.isfinite(elevation(window=window, lon=slope.coords[:, 0], lat=slope.coords[:, 1])))
     ]
-    levels = platform_levels(model=model, derived=derived)
-    nodes = portal_nodes(model=model, tunnels={sid: info.tunnels for sid, info in derived.slopes.items()}, rules=rules)
-    for sid, slope in model.slopes.items():
-        known = bool(np.all(np.isfinite(elevation(window=window, lon=slope.coords[:, 0], lat=slope.coords[:, 1]))))
-        if not known:
-            msg = f"the terrain under slope {sid} is not loaded"
-            raise ContractError(msg)
-        elif known:
-            graded = slope_rows(
-                slope=slope,
-                half=derived.slopes[sid].width / HALVES,
-                levels=levels,
-                rock=rock_of(slope=slope, tunnels=derived.slopes[sid].tunnels, rules=rules, nodes=nodes),
-                on=(window, step),
-            )
-            pieces.extend(_piece(kind="slope", piece_id=sid, rows=rows) for rows in graded.belts)
-            pieces.extend(_piece(kind="portal_platform", piece_id=sid, rows=rows) for rows in graded.portals)
-        else:
-            assert_never(known)
-    for lift_id, info in derived.lifts.items():
-        for top in (False, True):
-            pieces.extend(
-                _piece(kind=kind, piece_id=lift_id, rows=rows)
-                for kind, rows in _station(geo=info.geo, top=top, levels=info.levels, window=window, step=step)
-            )
+    if unknown:
+        msg = f"the terrain under slopes {unknown} is not loaded"
+        raise ContractError(msg)
+    elif not unknown:
+        graded = graded_design(
+            model=model,
+            lifts=StoodLifts(
+                geos={lift_id: info.geo for lift_id, info in derived.lifts.items()},
+                levels={lift_id: info.levels for lift_id, info in derived.lifts.items()},
+            ),
+            slopes=SlopeGrading(
+                widths={sid: info.width for sid, info in derived.slopes.items()},
+                tunnels={sid: info.tunnels for sid, info in derived.slopes.items()},
+            ),
+            window=window,
+            rules=rules,
+        )
+        return _pieces(graded=graded, derived=derived, on=(window, rules.calibration.learn_gradient_m))
+    else:
+        msg = f"unreachable: the terrain under slopes {unknown} is loaded or not"
+        raise ValueError(msg)
+
+
+def _pieces(*, graded: Graded, derived: Derived, on: tuple[DemWindow, float]) -> list[dict[str, object]]:
+    """The graded pieces as the protocol sends them, each station's platform followed by its rope's notch, if any.
+
+    Args:
+        graded: The design's graded pieces.
+        derived: Its derivation, for each lift's rope and platform levels.
+        on: The loaded terrain and the distance between two samples of a bank, m.
+    """
+    pieces = [_piece(kind="track", piece_id=lift_id, rows=rows) for lift_id, rows in graded.tracks.items()]
+    for sid, slope in graded.slopes.items():
+        pieces.extend(_piece(kind="slope", piece_id=sid, rows=belt) for belt in slope.belts)
+        pieces.extend(_piece(kind="portal_platform", piece_id=sid, rows=portal) for portal in slope.portals)
+    for (lift_id, top), platform in graded.platforms.items():
+        pieces.append(_piece(kind=_PLATFORM_KIND[top], piece_id=lift_id, rows=platform))
+        pieces.extend(
+            _piece(kind="notch", piece_id=lift_id, rows=notch)
+            for notch in _notches(info=derived.lifts[lift_id], top=top, on=on)
+        )
     return pieces
 
 
@@ -595,29 +636,26 @@ def platform_levels(*, model: Model, derived: Derived) -> dict[tuple[str, bool],
     return node_levels(model=model, levels={lift_id: info.levels for lift_id, info in derived.lifts.items()})
 
 
-def _station(
-    *, geo: LiftGeometry, top: bool, levels: tuple[float, float], window: DemWindow, step: float
-) -> list[tuple[str, F64]]:
-    """A station's level platform under its plan at its level and, where its rope leaves through one, its notch.
+def _notches(*, info: LiftInfo, top: bool, on: tuple[DemWindow, float]) -> list[F64]:
+    """The notch a station's rope leaves it through, where its plan has one: none for every other station.
 
     The rope runs level through the station over its platform and leaves it down or up its line through the notch, so
     the platform never sinks into a pit under a rope falling away from a top station.
 
     Args:
-        geo: The lift.
+        info: The lift's derived facts.
         top: Whether the station is the top one.
-        levels: Its lift's bottom and top platform's level, m.
-        window: The loaded terrain.
-        step: The distance between two samples of a bank, m.
+        on: The loaded terrain and the distance between two samples of a bank, m.
     """
-    plan = STATION_PLAN[geo.lift_type]
-    platform = (_PLATFORM_KIND[top], platform_rows(geo=geo, top=top, level=levels[int(top)], on=(window, step)))
-    if plan.notch:
-        return [platform, ("notch", _notch(geo=geo, top=top, levels=levels, window=window, step=step))]
-    elif not plan.notch:
-        return [platform]
+    geo = info.geo
+    notch = STATION_PLAN[geo.lift_type].notch
+    if notch:
+        window, step = on
+        return [_notch(geo=geo, top=top, levels=info.levels, window=window, step=step)]
+    elif not notch:
+        return []
     else:
-        assert_never(plan.notch)
+        assert_never(notch)
 
 
 # The earthwork kind of a bottom and a top station's platform; the drawing lays the platforms over the slopes.
@@ -665,6 +703,42 @@ class _Way:
     def json(self) -> dict[str, object]:
         """The way as the protocol sends it."""
         return {"kind": self.kind.value, "id": self.id, "to": self.to, "coords": self.coords, "width": self.width}
+
+
+@dataclass(frozen=True)
+class _Leaving:
+    """The ways a guest leaves a node by: those the design allows, and the rides down of lifts it rides up only."""
+
+    ways: list[_Way]
+    against: list[_Way]
+
+    def json(self) -> dict[str, object]:
+        """Both lists as the protocol sends them."""
+        return {"ways": [w.json() for w in self.ways], "against": [w.json() for w in self.against]}
+
+
+def _leaving(*, model: Model, derived: Derived) -> dict[str, _Leaving]:
+    """Per node a guest leaves, the ways the design allows out of it and the rides down apart that leave it.
+
+    A guest may ride any lift down, so the top of every lift the design rides up only offers its ride down apart.
+    """
+    g = derived.graph
+    leaving: dict[str, _Leaving] = {}
+    for e in np.flatnonzero(g.of_kind(kinds=_GUEST)).tolist():
+        coords = edge_line(model=model, derived=derived, edge=e)
+        way = _Way(
+            kind=g.edge_kind[e],
+            id=g.edge_entity[e],
+            to=g.node_ids[g.edge_v.item(e)],
+            coords=coords,
+            width=_widths(model=model, derived=derived, edge=e, n=len(coords)),
+        )
+        leaving.setdefault(g.node_ids[g.edge_u.item(e)], _Leaving(ways=[], against=[])).ways.append(way)
+    for lift in (x for x in model.lifts.values() if not x.rides_down):
+        coords = _down_line(derived=derived, lift_id=lift.id)
+        down = _Way(kind=EdgeKind.LIFT_DOWN, id=lift.id, to=lift.bottom, coords=coords, width=[0.0] * len(coords))
+        leaving.setdefault(lift.top, _Leaving(ways=[], against=[])).against.append(down)
+    return leaving
 
 
 @dataclass(frozen=True)
@@ -931,7 +1005,17 @@ def _ground_lengths(*, graph: SkiGraph, keep: NDArray[np.bool_]) -> csr_array[np
     return csr_array((w[pick], (u[pick], v[pick])), shape=(graph.n_nodes, graph.n_nodes))
 
 
-def _signs(*, model: Model, derived: Derived, reach: _Reach) -> dict[str, object]:
+def _forks(*, graph: SkiGraph) -> dict[int, list[int]]:
+    """The slope edges leaving every node where slopes leave towards different nodes, by node index."""
+    leaving: dict[int, list[int]] = {}
+    for e in np.flatnonzero(graph.of_kind(kinds=(EdgeKind.SLOPE,))).tolist():
+        leaving.setdefault(graph.edge_u.item(e), []).append(e)
+    return {u: edges for u, edges in leaving.items() if len({graph.edge_v.item(e) for e in edges}) > 1}
+
+
+def _signs(
+    *, model: Model, derived: Derived, reach: _Reach, forks: dict[int, list[int]], steps: _Steps
+) -> dict[str, object]:
     """Every junction's sign, one per fork: where slopes leave a node towards different nodes, in the fork they part.
 
     Every fork has one. Junctions mapped close together part at the same fork, which keeps the sign of the junction
@@ -942,29 +1026,27 @@ def _signs(*, model: Model, derived: Derived, reach: _Reach) -> dict[str, object
         model: The design.
         derived: Its derivation.
         reach: The edges skied or walked and the boarding stations.
+        forks: The slope edges leaving every fork, by node index.
+        steps: Counts one step per fork whose sign stands.
 
     Returns:
         {node id: {"at": [lon, lat, z], "heading": degrees, "left": side, "right": side}}, each side {"lifts": [lift
         id], "runs": [slope id]}.
     """
     g = derived.graph
-    leaving: dict[int, list[int]] = {}
-    for e in np.flatnonzero(g.of_kind(kinds=(EdgeKind.SLOPE,))).tolist():
-        leaving.setdefault(g.edge_u.item(e), []).append(e)
-    forks = {u: edges for u, edges in leaving.items() if len({g.edge_v.item(e) for e in edges}) > 1}
     frame = frame_for(lonlat=g.lonlat)
     stations = _station_plans(derived=derived, frame=frame)
     belts = _belts(model=model, derived=derived, frame=frame)
     runs = _runs(graph=g)
-    signs = {
-        g.node_ids[u]: _sign(
+    signs: dict[str, _Sign] = {}
+    for u, edges in forks.items():
+        signs[g.node_ids[u]] = _sign(
             branches=[_branch(model=model, derived=derived, edge=e, on=(runs, frame)) for e in edges],
             graph=g,
             reach=reach,
             clear=_Clear(belts=belts, stations=stations),
         )
-        for u, edges in forks.items()
-    }
+        steps.advance()
     return {
         node: {
             "at": [

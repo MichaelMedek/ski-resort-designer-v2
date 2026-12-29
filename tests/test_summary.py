@@ -1,20 +1,25 @@
 # Copyright (c) 2026 Michael Medek
 """A search loads only a resort's own features, and the summary splits the design into its core areas."""
 
+import json
+from collections import Counter
 from dataclasses import replace
 
 import numpy as np
 import pytest
 from backtest import call
-from conftest import booted_session, meta_of
+from conftest import J, booted_session, decoded, load_area, meta_of, pair_session
 from sets import HF_DIR, area_json, area_window
 
 from skicore.api import Session
+from skicore.areas import validate
 from skicore.constants import COORD_DECIMALS
 from skicore.cores import NameInputs, core_names
 from skicore.errors import ContractError
-from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, load_json
+from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_str, load_json
+from skicore.kinds import LiftType
 from skicore.loading import same_object_tol
+from skicore.model import Lift
 
 PIZOL = "3c30eddac708122c98a1ad904d7a67fc8499b342"
 FLUMSERBERG = "f9d49079770850663f3c200a1956a203489c57ac"
@@ -175,3 +180,139 @@ def test_ischgls_end_runs_are_dead_ends_not_disconnected(rules_text: str) -> Non
     }
     assert named == {"disconnected": set(), "dead_ends": set(ISCHGL_DEAD_ENDS)}
     assert sum(int(str(li["n_slopes"])) for li in lists["dead_ends"]) == len(ISCHGL_DEAD_ENDS)
+
+
+PAIR = ("lermoos", "biberwier")  # the fixture resorts of pair_session, Lermoos the one with more lifts
+
+
+def _state(*, s: Session) -> J:
+    """The session's state exactly as the worker sends it."""
+    return decoded(text=json.dumps(s.state()), where="state")
+
+
+def _resort_names() -> list[str]:
+    """The names of the two fixture resorts, Lermoos first."""
+    return [json_str(value=load_area(name=n)["name"], where=f"{n}.name") for n in PAIR]
+
+
+def _homes(*, s: Session) -> dict[str, str]:
+    """Per real lift of the design, the fixture resort whose feature it was imported from."""
+    own = {x.source_id: n for n in PAIR for x in validate(geojson=load_area(name=n)).lifts}
+    return {k: own[src.id] for k, x in s.model.lifts.items() for src in x.sources[:1] if src.id in own}
+
+
+def _named_cores(*, s: Session) -> list[J]:
+    """The summary's cores, each checked to be named for every resort whose real lifts it holds and to count them all.
+
+    The resort most of its real lifts come from leads its name, the others follow joined by " + ".
+    """
+    homes = _homes(s=s)
+    names = dict(zip(PAIR, _resort_names(), strict=True))
+    cores = _state(s=s)["summary"]["cores"].items
+    for group, core in zip(s.der().cores, cores, strict=True):
+        votes = Counter(homes[k] for k in group.lifts if k in homes)
+        assert core["name"].text == " + ".join(names[n] for n, _ in votes.most_common())
+        by_type = Counter(s.model.lifts[k].lift_type.value for k in group.lifts)
+        shown = core["figures"]["lifts_by_type"]
+        assert {t.value: shown[t.value].num for t in LiftType} == {t.value: by_type[t.value] for t in LiftType}
+        assert core["figures"]["n_lifts"].num == len(group.lifts)
+        assert core["figures"]["n_slopes"].num == len(group.slopes)
+    return cores
+
+
+def _totals(*, core: J) -> dict[str, float]:
+    """A core's summed figures over its own and its loose objects together."""
+    return {key: core["figures"][key].num + core["loose"][key].num for key in FIGURE_SUMS}
+
+
+def _lift_named(*, s: Session, name: str) -> Lift:
+    """The design's lift of a name."""
+    return next(x for k, x in s.model.lifts.items() if s.der().lifts[k].name == name)
+
+
+def _at(*, s: Session, node: str) -> list[float]:
+    """A node's longitude and latitude, where a click lands on it."""
+    n = s.model.nodes[node]
+    return [n.lon, n.lat]
+
+
+def _hand_join(*, s: Session) -> tuple[str, list[J]]:
+    """Join the two fixture resorts by hand: the drawn slope down from Lermoos, then the gondola placed back up.
+
+    Returns:
+        The drawn slope's id, and the summary's cores between the two steps, the slope leading one way only.
+    """
+    top, valley = _lift_named(s=s, name="Hochmoos-Express").top, _lift_named(s=s, name="Marienbergbahn I").bottom
+    drawn = call(s=s, method="route_slope", args={"sketch": [_at(s=s, node=top), _at(s=s, node=valley)]}, buf=None)
+    assert "slope_id" in drawn, drawn
+    one_way = _named_cores(s=s)
+    args = {"a": _at(s=s, node=valley), "b": _at(s=s, node=top), "type": LiftType.GONDOLA.value}
+    placed = call(s=s, method="place_lift", args=args, buf=None)
+    assert "lift_id" in placed, placed
+    return json_str(value=drawn["slope_id"], where="slope_id"), one_way
+
+
+def _assert_combined(*, s: Session, apart: list[J], joined: J, slope_id: str) -> None:
+    """The joined core's figures are the whole design's, and the two resorts' with the joining slope and gondola added.
+
+    The gondola's stations stand wall to wall with the stations already on their nodes, which parts them a little, so
+    the lifts are measured anew; the slopes and the counts add up exactly as they were.
+    """
+    whole = _state(s=s)["summary"]["whole"]
+    assert _totals(core=joined) == pytest.approx({key: whole[key].num for key in FIGURE_SUMS}, abs=2)
+    m = s.der().slopes[slope_id].m
+    new = {"n_slopes": 1.0, "n_lifts": 1.0, "total_slope_length": m.length, "total_drop": m.drop}
+    combined = {key: sum(_totals(core=c)[key] for c in apart) + v for key, v in new.items()}
+    assert {key: _totals(core=joined)[key] for key in new} == pytest.approx(combined, abs=len(apart) + 1)
+    shown = joined["figures"]["lifts_by_type"]
+    earlier = [c["figures"]["lifts_by_type"] for c in apart]
+    added = Counter({LiftType.GONDOLA.value: 1})
+    assert {t.value: shown[t.value].num for t in LiftType} == {
+        t.value: sum(x[t.value].num for x in earlier) + added[t.value] for t in LiftType
+    }
+
+
+def test_a_hand_join_of_two_resorts_is_one_core_named_for_both_with_their_combined_figures(rules_text: str) -> None:
+    """Owner rule: a joined core counts every lift of both resorts and names them both, the one of more lifts first.
+
+    A slope drawn from the top of Lermoos's Hochmoos-Express down to the valley station of Biberwier's Marienbergbahn I
+    leads one way only, so the two cores stand apart; a gondola placed back up between the two stations makes the two
+    networks one, and its core holds the figures of both resorts and of the slope and lift that join them.
+    """
+    s = pair_session(rules_text=rules_text)
+    names = _resort_names()
+    apart = _named_cores(s=s)
+    assert [c["name"].text for c in apart] == names
+    slope_id, one_way = _hand_join(s=s)
+    assert [c["name"].text for c in one_way] == names
+    (joined,) = _named_cores(s=s)
+    assert joined["name"].text == " + ".join(names)
+    (group,) = s.der().cores
+    assert sorted(group.lifts) == sorted(s.model.lifts)
+    assert slope_id in group.slopes
+    _assert_combined(s=s, apart=apart, joined=joined, slope_id=slope_id)
+
+
+# CHOICE protocol: an Extend lasso over all of Biberwier and the southern slopes of Lermoos, so that runs from either
+# reach towards the other resort's slopes: west, south, east and north, in degrees.
+_BOTH_BOX = (10.845, 47.345, 10.905, 47.39)
+
+
+def test_an_extend_over_two_resorts_never_joins_them_so_each_core_keeps_its_own_name(rules_text: str) -> None:
+    """Owner rule: Extend only fills its lasso and never joins resorts, not by a run crossing the other's slope either.
+
+    The SCC gate sees a crossing as the node accepting builds there, so no system that would join the two networks is
+    proposed: accepted in full, the proposals leave each core named for its own resort, counting the lifts added to it.
+    """
+    s = pair_session(rules_text=rules_text)
+    before = [frozenset(g.lifts) for g in s.der().cores]
+    w, so, e, n = _BOTH_BOX
+    call(s=s, method="extend", args={"lasso": [[w, so], [e, so], [e, n], [w, n]]}, buf=None)
+    ids = [p.id for p in s.proposals]
+    assert ids
+    call(s=s, method="accept", args={"proposal_ids": ids}, buf=None)
+    cores = _named_cores(s=s)
+    assert sorted(c["name"].text for c in cores) == sorted(_resort_names())
+    after = [frozenset(g.lifts) for g in s.der().cores]
+    assert sorted(len([a for a in after if b <= a]) for b in before) == [1, 1]
+    assert frozenset().union(*after) == frozenset(s.model.lifts)

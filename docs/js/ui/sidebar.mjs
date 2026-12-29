@@ -153,6 +153,25 @@ const wireSearch = (app, root) => {
 };
 
 /**
+ * Show a fold triangle as folded or open, the one fold control of the menu and of the ski simulator's card: ▴ folds what it holds to its head, ▾ opens it again.
+ * @param {HTMLButtonElement} triangle - the triangle
+ * @param {{isFolded: boolean, what: string}} fold - whether it is folded, and what it folds, which its title names
+ */
+export const showFold = (triangle, { isFolded, what }) => {
+  if (isFolded) {
+    triangle.textContent = "▾";
+    triangle.title = `Show the ${what}`;
+  } else if (!isFolded) {
+    triangle.textContent = "▴";
+    triangle.title = `Hide the ${what}`;
+  } else {
+    throw unreachable(isFolded);
+  }
+  triangle.setAttribute("aria-expanded", String(!isFolded));
+  triangle.setAttribute("aria-label", triangle.title);
+};
+
+/**
  * Wire the mode, lift, Undo, Save, Load and Clear buttons.
  * @param {App} app - the app
  * @param {HTMLElement} root - the sidebar
@@ -175,18 +194,7 @@ const wireButtons = (app, root) => {
   const fold = requireElement(root, "#fold", HTMLButtonElement);
   fold.addEventListener("click", () => {
     // Folding only hides the menu so the map is free on a small screen; it changes no state of the design.
-    const isFolded = root.classList.toggle("folded");
-    if (isFolded) {
-      fold.textContent = "▾";
-      fold.title = "Show the menu";
-    } else if (!isFolded) {
-      fold.textContent = "▴";
-      fold.title = "Hide the menu";
-    } else {
-      throw new Error("unreachable: the menu is folded or not");
-    }
-    fold.setAttribute("aria-expanded", String(!isFolded));
-    fold.setAttribute("aria-label", fold.title);
+    showFold(fold, { isFolded: root.classList.toggle("folded"), what: "menu" });
   });
   requireElement(root, "#save", HTMLButtonElement).addEventListener("click", () => {
     app.actions.save();

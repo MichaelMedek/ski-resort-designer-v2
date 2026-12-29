@@ -19,7 +19,7 @@
  */
 /**
  * Any reply of the planner.
- * @typedef {import("./protocol.mjs").Replies[import("./protocol.mjs").Method] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").ConfirmReply | import("./protocol.mjs").PartReply} Reply
+ * @typedef {import("./protocol.mjs").Replies[import("./protocol.mjs").Method] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").PartReply} Reply
  */
 /**
  * A message of the planner worker: progress, a watchdog notice, or the answer to one request.
@@ -137,7 +137,7 @@ export const createClient = ({ worker, name, onProgress, onSlow, onFatal }) => {
  * @param {(stage: string, pct: number) => void} options.onProgress - progress of a stage
  * @param {(stage: string) => void} options.onSlow - a download stalled
  * @param {(message: string) => void} options.onFatal - the worker stopped
- * @returns {{call: <M extends import("./protocol.mjs").Method>(method: M, args: Arguments, buffer: Float32Array | null) => Promise<import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").ConfirmReply | import("./protocol.mjs").PartReply>}} the client
+ * @returns {{call: <M extends import("./protocol.mjs").Method>(method: M, args: Arguments, buffer: Float32Array | null) => Promise<import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").PartReply>}} the client
  */
 export const createRpc = ({ worker, onProgress, onSlow, onFatal }) => {
   const request = createClient({ worker, name: "planner", onProgress, onSlow, onFatal });
@@ -148,7 +148,7 @@ export const createRpc = ({ worker, onProgress, onSlow, onFatal }) => {
    * @param {M} method - the planner method
    * @param {Arguments} args - its arguments
    * @param {Float32Array | null} buffer - the terrain buffer, transferred
-   * @returns {Promise<import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").ConfirmReply | import("./protocol.mjs").PartReply>} the reply
+   * @returns {Promise<import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").PartReply>} the reply
    */
   const call = async (method, args, buffer) => {
     const transfer = [buffer].filter((item) => item !== null).map((item) => item.buffer);
@@ -156,7 +156,7 @@ export const createRpc = ({ worker, onProgress, onSlow, onFatal }) => {
     // The planner answers each method with the reply of that method, a refusal, or the question of an edit that discards proposals.
     return (
       /**
-       * @type {import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").ConfirmReply | import("./protocol.mjs").PartReply}
+       * @type {import("./protocol.mjs").Replies[M] | import("./protocol.mjs").RefusedReply | import("./protocol.mjs").PartReply}
        */
       (reply)
     );

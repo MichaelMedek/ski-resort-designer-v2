@@ -14,7 +14,7 @@ from typing import TypeVar, assert_never
 import numpy as np
 import pytest
 from backtest import mix_most, proposed_shared_pistes, session_for
-from conftest import J, call, decoded, load_area, load_window, loaded_session, shared_fixture
+from conftest import J, call, decoded, load_area, load_window, loaded_session, pair_session, shared_fixture
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import shortest_path
 from sets import area_json, area_window, index
@@ -215,29 +215,25 @@ def test_extension_progress_is_monotonic_and_ends_at_its_total(
     assert [e[1] for e in rounds] == sorted(e[1] for e in rounds)
 
 
-def test_accepting_respects_dependencies_and_is_one_undo_step(
+def test_accepting_a_proposal_first_takes_what_it_builds_on_in_one_undo_step(
     rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
 ) -> None:
+    """Owner rule, regression: a proposal built on another was refused until that one was accepted.
+
+    A proposal built on the extension's first is arranged here, whatever the extension delivers, so accepting it first
+    always takes the first with it.
+    """
     _, _, lasso, _ = extended
     s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
-    out2 = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
-    props = out2["state"]["proposals"]
-    # Regression: the refusal was checked only if the extension happened to deliver a dependent proposal. A proposal
-    # built on another is arranged here, so its acceptance alone is always refused and changes nothing at all.
+    call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     base = s.proposals[0]
-    s.proposals = [*s.proposals, replace(base, id="dependent", depends_on=(base.id,))]
-    model, stable = s.model, s.state()
+    s.proposals = [*s.proposals, replace(base, id="dependent", depends_on=(base.id,), nodes={}, runs=(), lifts=())]
+    before, depth = len(s.model.lifts), len(s.undo_stack)
     out = call(session=s, method="accept", args={"proposal_ids": ["dependent"]}, buf=None)
-    assert out["refused"]["reason"].text == "proposal_depends"
-    assert out["refused"]["detail"]["proposal"].text == "dependent"
-    assert s.model is model
-    assert s.state() == stable
-    s.proposals = s.proposals[:-1]
-    before = len(s.model.lifts)
-    depth = len(s.undo_stack)
-    call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in props]}, buf=None)
-    assert len(s.model.lifts) > before
+    assert "state" in out
+    assert len(s.model.lifts) == before + len(base.lifts)
     assert len(s.undo_stack) == depth + 1
+    assert {p.id for p in s.proposals}.isdisjoint({base.id, "dependent"})
     call(session=s, method="undo", args={}, buf=None)
     assert len(s.model.lifts) == before
 
@@ -301,14 +297,6 @@ def test_a_connect_lasso_over_one_resort_has_nothing_to_connect(rules_text: str,
     out = call(session=hochzeiger, method="connect", args={"lasso": [[w, so], [e, so], [e, n], [w, n]]}, buf=None)
     assert out["refused"]["reason"].text == "nothing_to_connect"
     assert hochzeiger.state() == before
-
-
-def pair_session(*, rules_text: str) -> Session:
-    return loaded_session(
-        rules_text=rules_text,
-        areas=[load_area(name="lermoos"), load_area(name="biberwier")],
-        win=load_window(name="pair"),
-    )
 
 
 @shared_fixture

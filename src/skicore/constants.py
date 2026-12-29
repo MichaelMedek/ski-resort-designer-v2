@@ -88,20 +88,43 @@ class LiftParams(NamedTuple):
 # lift, 200 m for a chairlift, 300 m for a gondola and none for an aerial tram.
 # Owner rule: the chairlift's, gondola's and tram's clearance and tallest pylon are 1.3 times the values first approved
 # (8, 10 and 30 m; 18, 28 and 60 m), a tallest pylon rounded up to whole metres as every pylon stands in whole metres,
-# as their carriers came too close to the terrain; a chair or cabin hangs its station height below the rope, so the
-# clearance keeps a chair's seat 4.4 m and a cabin's floor 7 m above the snow. Owner rule: a clearance is the drop of
-# the carriers below the rope and the ground margin under them, by owner decision for a T-bar 2 m under its stowed
-# hanger; and every sag is 30 % below the 0.05 and 0.06 first approved, rounded, as the cables sagged too far.
-# CHOICE architecture, rendering: a stowed T-bar's lowest point hangs this far below the rope as the simulator draws
-# it, rounded up, m.
+# as their carriers came too close to the terrain; a chair's point and a gondola cabin's floor hang 5.15 m below the
+# rope and a tram cabin's floor 10 m, so the clearance keeps a chair's point 5.25 m, a gondola cabin's floor 7.85 m
+# and a tram cabin's floor 29 m above the snow. Owner rule: a clearance is the drop of the carriers below the rope and
+# the ground margin under them, by owner decision for a T-bar 2 m under its stowed hanger; and every sag is 30 % below
+# the 0.05 and 0.06 first approved, rounded, as the cables sagged too far.
+# CHOICE architecture, rendering: a stowed T-bar's or J-bar's lowest point hangs this far below the rope as the
+# simulator draws it, rounded up, m.
 TBAR_STOWED_DROP_M: Final = 1.5
 TBAR_GROUND_M: Final = 2.0  # owner decision: the ground margin under a stowed T-bar, m
+# How far each type's carriers hang below the rope, from their grip on it down to the point the simulator draws them
+# from, m. CHOICE architecture, rendering: a T-bar's or a J-bar's grip 3 m above that point. Owner rule: a chair's
+# frame and a gondola's cabin, 2.15 m tall from their point to the yoke or roof as the simulator draws them, hang from
+# a rod of 3 m up to their grip, so a chair's point and a cabin's floor hang 5.15 m below the rope; an aerial tram's
+# cabin floor hangs 10 m below its track rope, its cabin and roof deck on their connector to the carriage.
+DETACHABLE_HANG_M: Final = 5.15
+TRAM_HANG_M: Final = 10.0
+CARRIER_HANG_M: Final[Mapping[LiftType, float]] = MappingProxyType(
+    {
+        LiftType.SURFACE_LIFT: 3.0,
+        LiftType.CHAIRLIFT: DETACHABLE_HANG_M,
+        LiftType.GONDOLA: DETACHABLE_HANG_M,
+        LiftType.AERIAL_TRAM: TRAM_HANG_M,
+    }
+)
+assert set(CARRIER_HANG_M) == set(LiftType)
+# Owner rule: a chairlift's and a gondola's station holds the rope this high above its platform, so their carriers
+# board the difference to their hang above it; an aerial tram's hall holds its track ropes as much higher than its
+# cabin hangs below them, so its cabin's floor stands as far above its hall's snow as a gondola cabin's above its
+# platform, m.
+DETACHABLE_STATION_M: Final = 6.0
+BOARDING_FLOOR_M: Final = DETACHABLE_STATION_M - DETACHABLE_HANG_M
 LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
     {  # owner rule and decision pylons and cable
         LiftType.SURFACE_LIFT: LiftParams(8.0, 6.0, 30.0, 100.0, TBAR_STOWED_DROP_M + TBAR_GROUND_M, 0.035),
-        LiftType.CHAIRLIFT: LiftParams(24.0, 6.0, 50.0, 200.0, 10.4, 0.04),
-        LiftType.GONDOLA: LiftParams(37.0, 6.0, 75.0, 300.0, 13.0, 0.04),
-        LiftType.AERIAL_TRAM: LiftParams(78.0, 10.0, 100.0, float("inf"), 39.0, 0.04),
+        LiftType.CHAIRLIFT: LiftParams(24.0, DETACHABLE_STATION_M, 50.0, 200.0, 10.4, 0.04),
+        LiftType.GONDOLA: LiftParams(37.0, DETACHABLE_STATION_M, 75.0, 300.0, 13.0, 0.04),
+        LiftType.AERIAL_TRAM: LiftParams(78.0, TRAM_HANG_M + BOARDING_FLOOR_M, 100.0, float("inf"), 39.0, 0.04),
     }
 )
 assert set(LIFT_PARAMS) == set(LiftType)
@@ -213,8 +236,8 @@ assert set(CAPACITY_RANGE_PPH) == set(LiftType) - SHUTTLES
 # ENG, the carrier sizes of the lift types' current designs: a T-bar tows two persons per hanger (W de.wikipedia
 # Schlepplift, Doppelbügel), a detachable chairlift seats six per chair (6-CLD) and a gondola ten per cabin (10-MGD),
 # W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway). Owner
-# rule: a gondola, a surface lift and an aerial tram always carry their type's persons, whatever a real lift
-# publishes; a chairlift seats its type's where it publishes no occupancy and on every drawn or proposed chairlift.
+# rule: a gondola and an aerial tram always carry their type's persons, whatever a real lift publishes; a chairlift and
+# a surface lift carry their type's where they hold no published or set persons, as every drawn or proposed one.
 CARRIER_PERSONS: Final[Mapping[LiftType, int]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 2,
@@ -224,11 +247,20 @@ CARRIER_PERSONS: Final[Mapping[LiftType, int]] = MappingProxyType(
     }
 )
 assert set(CARRIER_PERSONS) == set(LiftType)
-# ENG, the seats of a chair as chairlifts are built: two, four, six or eight per chair (W de.wikipedia Sesselbahn,
-# Zweier- bis Achtersesselbahn); owner rule: a real chairlift seats its published occupancy rounded to the nearest of
-# these, halves up and beyond the most to the most, and an edit sets one of them.
-CHAIR_SEATS: Final = (2, 4, 6, 8)
-assert CARRIER_PERSONS[LiftType.CHAIRLIFT] in CHAIR_SEATS
+# ENG, the persons per carrier lifts of a type are built with where they differ, one of which an edit sets (owner
+# rule): a surface lift's hanger tows one on a J-bar or two on a T-bar (W de.wikipedia Schlepplift, Einerbügel and
+# Doppelbügel), a chair seats two, four, six or eight (W de.wikipedia Sesselbahn, Zweier- bis Achtersesselbahn); a
+# gondola and an aerial tram are built with one cabin each, so they have none (owner rule).
+CARRIER_SIZES: Final[Mapping[LiftType, tuple[int, ...]]] = MappingProxyType(
+    {
+        LiftType.SURFACE_LIFT: (1, 2),
+        LiftType.CHAIRLIFT: (2, 4, 6, 8),
+        LiftType.GONDOLA: (),
+        LiftType.AERIAL_TRAM: (),
+    }
+)
+assert set(CARRIER_SIZES) == set(LiftType)
+assert all(CARRIER_PERSONS[t] in sizes for t, sizes in CARRIER_SIZES.items() if sizes)
 # ENG, the design line speed of each lift type along its rope, m/s, never learned: a detachable chairlift or gondola
 # runs at 6, a surface lift at 3 and an aerial tram at 12; the one speed of a lift's ride time, its carriers and its
 # capacity, a real lift's too, whatever ride time it publishes.
@@ -251,7 +283,7 @@ ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
         "drag_lift": LiftType.SURFACE_LIFT,
         "t-bar": LiftType.SURFACE_LIFT,
         "j-bar": LiftType.SURFACE_LIFT,
-        "platter": LiftType.SURFACE_LIFT,
+        "platter": LiftType.SURFACE_LIFT,  # alpinfans' own name, after OpenStreetMap's tag value
         "chair_lift": LiftType.CHAIRLIFT,
         "gondola": LiftType.GONDOLA,
         "mixed_lift": LiftType.GONDOLA,
@@ -260,6 +292,15 @@ ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
     }
 )
 assert set(ALPINFANS_LIFT_TYPE.values()) == set(LiftType)
+# Owner rule: the persons per carrier a real lift's mapped type fixes alone, whatever it publishes, one of its lift
+# type's carrier sizes: every surface lift's hanger, alpinfans' j-bar and platter one, drawn as a J-bar, its t-bar
+# and every other type two, drawn as a T-bar; a real lift of every other mapped type holds its published occupancy
+# rounded to its type's carrier sizes.
+ALPINFANS_TYPE_PERSONS: Final[Mapping[str, int]] = MappingProxyType(
+    {"drag_lift": 2, "t-bar": 2, "j-bar": 1, "platter": 1}
+)
+assert set(ALPINFANS_TYPE_PERSONS) == {k for k, v in ALPINFANS_LIFT_TYPE.items() if v == LiftType.SURFACE_LIFT}
+assert all(n in CARRIER_SIZES[ALPINFANS_LIFT_TYPE[k]] for k, n in ALPINFANS_TYPE_PERSONS.items())
 # The documented exclusions: railways are no ropeway, and the planner never designs with children's lifts (owner).
 # Material ropeways (OSM aerialway=goods) and zip lines never reach alpinfans: OpenSkiMap's closed lift-type set, which
 # this table and these exclusions cover exactly, has no type for them, so one would be an unknown type, a crash.
@@ -395,12 +436,13 @@ WALK_UP_COST: Final = 5.0
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
-PROJECT_VERSION: Final = 10  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
+PROJECT_VERSION: Final = 11  # 2: a set difficulty and capacity; 3: real objects keep their imported source line;
 # 4: real lifts keep their published occupancy; 5: every object stores whether its name is a placeholder;
 # 6: a set difficulty is named blue, red or black; 7: whether a lift rides down; 8: real objects keep their sources,
 # one per imported feature, so a slope joined at pass-through nodes keeps every part's; 9: an aerial tram stores no
 # capacity, and a chairlift stores its seats; 10: every lift stores whether it rides down, up only unless the import, a
-# lasso tool or Edit set it to ride down
+# lasso tool or Edit set it to ride down; 11: a chairlift's seats and a surface lift's persons per hanger are one
+# stored persons per carrier
 
 # --- glide: a skier on a run never comes to a stop --------------------------------------------------------------
 GRAVITY_M_S2: Final = 9.81  # ENG standard gravity

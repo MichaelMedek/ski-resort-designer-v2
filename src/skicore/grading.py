@@ -368,6 +368,72 @@ def surface_tracks(*, geos: Mapping[str, LiftGeometry], on: tuple[DemWindow, flo
     return {k: track_rows(geo=geo, on=on) for k, geo in geos.items() if geo.lift_type == LiftType.SURFACE_LIFT}
 
 
+@dataclass(frozen=True, eq=False)
+class SlopeGrading:
+    """What grading every slope takes from its derivation: its width per vertex and the tunnels it passes through."""
+
+    widths: Mapping[str, F64]
+    tunnels: Mapping[str, tuple[Tunnel, ...]]
+
+
+@dataclass(frozen=True, eq=False)
+class StoodLifts:
+    """Every lift built where its stations stand and its bottom and top platform's level, m, by lift id."""
+
+    geos: Mapping[str, LiftGeometry]
+    levels: Mapping[str, tuple[float, float]]
+
+
+@dataclass(frozen=True, eq=False)
+class Graded:
+    """A design's graded pieces in grading order: every surface lift's track, every slope, every station's platform.
+
+    The one grading of the final shown surface, which the planner's cables clear and the ski view draws.
+    """
+
+    tracks: dict[str, F64]  # by surface lift id
+    slopes: dict[str, SlopeRows]  # by slope id, its stretches on the surface and its portals' platforms
+    platforms: dict[tuple[str, bool], F64]  # by lift id and whether it is the top station
+
+    def rows(self) -> list[F64]:
+        """Every piece's rows in grading order."""
+        slopes = [r for s in self.slopes.values() for r in (*s.belts, *s.portals)]
+        return [*self.tracks.values(), *slopes, *self.platforms.values()]
+
+
+def graded_design(*, model: Model, lifts: StoodLifts, slopes: SlopeGrading, window: DemWindow, rules: Rules) -> Graded:
+    """Every surface lift's track, every slope's and portal's rows and every station's platform, graded as built.
+
+    Args:
+        model: The design.
+        lifts: Every lift built where its stations stand, and its platforms' levels.
+        slopes: Every slope's width and tunnels.
+        window: The loaded terrain.
+        rules: The learned rules, for the bank step and the tolerance of one object.
+    """
+    on = (window, rules.calibration.learn_gradient_m)
+    at = node_levels(model=model, levels=lifts.levels)
+    nodes = portal_nodes(model=model, tunnels=slopes.tunnels, rules=rules)
+    return Graded(
+        tracks=surface_tracks(geos=lifts.geos, on=on),
+        slopes={
+            sid: slope_rows(
+                slope=s,
+                half=slopes.widths[sid] / HALVES,
+                levels=at,
+                rock=rock_of(slope=s, tunnels=slopes.tunnels[sid], rules=rules, nodes=nodes),
+                on=on,
+            )
+            for sid, s in model.slopes.items()
+        },
+        platforms={
+            (k, top): platform_rows(geo=g, top=top, level=lifts.levels[k][int(top)], on=on)
+            for k, g in lifts.geos.items()
+            for top in (False, True)
+        },
+    )
+
+
 def graded_triangles(*, rows: Sequence[F64]) -> F64:
     """Every quad between two neighbouring rows of every graded piece, as two triangles, each its corners' lon, lat, z.
 
