@@ -1666,7 +1666,7 @@ await test("a station platform's cut bank only digs: it never fills the notch it
   const heights = gradedHeights(
     tile,
     heightAt,
-    gradingOf(/** @type {import("../../../docs/js/drape.mjs").GradedPiece[]} */ ([platform, notch])),
+    gradingOf(/** @type {import("../../../docs/js/drape.mjs").GradedPiece[]} */ ([platform, notch]), heightAt),
   );
   const pixelAt = (/** @type {number} */ north) => {
     const scale = 256 * 2 ** 15;

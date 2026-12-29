@@ -217,6 +217,8 @@ export const drapeOf = (tile, heightAt) => {
 export const SKI_TERRAIN_ZOOMS = Object.freeze({ shallow: 15, deep: 16 });
 // CHOICE drawing: the final smoothing pass over the groomed area as a whole, damped Jacobi relaxation of its Laplacian, set in passes over the shallower ski zoom's pixels and the same in metres at every zoom: after n passes a height has spread by h√n/2 over pixels h metres wide, so each level deeper takes four times the passes. Each pass carries a pixel's height one pixel on, so the grid holds that many pixels round the tile at the shallower ski zoom and the same metres at every zoom, fourteen times the smoothing's spread, where a seam's two tiles agree to far below a float's precision; half the step to the neighbours' mean damps the finest ripples too.
 const SMOOTH = Object.freeze({ passes: 48, damping: 0.5 });
+// CHOICE drawing: a vertical bank, a rock cut or a retaining wall, is drawn as a face out from its belt's edge over one pixel of the shallower ski zoom, the same metres at every zoom. A face of no width falls between the pixel centres, so along an edge that runs across the pixels it stood as a staircase of whole pixels; over a pixel each row's pixels climb it where it really lies.
+const FACE = Object.freeze({ zoom: SKI_TERRAIN_ZOOMS.shallow, pixels: 1 });
 // The four neighbours of a pixel in the graded grid, west, east, north and south, as column and row steps, and the mark of a neighbour that takes no part.
 /** @type {ReadonlyArray<readonly [number, number]>} */
 const NEIGHBOURS = Object.freeze([
@@ -300,18 +302,84 @@ const layerOf = (kind) => {
 };
 
 /**
- * The pieces of the planner's earthwork ready for painting.
+ * A point in the tiles of the zoom a vertical bank's face is measured in, as a fractional column and row.
+ * @param {GradePoint} point - lon, lat, z
+ * @returns {[number, number]} the column and the row
+ */
+const faceTiles = ([lon, lat]) => [tileX(lon, FACE.zoom), tileY(lat, FACE.zoom)];
+
+/**
+ * A bank's toe as the ski scene draws it. A vertical bank, its toe at its edge in plan and off the belt's level, has its foot carried out along its way over the face's pixels, at the terrain there but never nearer the belt's level than its own toe, so its face runs from the belt's edge to the terrain without a step whatever the terrain does beyond the edge; every other toe stays as built, and so does a vertical one whose foot would lie beyond the loaded terrain.
+ * @param {{toe: GradePoint, edge: GradePoint, way: readonly [number, number]}} bank - its toe, its edge on the belt at the belt's level, and its unit way out in the face's tiles
+ * @param {(lon: number, lat: number) => number} heightAt - the terrain, NaN without data
+ * @returns {GradePoint} the toe drawn
+ */
+const drawnToe = ({ toe, edge, way }, heightAt) => {
+  const isVertical = toe[0] === edge[0] && toe[1] === edge[1] && toe[2] !== edge[2];
+  if (isVertical) {
+    const [column, row] = faceTiles(edge);
+    const lon = tileLon(column + (FACE.pixels * way[0]) / TILE_PX, FACE.zoom);
+    const lat = tileLat(row + (FACE.pixels * way[1]) / TILE_PX, FACE.zoom);
+    const ground = heightAt(lon, lat);
+    // +1 for a cut, which rises from the belt, -1 for a fill, which falls.
+    const sense = Math.sign(toe[2] - edge[2]);
+    const isKnown = !Number.isNaN(ground);
+    if (isKnown) {
+      return [lon, lat, edge[2] + sense * Math.max(sense * (ground - edge[2]), sense * (toe[2] - edge[2]))];
+    } else if (!isKnown) {
+      return toe;
+    } else {
+      throw unreachable(isKnown);
+    }
+  } else if (!isVertical) {
+    return toe;
+  } else {
+    throw unreachable(isVertical);
+  }
+};
+
+/**
+ * A piece's rows as the ski scene draws them: every vertical bank's toe carried out over the face's pixels (drawnToe), a side bank's across the belt from its edge, an end bank's along the line from its end's edges.
+ * @param {readonly (readonly GradePoint[])[]} rows - the piece's rows, its end rows first and last
+ * @param {(lon: number, lat: number) => number} heightAt - the terrain, NaN without data
+ * @returns {GradePoint[][]} the rows drawn
+ */
+const drawnRows = (rows, heightAt) =>
+  rows.map((row, k) => {
+    const vertex = itemAt(rows, Math.min(Math.max(k, 1), rows.length - 2));
+    const [leftBank, rightBank] = [itemAt(SIDE_BANKS, 0), itemAt(SIDE_BANKS, 1)];
+    const [left, right] = [itemAt(vertex, leftBank.edge), itemAt(vertex, rightBank.edge)];
+    const [l, r] = [faceTiles(left), faceTiles(right)];
+    const span = Math.hypot(l[0] - r[0], l[1] - r[1]);
+    /** @type {[number, number]} */
+    const across = [(l[0] - r[0]) / span, (l[1] - r[1]) / span];
+    // Along the line in tiles whose rows run south, out of its end at the last row and back out of its start at the first; a vertex row's edges are no toes.
+    const forward = 2 * Number(k > 0) - 1;
+    /** @type {[number, number]} */
+    const along = [-forward * across[1], forward * across[0]];
+    return [
+      drawnToe({ toe: itemAt(row, leftBank.toe), edge: left, way: across }, heightAt),
+      drawnToe({ toe: itemAt(row, leftBank.edge), edge: left, way: along }, heightAt),
+      drawnToe({ toe: itemAt(row, rightBank.edge), edge: right, way: along }, heightAt),
+      drawnToe({ toe: itemAt(row, rightBank.toe), edge: right, way: [-across[0], -across[1]] }, heightAt),
+    ];
+  });
+
+/**
+ * The pieces of the planner's earthwork ready for painting, every vertical bank drawn as its face (drawnRows), so the tiles, the guard over them and the clearings of the landscape all see one face.
  * @param {readonly GradedPiece[]} pieces - the pieces
+ * @param {(lon: number, lat: number) => number} heightAt - the terrain, NaN without data
  * @returns {Grading[]} each with its fill and box
  */
-export const gradingOf = (pieces) =>
+export const gradingOf = (pieces, heightAt) =>
   pieces.map(({ kind, rows }) => {
-    const points = rows.flat();
+    const drawn = drawnRows(rows, heightAt);
+    const points = drawn.flat();
     const lons = points.map((point) => point[0]);
     const lats = points.map((point) => point[1]);
     return {
       ...layerOf(kind),
-      rows,
+      rows: drawn,
       box: { west: Math.min(...lons), south: Math.min(...lats), east: Math.max(...lons), north: Math.max(...lats) },
     };
   });

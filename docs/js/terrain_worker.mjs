@@ -893,7 +893,10 @@ const groundArg = (value) => {
     throw new TypeError("the ski scene's ground is not {earthwork, lakes, zoom} of graded pieces, lakes and a zoom");
   } else if (isGround(value)) {
     return {
-      grading: gradingOf(value.earthwork.map((piece) => gradedPiece(piece))),
+      grading: gradingOf(
+        value.earthwork.map((piece) => gradedPiece(piece)),
+        elevation,
+      ),
       lakes: value.lakes.map((lake) => lakeArg(lake)),
       zoom: value.zoom,
     };

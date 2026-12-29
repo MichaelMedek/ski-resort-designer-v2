@@ -114,7 +114,7 @@ const run = (x) => ({
  */
 const graded = (pieces) => {
   const { tile } = pixelOf(0, 0);
-  const heights = gradedHeights(tile, sidehill, gradingOf(pieces));
+  const heights = gradedHeights(tile, sidehill, gradingOf(pieces, sidehill));
   return (x, y) => {
     const at = pixelOf(x, y);
     assert.deepEqual(at.tile, tile);
@@ -167,7 +167,7 @@ await test("a single run lies level across its belt, its cut and fill banks run 
 await test("pixels outside every footprint keep the natural terrain exactly", () => {
   const { tile } = pixelOf(0, 0);
   const natural = tileHeights(tile, sidehill);
-  const heights = gradedHeights(tile, sidehill, gradingOf([run(0)]));
+  const heights = gradedHeights(tile, sidehill, gradingOf([run(0)], sidehill));
   const far = pixelOf(-300, 0);
   assert.equal(heights[far.pixel], natural[far.pixel]);
   assert.deepEqual(gradedHeights(tile, sidehill, []), natural);
@@ -206,7 +206,11 @@ await test("a notch under a rope only digs: above the terrain it fills nothing, 
   const { tile } = pixelOf(0, 0);
   const natural = tileHeights(tile, sidehill);
   assert.deepEqual(
-    gradedHeights(tile, sidehill, gradingOf([/** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ (high)])),
+    gradedHeights(
+      tile,
+      sidehill,
+      gradingOf([/** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ (high)], sidehill),
+    ),
     natural,
   );
   const dug = graded([/** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ (low)]);
@@ -262,7 +266,7 @@ await test("where two top platforms overlap the higher prevails, where two botto
 
 /**
  * The corners of the triangles a piece paints, in a tile's pixels with their heights, two per quad between neighbouring rows.
- * @param {import("../../../docs/js/drape.mjs").GradedPiece} piece - the piece
+ * @param {{rows: readonly (readonly import("../../../docs/js/drape.mjs").GradePoint[])[]}} piece - the piece, as the planner sends it or as it is drawn
  * @param {{z: number, x: number, y: number}} tile - the tile
  * @param {{pairs: (k: number) => boolean, quads: readonly number[]}} take - which pairs of rows to take, by the first's index, and which quads across: 0 the left bank, 1 the belt, 2 the right bank
  * @returns {(readonly [number, number, number])[][]} each triangle's three corners: column, row, height
@@ -324,7 +328,7 @@ await test("off every slope's belt the graded surface never stands above the ter
     rows: runRows(10, { half: 5, fills: false, level: (y) => terrainAt(10, y) - 4 }),
   });
   const raising = [run(0), run(25), platformAt("bottom_platform", 3)];
-  const heights = gradedHeights(tile, sidehill, gradingOf([...raising, notch]));
+  const heights = gradedHeights(tile, sidehill, gradingOf([...raising, notch], sidehill));
   const natural = tileHeights(tile, sidehill);
   const planes = raising.flatMap((piece) => trianglesOf(piece, tile, { pairs: () => true, quads: [0, 1, 2] }));
   const belts = raising
@@ -407,7 +411,7 @@ await test("a surface lift's track is graded level across its whole width, and p
     x: Math.floor(tileX(lon, FINE_ZOOM)),
     y: Math.floor(tileY(lat, FINE_ZOOM)),
   };
-  const heights = gradedHeights(tile, sidehill, gradingOf([piece]));
+  const heights = gradedHeights(tile, sidehill, gradingOf([piece], sidehill));
   const drawn = (/** @type {number} */ x) => {
     const [pointLon, pointLat] = lonLat(x, PROBE_Y_M);
     const column = Math.floor((tileX(pointLon, tile.z) - tile.x) * TILE_PX);
@@ -458,7 +462,7 @@ await test("the ski scene's shallower zoom grades tracks, joined slopes, a notch
     platformAt("bottom_platform", -1),
   ];
   const { tile } = pixelOf(0, 0);
-  const heights = gradedHeights(tile, sidehill, gradingOf(pieces));
+  const heights = gradedHeights(tile, sidehill, gradingOf(pieces, sidehill));
   assert.equal(
     createHash("sha256")
       .update(new Uint8Array(heights.buffer, heights.byteOffset, heights.byteLength))
@@ -507,8 +511,8 @@ const walled = (x, drop) => ({
   }),
 });
 
-await test("a vertical bank draws no face beyond its belt's edge, and off every belt a graded tile never leaves the terrain and the planes its graded rows paint there", () => {
-  // Owner rule: a bank whose terrain beyond its belt's edge is steeper than the norm slope stands vertical at the edge, a rock cut or a retaining wall.
+await test("a vertical bank draws its face over one pixel of the shallower ski zoom beyond its belt's edge and the terrain beyond it, and off every belt a graded tile never leaves the terrain and the planes its drawn rows paint there", () => {
+  // Owner rule: a bank whose terrain beyond its belt's edge is steeper than the norm slope stands vertical at the edge, a rock cut or a retaining wall; the ski scene draws it as steep as one pixel of its shallower zoom allows.
   const { tile } = pixelOf(0, 0);
   const notch = /** @type {import("../../../docs/js/drape.mjs").GradedPiece} */ ({
     kind: "notch",
@@ -516,19 +520,26 @@ await test("a vertical bank draws no face beyond its belt's edge, and off every 
     rows: runRows(10, { half: 5, fills: false, level: (y) => terrainAt(10, y) - 4 }),
   });
   const pieces = [walled(-60, 5), run(0), run(25), platformAt("bottom_platform", 3), notch];
-  const heights = gradedHeights(tile, sidehill, gradingOf(pieces));
+  const drawn = gradingOf(pieces, sidehill);
+  const heights = gradedHeights(tile, sidehill, drawn);
   const natural = tileHeights(tile, sidehill);
   const surface = graded(pieces);
-  assert.ok(Math.abs(surface(-60, 0) - (terrainAt(-60, 0) - 5)) < 0.05, "the walled belt lies at its level");
-  for (const x of [-60 - HALF_M - 3, -60 + HALF_M + 3]) {
+  const level = terrainAt(-60, 0) - 5;
+  assert.ok(Math.abs(surface(-60, 0) - level) < 0.05, "the walled belt lies at its level");
+  const face = surface(-60 + HALF_M + pixelM(ZOOM) / 2, 0);
+  assert.ok(
+    face > level + 0.05 && face < terrainAt(-60 + HALF_M, 0),
+    "the cut's face climbs from the belt to the terrain",
+  );
+  for (const x of [-60 - HALF_M - pixelM(ZOOM) - 3, -60 + HALF_M + pixelM(ZOOM) + 3]) {
     const { pixel } = pixelOf(x, 0);
     assert.equal(
       numberAt(heights, pixel),
       numberAt(natural, pixel),
-      `beyond the edge at ${String(x)} m the terrain shows`,
+      `beyond the face at ${String(x)} m the terrain shows`,
     );
   }
-  const planes = pieces.flatMap((piece) => trianglesOf(piece, tile, { pairs: () => true, quads: [0, 1, 2] }));
+  const planes = drawn.flatMap((piece) => trianglesOf(piece, tile, { pairs: () => true, quads: [0, 1, 2] }));
   const belts = pieces
     .filter((piece) => piece.kind === "slope")
     .flatMap((piece) => trianglesOf(piece, tile, { pairs: (k) => k > 0 && k < piece.rows.length - 2, quads: [1] }));
@@ -544,6 +555,118 @@ await test("a vertical bank draws no face beyond its belt's edge, and off every 
   });
   assert.ok(offBelt.length > 0);
   assert.deepEqual(outside, []);
+});
+
+// The diagonal run's line heads this far north of east, radians, across the pixels' rows and columns, on a hillside rising to its left across it this steeply, steeper than the norm slope, so the planner stands both its banks vertical.
+const DIAGONAL_RAD = Math.PI / 6;
+const SHEER = 0.9;
+// The diagonal run's centre lies this far south of the origin, m, well inside the tiles of both ski zooms under it, and the stretch of it whose walls are judged reaches this far either side of its centre along its line, m, short of its ends.
+const DIAGONAL_SOUTH_M = 200;
+const JUDGED_M = 150;
+
+/**
+ * A point's place on the diagonal run's line and across it, from its centre.
+ * @param {number} x - east, m
+ * @param {number} y - north, m
+ * @returns {{along: number, left: number}} how far along its line from its centre and how far to its left, m
+ */
+const diagonalOf = (x, y) => ({
+  along: x * Math.cos(DIAGONAL_RAD) + (y + DIAGONAL_SOUTH_M) * Math.sin(DIAGONAL_RAD),
+  left: -x * Math.sin(DIAGONAL_RAD) + (y + DIAGONAL_SOUTH_M) * Math.cos(DIAGONAL_RAD),
+});
+
+/**
+ * The sheer hillside, rising to the left of the diagonal run's line.
+ * @param {number} lon - longitude
+ * @param {number} lat - latitude
+ * @returns {number} the elevation, m
+ */
+const sheer = (lon, lat) => BASE_M + SHEER * diagonalOf((lon - ORIGIN.lon) * KX, (lat - ORIGIN.lat) * M_PER_DEG).left;
+
+/**
+ * A point of the diagonal run's rows.
+ * @param {number} along - how far along its line from its centre, m
+ * @param {{left: number, height: (lon: number, lat: number) => number}} place - how far to its left, m, and its height there
+ * @returns {[number, number, number]} lon, lat, z
+ */
+const diagonalPoint = (along, { left, height }) => {
+  const [lon, lat] = lonLat(
+    along * Math.cos(DIAGONAL_RAD) - left * Math.sin(DIAGONAL_RAD),
+    along * Math.sin(DIAGONAL_RAD) + left * Math.cos(DIAGONAL_RAD) - DIAGONAL_SOUTH_M,
+  );
+  return [lon, lat, height(lon, lat)];
+};
+
+// The diagonal run's belt lies level at the hillside's height on its line.
+const diagonalLevel = () => BASE_M;
+
+/**
+ * A run along the diagonal, level at the hillside's height on its line, both its banks vertical as the planner builds them where the terrain beyond its edges is steeper than the norm slope: a cut on the left and a fill on the right, each toe at its edge on the terrain there.
+ * @returns {import("../../../docs/js/drape.mjs").GradedPiece} the piece
+ */
+const diagonalRun = () => {
+  const vertexRows = [-240, -120, 0, 120, 240].map((along) => [
+    diagonalPoint(along, { left: HALF_M, height: sheer }),
+    diagonalPoint(along, { left: HALF_M, height: diagonalLevel }),
+    diagonalPoint(along, { left: -HALF_M, height: diagonalLevel }),
+    diagonalPoint(along, { left: -HALF_M, height: sheer }),
+  ]);
+  return {
+    kind: "slope",
+    id: "diagonal",
+    rows: [itemAt(vertexRows, 0), ...vertexRows, itemAt(vertexRows, vertexRows.length - 1)],
+  };
+};
+
+/**
+ * Every row of a graded tile's pixels that crosses one wall of the diagonal run within its judged stretch, from inside its belt to beyond its face, each pixel with how far out of the belt's edge its centre lies and its height.
+ * @param {{z: number, x: number, y: number}} tile - the tile
+ * @param {Float64Array} heights - its graded heights
+ * @param {{sense: number, faceM: number}} wall - +1 for the cut on the left, -1 for the fill on the right, and how far out of the edge the face reaches, m
+ * @returns {{out: number, height: number}[][]} the rows, each in order outwards
+ */
+const wallProfiles = (tile, heights, { sense, faceM }) =>
+  Array.from({ length: TILE_PX }, (_unused, row) => {
+    const north = (tileLat(tile.y + (row + 1 / 2) / TILE_PX, tile.z) - ORIGIN.lat) * M_PER_DEG;
+    return Array.from({ length: TILE_PX }, (_unusedColumn, column) => {
+      const at = diagonalOf((tileLon(tile.x + (column + 1 / 2) / TILE_PX, tile.z) - ORIGIN.lon) * KX, north);
+      return { along: at.along, out: sense * at.left - HALF_M, height: numberAt(heights, row * TILE_PX + column) };
+    })
+      .filter(({ along, out }) => Math.abs(along) < JUDGED_M && out > -2 * faceM && out < 3 * faceM)
+      .toSorted((a, b) => a.out - b.out);
+  }).filter(
+    (profile) => profile.length > 0 && itemAt(profile, 0).out < 0 && itemAt(profile, profile.length - 1).out > faceM,
+  );
+
+await test("a vertical bank along a diagonal edge climbs across every row of pixels from the belt to the terrain over one pixel of the shallower ski zoom, never as a staircase of whole pixels", () => {
+  // Regression (Sölden, beside its second tunnel portal): a vertical bank's face of no width fell between the pixel centres, so along a belt's diagonal edge every row of pixels jumped the whole wall from one pixel to the next, a staircase.
+  // Criterion, at both ski zooms and for the cut and the fill: across the wall every row of pixels runs monotonically from the belt's level to the terrain, and no two neighbouring pixels of it differ by more than the face's slope, its height from the belt's level to the terrain one pixel of the shallower zoom beyond the edge over that pixel's width, times how far apart across the edge their centres lie; a staircase jumps the whole wall over that distance.
+  const piece = diagonalRun();
+  const faceM = pixelM(SKI_TERRAIN_ZOOMS.shallow);
+  const slope = (SHEER * (HALF_M + faceM)) / faceM;
+  const [lon, lat] = lonLat(0, -DIAGONAL_SOUTH_M);
+  for (const z of [SKI_TERRAIN_ZOOMS.shallow, SKI_TERRAIN_ZOOMS.deep]) {
+    const tile = { z, x: Math.floor(tileX(lon, z)), y: Math.floor(tileY(lat, z)) };
+    const heights = gradedHeights(tile, sheer, gradingOf([piece], sheer));
+    for (const sense of [1, -1]) {
+      const profiles = wallProfiles(tile, heights, { sense, faceM });
+      assert.ok(profiles.length > TILE_PX / 8, `${String(profiles.length)} rows cross the wall at zoom ${String(z)}`);
+      const steps = profiles.flatMap((profile) =>
+        profile.slice(1).map((next, k) => {
+          const here = itemAt(profile, k);
+          return { rise: sense * (next.height - here.height), apart: next.out - here.out };
+        }),
+      );
+      const back = steps.filter(({ rise }) => rise < -1e-9);
+      const steep = steps.filter(({ rise, apart }) => rise > slope * apart * 1.01 + 1e-6);
+      assert.deepEqual(back, [], `the wall's profile turns back at zoom ${String(z)}`);
+      assert.deepEqual(steep, [], `steps steeper than the face at zoom ${String(z)}`);
+      const climbs = profiles.map(
+        (profile) => sense * (itemAt(profile, profile.length - 1).height - itemAt(profile, 0).height),
+      );
+      assert.ok(Math.min(...climbs) > SHEER * HALF_M, "every row climbs the whole wall");
+    }
+  }
 });
 
 await test("the guard flattens a spike, a wall and a trench beyond the heights the terrain and the earthwork reaching them were built with, and leaves every other height as it is", () => {
@@ -565,7 +688,7 @@ await test("the guard flattens a spike, a wall and a trench beyond the heights t
     const { pixel } = pixelOf(x, y);
     return (Math.floor(pixel / TILE_PX) + margin) * side + (pixel % TILE_PX) + margin;
   };
-  const pieces = gradingOf([run(0)]);
+  const pieces = gradingOf([run(0)], sidehill);
   const bank = HALF_M + (EAST * HALF_M) / (BANK - EAST) / 2;
   const places = [pixelOf(0, 0), pixelOf(bank, 0), pixelOf(-300, 0)].map(({ pixel }) => pixel);
   const [needle, trench, wall] = [gridPixel(0, 0), gridPixel(bank, 0), gridPixel(-300, 0)];
