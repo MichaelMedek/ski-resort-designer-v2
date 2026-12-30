@@ -207,7 +207,8 @@ def test_run_30_beside_the_rettenbach_car_park_is_one_slope_without_its_two_pass
     """Regression (owner, Sölden): two nodes on the blue run 30 beside the Rettenbach car park passed it through.
 
     Their walks to the Gletscherexpress and Schwarze Schneid I valley stations gave no lift a way the run beside them
-    does not give, so the three mapped pieces of run 30 there are one slope, and no pass-through node is left.
+    does not give, so the mapped pieces of run 30 there that load are one slope, and no pass-through node is left; its
+    17 m stub lies within the merge distance of the next piece, a piste mapped again that never loads.
     """
     a = area(area_id=SOELDEN)
     s = session_for(rules_text=rules_text, areas=[area_json(area_id=SOELDEN)], win=area_window(boxes=(a.bbox,)))
@@ -219,5 +220,5 @@ def test_run_30_beside_the_rettenbach_car_park_is_one_slope_without_its_two_pass
         and float(np.amin(pair_distance(a=x.coords[:, :2], b=np.broadcast_to(station.lonlat, x.coords[:, :2].shape))))
         < RETTENBACH_M
     ]
-    assert 3 in beside, beside
+    assert 2 in beside, beside
     assert _no_pass_through(s=s)

@@ -146,7 +146,7 @@ ISCHGL_DEAD_ENDS = frozenset(
         "Laret Run",
         "Skiweg Compatsch",
         "61",
-        "Munt da Chierns Run",
+        "Piler Run",
         "Alp Trida-Samnaun Laret",
         "Skiweg Laret-West",
         "Mittelstation Silvrettabahn A1 - Ischgl",

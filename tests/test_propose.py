@@ -740,16 +740,15 @@ def test_an_extension_whose_corridors_reach_past_the_loaded_terrain_plans_on_the
     """Regression: a route job past the loaded terrain asked for more; terrain outside the mosaic is no ground at all.
 
     Every generated element then lies on loaded terrain, so every height it carries is a finite height of the mosaic.
+    The lasso is the box of the scenario's own lasso carried down to just inside the terrain's south edge, so its
+    corridors reach past that edge while the extension stays the size of the scenario's own.
     """
-    s, _ = extension_session(rules_text=rules_text, name=extension)
+    s, own = extension_session(rules_text=rules_text, name=extension)
     b = s.win().bounds()
-    dx, dy = (b.east - b.west) * EDGE_SHRINK, (b.north - b.south) * EDGE_SHRINK
-    edge = [
-        [b.west + dx, b.south + dy],
-        [b.east - dx, b.south + dy],
-        [b.east - dx, b.north - dy],
-        [b.west + dx, b.north - dy],
-    ]
+    ring = np.asarray(own, dtype=np.float64)
+    west, east, north = float(ring[:, 0].min()), float(ring[:, 0].max()), float(ring[:, 1].max())
+    south = b.south + (b.north - b.south) * EDGE_SHRINK
+    edge = [[west, south], [east, south], [east, north], [west, north]]
     out = call(session=s, method="extend", args={"lasso": edge}, buf=None)
     assert out.keys() & {"state", "refused"}
     for p in s.proposals:
