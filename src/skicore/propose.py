@@ -19,7 +19,7 @@ from scipy.stats import binom
 
 from skicore import state
 from skicore.classify import classify
-from skicore.commonness import log_low, log_upper, types_by_posterior
+from skicore.commonness import log_low, log_type_posterior, log_upper, types_by_posterior
 from skicore.constants import COORD_STEP_M, M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
 from skicore.derive import DeriveCache, measure_slope
 from skicore.earthwork import graded_share
@@ -1409,11 +1409,8 @@ def horizon(*, rules: Rules) -> float:
     return max(rules.lifts[t].extreme.length[1] for t in GENERATABLE)
 
 
-def preferred_masks(*, lines: Lines, rules: Rules) -> dict[LiftType, NDArray[np.bool_]]:
-    """Per generatable type, which lines a generated lift of that type may serve: the owner's type rule only.
-
-    Every type serves the lines inside its own p1-p99 length, inclination and vertical, none preferred over another;
-    of the types a line admits the type posterior ranks, and every other learned measure only ranks.
+def held_masks(*, lines: Lines, rules: Rules) -> dict[LiftType, NDArray[np.bool_]]:
+    """Per generatable type, the lines inside its own p1-p99 length, inclination and vertical, none preferred.
 
     Args:
         lines: The measured lines.
@@ -1422,16 +1419,48 @@ def preferred_masks(*, lines: Lines, rules: Rules) -> dict[LiftType, NDArray[np.
     return {t: extreme_mask(lines=lines, lift_type=t, rules=rules) for t in GENERATABLE}
 
 
+def preferred_masks(*, lines: Lines, rules: Rules) -> dict[LiftType, NDArray[np.bool_]]:
+    """Per generatable type, the lines whose one type it is: the owner's type rule only.
+
+    Of the types whose own extreme range holds a line, the one of highest posterior is the line's one type, of equal
+    ones the earlier generatable type; every other learned measure only ranks.
+
+    Args:
+        lines: The measured lines.
+        rules: The planner parameters.
+    """
+    held = held_masks(lines=lines, rules=rules)
+    contested = np.sum([held[t] for t in GENERATABLE], axis=0) > 1
+    post = np.full((len(GENERATABLE), lines.length.size), -np.inf)
+    for k, t in enumerate(GENERATABLE):
+        post[k, held[t]] = 0.0
+        ask = held[t] & contested
+        post[k, ask] = log_type_posterior(lift_type=t, length=lines.length[ask], vertical=lines.rise[ask], rules=rules)
+    best = np.where(np.isfinite(np.max(post, axis=0, initial=-np.inf)), np.argmax(post, axis=0), -1)
+    return {t: np.asarray(best == k, dtype=np.bool_) for k, t in enumerate(GENERATABLE)}
+
+
 def _pair_key(*, bottom_ll: F64, top_ll: F64) -> bytes:
     """The exact key of a station pair: both positions' bytes, so only the very same pair shares a memo entry."""
     return np.concatenate((bottom_ll[:2], top_ll[:2])).astype(np.float64).tobytes()
 
 
 def preferred_types(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[LiftType, ...]:
-    """The types a generated lift on one line may be, best first: a cheap check before its line is built.
+    """The one type a generated lift on one line is, none where no type holds it: a check before its line is built.
 
-    The admitted types by posterior (learned share times the joint density of length and vertical among real lifts of
-    the type); the type mix decides among them. It depends on the line alone, so it is memoised per station pair.
+    Of the types whose extreme range holds the line, the one of highest posterior (learned share times the joint density
+    of length and vertical among real lifts of the type), as `preferred_masks` decides it; memoised per station pair.
+
+    Args:
+        ctx: The extension state.
+        bottom_ll: The bottom station (lon, lat).
+        top_ll: The top station (lon, lat).
+    """
+    return tuple(_type_posteriors(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll))[:1]
+
+
+def held_types(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[LiftType, ...]:
+    """Every type whose extreme range holds a line, best first by posterior: the first is the line's one type.
 
     Args:
         ctx: The extension state.
@@ -1442,7 +1471,7 @@ def preferred_types(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> tuple[LiftType,
 
 
 def _type_posteriors(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType, float]:
-    """The admitted types of a line, best first, with their log posteriors, memoised per station pair."""
+    """The types whose extreme range holds a line, best first, with their log posteriors, memoised per station pair."""
     return memoized(
         table=ctx.types,
         key=_pair_key(bottom_ll=bottom_ll, top_ll=top_ll),
@@ -1451,11 +1480,11 @@ def _type_posteriors(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType,
 
 
 def _posteriors_of(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> dict[LiftType, float]:
-    """The types the type rule admits on a line, best first, with their log posteriors."""
+    """The types whose extreme range holds a line, best first, with their log posteriors."""
     lines = measure_lines(
         window=ctx.window, frame=ctx.frame, bottom_ll=bottom_ll[None, :], top_ll=top_ll[None, :], rules=ctx.rules
     )
-    masks = preferred_masks(lines=lines, rules=ctx.rules)
+    masks = held_masks(lines=lines, rules=ctx.rules)
     ok = [t for t in GENERATABLE if bool(masks[t].item(0))]
     return types_by_posterior(types=ok, length=lines.length, vertical=lines.rise, rules=ctx.rules)
 

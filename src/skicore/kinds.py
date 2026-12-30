@@ -140,6 +140,7 @@ COMPASS_ORDER: tuple[Compass, ...] = tuple(Compass)
 class Stage(StrEnum):
     """Progress stages of loading and of the long planner calls."""
 
+    JOINS = "joins"  # judging the freeride routes and children's lifts that may join
     RUNS = "runs"
     CLASSIFY = "classify"
     LIFTS = "lifts"

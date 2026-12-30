@@ -18,7 +18,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
-from skicore.commonness import line_log_commonness, log_type_posterior, types_by_posterior
+from skicore.commonness import line_log_commonness, types_by_posterior
 from skicore.constants import (
     CONNECT_CHAIN_BATCHES,
     CONNECT_PAIRS_MAX,
@@ -109,6 +109,7 @@ from skicore.propose import (
     further_runs,
     grown_labels,
     grown_with,
+    held_types,
     horizon,
     lift_conflicts,
     lift_segments,
@@ -119,7 +120,6 @@ from skicore.propose import (
     node_refs,
     piste_gauge,
     preferred_masks,
-    preferred_types,
     proposal_ref,
     ranked_lift,
     rename_system,
@@ -609,7 +609,8 @@ def _fit_commonness(*, lines: Lines, serves: dict[LiftType, Arr], sag: F64, fit:
         fit: Which of them a lift may serve.
         rules: The planner parameters.
     """
-    best = _best_types(lines=lines, serves=serves, rules=rules)[fit]
+    # Each line has one type (`preferred_masks`), so the type that serves it is its only one.
+    best = np.argmax(np.stack([serves[t] for t in GENERATABLE]), axis=0)[fit]
     measures = line_measures(lines=_subset(lines=lines, mask=fit), sag=sag[fit])
     common = np.zeros(best.size, dtype=np.float64)
     for k, lift_type in enumerate(GENERATABLE):
@@ -618,25 +619,6 @@ def _fit_commonness(*, lines: Lines, serves: dict[LiftType, Arr], sag: F64, fit:
             lift_type=lift_type, measures={m: v[of] for m, v in measures.items()}, rules=rules
         )
     return common
-
-
-def _best_types(*, lines: Lines, serves: dict[LiftType, Arr], rules: Rules) -> NDArray[np.intp]:
-    """Per line, the index in GENERATABLE of its type of the highest posterior among the types that serve it.
-
-    The joint density is evaluated only where two or more types serve a line; a type that serves alone is its best.
-
-    Args:
-        lines: The measured lines.
-        serves: Per type, which lines it serves.
-        rules: The planner parameters.
-    """
-    contested = np.sum([serves[t] for t in GENERATABLE], axis=0) > 1
-    post = np.full((len(GENERATABLE), lines.length.size), -np.inf)
-    for k, t in enumerate(GENERATABLE):
-        post[k, serves[t]] = 0.0
-        ask = serves[t] & contested
-        post[k, ask] = log_type_posterior(lift_type=t, length=lines.length[ask], vertical=lines.rise[ask], rules=rules)
-    return np.asarray(np.argmax(post, axis=0), dtype=np.intp)
 
 
 def _subset(*, lines: Lines, mask: Arr) -> Lines:
@@ -4001,7 +3983,9 @@ def _branch(
 def _two_way_lift(
     *, ctx: Ctx, plan: _Plan, ends: tuple[Node, Node], line: _Placed, lifts: list[_Placed]
 ) -> LiftGeometry | None:
-    """The two-way lift of a line: inside the lasso, clear of every lift, of a two-way type its line admits.
+    """The two-way lift of a line: inside the lasso, clear of every lift, of the line's one two-way type.
+
+    Of the two-way types whose extreme range holds the line, the one of highest posterior, as the type rule picks one.
 
     Returns:
         The lift, or None when the line cannot carry one.
@@ -4011,9 +3995,9 @@ def _two_way_lift(
         return None
     elif clear:
         bottom, top = ends
-        fit = preferred_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
+        held = held_types(ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat)
         return first_admitted(
-            ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in fit if t in TWO_WAY_JOIN]
+            ctx=ctx, bottom_ll=bottom.lonlat, top_ll=top.lonlat, types=[t for t in held if t in TWO_WAY_JOIN][:1]
         )
     else:
         assert_never(clear)

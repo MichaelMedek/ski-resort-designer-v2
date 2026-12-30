@@ -329,7 +329,7 @@ class _WalkEnds:
     """Where a walk may lead: the lift stations among the model nodes, those of real lifts, the slopes and the rides."""
 
     stations: _Stations
-    real: _Transfers  # the stations of the imported lifts only, the one place a completing transfer joins
+    real: _Transfers  # where a completing transfer may leave and enter: real lifts' stations and real runs' nodes
     slopes: _Edges
     lifts: _Edges
     gap: F64  # per candidate pair, the distance of its ends measured at their real lifts' own mapped stations

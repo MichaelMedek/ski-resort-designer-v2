@@ -13,6 +13,7 @@ export const STAGE_LABEL = Object.freeze({
   planner: "Planner ready",
   data: "Resort data",
   terrain: "Terrain",
+  joins: "Judging joining routes",
   runs: "Draping slopes",
   classify: "Classifying slopes",
   lifts: "Building lifts",
@@ -59,7 +60,7 @@ export const DERIVE_STAGES = ["classify", "lifts", "network"];
  * The stages of loading resorts or a design: the downloads, then draping the slopes and deriving the design.
  * @type {readonly Stage[]}
  */
-export const LOAD_STAGES = ["data", "terrain", "runs", ...DERIVE_STAGES];
+export const LOAD_STAGES = ["data", "terrain", "joins", "runs", ...DERIVE_STAGES];
 /**
  * The stages of a lasso tool, which works on the loaded terrain only and so downloads nothing.
  * @type {Readonly<Record<"connect" | "extend", readonly Stage[]>>}

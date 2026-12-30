@@ -20,6 +20,7 @@ import {
   HOOD,
   LATTICE_DROP_M,
   LIFT_LOOK,
+  PAD_M,
   UP,
   carrierHalf,
   hoodScale,
@@ -1188,6 +1189,29 @@ export const stationPoint = ({ at, heading }, { x, y }) =>
   );
 
 /**
+ * The feet of a lattice tower's four legs, where its footings stand, splayed out as far as its body as tall as the planner's tower splays them.
+ * @param {{foot: LonLatZ, heading: number}} tower - its foot and heading
+ * @param {number} height - the planner's height of the tower, m
+ * @returns {LonLatZ[]} the feet
+ */
+export const latticeFeetOf = ({ foot, heading }, height) => {
+  const { feet } = latticeBodyOf(height - LATTICE_DROP_M);
+  return [-1, 1].flatMap((x) => [-1, 1].map((y) => stationPoint({ at: foot, heading }, { x: x * feet, y: y * feet })));
+};
+
+/**
+ * The pads round a lattice tower's four footings, owner rule: each from the snow under its leg up to a fixed depth below the footings' level top.
+ * @param {{foot: LonLatZ, heading: number, planned: number}} tower - the drawn tower, its foot at its footings' level top, and the planner's height of it, m
+ * @param {(at: LonLatZ) => number} snow - the snow's height as drawn at a point
+ * @returns {{at: LonLatZ, tall: number}[]} each pad's foot on the snow and its height, m
+ */
+export const footingPadsOf = (tower, snow) =>
+  latticeFeetOf(tower, tower.planned).map((at) => {
+    const ground = snow(at);
+    return { at: /** @type {LonLatZ} */ ([at[0], at[1], ground]), tall: tower.foot[2] - PAD_M.belowTop - ground };
+  });
+
+/**
  * The level top of a tower's concrete, where its steel starts and which the snow never moves: its type's plinth height above the snow under the tower's middle, level with the snow where its type shows no plinth, or, under a lattice tower's four footings, above the highest snow under its legs' feet, so every leg stands clear of the snow; the planner's head keeps its height.
  * @param {Pylon} pylon - the tower, its foot at the planner's ground
  * @param {(at: LonLatZ) => number} snow - the snow's height as drawn at a point
@@ -1200,13 +1224,7 @@ export const plinthTopOf = (pylon, snow) => {
       return snow(pylon.foot) + plinth;
     }
     case "lattice": {
-      const { feet } = latticeBodyOf(pylon.height - LATTICE_DROP_M);
-      const under = [-1, 1].flatMap((x) =>
-        [-1, 1].map((y) =>
-          snow(stationPoint({ at: pylon.foot, heading: pylon.heading }, { x: x * feet, y: y * feet })),
-        ),
-      );
-      return Math.max(...under) + plinth;
+      return Math.max(...latticeFeetOf(pylon, pylon.height).map((at) => snow(at))) + plinth;
     }
     default: {
       throw unreachable(tower);

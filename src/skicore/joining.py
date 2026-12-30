@@ -17,7 +17,16 @@ from skicore.cores import judged_stretch
 from skicore.geo import F64, pair_distance
 from skicore.graph import SkiGraph, build_graph, core_on
 from skicore.kinds import Kind, Stage
-from skicore.loading import AreaLoad, at_crossings, import_areas, match_sources, same_object_tol, source_lines
+from skicore.loading import (
+    AreaLoad,
+    at_crossings,
+    import_areas,
+    lift_identity,
+    match_sources,
+    run_identity,
+    same_object_tol,
+    source_lines,
+)
 from skicore.model import Model, frozen_map
 from skicore.polyline import cumulative_length
 from skicore.progress import Progress
@@ -28,12 +37,15 @@ Candidate = RealRun | RealLift
 
 
 @dataclass
-class _Unshown(Progress):
-    """The trial import's progress, never shown: the import that follows it reports its own stages."""
+class _Joins(Progress):
+    """The trial import's progress, reported as the stage that judges the candidates."""
+
+    shown: Progress
 
     @override
     def advance(self, *, stage: Stage, done: int, total: int) -> None:
-        del stage, done, total
+        del stage
+        self.shown.advance(stage=Stage.JOINS, done=done, total=total)
 
 
 @dataclass(frozen=True, eq=False)
@@ -46,7 +58,7 @@ class _Objects:
 
 
 def with_joining(
-    *, areas: list[AreaData], design: tuple[Model, list[AreaData]], on: tuple[DemWindow, Rules]
+    *, areas: list[AreaData], design: tuple[Model, list[AreaData]], on: tuple[DemWindow, Rules], progress: Progress
 ) -> list[AreaData]:
     """The areas with every freeride route and children's lift that joins their network admitted.
 
@@ -57,17 +69,29 @@ def with_joining(
         areas: The areas to import.
         design: The design they are imported onto, and the areas it holds already.
         on: The loaded terrain and the rules.
+        progress: Receives the stage that judges the candidates.
     """
     found = [joining_candidates(area=a) for a in areas]
-    some = any(found)
+    some = any(runs or lifts for runs, lifts in found)
     if some:
-        trial = [replace(a, joining=a.joining + c) for a, c in zip(areas, found, strict=True)]
-        model = _trial(areas=trial, design=design, on=on)
-        owned = _owned(model=model, candidates=[x for c in found for x in c], rules=on[1])
+        trial = [
+            replace(a, joining_runs=a.joining_runs + runs, joining_lifts=a.joining_lifts + lifts)
+            for a, (runs, lifts) in zip(areas, found, strict=True)
+        ]
+        model = _trial(areas=trial, design=design, on=on, progress=_Joins(shown=progress))
+        candidates = ([x for runs, _ in found for x in runs], [x for _, lifts in found for x in lifts])
+        owned = _owned(model=model, candidates=candidates, rules=on[1])
         joins = _joins(model=model, graph=build_graph(model=model, window=on[0], rules=on[1]), owned=owned)
+        # A candidate two areas list is one feature: judged once, it is admitted for every area that lists it.
+        admitted = {run_identity(run=x) for x in candidates[0] if id(x) in joins}
+        admitted |= {lift_identity(lift=x) for x in candidates[1] if id(x) in joins}
         return [
-            replace(a, joining=a.joining + tuple(x for x in c if id(x) in joins))
-            for a, c in zip(areas, found, strict=True)
+            replace(
+                a,
+                joining_runs=a.joining_runs + tuple(x for x in runs if run_identity(run=x) in admitted),
+                joining_lifts=a.joining_lifts + tuple(x for x in lifts if lift_identity(lift=x) in admitted),
+            )
+            for a, (runs, lifts) in zip(areas, found, strict=True)
         ]
     elif not some:
         return areas
@@ -75,20 +99,27 @@ def with_joining(
         assert_never(some)
 
 
-def _trial(*, areas: list[AreaData], design: tuple[Model, list[AreaData]], on: tuple[DemWindow, Rules]) -> Model:
+def _trial(
+    *, areas: list[AreaData], design: tuple[Model, list[AreaData]], on: tuple[DemWindow, Rules], progress: Progress
+) -> Model:
     """The design with every candidate imported, its ends landed and its crossings shared, as an import does."""
     base, loaded = design
     window, rules = on
     imported = import_areas(
-        model=base, load=AreaLoad(areas=areas, loaded=loaded), window=window, rules=rules, progress=_Unshown()
+        model=base, load=AreaLoad(areas=areas, loaded=loaded), window=window, rules=rules, progress=progress
     )
     return at_crossings(model=imported, window=window, rules=rules)
 
 
-def _owned(*, model: Model, candidates: list[Candidate], rules: Rules) -> dict[int, list[str]]:
-    """Per candidate, by object identity, the design objects imported from it, matched by their imported lines."""
-    runs = [x for x in candidates if isinstance(x, RealRun)]
-    lifts = [x for x in candidates if isinstance(x, RealLift)]
+def _owned(*, model: Model, candidates: tuple[list[RealRun], list[RealLift]], rules: Rules) -> dict[int, list[str]]:
+    """Per candidate, by object identity, the design objects imported from it, matched by their imported lines.
+
+    Args:
+        model: The trial design, every candidate imported.
+        candidates: The freeride routes and the children's lifts.
+        rules: The same-object tolerance.
+    """
+    runs, lifts = candidates
     stored = {
         Kind.SLOPE: [(k, s) for k, x in model.slopes.items() for s in x.sources],
         Kind.LIFT: [(k, s) for k, x in model.lifts.items() for s in x.sources],
@@ -99,7 +130,7 @@ def _owned(*, model: Model, candidates: list[Candidate], rules: Rules) -> dict[i
         tol=same_object_tol(rules=rules),
     )
     of: dict[Kind, list[Candidate]] = {Kind.SLOPE: list(runs), Kind.LIFT: list(lifts)}
-    out: dict[int, list[str]] = {id(x): [] for x in candidates}
+    out: dict[int, list[str]] = {id(x): [] for x in (*runs, *lifts)}
     for kind in (Kind.SLOPE, Kind.LIFT):
         for (k, _), j in zip(stored[kind], match[kind], strict=True):
             if j is None:

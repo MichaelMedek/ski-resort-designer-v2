@@ -370,6 +370,9 @@ def _inner(*, line: _Line, evidence: _Evidence, on: tuple[DemWindow, Rules], ben
 def _candidates(*, line: _Line, z: F64, evidence: _Evidence, at: tuple[Rules, bool]) -> list[tuple[int, bool]]:
     """The valley, summit and angle vertices the runs give evidence for, in that order, each with whether it is a bend.
 
+    Each is the lowest, highest or farthest such vertex: the extreme among the vertices of its kind a run tip lies
+    within the merge distance of, so a vertex beyond it that no run reaches never hides it.
+
     Args:
         line: The lift's line.
         z: The terrain heights of the two stations, then of the vertices.
@@ -378,15 +381,28 @@ def _candidates(*, line: _Line, z: F64, evidence: _Evidence, at: tuple[Rules, bo
     """
     rules, bends = at
     eps, merge_m = rules.hubs.level_eps_m, rules.hubs.merge_m
-    low, high = int(np.argmin(z[2:])), int(np.argmax(z[2:]))
-    off = _off_line(line=line)
-    far = int(np.argmax(off))
-    v = line.vertices
-    valley = bool(z[2 + low] < np.amin(z[:2]) - eps) and _met(at=v[low], tips=evidence.ends, merge_m=merge_m)
-    summit = bool(z[2 + high] > np.amax(z[:2]) + eps) and _met(at=v[high], tips=evidence.starts, merge_m=merge_m)
+    zv, off = z[2:], _off_line(line=line)
     tips = np.vstack((evidence.starts, evidence.ends))
-    angle = bends and bool(off[far] > merge_m) and _met(at=v[far], tips=tips, merge_m=merge_m)
-    return [(k, bend) for held, k, bend in ((valley, low, False), (summit, high, False), (angle, far, True)) if held]
+    kinds = (
+        (_extreme_first(score=zv, held=zv < np.amin(z[:2]) - eps), evidence.ends, False),
+        (_extreme_first(score=-zv, held=zv > np.amax(z[:2]) + eps), evidence.starts, False),
+        (_extreme_first(score=-off, held=(off > merge_m) & bends), tips, True),
+    )
+    found = [
+        (_first_met(order=order, at=line.vertices, tips=near, merge_m=merge_m), bend) for order, near, bend in kinds
+    ]
+    return [(k, bend) for k, bend in found if k is not None]
+
+
+def _extreme_first(*, score: F64, held: NDArray[np.bool_]) -> NDArray[np.intp]:
+    """The vertices of one kind by their score, the least first and the first of equals first."""
+    kind = np.flatnonzero(held)
+    return kind[np.argsort(score[kind], kind="stable")]
+
+
+def _first_met(*, order: NDArray[np.intp], at: F64, tips: F64, merge_m: float) -> int | None:
+    """The first vertex in the order a run tip lies within the merge distance of; None where none does."""
+    return next((k for k in order.tolist() if _met(at=at[k], tips=tips, merge_m=merge_m)), None)
 
 
 def _off_line(*, line: _Line) -> F64:
@@ -1535,7 +1551,7 @@ def _add_new(
     fresh_runs, fresh_lifts = fresh
     before = frozenset(b.nodes)
     ends = _end_nodes(b=b, new=new, window=window, merge_m=rules.hubs.merge_m)
-    new, ends = _level_runs_oriented(new=new, ends=ends, window=window, eps=rules.hubs.level_eps_m)
+    new, ends = _level_runs_oriented(b=b, new=new, ends=ends, window=window, eps=rules.hubs.level_eps_m)
     members = [run_identity(run=r) for r in fresh_runs] + [lift_identity(lift=x) for x in fresh_lifts]
     resorts = _resorts_of(areas=areas, members=members, merge_m=rules.hubs.merge_m)
     new, ends = _carried_to_stations(b=b, new=new, ends=ends, fresh=(resorts, before), rules=rules)
@@ -1546,16 +1562,18 @@ def _add_new(
 
 
 def _level_runs_oriented(
-    *, new: list[Piece], ends: list[tuple[str, str]], window: DemWindow, eps: float
+    *, b: Builder, new: list[Piece], ends: list[tuple[str, str]], window: DemWindow, eps: float
 ) -> tuple[list[Piece], list[tuple[str, str]]]:
     """Every run piece whose ends lie level within the height noise oriented by the pieces it meets.
 
     Owner rule (real resorts stay whole): once every other piece runs its way, a level piece runs from the end its
     oriented neighbours arrive at to the end they leave from, counted as arrivals less departures; where its two ends
-    count alike it keeps its mapped direction, the one rule a level run has alone.
+    count alike it keeps its mapped direction, the one rule a level run has alone. A lift is a neighbour like a run:
+    its riders leave it at its top and board it at its bottom, and the design's slopes and lifts count alike.
 
     Args:
-        new: The new pieces, runs in their skiing direction by the shared orientation rule.
+        b: The design so far, whose slopes and lifts run their way.
+        new: The new pieces, runs in their skiing direction by the shared orientation rule, lifts bottom first.
         ends: Each piece's start and end node.
         window: The terrain the runs lie on.
         eps: The height noise, m.
@@ -1568,8 +1586,13 @@ def _level_runs_oriented(
         for k, zk in zip(runs, z, strict=True)
         if not mapped_uphill(z_ends=zk, eps=eps) and not mapped_uphill(z_ends=zk[::-1], eps=eps)
     }
-    arrive = Counter(ends[k][1] for k in runs if k not in level)
-    leave = Counter(ends[k][0] for k in runs if k not in level)
+    ways = (
+        [ends[k] for k in range(len(new)) if k not in level]
+        + [(s.nodes[0], s.nodes[-1]) for s in b.slopes.values()]
+        + [(x.bottom, x.top) for x in b.lifts.values()]
+    )
+    arrive = Counter(v for _, v in ways)
+    leave = Counter(u for u, _ in ways)
     out, now = list(new), list(ends)
     for k in sorted(level):
         start, end = ends[k]

@@ -31,6 +31,7 @@ import {
   passedThrough,
   pisteEdges,
   pisteSurfaces,
+  footingPadsOf,
   plinthTopOf,
   poleOnSnow,
   polesOf,
@@ -66,6 +67,7 @@ import {
   LATTICE_DROP_M,
   LIFT_LOOK,
   PAD_MESH,
+  PAD_M,
   PLATE_POLE_MESH,
   PLINTH_MESH,
   PORTAL_MESH,
@@ -723,6 +725,26 @@ const lookOf = (type) => lookup(LIFT_LOOK, type, "lift type");
 const headPlaced = (p) => ({ ...standingAt(p.head, p.heading), pitch: p.pitch });
 
 /**
+ * A tower's head by its own lift type's towers, whatever its body is drawn as: a T head holding the rope as the planner's bend of it says, or the girder carrying the track ropes' saddles, which a 3S lift's exit tower carries on its round column too (owner rule); with the key of its mesh and how far below the rope the body ends in it, m.
+ * @param {Pylon} p - the tower
+ * @returns {{key: string, mesh: Mesh, drop: number}} the head
+ */
+export const pylonHeadOf = (p) => {
+  const { tower } = lookOf(p.type);
+  switch (tower) {
+    case "column": {
+      return { key: `${p.hold}-${String(p.gauge)}`, ...towerHeadOf(p.hold, p.gauge) };
+    }
+    case "lattice": {
+      return { key: `girder-${String(p.gauge)}`, mesh: latticeHeadOf(p.gauge), drop: LATTICE_DROP_M };
+    }
+    default: {
+      throw unreachable(tower);
+    }
+  }
+};
+
+/**
  * The parts of towers' heads, one per mesh: each mesh's towers by a key, each at the rope turned along its slope.
  * @param {{pylons: ReadonlyArray<Pylon>, id: string, keyOf: (p: Pylon) => string, meshOf: (p: Pylon) => Mesh}} heads - the towers, the layers' id and each tower's mesh and its key
  * @returns {Part[]} the parts
@@ -740,19 +762,19 @@ function headParts({ pylons, id, keyOf, meshOf }) {
 }
 
 /**
- * Whether a round tower wears its red pad round its foot: by the look it is drawn with, every one, as a surface lift's groomed track is skied like a slope, or each one standing on a piste.
+ * Whether a tower wears its red pads round its foot: by the look it is drawn with, every one, as a surface lift's groomed track is skied like a slope, or each one within the merge distance of a piste, so a skier who falls off the piste beside it still meets a pad (owner rule).
  * @param {Pylon} p - the tower
- * @param {readonly import("./ski.mjs").Ribbon[]} ribbons - the pistes
- * @returns {boolean} whether it wears one
+ * @param {readonly import("./ski.mjs").Ribbon[]} near - the pistes widened by the merge distance either side
+ * @returns {boolean} whether it wears them
  */
-const isPadded = (p, ribbons) => {
+const isPadded = (p, near) => {
   const { pads } = lookOf(p.drawnAs);
   switch (pads) {
     case "every": {
       return true;
     }
     case "piste": {
-      return ribbonTop(ribbons, p.foot) > -Infinity;
+      return ribbonTop(near, p.foot) > -Infinity;
     }
     default: {
       throw unreachable(pads);
@@ -761,31 +783,24 @@ const isPadded = (p, ribbons) => {
 };
 
 /**
- * The round towers, every one a T: a round mast between the two ropes with its plinth, as thick as its type's look draws it, a head across to the ropes with its sheave trains over or under each rope and, where its type pads it, a red pad as thick, so a carrier under its rope always passes beside the mast.
+ * The round towers: a round mast between the two ropes with its plinth, as thick as the look it is drawn with draws it, up into its head, and, where that look pads it, a red pad as thick, so a carrier under its rope always passes beside the mast.
  * @param {Pylon[]} pylons - the pylons
- * @param {readonly import("./ski.mjs").Ribbon[]} ribbons - the pistes, for the pads
+ * @param {readonly import("./ski.mjs").Ribbon[]} near - the pistes widened by the merge distance, for the pads
  * @returns {Part[]} the parts
  */
-function columnTowerParts(pylons, ribbons) {
+function columnTowerParts(pylons, near) {
   return [
     {
       id: "ski-tower-columns",
       mesh: COLUMN_MESH,
-      // Each column stretches from its plinth's top up into its head's crossarm, below the rope or above it.
+      // Each column stretches from its plinth's top up into its head's crossarm or girder, below the rope or above it.
       placed: pylons.map((p) => {
-        const tall = p.height - towerHeadOf(p.hold, p.gauge).drop;
+        const tall = p.height - pylonHeadOf(p).drop;
         const share = lookOf(p.drawnAs).columnShare;
         return { ...standingAt(p.foot, p.heading), scale: [share, share, tall], middle: tall / 2 };
       }),
       casts: true,
     },
-    // Regression: every head held its rope from below, so a rope bending up over a tower in a hollow would lift off it.
-    ...headParts({
-      pylons,
-      id: "ski-tower-heads",
-      keyOf: (p) => `${p.hold}-${String(p.gauge)}`,
-      meshOf: (p) => towerHeadOf(p.hold, p.gauge).mesh,
-    }),
     // A type whose towers show no plinth, a surface lift's, has none: its column starts at the snow.
     {
       id: "ski-tower-plinths",
@@ -797,7 +812,7 @@ function columnTowerParts(pylons, ribbons) {
       id: "ski-tower-pads",
       mesh: PAD_MESH,
       placed: pylons
-        .filter((p) => isPadded(p, ribbons))
+        .filter((p) => isPadded(p, near))
         .map((p) => {
           const { plinth, columnShare: share } = lookOf(p.drawnAs);
           return { ...standingAt([p.foot[0], p.foot[1], p.foot[2] - plinth], p.heading), scale: [share, share, 1] };
@@ -813,11 +828,13 @@ function columnTowerParts(pylons, ribbons) {
  */
 
 /**
- * The steel lattice towers: each body of whole bays stretched from its foot up to its girder, one layer for each count of bays with a footing under each of its legs, and the girder at the rope carrying the track ropes on their saddles.
+ * The steel lattice towers: each body of whole bays stretched from its foot up to its girder, one layer for each count of bays with a footing under each of its legs, where its look pads it a red pad round each footing, and the girder at the rope carrying the track ropes on their saddles.
  * @param {DrawnPylon[]} pylons - the pylons
+ * @param {readonly import("./ski.mjs").Ribbon[]} near - the pistes widened by the merge distance, for the pads
+ * @param {(at: LonLatZ) => number} snow - the snow's height as drawn at a point
  * @returns {Part[]} the parts
  */
-function latticeTowerParts(pylons) {
+function latticeTowerParts(pylons, near, snow) {
   // Regression: the bays followed the drawn height, so every deeper terrain tile built new bodies, a 300 ms frame; they follow the planner's height, once per design, and stretch to the snow as drawn.
   const bodies = pylons.map((p) => {
     const planned = p.planned - LATTICE_DROP_M;
@@ -826,7 +843,21 @@ function latticeTowerParts(pylons) {
     return { p, tall, bays, mesh, footings, stretch: (stretch * tall) / planned };
   });
   const counts = [...new Set(bodies.map(({ bays }) => bays))];
+  const pads = {
+    id: "ski-footing-pads",
+    mesh: PAD_MESH,
+    placed: pylons
+      .filter((p) => isPadded(p, near))
+      .flatMap((p) =>
+        footingPadsOf(p, snow).map(({ at, tall }) => ({
+          ...standingAt(at, p.heading),
+          scale: /** @type {[number, number, number]} */ ([1, 1, tall / PAD_M.tall]),
+        })),
+      ),
+    casts: false,
+  };
   return [
+    pads,
     ...counts.flatMap((count) => {
       const alike = bodies.filter(({ bays }) => bays === count);
       return [
@@ -849,12 +880,6 @@ function latticeTowerParts(pylons) {
         },
       ];
     }),
-    ...headParts({
-      pylons,
-      id: "ski-tower-girders",
-      keyOf: (p) => String(p.gauge),
-      meshOf: (p) => latticeHeadOf(p.gauge),
-    }),
   ];
 }
 
@@ -862,10 +887,11 @@ function latticeTowerParts(pylons) {
  * The lifts' towers on the terrain as drawn, by their type's look: an aerial tram's steel lattice towers, every other lift's round columns; the planner sets where each stands and its head at the rope, and each stands from the snow as drawn under it, where its plinth's top lies, up to that head.
  * @param {MapLibreMap} map - the map
  * @param {readonly Pylon[]} pylons - the pylons
- * @param {readonly import("./ski.mjs").Ribbon[]} ribbons - the pistes, for the columns' pads
+ * @param {{ribbons: ReadonlyArray<import("./ski.mjs").Ribbon>, merge: number}} pistes - the pistes and the merge distance, m, for the pads
  * @returns {Part[]} the parts
  */
-function towerParts(map, pylons, ribbons) {
+function towerParts(map, pylons, { ribbons, merge }) {
+  const near = ribbons.map(({ coords, half }) => ribbonOf(coords, 2 * (half + merge)));
   // Regression: a tower stood on the planner's natural terrain, so where a slope or a platform cut the drawn snow below it, its plinth stood metres out of the snow.
   const drawn = pylons.map((p) => {
     /** @type {LonLatZ} */
@@ -875,9 +901,20 @@ function towerParts(map, pylons, ribbons) {
   return [
     ...columnTowerParts(
       drawn.filter((p) => lookOf(p.drawnAs).tower === "column"),
-      ribbons,
+      near,
     ),
-    ...latticeTowerParts(drawn.filter((p) => lookOf(p.drawnAs).tower === "lattice")),
+    ...latticeTowerParts(
+      drawn.filter((p) => lookOf(p.drawnAs).tower === "lattice"),
+      near,
+      (at) => snowAt(map, at),
+    ),
+    // Regression: every head held its rope from below, so a rope bending up over a tower in a hollow would lift off it.
+    ...headParts({
+      pylons: drawn,
+      id: "ski-tower-heads",
+      keyOf: (p) => pylonHeadOf(p).key,
+      meshOf: (p) => pylonHeadOf(p).mesh,
+    }),
   ];
 }
 
@@ -3423,7 +3460,7 @@ export const createSkier = (
       sim.rooms = sim.stations.map((station) => roomOf(map, station));
       const halls = hallParts(map, sim.stations);
       sim.groundParts = [
-        ...towerParts(map, sim.pylons, sim.ribbons),
+        ...towerParts(map, sim.pylons, { ribbons: sim.ribbons, merge: present(sim.signs, "the ski signs").board_m }),
         ...housingParts(map, sim.stations),
         ...wheelParts(map, sim.stations),
         ...portalParts(present(sim.signs, "the ski signs").tunnels),

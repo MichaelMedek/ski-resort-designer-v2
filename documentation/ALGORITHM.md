@@ -490,7 +490,7 @@ A circulating lift's published capacity $`Q_{\text{pub}}`$ starts rounded (*Roun
 ### Typical and extreme ranges
 
 A lift value is **typical** inside p10–p90 and **extreme** outside p1–p99 of its type in length, inclination and vertical (W statistical convention, values LRN).
-**Type rule**. A generated lift may take every generatable type whose extreme range holds its line's length, inclination and vertical, none preferred over another; every other learned measure only ranks. Of the admitted types, the highest posterior $`\pi_\tau \hat f_\tau(\ln L, v)`$ comes first (*Type posterior*), then the type mix of *Build loop* and the score.
+**Type rule**. The generatable types whose extreme range holds a line's length, inclination and vertical are admitted, none preferred over another, and of the admitted types the one of highest posterior $`\pi_\tau \hat f_\tau(\ln L, v)`$ (*Type posterior*), of equal ones the earlier generatable type, is the line's one type, the only type a generated lift on that line takes; every other learned measure only ranks. A two-way lift of the last resort takes, of the admitted two-way types, the one of highest posterior.
 
 ### Commonness of a lift line
 
@@ -712,7 +712,7 @@ Length, cross-slope and climbs reject and rank no run beyond the push and earthw
 
 ### Lift and system
 
-1. **Type.** The lift runs from the run's network end to its fresh end, of the fitting type (the type rule of *Typical and extreme ranges*) that ranks first by the type mix of *Build loop*.
+1. **Type.** The lift runs from the run's network end to its fresh end, of its line's one type (the type rule of *Typical and extreme ranges*).
 2. **Lift constraints.** Both stations and the line lie inside $`A`$, the line crosses no lift, the new station lies farther than $`d_{\text{merge}}`$ from every other station (else it is that station), and its line keeps the climb of *Line of a generated lift*. The station separation $`s_{\text{sep}}`$ (LRN: median distance from a real lift top to the nearest station of another lift farther than $`r_{\text{place}}`$) never rejects.
 3. **More runs.** Further runs of other classes from or to a new station:
    - are added when distinct (mean gap > $`\delta_{\text{run}}`$, LRN: the p5 mean gap between distinct real runs starting within $`r_{\text{place}}`$ of one top), no shorter than $`w_{\text{short}}`$ and gated, and at an all-black station the first non-black one even when not distinct;
@@ -757,9 +757,9 @@ No tail probability enters.
 ### Build loop
 
 - Each round plans its systems on the networks earlier rounds grew and admits its best one.
-- **Type mix.** Of $`n`$ lifts with $`c_\tau`$ of type $`\tau`$ before the next, the mix with the next of type $`\tau`$ is as common as $`M_\tau = \min\bigl(1,\ 2\,P(X_\tau \ge c_\tau + 1)\bigr), \qquad X_\tau \sim \mathrm{Bin}(n, \pi_\tau)`$, and the fitting types of a line rank, never capped, by $`\pi_\tau \hat f_\tau \cdot M_\tau`$; the score carries no mix factor, and joining lifts count toward their own tool's mix.
+- **Type mix.** Of $`n`$ lifts with $`c_\tau`$ of type $`\tau`$ before the next, the mix with the next of type $`\tau`$ is as common as $`M_\tau = \min\bigl(1,\ 2\,P(X_\tau \ge c_\tau + 1)\bigr), \qquad X_\tau \sim \mathrm{Bin}(n, \pi_\tau)`$; a line has one type (*Type rule*), so the mix chooses no type and the score carries no mix factor, and joining lifts count toward their own tool's mix.
 - **SCC gate.** Both ends of each run and lift of a system lie in one SCC holding a network $`A`$ touched; every network keeps a component of its own (no SCC of the grown design holds nodes of two networks, and all of a network's nodes lie in one); and every generated top is reached from a network without black, while a black hill whose bottom only black reaches stays. A system whose further runs fail the gate keeps those the gate admits in order and is ranked again.
-- **Ranking.** Each system takes the fitting type whose climb its line keeps that ranks first under the current mix and is scored for it; the highest score is picked, systems whose top leads somewhere on the proposals before it first, exact ties in a fixed order.
+- **Ranking.** Each system takes its line's one type where its line keeps that type's climb and is scored for it; the highest score is picked, systems whose top leads somewhere on the proposals before it first, exact ties in a fixed order.
 - **Room.** The skiable cells of a round are those its run fields reach from the grown networks in either direction. The extension holds $`n_{\text{lift}} |S_0|`$ lifts (LRN), with $`|S_0|`$ the area of the lasso's cells within $`r_{\text{serve}}`$ of no run of the design before it, every cell skiable or not, as $`n_{\text{lift}}`$ counts lifts per area of a real domain's hull, and a round admits a system only while $`N_{\text{gen}} + \tfrac{1}{2} < n_{\text{lift}} |S_0|`$ and the system newly serves a cell. The rounds stop when the room is filled or nothing is admitted.
 - **Leading somewhere.** On the finished extension, every lift whose top has fewer than two ways on and through which no later system reaches the network is removed with the runs from its top, proposals that then lack a station or fail the SCC gate go too, dependencies are found anew, and this repeats to a fixed point.
 - **Dependencies.** A system depends on the earlier systems whose stations it uses and their dependencies, and otherwise on the fewest earlier systems it reaches the network through, found by leaving out groups latest first and halving any group it cannot do without.

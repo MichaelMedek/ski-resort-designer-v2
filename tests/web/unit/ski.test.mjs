@@ -27,6 +27,7 @@ import {
   lipMesh,
   offersNear,
   passedThrough,
+  footingPadsOf,
   plinthTopOf,
   pointAt,
   pylonsOf,
@@ -54,6 +55,7 @@ import {
   flapped,
   isSunlit,
   poseIn,
+  pylonHeadOf,
   signBoards,
   snowNormal,
   steppedSpeed,
@@ -65,6 +67,7 @@ import {
   BULL_WHEEL_MESH,
   KNEE_BEND_DEG,
   LATTICE_DROP_M,
+  PAD_M,
   LIFT_LOOK,
   SIGNPOST_M,
   SKIER_CARRY_MESH,
@@ -1849,6 +1852,30 @@ await test("a carrier's grip and a tram's carriage follow the rope's slope: its 
   assert.ok(LIFT_TYPES.filter((type) => !ridden.has(type)).every((type) => LIFT_LOOK[type].carriage === null));
 });
 
+await test("a 3S lift's exit tower is a gondola's round column on its plinth under the girder every 3S tower carries", () => {
+  // Owner rule: the tower at a 3S lift's station keeps the round column but carries the 3S lift's own girder and saddles.
+  /** @type {import("../../../docs/js/ski.mjs").Pylon} */
+  const exit = {
+    foot: [10, 47, 1490],
+    head: [10, 47, 1500],
+    height: 10,
+    heading: 0,
+    pitch: 0,
+    gauge: 7.25,
+    type: "three_s",
+    drawnAs: LIFT_LOOK.three_s.exitAs,
+    hold: "support",
+  };
+  assert.equal(LIFT_LOOK[exit.drawnAs].tower, "column");
+  assert.equal(LIFT_LOOK[exit.drawnAs].plinth, LIFT_LOOK.gondola.plinth);
+  const head = pylonHeadOf(exit);
+  assert.equal(head.mesh, latticeHeadOf(exit.gauge));
+  assert.equal(head.drop, LATTICE_DROP_M);
+  // A gondola's own tower keeps its T head, holding the rope as its bend says.
+  const gondola = { ...exit, type: /** @type {const} */ ("gondola"), drawnAs: /** @type {const} */ ("gondola") };
+  assert.equal(pylonHeadOf(gondola).mesh, towerHeadOf("support", exit.gauge).mesh);
+});
+
 /**
  * Snow rising 30 % northwards from 1500 m at the test point.
  * @param {import("../../../docs/js/protocol.mjs").LonLatZ} at - the point
@@ -1894,6 +1921,17 @@ await test("a tower's steel starts on its concrete plinth, whose level top stand
   // On the slope the uphill legs' snow sets the footings' top, so no leg is buried.
   const { feet } = latticeBodyOf(lattice.height - LATTICE_DROP_M);
   assert.ok(Math.abs(plinthTopOf(lattice, sloped) - (1500 + 0.3 * feet + 5)) < 1e-3);
+  // Owner rule: a pad round each of its four footings reaches from the snow under its leg up to a fixed depth below the footings' level top.
+  const top = plinthTopOf(lattice, sloped);
+  const pads = footingPadsOf(
+    { ...lattice, foot: [lattice.foot[0], lattice.foot[1], top], planned: lattice.height },
+    sloped,
+  );
+  assert.equal(pads.length, 4);
+  for (const { at, tall } of pads) {
+    assert.ok(Math.abs(at[2] - sloped(at)) < TOLERANCE_M);
+    assert.ok(Math.abs(at[2] + tall - (top - PAD_M.belowTop)) < TOLERANCE_M);
+  }
 });
 
 /**

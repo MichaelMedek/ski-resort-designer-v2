@@ -66,6 +66,7 @@ from skicore.propose import (
     Ctx,
     beside_runs,
     design_networks,
+    held_masks,
     lasso_networks,
     lift_id,
     log_mix,
@@ -1239,9 +1240,10 @@ def test_a_long_line_rising_as_long_chairlifts_do_is_a_chairlift_first(rules: Ru
     length = np.asarray([q[LiftMeasure.LENGTH].values[TYPICAL_PCT]])
     vertical = np.asarray([q[LiftMeasure.VERTICAL].values[COMMON_TAIL_PCT]])
     lines = one_line(length=length.item(0), inclination=PERCENT * vertical.item(0) / length.item(0))
-    masks = preferred_masks(lines=lines, rules=rules)
-    assert masks[LiftType.CHAIRLIFT].item(0)
-    assert masks[LiftType.GONDOLA].item(0)
+    held = held_masks(lines=lines, rules=rules)
+    assert held[LiftType.CHAIRLIFT].item(0)
+    assert held[LiftType.GONDOLA].item(0)
+    assert preferred_masks(lines=lines, rules=rules)[LiftType.CHAIRLIFT].item(0)  # the line's one type
     post = {
         t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=rules).item(0)
         for t in (LiftType.CHAIRLIFT, LiftType.GONDOLA)

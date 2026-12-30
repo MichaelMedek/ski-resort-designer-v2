@@ -1796,9 +1796,9 @@ const COLUMN_M = Object.freeze({ foot: 0.45, top: 0.3, clear: 0.05 });
 export const COLUMN_MESH = meshOf(
   columnParts({ x: 0, r0: COLUMN_M.foot, r1: COLUMN_M.top, z0: 0, z1: 1, capped: true }, COLOUR.column),
 );
-// CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower on a piste and of every surface lift's tower, from the snow up, drawn at its tower's share of this thickness, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
+// CHOICE rendering: a tower's concrete plinth 1.2 m square whose level top stands its type's plinth height above the snow drawn under the tower, its steel starting on it, and the red wrap pad 2.4 m tall round the plinth of a tower within the merge distance of a piste and of every surface lift's tower, from the snow up, drawn at its tower's share of this thickness, m; owner rule: a lattice tower so near a piste wears one as thick round each of its footings, from the snow under its leg up to this far below the footing's level top, m; owner rule: the plinth reaches 50 m into the ground, so a tower on a slope or one drawn before the graded terrain under it never floats, and it never changes the terrain.
 const PLINTH_M = Object.freeze({ half: 0.6, sink: 50 });
-const PAD_M = Object.freeze({ r: 0.95, tall: 2.4 });
+export const PAD_M = Object.freeze({ r: 0.95, tall: 2.4, belowTop: 1 });
 
 // A tower's plinth from its level top, where its layer places it, down into the ground.
 export const PLINTH_MESH = meshOf({

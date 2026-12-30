@@ -125,7 +125,8 @@ class AreaData:
     excluded: tuple[str, ...]  # source ids of the lifts outside the lift-type table, listed to the user
     places: tuple[RealPlace, ...]  # the named terrain points within the area's terrain window
     children: tuple[RealLift, ...]  # its children's lifts as surface lifts, imported only where one joins
-    joining: tuple[RealRun | RealLift, ...]  # the freeride routes and children's lifts that join its network
+    joining_runs: tuple[RealRun, ...]  # the freeride routes that join its network
+    joining_lifts: tuple[RealLift, ...]  # the children's lifts that join its network
 
 
 def base_id(*, source_id: str) -> str:
@@ -361,7 +362,8 @@ def _collection(*, area: dict[str, Json]) -> AreaData:
             excluded=tuple(out.excluded),
             places=_places(value=area["places"], where=f"{where0}.places"),
             children=tuple(out.children),
-            joining=(),
+            joining_runs=(),
+            joining_lifts=(),
         )
     else:
         assert_never(ordered)
@@ -467,12 +469,10 @@ def importable(*, area: AreaData, merge_m: float) -> AreaData:
     again = mapped_again(lines=[x.lonlat for x in used.runs], merge_m=merge_m)
     kept = tuple(x for x, twice in zip(used.runs, again.tolist(), strict=True) if not twice)
     runs = kept + _continuations(area=area, kept=kept, merge_m=merge_m)
-    joining_runs = tuple(x for x in area.joining if isinstance(x, RealRun))
-    joining_lifts = tuple(x for x in area.joining if isinstance(x, RealLift))
-    return replace(used, runs=runs + joining_runs, lifts=used.lifts + joining_lifts)
+    return replace(used, runs=runs + area.joining_runs, lifts=used.lifts + area.joining_lifts)
 
 
-def joining_candidates(*, area: AreaData) -> tuple[RealRun | RealLift, ...]:
+def joining_candidates(*, area: AreaData) -> tuple[tuple[RealRun, ...], tuple[RealLift, ...]]:
     """The operating freeride routes, whatever use they are mapped for, and children's lifts not admitted yet.
 
     Owner rule (import): each joins the network where, judged alone against the resort without any of them, it takes
@@ -480,12 +480,16 @@ def joining_candidates(*, area: AreaData) -> tuple[RealRun | RealLift, ...]:
 
     Args:
         area: A validated area.
+
+    Returns:
+        The freeride routes, and the children's lifts as surface lifts.
     """
-    runs = tuple(x for x in area.runs if x.status in IMPORT_STATUS and x.diff == FREERIDE_RUN_GRADE)
-    lifts = tuple(x for x in area.children if x.status in IMPORT_STATUS)
-    held = {id(x) for x in area.joining}
-    every: tuple[RealRun | RealLift, ...] = (*runs, *lifts)
-    return tuple(x for x in every if id(x) not in held)
+    held = {id(x) for x in (*area.joining_runs, *area.joining_lifts)}
+    runs = tuple(
+        x for x in area.runs if x.status in IMPORT_STATUS and x.diff == FREERIDE_RUN_GRADE and id(x) not in held
+    )
+    lifts = tuple(x for x in area.children if x.status in IMPORT_STATUS and id(x) not in held)
+    return runs, lifts
 
 
 def _continuations(*, area: AreaData, kept: tuple[RealRun, ...], merge_m: float) -> tuple[RealRun, ...]:

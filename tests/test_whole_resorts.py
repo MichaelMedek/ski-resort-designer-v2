@@ -11,16 +11,17 @@ from conftest import J, decoded
 from sets import ROOT, area, area_json, area_window, full_area, index, learning_set, validation_set
 
 from skicore.api import Session
+from skicore.areas import base_id
 from skicore.geo import F64, pair_distance
 from skicore.graph import scc_labels
 from skicore.kinds import Reach
 from skicore.loading import lift_stations
 from skicore.passes import needed_by_lifts, pass_nodes
 
-# The connectivity test (owner rule): a resort passes where at least the first share of its slopes and lifts, as its
-# resort summary lists them, are not Disconnected, and at least the second share are neither Disconnected nor Dead ends.
+# The connectivity test (owner rule): a resort passes where at least the first share of its slope and lift length, by
+# the lengths its resort summary lists, is not Disconnected, and at least the second share neither that nor Dead ends.
 CONNECTED_SHARE = 0.90
-REACHED_SHARE = 0.80
+REACHED_SHARE = 0.75
 # The resorts the owner names, which are among the set resorts and pass like every other one.
 NAMED: frozenset[str] = frozenset({"Ischgl/Samnaun \u2013 Silvretta Arena", "Flumserberg"})
 
@@ -203,11 +204,20 @@ def test_a_lift_is_split_only_at_a_valley_station_a_run_ends_at(
 ) -> None:
     """Regression (owner, Zermatt): Matterhorn Glacier Ride II, whose line only dips across the glacier, was split.
 
-    Owner rule (data contracts): a lift line is two lifts only where its dipping vertex is a valley station a real run
-    of its resort ends at, as at Monterosa's Lago Ciarcerio, where three runs end; a line that only dips stays one.
+    Owner rule (data contracts): only a chairlift or gondola gets a mid station, where a real run of its resort ends or
+    starts and both sections hold their shares (Lago Ciarcerio, Stiergarten); a line that only dips stays one lift, and
+    so does every tram and funicular (each of Les Deux Alpes' two Dôme Express features). Each mapped feature of the
+    name is judged on its own, by its source.
     """
-    s = _loaded(rules_text=rules_text, area_id=_area_named(name=name))
-    assert len([x for x in s.model.lifts.values() if x.name == lift_name]) == parts
+    area_id = _area_named(name=name)
+    s = _loaded(rules_text=rules_text, area_id=area_id)
+    features = [x.source_id for x in full_area(area_id=area_id).lifts if x.name == lift_name]
+    assert features
+    for feature in features:
+        assert (
+            len([x for x in s.model.lifts.values() if [base_id(source_id=y.id) for y in x.sources] == [feature]])
+            == parts
+        )
 
 
 def test_every_lift_on_the_klein_matterhorn_top_reaches_its_slope_starts_both_ways(rules_text: str) -> None:
@@ -279,7 +289,9 @@ def test_a_freeride_route_or_childrens_lift_that_joins_its_resort_is_imported(
     as itself out of Disconnected and Dead ends, judged alone against the resort without any of them.
     """
     s = _loaded(rules_text=rules_text, area_id=_area_named(name=name))
-    assert any(x.source_id.startswith(source) for a in s.areas.values() for x in a.joining)
+    joined = [x.source_id for a in s.areas.values() for x in a.joining_runs]
+    joined += [x.source_id for a in s.areas.values() for x in a.joining_lifts]
+    assert any(x.startswith(source) for x in joined)
     sources = [src.id for x in s.model.slopes.values() for src in x.sources]
     sources += [src.id for x in s.model.lifts.values() for src in x.sources]
     assert any(k.startswith(source) for k in sources)

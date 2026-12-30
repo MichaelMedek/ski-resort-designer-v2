@@ -5,6 +5,7 @@ A loose object (disconnected or one-way) belongs to the core nearest it in the p
 a way in one direction only, so the network gives no distance to every core, while the plane gives one to each.
 """
 
+import itertools
 from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
@@ -17,7 +18,6 @@ from scipy.spatial import cKDTree
 
 from skicore.areas import AreaData, importable
 from skicore.constants import ISLAND_SHARE
-from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, ball_pairs, line_segments, project_onto_segments, segments_cross
 from skicore.graph import REACH_ORDER, Core, SkiGraph, adjacency, core_of, reached
 from skicore.kinds import Kind, Reach
@@ -453,13 +453,11 @@ def _core_names(*, group: CoreGroup, names: Mapping[str, str], namer: _Namer) ->
 def numbered(*, names: list[list[str]]) -> tuple[str, ...]:
     """Every core's name, its names joined by " + ", each that several cores hold followed by its number among them.
 
-    Two cores whose names agree hold each of them both, so each carries a number of its own there and the names differ.
+    Two cores whose names agree hold each of them both, so each carries a number of its own there and the names differ;
+    a numbered name another core holds as its own takes the next number free, in summary order, so every name is unique.
 
     Args:
         names: Per core in summary order, its names, none twice.
-
-    Raises:
-        ContractError: Two cores came out with one name.
     """
     holders = Counter(n for ns in names for n in ns)
     seen: Counter[str] = Counter()
@@ -467,14 +465,25 @@ def numbered(*, names: list[list[str]]) -> tuple[str, ...]:
     for ns in names:
         seen.update(ns)
         out.append(" + ".join(_numbered_name(name=n, holders=holders[n], number=seen[n]) for n in ns))
-    unique = len(set(out)) == len(out)
-    if unique:
-        return tuple(out)
-    elif not unique:
-        msg = f"two core areas share a name among {out}"
-        raise ContractError(msg)
-    else:
-        assert_never(unique)
+    return _unique(names=out)
+
+
+def _unique(*, names: list[str]) -> tuple[str, ...]:
+    """The names, each one an earlier name holds already followed by the next number that makes it unique."""
+    taken: set[str] = set()
+    out: list[str] = []
+    for name in names:
+        clash = name in taken
+        if clash:
+            free = (f"{name} {k}" for k in itertools.count(2))
+            unique = next(x for x in free if x not in taken and x not in names)
+        elif not clash:
+            unique = name
+        else:
+            assert_never(clash)
+        taken.add(unique)
+        out.append(unique)
+    return tuple(out)
 
 
 def _numbered_name(*, name: str, holders: int, number: int) -> str:

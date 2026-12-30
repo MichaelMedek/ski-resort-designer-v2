@@ -422,6 +422,8 @@ def test_a_further_island_of_a_resort_is_a_part_of_it_only_where_its_own_share_i
 def test_a_name_several_cores_hold_is_numbered_in_each_so_no_two_cores_share_a_name() -> None:
     """Regression: two loaded resorts of one name gave two equal entries; a name several cores hold is numbered."""
     assert numbered(names=[["X"], ["A", "X"], ["X"], ["B"]]) == ("X 1", "A + X 2", "X 3", "B")
+    # Regression: a numbered name equal to another core's own name raised; it takes the next number free instead.
+    assert numbered(names=[["X 1"], ["X"], ["X"]]) == ("X 1", "X 1 2", "X 2")
 
 
 def test_a_node_beside_a_run_interior_is_a_stop_of_that_run(rules: Rules) -> None:
@@ -889,7 +891,8 @@ def test_a_run_keeps_its_mapped_direction_unless_its_ends_say_clearly_otherwise(
         excluded=(),
         places=(),
         children=(),
-        joining=(),
+        joining_runs=(),
+        joining_lifts=(),
     )
     m = import_areas(
         model=empty_model(alpinfans_version="t"),
@@ -1709,7 +1712,8 @@ def _test_area(*, lifts: tuple[RealLift, ...], runs: tuple[RealRun, ...]) -> Are
         excluded=(),
         places=(),
         children=(),
-        joining=(),
+        joining_runs=(),
+        joining_lifts=(),
     )
 
 
@@ -1742,6 +1746,22 @@ def test_a_lift_line_dipping_into_a_valley_between_its_stations_is_two_lifts_up_
     assert len(halves) == len({x.top for x in halves}) == 2
     assert {x.bottom for x in halves} == {min((x.bottom for x in halves), key=lambda n: m.nodes[n].z)}
     assert m.nodes[halves[0].bottom].z < min(m.nodes[x.top].z for x in halves) - rules.hubs.level_eps_m
+
+
+def test_a_valley_station_is_the_lowest_vertex_a_run_ends_at_never_the_lines_lowest_one(rules: Rules) -> None:
+    """Regression: a line whose lowest vertex no run reaches hid the valley station a run ends at above it.
+
+    Owner rule (data contracts): a valley station is the lowest inner vertex below both ends beyond the height noise at
+    which a real run of its resort ends within the merge distance, not the line's lowest vertex alone.
+    """
+    vee = terrain(height=_vee_height)
+    y = -2500.0
+    area = _test_area(
+        lifts=(_real_lift(source_id="side", xy=np.asarray([[-800.0, y], [-150.0, y], [0.0, y], [800.0, y]])),),
+        runs=(_real_run(source_id="in", name="in", diff="easy", xy=np.asarray([[-450.0, y + 300.0], [-150.0, y]])),),
+    )
+    (split,) = with_inner_stations(areas=[area], window=vee, rules=rules)
+    assert [x.source_id for x in split.lifts] == ["side#1", "side#2"]
 
 
 def _ridge_height(x: F64, y: F64) -> F64:
@@ -1867,6 +1887,22 @@ def test_a_level_run_piece_runs_from_where_its_neighbours_arrive_to_where_they_l
     assert FRAME.xy_of(lonlat=m.nodes[level.nodes[0]].lonlat[None, :])[0] == pytest.approx([0.0, 0.0], abs=0.5)
 
 
+def test_a_level_run_piece_at_a_lift_top_leaves_it_as_the_lifts_riders_do(rules: Rules) -> None:
+    """Regression: a level piece mapped into a lift's top kept that way, as only runs counted as its neighbours.
+
+    Owner rule (real resorts stay whole): a lift is a neighbour like a run, its riders arriving at its top, so a level
+    piece whose other end no other piece reaches runs away from the top.
+    """
+    area = _test_area(
+        lifts=(_real_lift(source_id="up", xy=np.asarray([[500.0, -600.0], [500.0, 0.0]])),),
+        runs=(_real_run(source_id="level", name="level", diff="easy", xy=np.asarray([[0.0, 0.0], [500.0, 0.0]])),),
+    )
+    m = _imported(area=area, window=RAMP, rules=rules)
+    (level,) = [x for x in m.slopes.values() if x.source_id == "level"]
+    (lift,) = m.lifts.values()
+    assert level.nodes[0] == lift.top
+
+
 def test_a_lift_splits_only_where_each_section_holds_a_fifth_of_the_length_and_of_the_other_ones_rise(
     rules: Rules,
 ) -> None:
@@ -1955,8 +1991,10 @@ def test_a_freeride_route_joins_only_where_it_makes_at_least_its_own_length_of_t
             _real_run(source_id="away", name="a", diff="freeride", xy=np.asarray([[0.0, 1500.0], [-1500.0, 500.0]])),
         ),
     )
-    (joined,) = with_joining(areas=[area], design=(empty_model(alpinfans_version="t"), []), on=(RAMP, rules))
-    assert [x.source_id for x in joined.joining] == ["back"]
+    (joined,) = with_joining(
+        areas=[area], design=(empty_model(alpinfans_version="t"), []), on=(RAMP, rules), progress=_Quiet()
+    )
+    assert [x.source_id for x in joined.joining_runs] == ["back"]
     m = _imported(area=joined, window=RAMP, rules=rules)
     assert {s.source_id: s.difficulty for s in m.slopes.values()}["back"] == RunClass.BLACK
 

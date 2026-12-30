@@ -425,6 +425,7 @@ class Session:
             areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
             design=(base, list(self.areas.values())),
             on=(self.win(), self.rules),
+            progress=self.progress,
         )
         load = AreaLoad(areas=data, loaded=list(self.areas.values()))
         imported = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
@@ -996,6 +997,7 @@ class Session:
             areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
             design=(empty_model(alpinfans_version=stored.alpinfans_version), []),
             on=(self.win(), self.rules),
+            progress=self.progress,
         )
         project.check_heights(model=stored, window=self.win())
         project.check_ends(model=stored, rules=self.rules)

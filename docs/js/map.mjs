@@ -4,6 +4,7 @@ It draws only geometry the worker returned and terrain only where the loaded ter
 */
 import * as maplibregl from "../vendor/maplibre-gl/maplibre-gl.mjs";
 import {
+  extremaOf,
   hubLinkFeatures,
   lineFeature,
   nodeFeatures,
@@ -1165,29 +1166,33 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     /**
      * Fly the camera so ground points fill the part of the map the menu and the tool card leave free, every one on the screen under the camera's tilt.
      * MapLibre fits their box as if it looked straight down, so the points are measured under the tilted target with MapLibre's own projection, unseen as no frame renders between the two jumps, and the camera backs off once by their overflow.
+     * Where no zoom fits their box into the free part, the camera stays, as MapLibre's own fit leaves it; a resort's thousands of points are reduced by a loop, never spread into one call.
      * @param {readonly (LonLat | LonLatZ)[]} points - the points, at least one
      */
     flyTo(points) {
-      const [lons, lats] = [points.map((point) => point[0]), points.map((point) => point[1])];
-      const box = /** @type {[number, number, number, number]} */ ([
-        Math.min(...lons),
-        Math.min(...lats),
-        Math.max(...lons),
-        Math.max(...lats),
-      ]);
+      const [lon, lat] = [extremaOf(points.map((point) => point[0])), extremaOf(points.map((point) => point[1]))];
+      const box = /** @type {[number, number, number, number]} */ ([lon.min, lat.min, lon.max, lat.max]);
       const fit = { padding: freePadding(), pitch: 55 };
-      const target = defined(map.cameraForBounds(box, fit), "the camera of the points");
-      const here = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
-      map.jumpTo({ ...target, pitch: fit.pitch });
-      const shown = points.map((point) => map.project([point[0], point[1]]));
-      map.jumpTo(here);
-      const { top, bottom, left, right } = fit.padding;
-      const free = { x: (container.clientWidth - left - right) / 2, y: (container.clientHeight - top - bottom) / 2 };
-      const overflow = Math.max(
-        1,
-        ...shown.map(({ x, y }) => Math.max(Math.abs(x - left - free.x) / free.x, Math.abs(y - top - free.y) / free.y)),
-      );
-      map.fitBounds(box, { ...fit, maxZoom: defined(target.zoom, "its zoom") - Math.log2(overflow), duration: 1200 });
+      const target = map.cameraForBounds(box, fit);
+      if (target === undefined) {
+        // No zoom fits the box into the free part of the map: the camera stays, as MapLibre's own fit leaves it.
+      } else if (target !== undefined) {
+        const here = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+        map.jumpTo({ ...target, pitch: fit.pitch });
+        const shown = points.map((point) => map.project([point[0], point[1]]));
+        map.jumpTo(here);
+        const { top, bottom, left, right } = fit.padding;
+        const free = { x: (container.clientWidth - left - right) / 2, y: (container.clientHeight - top - bottom) / 2 };
+        const overflow = extremaOf([
+          1,
+          ...shown.map(({ x, y }) =>
+            Math.max(Math.abs(x - left - free.x) / free.x, Math.abs(y - top - free.y) / free.y),
+          ),
+        ]).max;
+        map.fitBounds(box, { ...fit, maxZoom: defined(target.zoom, "its zoom") - Math.log2(overflow), duration: 1200 });
+      } else {
+        throw new Error("unreachable: a box fits the free part of the map or not");
+      }
     },
   };
 };
