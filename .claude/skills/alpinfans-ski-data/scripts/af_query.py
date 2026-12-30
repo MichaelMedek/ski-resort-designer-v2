@@ -18,7 +18,15 @@ from collections import Counter
 from functools import cache
 from typing import Any
 
-from skicore.constants import ALPINFANS_DIFFICULTY, ALPINFANS_EXCLUDED_LIFT_TYPES, ALPINFANS_LIFT_TYPE, IMPORT_STATUS
+from skicore.areas import mapped_lift_type
+from skicore.constants import (
+    ALPINFANS_DIFFICULTY,
+    ALPINFANS_EXCLUDED_LIFT_TYPES,
+    ALPINFANS_LIFT_TYPE,
+    IMPORT_STATUS,
+    THREE_S_FROM,
+    THREE_S_LEAST_PLACES,
+)
 from skicore.kinds import LiftType, RunClass
 
 UA = {"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"}
@@ -90,10 +98,11 @@ def area(aid: str) -> dict[str, Any]:
     return d
 
 
-def planner_type(af_type: str) -> str:
-    """The planner type of an alpinfans lift type, `excluded` for a documented exclusion; any other type is an error."""
+def planner_type(af_type: str, occupancy: float) -> str:
+    """The planner type of an alpinfans lift by the planner's own import mapping, a gondola of large cabins a 3S lift,
+    `excluded` for a documented exclusion; any other type is an error."""
     if af_type in ALPINFANS_LIFT_TYPE:
-        return ALPINFANS_LIFT_TYPE[af_type].value
+        return mapped_lift_type(af_type=af_type, occupancy=occupancy).value
     elif af_type in ALPINFANS_EXCLUDED_LIFT_TYPES:
         return EXCLUDED
     elif af_type not in ALPINFANS_LIFT_TYPE and af_type not in ALPINFANS_EXCLUDED_LIFT_TYPES:
@@ -209,7 +218,7 @@ def lift_row(lf: dict[str, Any]) -> dict[str, Any]:
     cap = published_number(lf["capacity"], positive=True, what=f"{where} capacity")
     occ = published_number(lf["occupancy"], positive=True, what=f"{where} occupancy")
     dur = published_number(lf["duration"], positive=True, what=f"{where} duration")
-    ptype = planner_type(lf["type"])
+    ptype = planner_type(lf["type"], lf["occupancy"])
     vertical = _minus(emax, emin)
     return {
         "name": lf["name"],
@@ -277,7 +286,7 @@ def facts(aid: str) -> dict[str, Any]:
         "longest_run": _longest(d["runs"]),
         "lifts_operating": len(operating),
         "lift_types_operating": dict(Counter(lf["type"] for lf in operating)),
-        "lift_types_operating_planner": dict(Counter(planner_type(lf["type"]) for lf in operating)),
+        "lift_types_operating_planner": dict(Counter(planner_type(lf["type"], lf["occupancy"]) for lf in operating)),
         "lifts_nonoperating": nonoperating,
         "lift_length_total_km": round(sum(lf["length"] for lf in operating) / 1000, 1),
         "elev_min": d["emin"],
@@ -316,6 +325,7 @@ def cmd_version(args: argparse.Namespace) -> None:
 
 def cmd_types(args: argparse.Namespace) -> None:
     table = {t.value: sorted(k for k, v in ALPINFANS_LIFT_TYPE.items() if v == t) for t in LiftType}
+    table[LiftType.THREE_S.value] = [f"{THREE_S_FROM} of at least {THREE_S_LEAST_PLACES:g} places"]
     print(json.dumps({**table, EXCLUDED: sorted(ALPINFANS_EXCLUDED_LIFT_TYPES)}, ensure_ascii=False, indent=2))
 
 

@@ -23,6 +23,8 @@ export const COLOURS = Object.freeze(/** @type {const} */ (["blue", "red", "blac
 export const COLOUR_HEX = Object.freeze({ blue: "#1f6feb", red: "#d1242f", black: "#111111" });
 /** @type {Readonly<Record<Colour, string>>} */
 export const COLOUR_EMOJI = Object.freeze({ blue: "🔵", red: "🔴", black: "⚫" });
+// The mark of a height above sea level: the guest's in the 🏂 Ski card and the elevation range of the resort summary.
+export const ELEVATION_EMOJI = "🏔️";
 // The owner's three classes are named by their colour wherever the user reads them.
 /** @type {Readonly<Record<Colour, string>>} */
 const COLOUR_NAME = Object.freeze({
@@ -50,18 +52,21 @@ export const LIFT_EMOJI = Object.freeze({
   surface_lift: "🎿",
   chairlift: "💺",
   gondola: "🚡",
+  three_s: "🚟",
   aerial_tram: "🚠",
 });
 export const LIFT_NAME = Object.freeze({
   surface_lift: "Surface lift",
   chairlift: "Chairlift",
   gondola: "Gondola",
+  three_s: "3S lift",
   aerial_tram: "Aerial tram",
 });
 export const LIFT_PLURAL = Object.freeze({
   surface_lift: "surface lifts",
   chairlift: "chairlifts",
   gondola: "gondolas",
+  three_s: "3S lifts",
   aerial_tram: "aerial trams",
 });
 
@@ -73,7 +78,7 @@ export const LIFT_PLURAL = Object.freeze({
  * The lift types in display order.
  * @type {readonly LiftType[]}
  */
-export const LIFT_TYPES = Object.freeze(["surface_lift", "chairlift", "gondola", "aerial_tram"]);
+export const LIFT_TYPES = Object.freeze(["surface_lift", "chairlift", "gondola", "three_s", "aerial_tram"]);
 
 /**
  * The route criteria in browsing order, with their label.

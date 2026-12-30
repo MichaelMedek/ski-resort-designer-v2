@@ -18,7 +18,7 @@ from sets import area_json, index
 
 from skicore import edits
 from skicore.api import Session
-from skicore.areas import AreaData, RealRun
+from skicore.areas import AreaData, RealLift, RealRun, importable
 from skicore.constants import (
     DEM_CELL_ARCSEC,
     DEM_TIE_X_ARCSEC,
@@ -28,15 +28,17 @@ from skicore.constants import (
     WIDTH_BAND,
     WINDOW_MARGIN_DEG,
 )
-from skicore.cores import core_groups, line_gaps
+from skicore.cores import ResortCore, line_gaps, numbered, resort_core
 from skicore.derive import new_cache
-from skicore.geo import F64, LocalFrame, frame_for
+from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.graph import EdgeKind, SkiGraph, build_graph, core, scc_labels, skiable_labels
+from skicore.joining import with_joining
 from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_rows
 from skicore.kinds import LiftType, Outcome, Reach, RefusalReason, RunClass, Stage
 from skicore.landing import insert_node
-from skicore.loading import AreaLoad, Ends, end_clusters, import_areas, landed_on_lines
-from skicore.model import Builder, Lift, Model, Slope, Source, empty_model, frozen_map
+from skicore.loading import AreaLoad, Ends, end_clusters, import_areas, landed_on_lines, with_inner_stations
+from skicore.model import Builder, Lift, Model, Slope, Source, empty_model, frozen_map, id_number
+from skicore.passes import pass_nodes
 from skicore.patterns import no_way_back
 from skicore.polyline import points_to_polyline, resample
 from skicore.route_plan import Criterion, NoRoute, plan, walk_cost
@@ -121,31 +123,37 @@ def cell_xy(*, col: float, row: float) -> tuple[float, float]:
     return float(xy[0, 0]), float(xy[0, 1])
 
 
+# Each stretch of a synthetic slope between two of its nodes, as shares of the way from one to the next.
+STRETCH = np.linspace(0, 1, 11)
+
+
 def net(
     *,
     nodes: dict[str, tuple[float, float, float]],
-    slopes: list[tuple[str, str]],
+    slopes: list[tuple[str, ...]],
     lifts: list[tuple[str, str, LiftType]],
 ) -> tuple[Model, dict[str, str]]:
-    """Nodes at local (x, y, z) metres; straight slopes and lifts between them."""
+    """Nodes at local (x, y, z) metres; lifts straight between two, slopes straight from node to node of a chain."""
     b = Builder.of(model=empty_model(alpinfans_version="t"))
     ids = {}
     for name, (x, y, z) in nodes.items():
         ll = FRAME.lonlat_of(xy=np.asarray([[x, y]]))[0]
         ids[name] = b.new_node(lon=float(ll[0]), lat=float(ll[1]), z=z)
-    for a, c in slopes:
-        pa, pc = np.asarray(nodes[a]), np.asarray(nodes[c])
-        pts = pa + (pc - pa) * np.linspace(0, 1, 11)[:, None]
+    for chain in slopes:
+        ends = [np.asarray(nodes[n]) for n in chain]
+        pts = np.vstack([*(pa + (pc - pa) * STRETCH[:-1, None] for pa, pc in itertools.pairwise(ends)), ends[-1]])
         ll = FRAME.lonlat_of(xy=pts[:, :2])
-        ll[0], ll[-1] = b.nodes[ids[a]].lonlat, b.nodes[ids[c]].lonlat
+        breaks = tuple(range(0, len(pts), STRETCH.size - 1))
+        for n, at in zip(chain, breaks, strict=True):
+            ll[at] = b.nodes[ids[n]].lonlat
         sid = b.new_slope_id()
         b.slopes[sid] = Slope(
             id=sid,
             name=None,
             placeholder=False,
             sources=(),
-            nodes=(ids[a], ids[c]),
-            breaks=(0, 10),
+            nodes=tuple(ids[n] for n in chain),
+            breaks=breaks,
             coords=np.column_stack([ll, pts[:, 2]]),
             sketch=ll,
             difficulty=None,
@@ -233,15 +241,42 @@ def test_a_feeder_lift_leading_into_a_core_is_one_way_never_disconnected(rules: 
 
     A way into a core from an object's end makes it a one-way trip, as a way from a core to its start does.
     """
-    m, ids = net(
+    m, _ = net(
         nodes={**LOOP, "f_bot": (2000.0, -600.0, 600.0), "f_top": (2000.0, 0.0, 1100.0)},
         slopes=[("top", "bot"), ("f_top", "bot")],
         lifts=[("bot", "top", LiftType.CHAIRLIFT), ("f_bot", "f_top", LiftType.CHAIRLIFT)],
     )
     g = build_graph(model=m, window=FLAT, rules=rules)
-    c = core(graph=g, model=m)
-    assert c.reach(u=g.index(node_id=ids["bot"]), v=g.index(node_id=ids["top"])) == Reach.CORE
-    assert c.reach(u=g.index(node_id=ids["f_bot"]), v=g.index(node_id=ids["f_top"])) == Reach.DEAD_END
+    lengths = dict.fromkeys([*m.slopes, *m.lifts], 1000.0)
+    rc = resort_core(model=m, graph=g, core=core(graph=g, model=m), lengths=lengths, homes={})
+    assert [rc.reaches[k] for k in m.lifts] == [Reach.CORE, Reach.DEAD_END]
+
+
+@pytest.mark.parametrize(
+    ("end", "reach"), [((420.0, 890.0, 1150.0), Reach.CORE), ((1500.0, 300.0, 900.0), Reach.DEAD_END)]
+)
+def test_a_slope_is_judged_by_its_longest_stretch_between_two_of_its_nodes(
+    rules: Rules, end: tuple[float, float, float], reach: Reach
+) -> None:
+    """Regression (owner, Wildkogel's Talabfahrt Bramberg): a run that feeds its lift through a branch was one-way.
+
+    Owner rule: a slope is Disconnected or a One-way trip exactly where its longest stretch between two of its nodes
+    is. Its 762 m from the top to the branch lie in the core: a 150 m tail beyond the branch to a village end, which no
+    walk joins back, leaves it without a warning, while a 1300 m tail makes it a One-way trip.
+    """
+    m, ids = net(
+        nodes={**LOOP, "mid": (300.0, 800.0, 1200.0), "end": end},
+        slopes=[("top", "bot"), ("top", "mid", "end"), ("mid", "bot")],
+        lifts=[("bot", "top", LiftType.CHAIRLIFT)],
+    )
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    rc = resort_core(
+        model=m, graph=g, core=core(graph=g, model=m), lengths=dict.fromkeys([*m.slopes, *m.lifts], 1.0), homes={}
+    )
+    (run,) = [k for k, x in m.slopes.items() if len(x.nodes) == len(("top", "mid", "end"))]
+    assert rc.reaches[run] == reach
+    labels = scc_labels(graph=g)
+    assert labels[g.index(node_id=ids["end"])] != labels[g.index(node_id=ids["top"])]  # the tail is a dead end
 
 
 @pytest.mark.parametrize("kind", list(LiftType))
@@ -335,9 +370,58 @@ def test_a_core_is_named_by_its_lift_of_the_lowest_number_not_the_first_id_in_te
         lifts=[("far", "far_top", LiftType.CHAIRLIFT), *[("bot", "top", LiftType.CHAIRLIFT)] * 9],
     )
     g = build_graph(model=m, window=FLAT, rules=rules)
-    groups = core_groups(model=m, graph=g, core=core(graph=g, model=m), lift_length=dict.fromkeys(m.lifts, 1000.0))
+    lengths = dict.fromkeys([*m.slopes, *m.lifts], 1000.0)
+    groups = resort_core(model=m, graph=g, core=core(graph=g, model=m), lengths=lengths, homes={}).groups
     assert [x.id for x in groups] == ["core-l2"]
     assert "l10" in groups[0].lifts
+
+
+def _islands(*, rules: Rules, second_m: float, loose_m: float) -> tuple[Model, SkiGraph, ResortCore]:
+    """One loaded resort of three lift circuits apart, each of one lift and its run, a run apart, and its core areas.
+
+    The main circuit's lift and run count 1000 m each, the second's `second_m` each, the third's 10 m each and the run
+    that no way joins to any circuit `loose_m`.
+    """
+    m, _ = net(
+        nodes={
+            **LOOP,
+            "b2": (5000.0, 0.0, 1000.0),
+            "t2": (5000.0, 1500.0, 1500.0),
+            "b3": (10_000.0, 0.0, 1000.0),
+            "t3": (10_000.0, 1500.0, 1500.0),
+            "d1": (15_000.0, 1500.0, 1500.0),
+            "d2": (15_000.0, 0.0, 1000.0),
+        },
+        slopes=[("top", "bot"), ("t2", "b2"), ("t3", "b3"), ("d1", "d2")],
+        lifts=[("bot", "top", LiftType.CHAIRLIFT), ("b2", "t2", LiftType.CHAIRLIFT), ("b3", "t3", LiftType.CHAIRLIFT)],
+    )
+    m = replace(m, resort_ids=("r",))
+    g = build_graph(model=m, window=FLAT, rules=rules)
+    sizes = (1000.0, second_m, 10.0)
+    lengths = dict(zip(m.slopes, (*sizes, loose_m), strict=True)) | dict(zip(m.lifts, sizes, strict=True))
+    homes = dict.fromkeys(m.lifts, frozenset({"r"}))
+    return m, g, resort_core(model=m, graph=g, core=core(graph=g, model=m), lengths=lengths, homes=homes)
+
+
+@pytest.mark.parametrize(("second_m", "loose_m", "parts"), [(200.0, 10.0, 2), (80.0, 10.0, 1), (200.0, 1000.0, 2)])
+def test_a_further_island_of_a_resort_is_a_part_of_it_only_where_its_own_share_is_above_a_tenth(
+    rules: Rules, second_m: float, loose_m: float, parts: int
+) -> None:
+    """Owner design: an island, judged alone, is a numbered part where its own share of the resort is above 10 %.
+
+    Of 2430 m, the second island's 400 m is a part and its 160 m of 2190 m is not. The third island's 20 m never is,
+    not even where a run apart from every circuit already holds more than a tenth of the resort: it is no resort, and
+    its lift and run are disconnected objects of the design.
+    """
+    m, _, rc = _islands(rules=rules, second_m=second_m, loose_m=loose_m)
+    assert [x.resorts for x in rc.groups] == [("r",)] * parts
+    third = max(m.lifts, key=lambda k: id_number(object_id=k))
+    assert rc.reaches[third] == Reach.DISCONNECTED
+
+
+def test_a_name_several_cores_hold_is_numbered_in_each_so_no_two_cores_share_a_name() -> None:
+    """Regression: two loaded resorts of one name gave two equal entries; a name several cores hold is numbered."""
+    assert numbered(names=[["X"], ["A", "X"], ["X"], ["B"]]) == ("X 1", "A + X 2", "X 3", "B")
 
 
 def test_a_node_beside_a_run_interior_is_a_stop_of_that_run(rules: Rules) -> None:
@@ -804,6 +888,8 @@ def test_a_run_keeps_its_mapped_direction_unless_its_ends_say_clearly_otherwise(
         ),
         excluded=(),
         places=(),
+        children=(),
+        joining=(),
     )
     m = import_areas(
         model=empty_model(alpinfans_version="t"),
@@ -1403,26 +1489,51 @@ def assert_walk_rule(*, graph: SkiGraph, model: Model, rules: Rules, window: Dem
     rise = graph.z[back[:, 1]] - graph.z[back[:, 0]]
     for (u, v), c, r in zip(one_way, climb.tolist(), rise.tolist(), strict=True):
         assert max(c, r) > eps or skied[v, u], (graph.node_ids[u], graph.node_ids[v])
+    _assert_completing_transfers(graph=graph, model=model, rules=rules)
+
+
+def _transfer_ends(*, graph: SkiGraph, model: Model) -> tuple[set[int], set[int], set[int], set[int]]:
+    """Where a completing transfer may start and end, and the real run nodes and the real stations no slope holds."""
     real = [x for x in model.lifts.values() if x.sources]
-    _assert_completing_transfers(graph=graph, stations=_stations_of(graph=graph, lifts=real), rules=rules)
+    leave, board = _stations_of(graph=graph, lifts=real)
+    runs = [x.nodes for x in model.slopes.values() if x.sources]
+    held = {graph.index(node_id=n) for x in model.slopes.values() for n in x.nodes}
+    on_run = {graph.index(node_id=n) for nodes in runs for n in nodes}
+    starts = {graph.index(node_id=nodes[0]) for nodes in runs}
+    out_of = leave | {graph.index(node_id=nodes[-1]) for nodes in runs}
+    return out_of, board | ((leave | board) & starts), on_run, (leave | board) - held
 
 
-def _assert_completing_transfers(*, graph: SkiGraph, stations: tuple[set[int], set[int]], rules: Rules) -> None:
-    """Every walk climbing beyond the noise is a completing transfer of the second pass between two real lifts.
+def _mapped_gap(*, graph: SkiGraph, model: Model, ends: tuple[int, int], merge_m: float) -> float:
+    """The least distance of two nodes' places: each node, and its real lifts' mapped stations within merge_m of it."""
+    mapped = [(n, s.line[k]) for x in model.lifts.values() for s in x.sources for k, n in ((0, x.bottom), (-1, x.top))]
+    places = []
+    for node in ends:
+        here = graph.lonlat[node][None, :]
+        own = [ll[None, :] for n, ll in mapped if n == graph.node_ids[node]]
+        places.append(np.vstack([here, *(ll for ll in own if pair_distance(a=ll, b=here).item(0) <= merge_m)]))
+    a, b = places
+    return float(np.amin(pair_distance(a=np.repeat(a, len(b), axis=0), b=np.tile(b, (len(a), 1)))))
 
-    It leads out of a station riders leave a real lift at into one they board another at within the link distance, and
-    without it no way leads from its start to its end.
+
+def _assert_completing_transfers(*, graph: SkiGraph, model: Model, rules: Rules) -> None:
+    """Every walk climbing beyond the noise is a completing transfer of the second pass between real objects.
+
+    It leads within the link distance out of a station riders leave a real lift at, or the end of a real run, into a
+    station riders board a real lift at or a real run starts at, or either way between a real station no slope holds
+    and a real run's node, and without it no way leads from its start to its end.
     """
-    leave, board = stations
+    out_of, into, on_run, runless = _transfer_ends(graph=graph, model=model)
     eps = rules.hubs.level_eps_m
     walk = [e for e, k in enumerate(graph.edge_kind) if k == EdgeKind.WALK]
     every = np.arange(graph.edge_u.size)
     for e in [e for e in walk if graph.z[graph.edge_v[e]] > graph.z[graph.edge_u[e]] + eps]:
         u, v = int(graph.edge_u[e]), int(graph.edge_v[e])
         at = (graph.node_ids[u], graph.node_ids[v])
-        assert u in leave, at
-        assert v in board, at
-        assert graph.edge_length[e] <= rules.hubs.link_m, at
+        to_runless = u in on_run and v in runless and v in into
+        from_runless = u in runless and u in out_of and v in on_run
+        assert (u in out_of and v in into) or to_runless or from_runless, at
+        assert _mapped_gap(graph=graph, model=model, ends=(u, v), merge_m=rules.hubs.merge_m) <= rules.hubs.link_m, at
         other = every[every != e]
         rest = csr_array((np.ones(other.size), (graph.edge_u[other], graph.edge_v[other])), shape=(graph.n_nodes,) * 2)
         assert not np.isfinite(dijkstra(rest, directed=True, indices=u)[v]), at
@@ -1508,6 +1619,401 @@ def test_a_station_no_way_reaches_but_a_climb_from_another_lifts_station_gets_th
     assert (ids["a1"], ids["b0"]) not in walks(g=graph)
     assert WalkKind.TRANSFER not in graph.hub_kinds
     assert_walk_rule(graph=graph, model=mixed, rules=rules, window=FLAT)
+
+
+def _all_real(*, model: Model) -> Model:
+    """The design with every lift and slope imported: each real object's source is its own line."""
+    slopes = {k: replace(x, sources=(Source(id=f"real-{k}", line=x.coords[:, :2]),)) for k, x in model.slopes.items()}
+    return replace(as_real(model=model), slopes=frozen_map(d=slopes))
+
+
+@pytest.mark.parametrize(
+    ("way_on", "target"),
+    [
+        # the target is a valley station riders board, its lift leading back over a run
+        ((("b1", "a0"),), (("b0", "b1"),)),
+        # the target is a top station riders leave but where a real run starts
+        ((("b0", "a0"),), (("b1", "b0"),)),
+    ],
+)
+def test_a_climbing_transfer_leaves_a_real_runs_end_into_a_station_riders_board_or_a_real_run_starts(
+    *, rules: Rules, way_on: tuple[tuple[str, str], ...], target: tuple[tuple[str, str], ...]
+) -> None:
+    """Regression (owner, Monterosa's Mont Cavallo Run, Artesina, Parsenn): a real run ended just below a station.
+
+    Owner rule: the second walk pass also leaves the end of a real run, and also enters a real station where a real run
+    starts; the same run drawn by hand ends at a slope node like any other and gets no transfer.
+    """
+    eps = rules.hubs.level_eps_m
+    near = 0.5 * rules.hubs.link_m
+    m, ids = net(
+        nodes={
+            "a0": (0.0, -1500.0, 1000.0),
+            "a1": (0.0, 0.0, 1500.0),
+            "e": (0.0, 600.0, 1400.0),
+            "b0": (near, 600.0, 1400.0 + 2.0 * eps),
+            "b1": (near, 2100.0, 900.0),
+        },
+        slopes=[("a1", "e"), *way_on],
+        lifts=[("a0", "a1", LiftType.CHAIRLIFT), *((a, c, LiftType.CHAIRLIFT) for a, c in target)],
+    )
+    real = _all_real(model=m)
+    graph = build_graph(model=real, window=FLAT, rules=rules)
+    assert (ids["e"], ids["b0"]) in walks(g=graph)
+    assert_walk_rule(graph=graph, model=real, rules=rules, window=FLAT)
+    drawn = replace(real, slopes=m.slopes)
+    assert (ids["e"], ids["b0"]) not in walks(g=build_graph(model=drawn, window=FLAT, rules=rules))
+
+
+def _vee_height(x: F64, y: F64) -> F64:
+    """A valley along the north axis, its flanks rising evenly east and west."""
+    return np.asarray(1000.0 + RAMP_RISE * np.abs(x) + 0.0 * y)
+
+
+def _real_lift(*, source_id: str, xy: F64) -> RealLift:
+    """A mapped operating chairlift along the local line, publishing nothing."""
+    return RealLift(
+        source_id=source_id,
+        name=source_id,
+        af_type="chair_lift",
+        lift_type=LiftType.CHAIRLIFT,
+        status="operating",
+        capacity=0.0,
+        duration=0.0,
+        occupancy=0.0,
+        length=0.0,
+        parts=(FRAME.lonlat_of(xy=xy),),
+    )
+
+
+def _real_run(*, source_id: str, name: str, diff: str, xy: F64) -> RealRun:
+    """A mapped operating downhill run along the local line."""
+    return RealRun(
+        source_id=source_id,
+        name=name,
+        diff=diff,
+        use="downhill",
+        groom="",
+        status="operating",
+        lonlat=FRAME.lonlat_of(xy=xy),
+    )
+
+
+def _test_area(*, lifts: tuple[RealLift, ...], runs: tuple[RealRun, ...]) -> AreaData:
+    return AreaData(
+        id="t",
+        name="t",
+        bbox=(FRAME.lon0 - 0.01, FRAME.lat0 - 0.01, FRAME.lon0 + 0.01, FRAME.lat0 + 0.01),
+        lifts=lifts,
+        runs=runs,
+        excluded=(),
+        places=(),
+        children=(),
+        joining=(),
+    )
+
+
+def test_a_lift_line_dipping_into_a_valley_between_its_stations_is_two_lifts_up_from_the_valley(rules: Rules) -> None:
+    """Regression (owner, Monterosa's Lago Ciarcerio - Belvedere and Zermatt's Matterhorn Glacier Ride II).
+
+    Owner rule (data contracts): a lift line whose inner vertex lies below both its ends beyond the height noise and at
+    which a real run of its resort ends within the merge distance is two lifts, each up from that valley station to
+    one end, each with its own source id#k; a line that only dips across a valley stays one, as does one up a flank.
+    """
+    vee = terrain(height=_vee_height)
+    area = _test_area(
+        lifts=(
+            _real_lift(source_id="v", xy=np.asarray([[-800.0, 0.0], [0.0, 0.0], [800.0, 0.0]])),
+            _real_lift(source_id="dip", xy=np.asarray([[-800.0, -1500.0], [0.0, -1500.0], [800.0, -1500.0]])),
+            _real_lift(source_id="f", xy=np.asarray([[-800.0, 900.0], [-600.0, 900.0], [-200.0, 900.0]])),
+        ),
+        runs=(_real_run(source_id="in", name="in", diff="easy", xy=np.asarray([[-300.0, 600.0], [0.0, 0.0]])),),
+    )
+    (split,) = with_inner_stations(areas=[area], window=vee, rules=rules)
+    assert [x.source_id for x in split.lifts] == ["v#1", "v#2", "dip", "f"]
+    m = import_areas(
+        model=empty_model(alpinfans_version="t"),
+        load=AreaLoad(areas=[split], loaded=[]),
+        window=vee,
+        rules=rules,
+        progress=_Quiet(),
+    )
+    halves = [x for x in m.lifts.values() if x.source_id in {"v#1", "v#2"}]
+    assert len(halves) == len({x.top for x in halves}) == 2
+    assert {x.bottom for x in halves} == {min((x.bottom for x in halves), key=lambda n: m.nodes[n].z)}
+    assert m.nodes[halves[0].bottom].z < min(m.nodes[x.top].z for x in halves) - rules.hubs.level_eps_m
+
+
+def _ridge_height(x: F64, y: F64) -> F64:
+    """A crest along the north axis, its flanks falling evenly east and west."""
+    return np.asarray(1500.0 - RAMP_RISE * np.abs(x) + 0.0 * y)
+
+
+def test_a_lift_line_over_a_summit_a_run_starts_at_is_two_lifts_up_to_the_summit(rules: Rules) -> None:
+    """Owner rule (data contracts), the mirror of the valley station: a summit station needs a run starting there.
+
+    A lift line whose inner vertex lies above both its ends beyond the height noise and at which a real run of its
+    resort starts within the merge distance is two lifts, each up from one end to that summit station; a line that only
+    crosses a crest stays one lift.
+    """
+    ridge = terrain(height=_ridge_height)
+    area = _test_area(
+        lifts=(
+            _real_lift(source_id="s", xy=np.asarray([[-800.0, 0.0], [0.0, 0.0], [800.0, 0.0]])),
+            _real_lift(source_id="crest", xy=np.asarray([[-800.0, -1500.0], [0.0, -1500.0], [800.0, -1500.0]])),
+        ),
+        runs=(_real_run(source_id="out", name="out", diff="easy", xy=np.asarray([[0.0, 0.0], [-300.0, 600.0]])),),
+    )
+    (split,) = with_inner_stations(areas=[area], window=ridge, rules=rules)
+    assert [x.source_id for x in split.lifts] == ["s#1", "s#2", "crest"]
+    m = import_areas(
+        model=empty_model(alpinfans_version="t"),
+        load=AreaLoad(areas=[split], loaded=[]),
+        window=ridge,
+        rules=rules,
+        progress=_Quiet(),
+    )
+    halves = [x for x in m.lifts.values() if x.source_id in {"s#1", "s#2"}]
+    assert len({x.bottom for x in halves}) == len({x.top for x in halves}) + 1 == 2
+    assert m.nodes[halves[0].top].z > max(m.nodes[x.bottom].z for x in halves) + rules.hubs.level_eps_m
+
+
+def _surface_lift(*, source_id: str, xy: F64) -> RealLift:
+    """A mapped operating T-bar along the local line."""
+    return replace(_real_lift(source_id=source_id, xy=xy), af_type="t-bar", lift_type=LiftType.SURFACE_LIFT)
+
+
+def _imported(*, area: AreaData, window: DemWindow, rules: Rules) -> Model:
+    """The design an area imports onto, its lifts split at their inner stations first, as a load does."""
+    (split,) = with_inner_stations(areas=[area], window=window, rules=rules)
+    return import_areas(
+        model=empty_model(alpinfans_version="t"),
+        load=AreaLoad(areas=[split], loaded=[]),
+        window=window,
+        rules=rules,
+        progress=_Quiet(),
+    )
+
+
+def _stations_x(*, m: Model) -> dict[str, list[float]]:
+    """Every lift's two design stations' local x, sorted, by its source id."""
+    return {
+        x.source_id: sorted(FRAME.xy_of(lonlat=m.lonlats(ids=(x.bottom, x.top)))[:, 0].tolist())
+        for x in m.lifts.values()
+        if isinstance(x.source_id, str)
+    }
+
+
+LOPSIDED_EAST_RISE = 0.04  # the gentle flank's rise per metre, a tenth of a fifth of the steep one's
+
+
+def _lopsided_height(x: F64, y: F64) -> F64:
+    """A valley along the north axis, its west flank steep and its east flank gentle."""
+    return np.asarray(1000.0 + np.where(x < 0.0, -RAMP_RISE, LOPSIDED_EAST_RISE) * x + 0.0 * y)
+
+
+def test_a_ropeway_line_bent_at_a_run_tip_has_an_angle_station_there_judged_again_on_each_section(
+    rules: Rules,
+) -> None:
+    """Owner rule (data contracts): a rope runs straight between its stations, so a bend is an angle station.
+
+    A chairlift or gondola line whose vertex lies beyond the merge distance off the straight line between its ends,
+    where a run starts or ends, is two lifts there, each section judged again; a bend no run starts or ends at stays
+    one lift, and so does every aerial tram's and surface lift's, as only chairlifts and gondolas get mid stations.
+    """
+    bent = np.asarray([[0.0, 0.0], [600.0, 1000.0], [600.0, 2000.0], [0.0, 3000.0]])
+    shift = np.asarray([1500.0, 0.0])
+    area = _test_area(
+        lifts=(
+            _real_lift(source_id="g", xy=bent),
+            _real_lift(source_id="bare", xy=bent - shift),
+            _surface_lift(source_id="t", xy=bent + shift),
+            replace(
+                _real_lift(source_id="tram", xy=bent - 2.0 * shift), af_type="cable_car", lift_type=LiftType.AERIAL_TRAM
+            ),
+        ),
+        runs=tuple(
+            _real_run(
+                source_id=f"r{k}{side}", name="r", diff="easy", xy=np.vstack((tip, tip + np.asarray([900.0, -900.0])))
+            )
+            for k, bend in enumerate(bent[1:3])
+            for side, tip in (("g", bend), ("t", bend + shift), ("tram", bend - 2.0 * shift))
+        ),
+    )
+    (split,) = with_inner_stations(areas=[area], window=RAMP, rules=rules)
+    assert [x.source_id for x in split.lifts] == ["g#1", "g#2", "g#3", "bare", "t", "tram"]
+
+
+def test_a_level_run_piece_runs_from_where_its_neighbours_arrive_to_where_they_leave(rules: Rules) -> None:
+    """Regression (owner, Zinal/Grimentz's Forêt): a level piece kept its mapped way into a node every run ends at.
+
+    Owner rule (real resorts stay whole): once every other piece runs its way, a piece whose ends lie level within the
+    height noise runs from the end its oriented neighbours arrive at to the end they leave from.
+    """
+    runs = {
+        "in1": [[-300.0, 600.0], [0.0, 0.0]],
+        "in2": [[-100.0, 800.0], [0.0, 0.0]],
+        "on": [[500.0, 600.0], [500.0, 0.0]],
+        "out1": [[500.0, 0.0], [400.0, -600.0]],
+        "out2": [[500.0, 0.0], [600.0, -600.0]],
+        "level": [[500.0, 0.0], [0.0, 0.0]],
+    }
+    area = _test_area(
+        lifts=(),
+        runs=tuple(_real_run(source_id=k, name=k, diff="easy", xy=np.asarray(xy)) for k, xy in runs.items()),
+    )
+    m = _imported(area=area, window=RAMP, rules=rules)
+    (level,) = [x for x in m.slopes.values() if x.source_id == "level"]
+    assert FRAME.xy_of(lonlat=m.nodes[level.nodes[0]].lonlat[None, :])[0] == pytest.approx([0.0, 0.0], abs=0.5)
+
+
+def test_a_lift_splits_only_where_each_section_holds_a_fifth_of_the_length_and_of_the_other_ones_rise(
+    rules: Rules,
+) -> None:
+    """Owner rule (data contracts): both sections of a split hold the section share of the length and of the rise.
+
+    A split needs each section to hold the section share of the line's length and to rise at least that share of what
+    the other rises (the Sonnenbahn Ladis-Fiss), else the line stays one lift (the Matterhorn Express 1).
+    """
+    lop = terrain(height=_lopsided_height)
+    lines = {"both": (-600.0, 2000.0, -3000.0), "short": (-100.0, 900.0, 0.0), "flat": (-500.0, 500.0, 3000.0)}
+    area = _test_area(
+        lifts=tuple(
+            _real_lift(source_id=k, xy=np.asarray([[w, y], [0.0, y], [e, y]])) for k, (w, e, y) in lines.items()
+        ),
+        runs=tuple(
+            _real_run(source_id=f"in-{k}", name=k, diff="easy", xy=np.asarray([[0.0, y + 300.0], [0.0, y]]))
+            for k, (_, _, y) in lines.items()
+        ),
+    )
+    (split,) = with_inner_stations(areas=[area], window=lop, rules=rules)
+    assert [x.source_id for x in split.lifts] == ["both#1", "both#2", "short", "flat"]
+
+
+def test_a_surface_lifts_inner_station_within_a_fifth_of_one_end_ends_it_there(rules: Rules) -> None:
+    """Regression (owner, Portes du Soleil's Djeu des Têtes): its line ran on past the summit its runs start at.
+
+    Owner rule (data contracts): a surface lift whose inner station lies within the section share of its line's length
+    from one end ends at that station, its shorter side dropped by the cut that moves a station along its line; it is
+    not split, and its source keeps the mapped stations.
+    """
+    ridge = terrain(height=_ridge_height)
+    area = _test_area(
+        lifts=(_surface_lift(source_id="t", xy=np.asarray([[-900.0, 0.0], [0.0, 0.0], [100.0, 0.0]])),),
+        runs=(_real_run(source_id="out", name="o", diff="easy", xy=np.asarray([[0.0, 0.0], [-300.0, 600.0]])),),
+    )
+    m = _imported(area=area, window=ridge, rules=rules)
+    assert _stations_x(m=m) == {"t": pytest.approx([-900.0, 0.0], abs=0.5)}
+    (lift,) = m.lifts.values()
+    assert sorted(FRAME.xy_of(lonlat=lift.sources[0].line)[:, 0].tolist()) == pytest.approx([-900.0, 100.0])
+
+
+def test_a_surface_lifts_station_moves_to_the_first_point_a_slope_passes_or_stays(rules: Rules) -> None:
+    """Regression (owner, Sölden's Karleskogl): its top stood a little beyond where its slope comes into reach.
+
+    Owner rule (data contracts): a real surface lift's station that no slope passes within the merge distance of moves
+    along its own line to the first point a slope passes within it; a station a slope passes stays, and so does one
+    whose move would take more than the section share of its lift's length (the Seiterjöchl's bottom).
+    """
+    merge_m = rules.hubs.merge_m
+    reach = float(np.sqrt(merge_m**2 - 20.0**2))  # how far along the line a run start 20 m beside it is in reach
+    area = _test_area(
+        lifts=(
+            _surface_lift(source_id="moves", xy=np.asarray([[0.0, 0.0], [1000.0, 0.0]])),
+            _surface_lift(source_id="far", xy=np.asarray([[0.0, 4000.0], [1000.0, 4000.0]])),
+        ),
+        runs=(
+            _real_run(source_id="touch", name="a", diff="easy", xy=np.asarray([[0.0, 0.0], [0.0, -300.0]])),
+            _real_run(source_id="beside", name="b", diff="easy", xy=np.asarray([[900.0, 20.0], [900.0, 400.0]])),
+            _real_run(source_id="middle", name="e", diff="easy", xy=np.asarray([[700.0, 4020.0], [700.0, 4400.0]])),
+            _real_run(source_id="touch3", name="f", diff="easy", xy=np.asarray([[1000.0, 4000.0], [1000.0, 3700.0]])),
+        ),
+    )
+    got = _stations_x(m=_imported(area=area, window=FLAT, rules=rules))
+    assert got == {
+        "moves": pytest.approx([0.0, 900.0 + reach], abs=0.5),
+        "far": pytest.approx([0.0, 1000.0], abs=0.5),
+    }
+
+
+def test_a_freeride_route_joins_only_where_it_makes_at_least_its_own_length_of_the_resort_whole(rules: Rules) -> None:
+    """Regression (owner, Crans-Montana's Les Bosses): the route from a chairlift whose runs below were dead ends.
+
+    Owner rule (import): a freeride route joins, as black whatever use it is mapped for, where, judged alone against the
+    resort without any of them, it takes slopes and lifts at least as long as itself out of Disconnected and Dead ends;
+    one that makes nothing whole stays out.
+    """
+    area = _test_area(
+        lifts=(_real_lift(source_id="lift", xy=np.asarray([[0.0, 0.0], [0.0, 1500.0]])),),
+        runs=(
+            _real_run(source_id="main", name="m", diff="easy", xy=np.asarray([[0.0, 1500.0], [0.0, 0.0]])),
+            _real_run(source_id="dead", name="d", diff="easy", xy=np.asarray([[0.0, 1500.0], [1500.0, 600.0]])),
+            replace(
+                _real_run(source_id="back", name="b", diff="freeride", xy=np.asarray([[1500.0, 600.0], [0.0, 0.0]])),
+                use="backcountry",
+            ),
+            _real_run(source_id="away", name="a", diff="freeride", xy=np.asarray([[0.0, 1500.0], [-1500.0, 500.0]])),
+        ),
+    )
+    (joined,) = with_joining(areas=[area], design=(empty_model(alpinfans_version="t"), []), on=(RAMP, rules))
+    assert [x.source_id for x in joined.joining] == ["back"]
+    m = _imported(area=joined, window=RAMP, rules=rules)
+    assert {s.source_id: s.difficulty for s in m.slopes.values()}["back"] == RunClass.BLACK
+
+
+def test_a_real_station_no_run_reaches_gets_a_node_on_the_nearest_run_and_a_walk_both_ways(rules: Rules) -> None:
+    """Regression (owner, Folgarida-Marilleva): the Pinzolo gondola's top stood beside 5 Laghi, joined to no run.
+
+    Owner rule (real resorts stay whole): a real station at which no run ends gets a node on the nearest real run of its
+    resort within the link distance, at its closest approach, the run's line unchanged; a walk joins them both ways
+    and the pass-node cleanup keeps that node.
+    """
+    off = 0.5 * (rules.hubs.merge_m + rules.hubs.link_m)
+    run_xy = np.asarray([[-600.0, 0.0], [600.0, 0.0]])
+    area = _test_area(
+        lifts=(_real_lift(source_id="g", xy=np.asarray([[0.0, off + 1500.0], [0.0, off]])),),
+        runs=(_real_run(source_id="r", name="r", diff="easy", xy=run_xy),),
+    )
+    m = import_areas(
+        model=empty_model(alpinfans_version="t"),
+        load=AreaLoad(areas=[area], loaded=[]),
+        window=FLAT,
+        rules=rules,
+        progress=_Quiet(),
+    )
+    (slope,) = m.slopes.values()
+    (lift,) = m.lifts.values()
+    assert len(slope.nodes) == 3
+    node = slope.nodes[1]
+    assert FRAME.xy_of(lonlat=slope.coords[:, :2])[:, 1] == pytest.approx(0.0, abs=1e-6)  # the line is unchanged
+    assert FRAME.xy_of(lonlat=m.nodes[node].lonlat[None, :])[0] == pytest.approx([0.0, 0.0], abs=0.5)
+    got = walks(g=build_graph(model=m, window=FLAT, rules=rules))
+    assert {(lift.top, node), (node, lift.top)} <= got
+    assert node not in pass_nodes(model=m, among=frozenset(m.nodes), link_m=rules.hubs.link_m)
+
+
+def test_an_unclassified_piece_continuing_a_graded_piste_of_its_name_is_imported_with_the_terrains_class(
+    rules: Rules,
+) -> None:
+    """Regression (owner, Livigno's upper Stambecco): the unclassified top of a red piste was left out.
+
+    Owner rule (import): never an unclassified route, except an unclassified piece that continues an imported graded
+    piste of the same name, sharing its end within the merge distance, which takes its class from the terrain.
+    """
+    graded = _real_run(source_id="red", name="S", diff="intermediate", xy=np.asarray([[0.0, 600.0], [0.0, 0.0]]))
+    on = _real_run(source_id="on", name="S", diff="other", xy=np.asarray([[0.0, 1200.0], [0.0, 600.0]]))
+    apart = _real_run(source_id="apart", name="S", diff="other", xy=np.asarray([[900.0, 1200.0], [900.0, 700.0]]))
+    other = _real_run(source_id="other", name="T", diff="other", xy=np.asarray([[-900.0, 1200.0], [0.0, 0.0]]))
+    area = _test_area(lifts=(), runs=(graded, on, apart, other))
+    assert [x.source_id for x in importable(area=area, merge_m=rules.hubs.merge_m).runs] == ["red", "on"]
+    m = import_areas(
+        model=empty_model(alpinfans_version="t"),
+        load=AreaLoad(areas=[area], loaded=[]),
+        window=RAMP,
+        rules=rules,
+        progress=_Quiet(),
+    )
+    assert {s.source_id: s.difficulty for s in m.slopes.values()} == {"red": RunClass.RED, "on": None}
 
 
 def test_no_walk_runs_beside_a_slope_that_already_leads_there(rules: Rules) -> None:

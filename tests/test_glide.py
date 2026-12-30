@@ -12,7 +12,7 @@ from conftest import call as call_api
 
 from skicore.api import Session
 from skicore.constants import GLIDE_FRICTION, GRAVITY_M_S2, KMH_PER_M_S, METRES_PER_DEG
-from skicore.derive import derive, measure_slope, new_cache, skied_as_mapped
+from skicore.derive import Loaded, derive, measure_slope, new_cache, skied_as_mapped
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import (
     AT_REST,
@@ -480,7 +480,9 @@ def test_a_derive_after_a_one_node_drag_re_glides_only_the_affected_slopes_with_
     assert walked
     assert {k for k, key in keys1.items() if key[0] in walked} <= changed | {k for k in keys1 if reads[k] & touched}
     assert len(walked) < len(keys1)
-    fresh = derive(model=s.model, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
+    fresh = derive(
+        model=s.model, loaded=Loaded(window=s.win(), homes={}), rules=s.rules, cache=new_cache(), progress=s.progress
+    )
     assert {k: v.push for k, v in s.der().slopes.items()} == {k: v.push for k, v in fresh.slopes.items()}
 
 
@@ -531,7 +533,9 @@ def test_a_real_slope_whose_line_an_edit_changed_can_need_pushing_and_one_on_its
     b.slopes[sid] = _beside_its_middle(slope=x, by=2.0 * same_object_tol(rules=s.rules))
     edited = b.done()
     assert not skied_as_mapped(slope=edited.slopes[sid], rules=s.rules)
-    d = derive(model=edited, window=s.win(), rules=s.rules, cache=new_cache(), progress=s.progress)
+    d = derive(
+        model=edited, loaded=Loaded(window=s.win(), homes={}), rules=s.rules, cache=new_cache(), progress=s.progress
+    )
     push = d.slopes[sid].push
     assert push is not None
     assert push > s.rules.hubs.level_eps_m

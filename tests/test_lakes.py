@@ -2,7 +2,7 @@
 """Lakes: the shore at the half level of the water mask, the level at the lowest shore, the water off every belt.
 
 The masks are drawn into one landscape cell over a terrain rising evenly to the east, so a lake's lowest shore is its
-westernmost; a lake whose shore leaves the loaded terrain has no level.
+westernmost; a lake off the loaded terrain has no level, and one the terrain's edge cuts shows the water on it.
 """
 
 import base64
@@ -199,17 +199,59 @@ def test_a_cell_handed_over_twice_breaks_the_contract() -> None:
         water_masks(docs=[_doc(mask=_mask()), _doc(mask=_mask())])
 
 
+def _cells(*, window: DemWindow) -> list[dict[str, Json]]:
+    """The water of every landscape cell under the loaded terrain exactly as its file holds it."""
+    b = window.bounds()
+    cells = [
+        (c, r)
+        for c in range(math.floor(b.west / 0.25), math.floor(b.east / 0.25) + 1)
+        for r in range(math.floor(b.south / 0.25), math.floor(b.north / 0.25) + 1)
+    ]
+    files = [
+        json_obj(value=load_json(text=(HF_DATA / "landscape" / f"{cell_key(cell=c)}.json").read_text()), where="cell")
+        for c in cells
+    ]
+    return [{k: f[k] for k in ("cell", "bbox", "water")} for f in files]
+
+
+def _flats(*, value: object) -> list[list[float]]:
+    """A lake's fans or polylines as the protocol sends them, flat lists of lon and lat."""
+    assert isinstance(value, list)
+    assert all(isinstance(flat, list) for flat in value)
+    return value
+
+
+def _points(*, flats: list[list[float]]) -> NDArray[np.float64]:
+    """Every point of flat lists of lon and lat."""
+    return np.concatenate([np.asarray(flat, dtype=np.float64).reshape(-1, 2) for flat in flats])
+
+
+def test_lake_geneva_off_le_bouveret_shows_flat_at_its_level_up_to_the_edge_of_the_loaded_terrain() -> None:
+    """Regression: a lake far larger than the loaded terrain, whose shore leaves it, showed no water at all.
+
+    Its water on the terrain lies at its lowest shore there, ends where the terrain ends and has no edge along that cut.
+    """
+    window = read_window(path=cache_path(), bounds=Bounds(west=6.75, south=46.25, east=6.93, north=46.45))
+    shown = lakes_json(lakes=trace(masks=water_masks(docs=_cells(window=window)), window=window), earthwork=[])
+    off_le_bouveret = np.array([[6.84, 46.40]])
+    lake = next(lake for lake in shown if np.any(_inside(points=off_le_bouveret, fans=_flats(value=lake["water"]))))
+    surface = float(elevation(window=window, lon=off_le_bouveret[:, 0], lat=off_le_bouveret[:, 1])[0])
+    assert lake["level"] == pytest.approx(surface)
+    b = window.bounds()
+    water = _points(flats=_flats(value=lake["water"]))
+    assert np.all((water >= [b.west, b.south]) & (water <= [b.east, b.north]))
+    # The lake reaches the terrain's north edge along some ten kilometres, which its edge never follows.
+    north = water[:, 1] > b.north - 1.0 / ARCSEC_PER_DEG
+    assert np.ptp(water[north, 0]) > 0.1
+    edge = _points(flats=_flats(value=lake["edge"]))
+    assert np.sum(edge[:, 1] > b.north - 1.0 / ARCSEC_PER_DEG) < SHORE_SPAN_POINTS * 2
+
+
 def test_ski_signs_read_the_water_of_the_cells_under_the_terrain_and_crash_on_a_broken_one(
     hochzeiger: Session,
 ) -> None:
-    """The planner reads the cells' water masks at the protocol's boundary and answers every lake it holds whole."""
-    b = load_window(name="hochzeiger").bounds()
-    cells = {(math.floor(lon / 0.25), math.floor(lat / 0.25)) for lon in (b.west, b.east) for lat in (b.south, b.north)}
-    files = [
-        json_obj(value=load_json(text=(HF_DATA / "landscape" / f"{cell_key(cell=c)}.json").read_text()), where="cell")
-        for c in sorted(cells)
-    ]
-    docs: list[Json] = [{k: f[k] for k in ("cell", "bbox", "water")} for f in files]
+    """The planner reads the cells' water masks at the protocol's boundary and answers every lake on the terrain."""
+    docs: list[Json] = list(_cells(window=load_window(name="hochzeiger")))
     lakes = call(session=hochzeiger, method="ski_signs", args={"water": docs}, buf=None)["lakes"]
     assert all(math.isfinite(lake["level"].num) and len(lake["water"]) > 0 for lake in lakes.items)
     with pytest.raises(ContractError):

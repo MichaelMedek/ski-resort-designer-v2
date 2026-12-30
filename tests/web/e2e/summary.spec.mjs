@@ -8,13 +8,17 @@ import {
   act,
   appState,
   expectHealthy,
+  isOnScreen,
   loadRow,
   localRow,
   openApp,
+  screenBox,
   searchAndLoad,
   summaryText,
+  viewAndSettle,
+  waitCameraRest,
 } from "./helpers.mjs";
-import { itemAt } from "../../../docs/js/strict.mjs";
+import { defined, itemAt, present } from "../../../docs/js/strict.mjs";
 import { coreEntry } from "../../../docs/js/ui/sidebar.mjs";
 import { expect, test } from "@playwright/test";
 
@@ -101,6 +105,42 @@ function loadedSummary(state) {
     throw new Error("unreachable: a loaded design has a summary or not");
   }
 }
+
+// Regression (owner): with many resorts loaded the right one was hard to find, and which part was 1 and which 2.
+test("🎯 Centre beside the picker frames every slope and lift of the resort the summary shows", async ({ page }) => {
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await searchAndLoad(page, GRUENTEN);
+  await searchAndLoad(page, ZUGSPITZE);
+  const state = await appState(page);
+  const { cores } = loadedSummary(state);
+  const other = itemAt(cores, 0);
+  const shown = itemAt(cores, 1);
+  await pickCore(page, shown.id);
+  const points = [
+    ...state.slopes.filter((slope) => shown.slopes.includes(slope.id)).flatMap((slope) => slope.coords),
+    ...state.lifts.filter((lift) => shown.lifts.includes(lift.id)).flatMap((lift) => lift.cable),
+  ];
+  expect(points.length).toBeGreaterThan(0);
+  // The camera looks down on the other resort, which leaves the shown one off the screen.
+  const away = itemAt(
+    defined(
+      state.slopes.find((slope) => other.slopes.includes(slope.id)),
+      "a slope of the other resort",
+    ).coords,
+    0,
+  );
+  await viewAndSettle(page, { center: [away[0], away[1]], zoom: 15, pitch: 0, bearing: 0 });
+  expect(isOnScreen(page, await screenBox(page, points))).toBe(false);
+  const head = page.locator("#summary .core-head");
+  await expect(head.getByRole("button")).toHaveText(["🎯 Centre"]);
+  await act(page, async () => head.getByRole("button", { name: "🎯 Centre" }).click());
+  await waitCameraRest(page);
+  const framed = await screenBox(page, points);
+  const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
+  expect(isOnScreen(page, framed)).toBe(true);
+  expect((framed.left + framed.right) / 2).toBeGreaterThan(menu.x + menu.width);
+  await expectHealthy(page, errors);
+});
 
 test("the summary shows each connected resort the picker chooses, and their figures add up to the whole", async ({
   page,

@@ -22,10 +22,12 @@ import {
   LIFT_LOOK,
   UP,
   carrierHalf,
+  hoodScale,
   housedHalf,
   towerGauge,
   cross,
   dot,
+  fanTriangles,
   latticeBodyOf,
   plus,
   texturedOf,
@@ -337,7 +339,7 @@ export const poleOnSnow = (pole, snow) => {
 
 /**
  * A pylon as the scene draws it: its foot and head, its height, the line's heading there and how steeply the rope climbs along it over the tower, degrees, its lift's gauge and type, and how its head holds the rope.
- * @typedef {{foot: LonLatZ, head: LonLatZ, height: number, heading: number, pitch: number, gauge: number, type: import("./planner.mjs").LiftType, hold: import("./protocol.mjs").TowerHold}} Pylon
+ * @typedef {{foot: LonLatZ, head: LonLatZ, height: number, heading: number, pitch: number, gauge: number, type: import("./planner.mjs").LiftType, drawnAs: import("./planner.mjs").LiftType, hold: import("./protocol.mjs").TowerHold}} Pylon
  */
 // CHOICE rendering: a tower's head turns along the rope's slope over it, the planner's cable this far either side of the tower, m.
 const HEAD_SLOPE_M = 1;
@@ -346,10 +348,10 @@ const HEAD_SLOPE_M = 1;
  * One tower of a lift as its scene draws it.
  * @param {SkiLift} lift - the lift
  * @param {[number, number, number, number]} row - its lon, lat, foot and head height
- * @param {{s: number, hold: import("./protocol.mjs").TowerHold}} tower - its distance along the line, m, and how it holds the rope
+ * @param {{s: number, hold: import("./protocol.mjs").TowerHold, drawnAs: import("./planner.mjs").LiftType}} tower - its distance along the line, m, how it holds the rope and the lift type whose tower it is drawn as
  * @returns {Pylon} the tower
  */
-const towerOf = (lift, [lon, lat, foot, head], { s, hold }) => {
+const towerOf = (lift, [lon, lat, foot, head], { s, hold, drawnAs }) => {
   const rise =
     pointAt(lift.cable, lift.along, s + HEAD_SLOPE_M).at[2] - pointAt(lift.cable, lift.along, s - HEAD_SLOPE_M).at[2];
   return {
@@ -360,12 +362,13 @@ const towerOf = (lift, [lon, lat, foot, head], { s, hold }) => {
     pitch: Math.atan2(rise, 2 * HEAD_SLOPE_M) / RAD_PER_DEG,
     gauge: lift.gauge,
     type: lift.type,
+    drawnAs,
     hold,
   };
 };
 
 /**
- * The pylons of a lift as its scene draws them, its exit towers beyond its stations among them, each holding the rope as the planner's bend of the rope over it says.
+ * The pylons of a lift as its scene draws them, its exit towers beyond its stations among them, each holding the rope as the planner's bend of the rope over it says, a line pylon drawn as its lift type's tower and an exit tower as the tower its type's look names.
  * @param {SkiLift} lift - the lift
  * @returns {Pylon[]} its pylons
  */
@@ -374,22 +377,39 @@ export const pylonsOf = (lift) => [
     towerOf(lift, [lon, lat, foot, head], {
       s: itemAt(lift.pylon_along, k),
       hold: itemAt(lift.pylon_holds, k),
+      drawnAs: lift.type,
     }),
   ),
   ...lift.exit_towers.map((row, k) =>
     towerOf(lift, row, {
       s: itemAt(lift.exit_along, k),
       hold: itemAt(lift.exit_holds, k),
+      drawnAs: lookup(LIFT_LOOK, lift.type, "lift type").exitAs,
     }),
   ),
 ];
 
 /**
- * Whether a lift type's stations are hoods its line runs into.
+ * Whether a lift type's stations are hoods its line runs into, a 3S lift's under its hall.
  * @param {import("./planner.mjs").LiftType} type - the lift type
  * @returns {boolean} whether they are
  */
-const isHoodedType = (type) => lookup(LIFT_LOOK, type, "lift type").station === "housing";
+export const isHoodedType = (type) => {
+  const { station } = lookup(LIFT_LOOK, type, "lift type");
+  switch (station) {
+    case "housing":
+    case "hall_hood": {
+      return true;
+    }
+    case "wheel":
+    case "hall": {
+      return false;
+    }
+    default: {
+      throw unreachable(station);
+    }
+  }
+};
 
 /**
  * How far a lift's carriers hang below its rope, from their grip down to the point they are drawn from, as the planner hangs them: a chair and a gondola's cabin on their rod a little less far than their station holds the rope above its platform, so they swing round under the hood just above the snow, a tram's cabin as far above its hall's snow, and a hanger by its grip.
@@ -972,7 +992,7 @@ export const lipMesh = (lines, { at, snow }) => {
           normal: up,
           uv,
         }));
-        return [0, 1].map((k) => [itemAt(corners, 0), itemAt(corners, k + 1), itemAt(corners, k + 2)]);
+        return fanTriangles(corners);
       }),
   );
 };
@@ -987,9 +1007,7 @@ export const corduroyMesh = (lines, { at, snow, sun }) => {
   const { near, index } = bandsNear(lines, at);
   return texturedOf(
     near.flatMap(({ line, rows }, order) =>
-      cordCells(line, rows, { at, order, index, snow, sun }).flatMap((cell) =>
-        cell.slice(1, -1).map((corner, k) => [itemAt(cell, 0), corner, itemAt(cell, k + 2)]),
-      ),
+      cordCells(line, rows, { at, order, index, snow, sun }).flatMap((cell) => fanTriangles(cell)),
     ),
   );
 };
@@ -1149,8 +1167,8 @@ export const clearSight = (rooms, { subject, camera, nearest }) => {
 };
 
 /**
- * A lift's station: its key, its lift's name, its point on the ground at the line's end, its heading along the line, its lift's type and gauge, its plan, how far its protected box reaches, how far its carriers hang below the rope, the rope's height there and its rise per metre along the line out of the station over the plan, how far along the line its hood's round pillar stands, where the planner's carriers start to change speed, m, and its rope's line speed, m/s.
- * @typedef {{key: string, name: string, at: LonLatZ, heading: number, type: import("./planner.mjs").LiftType, gauge: number, plan: import("./protocol.mjs").StationPlan, box: number, hang: number, rope: number, ropeSlope: number, pillar: number, speed: number}} Station
+ * A lift's station: its key, its lift's name, its point on the ground at the line's end, its heading along the line, its lift's type and gauge, its plan and its hood's plan, none without a hood, how far its protected box reaches, how far its carriers hang below the rope, the rope's height there and its rise per metre along the line out of the station over the plan, how far along the line its hood's round pillar stands, where the planner's carriers start to change speed, m, and its rope's line speed, m/s.
+ * @typedef {{key: string, name: string, at: LonLatZ, heading: number, type: import("./planner.mjs").LiftType, gauge: number, plan: import("./protocol.mjs").StationPlan, hood: import("./protocol.mjs").StationPlan | null, box: number, hang: number, rope: number, ropeSlope: number, pillar: number, speed: number}} Station
  */
 
 /**
@@ -1176,7 +1194,7 @@ export const stationPoint = ({ at, heading }, { x, y }) =>
  * @returns {number} the top's height, m
  */
 export const plinthTopOf = (pylon, snow) => {
-  const { tower, plinth } = lookup(LIFT_LOOK, pylon.type, "lift type");
+  const { tower, plinth } = lookup(LIFT_LOOK, pylon.drawnAs, "lift type");
   switch (tower) {
     case "column": {
       return snow(pylon.foot) + plinth;
@@ -1231,7 +1249,7 @@ const sizedLift = (lift, rope) => {
 };
 
 /**
- * A lift on its rope as the simulator rides it, by sizedLift, whose hooded stations hold its ropes and carriers: a chairlift's or gondola's plan, which its platform and its hood are, must reach the 8-seat chair outside each rope and its clearance beyond, else the planner's plan breaks the contract.
+ * A lift on its rope as the simulator rides it, by sizedLift, whose hooded stations hold its ropes and carriers: a hood's plan must reach its type's widest carrier outside each rope, a chairlift's or gondola's the 8-seat chair, and its clearance beyond, else the planner's plan breaks the contract.
  * @param {Lift} lift - the state's lift
  * @param {import("./protocol.mjs").SkiRope} rope - its rope
  * @returns {SkiLift} the lift
@@ -1239,13 +1257,21 @@ const sizedLift = (lift, rope) => {
 export const skiLift = (lift, rope) => {
   const ridden = sizedLift(lift, rope);
   const isHooded = isHoodedType(ridden.type);
-  const holds = ridden.plan.half >= housedHalf(ridden.gauge);
-  if (!isHooded || holds) {
+  if (!isHooded) {
     return ridden;
-  } else if (isHooded && !holds) {
-    throw new Error(
-      `the ${ridden.type} ${ridden.id}'s station plan is ${String(ridden.plan.half)} m wide either side of its line, narrower than the ${String(housedHalf(ridden.gauge))} m its ropes and widest chairs need`,
-    );
+  } else if (isHooded) {
+    const { half } = present(ridden.hood, "a hooded lift's hood");
+    const needs = housedHalf(ridden.type, ridden.gauge);
+    const holds = half >= needs;
+    if (holds) {
+      return ridden;
+    } else if (!holds) {
+      throw new Error(
+        `the ${ridden.type} ${ridden.id}'s hood plan is ${String(half)} m wide either side of its line, narrower than the ${String(needs)} m its ropes and widest carriers need`,
+      );
+    } else {
+      throw unreachable(holds);
+    }
   } else {
     throw new Error("unreachable: a lift's stations are hoods that hold its carriers or not");
   }
@@ -1548,6 +1574,7 @@ export const stationsOf = (lift) =>
       type: lift.type,
       gauge: lift.gauge,
       plan: lift.plan,
+      hood: lift.hood,
       box: itemAt(lift.boxes, end),
       hang: hangOf(lift),
       rope,
@@ -1584,25 +1611,26 @@ export const stationBox = ({ at, heading, plan, box }) =>
 export const wheelHeadingAt = ({ heading, speed }, { rim, clock }) => heading - ((speed / rim) * clock) / RAD_PER_DEG;
 
 /**
- * How a raised hood stands over the snow: its underside just under the rope's level run through the station, fixed to the rope, so the rope runs inside it and the carriers hang below; its concrete pillar under its body from the snow, and its round pillar at its exit side from its plinth's top, each up to its underside.
+ * How a raised hood stands over the snow at its scale: its underside just under the rope's level run through the station, fixed to the rope, so the rope runs inside it and the carriers hang below; its concrete pillar under its body from the snow, and its round pillar at its exit side from its plinth's top, each up to its underside.
  * @param {Station} station - the station
  * @param {(at: LonLatZ) => number} snow - the snow's height at a point
- * @returns {{floor: number, height: number, pillar: {at: LonLatZ, length: number}, column: {at: LonLatZ, length: number}}} its underside and height, m, and each pillar's foot and length
+ * @returns {{scale: number, floor: number, height: number, pillar: {at: LonLatZ, length: number}, column: {at: LonLatZ, length: number}}} its scale, its underside and height, m, and each pillar's foot and length
  */
 export const housingFit = (station, snow) => {
   const onSnow = (/** @type {{x: number, y: number}} */ { x, y }) => {
     const [lon, lat] = stationPoint(station, { x, y });
     return /** @type {LonLatZ} */ ([lon, lat, snow([lon, lat, station.at[2]])]);
   };
-  const floor = station.rope - HOOD.belowRope;
-  // The concrete pillar stands under the body just ahead of the line's end, the round one where the planner's carriers start to change speed, on its plinth its lift type's plinth height above the snow.
-  const pillar = onSnow({ x: 0, y: HOOD.pillar.ahead });
-  const [lon, lat, snowAt] = onSnow({ x: 0, y: station.pillar });
-  /** @type {LonLatZ} */
-  const column = [lon, lat, snowAt + lookup(LIFT_LOOK, station.type, "lift type").plinth];
+  const scale = hoodScale(lookup(LIFT_LOOK, station.type, "lift type").station);
+  const floor = station.rope - scale * HOOD.belowRope;
+  // The concrete pillar stands under the body just ahead of the line's end, the round one where the planner's carriers start to change speed, on its plinth's level top a fixed height above the snow inside the station (owner rule).
+  const pillar = onSnow({ x: 0, y: scale * HOOD.pillar.ahead });
+  const [lon, lat, ground] = onSnow({ x: 0, y: station.pillar });
+  const column = /** @type {LonLatZ} */ ([lon, lat, ground + HOOD.plinth]);
   return {
+    scale,
     floor,
-    height: HOOD.tall,
+    height: scale * HOOD.tall,
     pillar: { at: pillar, length: floor - pillar[2] },
     column: { at: column, length: floor - column[2] },
   };

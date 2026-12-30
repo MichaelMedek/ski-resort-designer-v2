@@ -90,7 +90,6 @@ from skicore.polyline import (
 )
 from skicore.progress import Progress
 from skicore.propose import (
-    PREFERRED_TYPES,
     ROUND_TICKS,
     Ctx,
     GenLift,
@@ -127,6 +126,7 @@ from skicore.propose import (
     round_tick,
     route_all,
     route_trace,
+    shared_node,
     sites_of,
     slopelines_below,
     snapped_run,
@@ -363,17 +363,32 @@ def _close_tail(*, close: Arr) -> int:
 
 
 def _foot_node(*, ctx: Ctx, xy: F64, ref: str) -> Node | None:
-    """A new node of a join on a piste of the design, at a place in the frame; None beyond the lasso or the terrain."""
+    """A new node of a join on a piste of the design, at a place in the frame; None beyond the lasso or the terrain.
+
+    It is None too where it would share no node with the design, by the one test every run end of a proposal passes.
+    """
     ll = ctx.frame.lonlat_of(xy=xy[None, :])
     z = elevation(window=ctx.window, lon=ll[:, 0], lat=ll[:, 1])
     inside = bool(points_in_polygon(points_xy=xy[None, :], polygon_xy=ctx.lasso_xy).item(0))
     placed = inside and bool(np.isfinite(z).all())
     if placed:
-        return Node(id=ref, lon=ll.item(0), lat=ll.item(1), z=z.item(0))
+        node = Node(id=ref, lon=ll.item(0), lat=ll.item(1), z=z.item(0))
+        shared = shared_node(ctx=ctx, model=ctx.model, nodes=({}, {ref: node}), ref=ref)
+        return _if_shared(shared=shared, node=node)
     elif not placed:
         return None
     else:
         assert_never(placed)
+
+
+def _if_shared(*, shared: bool, node: Node) -> Node | None:
+    """The node where a run end there shares it, else none."""
+    if shared:
+        return node
+    elif not shared:
+        return None
+    else:
+        assert_never(shared)
 
 
 def _cut_at(
@@ -459,13 +474,12 @@ class SystemEdges:
     """Candidate systems between stations: lift bottoms and tops (station indices) and the lifts that may serve them.
 
     `liftable` tells whether a generated lift of some type may serve a system at all; a system no lift serves still
-    offers its run down. `preferred` tells whether a chairlift or a gondola may serve it; else only an aerial tram may.
+    offers its run down.
     """
 
     low: NDArray[np.intp]
     high: NDArray[np.intp]
     liftable: NDArray[np.bool_]
-    preferred: NDArray[np.bool_]
     rarity: F64  # -ln C of the type of highest posterior: how unusual a real lift of that type the line would be
 
 
@@ -475,7 +489,6 @@ _NO_SYSTEMS: Final = SystemEdges(
     low=np.zeros(0, dtype=np.intp),
     high=np.zeros(0, dtype=np.intp),
     liftable=np.zeros(0, dtype=np.bool_),
-    preferred=np.zeros(0, dtype=np.bool_),
     rarity=np.zeros(0, dtype=np.float64),
 )
 
@@ -545,16 +558,14 @@ def _system_edges(*, ctx: Ctx, ll: F64, pairs: "MeasuredPairs", gliding: bool) -
     glide = can_glide(drop=lines.rise, horizontal=lines.length, rules=ctx.rules) == gliding
     lo, hi = lo[glide], hi[glide]
     lines = _subset(lines=lines, mask=glide)
-    liftable, preferred, rarity = _lift_fit(ctx=ctx, ll=ll, pairs=(lo, hi), lines=lines)
-    return SystemEdges(low=lo, high=hi, liftable=liftable, preferred=preferred, rarity=rarity)
+    liftable, rarity = _lift_fit(ctx=ctx, ll=ll, pairs=(lo, hi), lines=lines)
+    return SystemEdges(low=lo, high=hi, liftable=liftable, rarity=rarity)
 
 
-def _lift_fit(
-    *, ctx: Ctx, ll: F64, pairs: tuple[NDArray[np.intp], NDArray[np.intp]], lines: Lines
-) -> tuple[Arr, Arr, F64]:
-    """Which pairs a generated lift may serve, whether a chairlift or gondola may, and the rarity of the line.
+def _lift_fit(*, ctx: Ctx, ll: F64, pairs: tuple[NDArray[np.intp], NDArray[np.intp]], lines: Lines) -> tuple[Arr, F64]:
+    """Which pairs a generated lift may serve, and the rarity of the line.
 
-    The type rule (chairlift or gondola within p1-p99, an aerial tram only where both carry a p99 warning) and ground
+    The type rule (every generatable type within its own p1-p99, none preferred over another) and ground
     climbing as under real lifts decide the lift; other learned measures rank it by rarity, -ln C of its likeliest type.
 
     Args:
@@ -564,7 +575,7 @@ def _lift_fit(
         lines: The pairs' measured lines.
 
     Returns:
-        Per pair whether a lift may serve it, whether a preferred type may, and its rarity.
+        Per pair whether a lift may serve it, and its rarity.
     """
     rules = ctx.rules
     lo, hi = pairs
@@ -583,11 +594,9 @@ def _lift_fit(
     at = np.flatnonzero(some)[fit]
     liftable = np.zeros(lo.size, dtype=np.bool_)
     liftable[at] = True
-    preferred = np.zeros(lo.size, dtype=np.bool_)
-    preferred[at] = np.logical_or.reduce(tuple(serves[t] for t in PREFERRED_TYPES))[fit]
     rarity = np.zeros(lo.size, dtype=np.float64)
     rarity[at] = -common
-    return liftable, preferred, rarity
+    return liftable, rarity
 
 
 def _fit_commonness(*, lines: Lines, serves: dict[LiftType, Arr], sag: F64, fit: Arr, rules: Rules) -> F64:
@@ -716,7 +725,6 @@ def systems_of(*, ctx: Ctx, st: "Stations", measured: list[MeasuredPairs], glidi
         low=low,
         high=high,
         liftable=np.concatenate([p.liftable for p in parts]) & bottom_ok[low] & top_ok[high],
-        preferred=np.concatenate([p.preferred for p in parts]) & bottom_ok[low] & top_ok[high],
         # The line's rarity and its stations' sites, -ln C each: an unusual station site ranks a system down.
         rarity=np.concatenate([p.rarity for p in parts]) - bottom_c[low] - top_c[high],
     )
@@ -760,8 +768,8 @@ class _Ranking:
 def _rankings(*, xy: F64, z: F64, edges: SystemEdges) -> tuple[_Ranking, _Ranking]:
     """Per top station and sector the systems from the lowest bottom up, per bottom station from the highest top down.
 
-    Runs end as low and lifts reach as high as possible, but chairlift or gondola systems come before tram-only ones,
-    and those before liftless ones, whose run alone stands in where no lift's does; ties keep the systems' order.
+    Runs end as low and lifts reach as high as possible, but systems a lift serves come before liftless ones, whose
+    run alone stands in where no lift's does; ties keep the systems' order.
 
     Args:
         xy: Station plane coordinates.
@@ -771,11 +779,10 @@ def _rankings(*, xy: F64, z: F64, edges: SystemEdges) -> tuple[_Ranking, _Rankin
     low, high = edges.low, edges.high
     d = xy[low] - xy[high]
     sector = compass_sector(bearing=bearing_of(dx=d[:, 0], dy=d[:, 1]))
-    tram_only = ~edges.preferred
     no_lift = ~edges.liftable
     out: list[_Ranking] = []
     for station, height in ((high, z[low]), (low, -z[high])):
-        order = np.lexsort((height, tram_only, no_lift, sector, station))
+        order = np.lexsort((height, no_lift, sector, station))
         out.append(_Ranking(order=order, key=station[order] * _SECTORS + sector[order]))
     return out[0], out[1]
 
@@ -3050,15 +3057,9 @@ def _relifted_system(
 def _moved_system(
     *, ctx: Ctx, plan: _Plan, sys: System, at: tuple[tuple[Node, Node], _Placed], geo: LiftGeometry | None
 ) -> tuple[System, _Placed] | None:
-    """A system on its new stations and line where its lift is built and the line is clear, else none.
-
-    Owner rule: an aerial tram serves only where neither a chairlift nor a gondola can, so a move that would turn a
-    chairlift or gondola into a tram is no move there; the station then steps back towards where it was.
-    """
+    """A system on its new stations and line where its lift is built and the line is clear, else none."""
     ends, line = at
-    to_tram = isinstance(geo, LiftGeometry) and geo.lift_type not in PREFERRED_TYPES
-    was_tram = sys.lift.geo.lift_type not in PREFERRED_TYPES
-    if geo is None or not _own_line_ok(ctx=ctx, plan=plan, line=line) or (to_tram and not was_tram):
+    if geo is None or not _own_line_ok(ctx=ctx, plan=plan, line=line):
         return None
     elif isinstance(geo, LiftGeometry):
         return _system(ctx=ctx, ends=ends, runs=sys.runs, geo=geo), line
@@ -3406,7 +3407,6 @@ def _add_transport(*, ctx: Ctx, plan: _Plan) -> None:
         low=np.concatenate((e.low, extra.low)),
         high=np.concatenate((e.high, extra.high)),
         liftable=np.concatenate((e.liftable, extra.liftable)),
-        preferred=np.concatenate((e.preferred, extra.preferred)),
         rarity=np.concatenate((e.rarity, extra.rarity)),
     )
     plan.visible = np.concatenate((plan.visible, np.zeros(extra.low.size, dtype=np.bool_)))

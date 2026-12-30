@@ -17,6 +17,7 @@ import {
   areasToFetch,
   bboxOf,
   contains,
+  cornersOf,
   deletedObjects,
   READS_BUILT,
   findObject,
@@ -24,6 +25,7 @@ import {
   isEmptyDesign,
   isUndoable,
   lineBoxes,
+  liftTypeName,
   offeredProposals,
   pad,
   queuedType,
@@ -36,7 +38,7 @@ import { READ_ONLY_METHODS } from "./protocol.mjs";
 import { ROUTE_CRITERIA, isLiftType } from "./planner.mjs";
 import { createMap } from "./map.mjs";
 import { createOverlay, createSceneLandscape } from "./layers.mjs";
-import { createSidebar } from "./ui/sidebar.mjs";
+import { createSidebar, showStarting } from "./ui/sidebar.mjs";
 import { defined, itemAt, present, unreachable } from "./strict.mjs";
 import { liftMode } from "./modes/lift.mjs";
 import { nodesMode } from "./modes/nodes.mjs";
@@ -1078,7 +1080,7 @@ const loadDesign = async (text) => {
       void nameInBackground();
       const boxes = [...areas.map((area) => bboxOf(area.bbox)), ...lineBoxes(summary.lines)];
       if (boxes.length > 0) {
-        present(app.view, "the map").flyTo(union(boxes));
+        present(app.view, "the map").flyTo(cornersOf(union(boxes)));
       } else if (boxes.length === 0) {
         // The other case leaves everything as it is.
       } else {
@@ -1193,6 +1195,22 @@ const forgetPersons = (id) => {
 };
 
 /**
+ * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, clearing the app, changing a built lift's type), while discarding proposals never asks; declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
+ * @param {string} question - the question
+ * @param {() => void} action - the action
+ */
+const whenConfirmed = (question, action) => {
+  const isDeclined = !confirm(question);
+  if (isDeclined) {
+    // Declining changes nothing.
+  } else if (!isDeclined) {
+    action();
+  } else {
+    throw new Error("unreachable: the user confirms or declines");
+  }
+};
+
+/**
  * Rebuild a lift as another type in the background: from the click it stands as its straight line between its stations at the new type's station height, with no pylons, until the planner has rebuilt it.
  * @param {import("./protocol.mjs").Lift} lift - the lift
  * @param {LiftType} type - its new type
@@ -1205,14 +1223,17 @@ const retype = (lift, type) => {
 };
 
 /**
- * A lift type button: it changes the type of the selected lift of another type, else toggles the lift mode with that type.
+ * A lift type button: it changes the type of the selected lift of another type once the user confirms, else toggles the lift mode with that type, unasked.
  * @param {LiftType} type - the button's lift type
  */
 const pressLiftButton = (type) => {
   const found = selectedObject();
   const { building } = app;
   if (found !== null && found.kind === "lift" && queuedType(found.obj, building) !== type) {
-    retype(found.obj, type);
+    const from = liftTypeName(queuedType(found.obj, building));
+    whenConfirmed(`Change the lift type of ${found.obj.name} from ${from} to ${liftTypeName(type)}?`, () => {
+      retype(found.obj, type);
+    });
   } else if (found === null || found.kind !== "lift" || queuedType(found.obj, building) === type) {
     run(() => {
       const isActive = app.mode === "lift" && app.liftType === type;
@@ -1228,22 +1249,6 @@ const pressLiftButton = (type) => {
     });
   } else {
     throw new Error("unreachable: the selection is a lift of another type or not");
-  }
-};
-
-/**
- * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, clearing the app), while discarding proposals never asks; declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
- * @param {string} question - the question
- * @param {() => void} action - the action
- */
-const whenConfirmed = (question, action) => {
-  const isDeclined = !confirm(question);
-  if (isDeclined) {
-    // Declining changes nothing.
-  } else if (!isDeclined) {
-    action();
-  } else {
-    throw new Error("unreachable: the user confirms or declines");
   }
 };
 
@@ -1305,7 +1310,7 @@ function createActions() {
       run(async () => {
         leaveSki();
         await onCard(loadCard, LOAD_STAGES, async () => loadAreas(row));
-        present(app.view, "the map").flyTo(bboxOf(row[5]));
+        present(app.view, "the map").flyTo(cornersOf(bboxOf(row[5])));
       });
     },
     loadProject: (file) => {
@@ -1355,7 +1360,7 @@ function createActions() {
     centre: (lines) => {
       run(() => {
         leaveSki();
-        present(app.view, "the map").flyTo(union(lineBoxes(lines)));
+        present(app.view, "the map").flyTo(lines.flat());
       });
     },
     close: () => {
@@ -1620,6 +1625,7 @@ const pinVersion = async () => {
  */
 const boot = async () => {
   requireOwnPage();
+  showStarting();
   loadCard.start(BOOT_STAGES);
   const [{ pinned, version }, view] = await Promise.all([
     pinVersion(),

@@ -24,6 +24,7 @@ import {
   laneOf,
   headingOf,
   housingFit,
+  isHoodedType,
   lipMesh,
   moved,
   offersNear,
@@ -112,7 +113,7 @@ import {
   rgbOf,
   ribbonWidth,
 } from "./state.mjs";
-import { COLOUR_HEX, LIFT_EMOJI, lookup } from "./planner.mjs";
+import { COLOUR_HEX, ELEVATION_EMOJI, LIFT_EMOJI, lookup } from "./planner.mjs";
 import { TREE_LOOK, cannonsOf, clearingsOf, offOtherBelts } from "./landscape.mjs";
 import { EMPTY, MAP_LAYER_IDS, geojsonSource } from "./map.mjs";
 import { defined, itemAt, memo, present, unreachable } from "./strict.mjs";
@@ -739,13 +740,13 @@ function headParts({ pylons, id, keyOf, meshOf }) {
 }
 
 /**
- * Whether a round tower wears its red pad round its foot: by its type's look, every one, as a surface lift's groomed track is skied like a slope, or each one standing on a piste.
+ * Whether a round tower wears its red pad round its foot: by the look it is drawn with, every one, as a surface lift's groomed track is skied like a slope, or each one standing on a piste.
  * @param {Pylon} p - the tower
  * @param {readonly import("./ski.mjs").Ribbon[]} ribbons - the pistes
  * @returns {boolean} whether it wears one
  */
 const isPadded = (p, ribbons) => {
-  const { pads } = lookOf(p.type);
+  const { pads } = lookOf(p.drawnAs);
   switch (pads) {
     case "every": {
       return true;
@@ -773,7 +774,7 @@ function columnTowerParts(pylons, ribbons) {
       // Each column stretches from its plinth's top up into its head's crossarm, below the rope or above it.
       placed: pylons.map((p) => {
         const tall = p.height - towerHeadOf(p.hold, p.gauge).drop;
-        const share = lookOf(p.type).columnShare;
+        const share = lookOf(p.drawnAs).columnShare;
         return { ...standingAt(p.foot, p.heading), scale: [share, share, tall], middle: tall / 2 };
       }),
       casts: true,
@@ -789,7 +790,7 @@ function columnTowerParts(pylons, ribbons) {
     {
       id: "ski-tower-plinths",
       mesh: PLINTH_MESH,
-      placed: pylons.filter((p) => lookOf(p.type).plinth > 0).map((p) => standingAt(p.foot, p.heading)),
+      placed: pylons.filter((p) => lookOf(p.drawnAs).plinth > 0).map((p) => standingAt(p.foot, p.heading)),
       casts: false,
     },
     {
@@ -798,7 +799,7 @@ function columnTowerParts(pylons, ribbons) {
       placed: pylons
         .filter((p) => isPadded(p, ribbons))
         .map((p) => {
-          const { plinth, columnShare: share } = lookOf(p.type);
+          const { plinth, columnShare: share } = lookOf(p.drawnAs);
           return { ...standingAt([p.foot[0], p.foot[1], p.foot[2] - plinth], p.heading), scale: [share, share, 1] };
         }),
       casts: false,
@@ -873,20 +874,20 @@ function towerParts(map, pylons, ribbons) {
   });
   return [
     ...columnTowerParts(
-      drawn.filter((p) => lookOf(p.type).tower === "column"),
+      drawn.filter((p) => lookOf(p.drawnAs).tower === "column"),
       ribbons,
     ),
-    ...latticeTowerParts(drawn.filter((p) => lookOf(p.type).tower === "lattice")),
+    ...latticeTowerParts(drawn.filter((p) => lookOf(p.drawnAs).tower === "lattice")),
   ];
 }
 
 /**
- * The stations of a kind.
+ * The stations of some kinds.
  * @param {readonly Station[]} stations - the stations
- * @param {import("./meshes.mjs").LiftLook["station"]} kind - the kind
- * @returns {Station[]} those of the kind
+ * @param {ReadonlyArray<import("./meshes.mjs").LiftLook["station"]>} kinds - the kinds
+ * @returns {Station[]} those of the kinds
  */
-const stationsOfKind = (stations, kind) => stations.filter((station) => lookOf(station.type).station === kind);
+const stationsOfKinds = (stations, kinds) => stations.filter((station) => kinds.includes(lookOf(station.type).station));
 
 // CHOICE rendering: a bull wheel's column is this share of a tower's column across, so it never fills the view of a guest boarding beside it.
 const WHEEL_COLUMN_SHARE = 0.4;
@@ -900,7 +901,7 @@ const WHEEL_COLUMN_SHARE = 0.4;
 const bullWheelsAt = (stations, clock) => ({
   id: "ski-bull-wheels",
   mesh: BULL_WHEEL_MESH,
-  placed: stationsOfKind(stations, "wheel").map((s) => ({
+  placed: stationsOfKinds(stations, ["wheel"]).map((s) => ({
     ...standingAt([s.at[0], s.at[1], s.rope], wheelHeadingAt(s, { rim: s.gauge / 2, clock })),
     scale: /** @type {[number, number, number]} */ ([stationScale(s), stationScale(s), 1]),
   })),
@@ -914,7 +915,7 @@ const bullWheelsAt = (stations, clock) => ({
  * @returns {Part[]} the parts
  */
 function wheelParts(map, stations) {
-  const wheels = stationsOfKind(stations, "wheel");
+  const wheels = stationsOfKinds(stations, ["wheel"]);
   return [
     {
       id: "ski-wheel-columns",
@@ -1005,10 +1006,7 @@ function fallTo(guest, { map, dt, glide, onLanded }) {
  * @param {{lift: SkiLift, departed: boolean}} ride - its lift and whether its carrier has left
  * @returns {boolean} true while it stands on the snow
  */
-const isOnFoot = ({ lift, departed }) => {
-  const look = lookOf(lift.type);
-  return look.towed || (!departed && look.station === "housing");
-};
+const isOnFoot = ({ lift, departed }) => lookOf(lift.type).towed || (!departed && isHoodedType(lift.type));
 
 /**
  * The key of what a numbered button offers, which the buttons are rebuilt by when it changes: a lift's ride or a tunnel from one of its portals.
@@ -1075,21 +1073,22 @@ const byPlan = (stations) =>
   );
 
 /**
- * The raised hoods of the detachable lifts over the terrain as drawn, each on its concrete pillar from the snow, with a plinth inside it reaching into the ground, and its round pillar at the exit side on its plinth.
+ * The raised hoods of the detachable lifts over the terrain as drawn, each at its scale on its concrete pillar from the snow, with a plinth inside it reaching into the ground, and its round pillar at the exit side on its plinth.
  * @param {MapLibreMap} map - the map
  * @param {readonly Station[]} stations - the stations
  * @returns {Part[]} the parts
  */
 function housingParts(map, stations) {
-  return byPlan(stationsOfKind(stations, "housing")).flatMap(({ key, plan, stations: group }) => {
+  return byPlan(stationsOfKinds(stations, ["housing", "hall_hood"])).flatMap(({ key, stations: group }) => {
     const fits = group.map((station) => ({
       station,
       ...housingFit(station, (at) => snowAt(map, at)),
     }));
+    const { station: first, scale } = itemAt(fits, 0);
     return [
       {
         id: `ski-hoods-${key}`,
-        mesh: hoodOf(plan),
+        mesh: hoodOf(present(first.hood, "a hooded station's hood"), scale),
         placed: fits.map(({ station, floor }) => standingAt([station.at[0], station.at[1], floor], station.heading)),
         casts: true,
       },
@@ -1098,7 +1097,7 @@ function housingParts(map, stations) {
         mesh: HOOD_PILLAR_MESH,
         placed: fits.map(({ station, pillar }) => ({
           ...standingAt(pillar.at, station.heading),
-          scale: [1, 1, pillar.length],
+          scale: [scale, scale, pillar.length],
           middle: pillar.length / 2,
         })),
         casts: true,
@@ -1108,7 +1107,7 @@ function housingParts(map, stations) {
         mesh: COLUMN_MESH,
         placed: fits.map(({ station, column }) => ({
           ...standingAt(column.at, station.heading),
-          scale: [HOOD.column, HOOD.column, column.length],
+          scale: [scale * HOOD.column, scale * HOOD.column, column.length],
           middle: column.length / 2,
         })),
         casts: true,
@@ -1117,10 +1116,12 @@ function housingParts(map, stations) {
       {
         id: `ski-hood-plinths-${key}`,
         mesh: PLINTH_MESH,
-        placed: fits.flatMap(({ station, pillar, column }) => [
-          standingAt(column.at, station.heading),
-          standingAt([pillar.at[0], pillar.at[1], pillar.at[2] + pillar.length / 2], station.heading),
-        ]),
+        placed: fits.flatMap(({ station, pillar, column }) =>
+          [column.at, [pillar.at[0], pillar.at[1], pillar.at[2] + pillar.length / 2]].map((at) => ({
+            ...standingAt(/** @type {LonLatZ} */ (at), station.heading),
+            scale: /** @type {[number, number, number]} */ ([scale, scale, 1]),
+          })),
+        ),
         casts: false,
       },
     ];
@@ -1158,13 +1159,13 @@ const saddleBuildOf = (station) => `${String(station.gauge)}|${String(station.ro
 const placedOf = (fitted) => fitted.map((f) => standingAt(f.at, f.heading));
 
 /**
- * The open halls of the aerial trams on the terrain as drawn: each standing at the highest snow under its plan, the snow its floor, its back wall and its columns on concrete reaching down into the ground, and its track ropes running on straight from the line at the rope's height until they rest on their saddles, standing at each station's own rope, and down to their anchors; and the halls' glass, drawn last.
+ * The open halls of the aerial trams and the 3S lifts on the terrain as drawn: each standing at the highest snow under its plan, the snow its floor, its back wall and its columns on concrete reaching down into the ground, and a tram's track ropes running on straight from the line at the rope's height until they rest on their saddles, standing at each station's own rope, and down to their anchors, while a 3S lift's run into its hood; and the halls' glass, drawn last.
  * @param {MapLibreMap} map - the map
  * @param {readonly Station[]} stations - the stations
  * @returns {{opaque: Part[], glass: Part[]}} the parts
  */
 function hallParts(map, stations) {
-  const groups = byPlan(stationsOfKind(stations, "hall")).map(({ key, plan, stations: group }) => ({
+  const groups = byPlan(stationsOfKinds(stations, ["hall", "hall_hood"])).map(({ key, plan, stations: group }) => ({
     key,
     plan,
     group,
@@ -1181,7 +1182,7 @@ function hallParts(map, stations) {
         { id: `ski-hall-footings-${key}`, mesh: meshes.footing, placed: placedOf(fitted), casts: false },
       ]),
       ...groups.flatMap(({ key, plan, group }) =>
-        [...new Set(group.map((station) => saddleBuildOf(station)))].map((build) => {
+        [...new Set(stationsOfKinds(group, ["hall"]).map((station) => saddleBuildOf(station)))].map((build) => {
           const built = group.filter((station) => saddleBuildOf(station) === build);
           const { gauge, ropeSlope } = itemAt(built, 0);
           return {
@@ -1224,7 +1225,7 @@ function placedRoom(station, { mesh, base, scale, low }) {
 }
 
 /**
- * The room of a station, which the cameras keep out of and never look through at their subject: its housing as it stands on the terrain as drawn with the space under it down to the snow, where its legs stand and its carriers swing round, its bull wheel, or its hall down to its footing.
+ * The room of a station, which the cameras keep out of and never look through at their subject: its housing as it stands on the terrain as drawn with the space under it down to the snow, where its legs stand and its carriers swing round, its bull wheel, or its hall down to its footing, a 3S lift's hall over its hood too.
  * @param {MapLibreMap} map - the map
  * @param {Station} station - the station
  * @returns {import("./ski.mjs").Room} the room
@@ -1234,15 +1235,17 @@ function roomOf(map, station) {
   const { floor, lowest } = planSnow(map, station);
   switch (kind) {
     case "housing": {
-      const base = housingFit(station, (at) => snowAt(map, at)).floor;
-      return placedRoom(station, { mesh: hoodOf(station.plan), base, scale: 1, low: lowest });
+      const { floor: base, scale } = housingFit(station, (at) => snowAt(map, at));
+      const mesh = hoodOf(present(station.hood, "a hooded station's hood"), scale);
+      return placedRoom(station, { mesh, base, scale: 1, low: lowest });
     }
     case "wheel": {
       // A bull wheel's thin column hides nothing, so its room is the wheel's own.
       const low = station.rope + meshRoom(BULL_WHEEL_MESH).box.z[0];
       return placedRoom(station, { mesh: BULL_WHEEL_MESH, base: station.rope, scale: stationScale(station), low });
     }
-    case "hall": {
+    case "hall":
+    case "hall_hood": {
       return placedRoom(station, { mesh: hallOf(station.plan).hall, base: floor, scale: 1, low: lowest });
     }
     default: {
@@ -2281,7 +2284,8 @@ function stationNameOf(map, station) {
       case "housing": {
         return housingFit(station, (at) => snowAt(map, at)).floor;
       }
-      case "hall": {
+      case "hall":
+      case "hall_hood": {
         return planSnow(map, station).floor;
       }
       case "wheel": {
@@ -3550,7 +3554,7 @@ export const createSkier = (
       readout.textContent = "";
     } else if (where !== null) {
       sim.shownSpeed = speedOf(where);
-      readout.textContent = `⏲️ ${String(Math.round(sim.shownSpeed * KMH_PER_M_S))} km/h · 🏔️ ${String(Math.round(where.at[2]))} m`;
+      readout.textContent = `⏲️ ${String(Math.round(sim.shownSpeed * KMH_PER_M_S))} km/h · ${ELEVATION_EMOJI} ${String(Math.round(where.at[2]))} m`;
     } else {
       throw unreachable(where);
     }

@@ -20,7 +20,8 @@ import {
   liftDirection,
   liftTypeName,
   liftWarningSentence,
-  lineOf,
+  centreLines,
+  linesOf,
   nodeById,
   noteSentence,
   objectWarnings,
@@ -35,7 +36,7 @@ import {
 } from "../state.mjs";
 import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
-import { showFold, showOffer } from "./sidebar.mjs";
+import { centreButton, showFold, showOffer } from "./sidebar.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
@@ -158,7 +159,6 @@ const h = (tag, attrs, ...children) => {
  * @type {Readonly<Record<string, string>>}
  */
 const PANEL_HINTS = Object.freeze({
-  "🎯 Centre": "Frame this on the map",
   "✖️ Close": "Close this card",
   "✔️ Apply": "Apply the edited properties",
   "✏️ Edit": "Edit this object's properties",
@@ -259,21 +259,6 @@ const hint = (text) =>
   h("p", { class: "hint" }, ...text.split("**").map((part, position) => emphasised(part, position)));
 
 /**
- * The 🎯 Centre of a card, which flies the map to the lines of what the card shows, a slope's or lift's line or every slope and lift of the shown proposal, so they fill the free part of the screen.
- * @param {App} app - the app
- * @param {readonly (readonly LonLatZ[])[]} lines - the lines it frames
- * @returns {HTMLButtonElement} the button
- */
-const centreButton = (app, lines) =>
-  button(
-    "🎯 Centre",
-    () => {
-      app.actions.centre(lines);
-    },
-    greyedBecause(app.busy, null),
-  );
-
-/**
  * The head of the object panel.
  * @param {string} title - the title
  * @param {HTMLElement} badge - the kind badge
@@ -287,7 +272,7 @@ const header = (title, badge, app, found) =>
     { class: "panel-head" },
     h("h2", {}, title),
     badge,
-    centreButton(app, [lineOf(found)]),
+    centreButton(app, centreLines(present(app.state, "the state"), new Set([found.obj.id]))),
     button(
       "✖️ Close",
       () => {
@@ -1271,9 +1256,8 @@ const proposalButtons = (app, proposal, busy) =>
  */
 const proposalContent = (app, title, proposals, busy) => {
   const proposal = itemAt(proposals, app.proposal);
-  const lines = [...proposal.slopes.map((slope) => slope.coords), ...proposal.lifts.map((lift) => lift.cable)];
   return [
-    headWith(title, app, [centreButton(app, lines)]),
+    headWith(title, app, [centreButton(app, linesOf(proposal.slopes, proposal.lifts))]),
     browseRow(`Proposal ${app.proposal + 1} of ${proposals.length}`, app.actions.proposalBrowse, {
       busy,
       count: proposals.length,

@@ -203,8 +203,16 @@ section h2 {
   margin: 4px 0;
 }
 
-.core-picker {
+/* The picker of the shown resort with its 🎯 Centre beside it, as a card's head holds its title and its 🎯 Centre. */
+.core-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
   margin-bottom: 6px;
+}
+
+.core-picker {
+  flex: 1;
 }
 
 .core-picker summary {

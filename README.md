@@ -18,7 +18,7 @@ Load any number of real Alpine resorts onto a 3D terrain map and build on them: 
 
 - 🔍 **Load real resorts:** search a resort and choose it; its lifts, slopes and terrain load. Click an edge of the loaded terrain to load more.
 - ⛷️ **Sketch a slope:** click points along the line you want to ski and double-click the last; the planner routes a realistic run near your clicks.
-- 🎿 💺 🚡 🚠 **Place a lift:** choose a type and click its two stations.
+- 🎿 💺 🚡 🚟 🚠 **Place a lift:** choose a type and click its two stations.
 - 🤝 **Connect resorts** or 🪄 **extend one:** click a lasso around the terrain and browse the proposals one at a time with ◀ ▶, then ✅ Accept or 🗑️ Discard each; every proposed lift has its own slope back down.
 - 🔗 **Edit everything:** drag nodes, merge and cut them, and set names, difficulties, capacities, a chair's seats, a surface lift's persons per bar and whether a lift rides down with ✏️ Edit.
 - 🧭 **Plan routes** between two nodes by the hardest difficulty you want to ski, and ↩️ undo any step.

@@ -2,7 +2,7 @@
 Low-poly meshes of the ski simulator, built in code: the skier, the carriers, the towers, the stations, the signposts and the shadows.
 Positions are metres with x to the right, y forward (the direction of travel) and z up; each vertex carries its colour, which a layer's colour multiplies.
 */
-import { CHANNEL_MAX, RAD_PER_DEG, rgbOf } from "./state.mjs";
+import { CHANNEL_MAX, RAD_PER_DEG, XYZ, rgbOf } from "./state.mjs";
 import { LIFT_TYPES, lookup } from "./planner.mjs";
 import { itemAt, memo, unreachable } from "./strict.mjs";
 
@@ -67,8 +67,6 @@ import { itemAt, memo, unreachable } from "./strict.mjs";
  * @typedef {{point: number[], normal: ReadonlyArray<number>, rgb: number[]}} Corner
  */
 
-// Three values per vertex: x, y and z, or red, green and blue; two per texture coordinate.
-const XYZ = 3;
 const UV = 2;
 // The unit vectors east and straight up.
 const EAST = Object.freeze([1, 0, 0]);
@@ -469,6 +467,26 @@ const parts = (groups) => {
 };
 
 /**
+ * A convex polygon's triangles fanned from its first point: that point with each pair of neighbouring points after it.
+ * @template T
+ * @param {readonly T[]} points - the polygon's points, at least three
+ * @returns {T[][]} the triangles, three corners each
+ */
+export const fanTriangles = (points) =>
+  points.slice(1, -1).map((point, k) => [itemAt(points, 0), point, itemAt(points, k + 2)]);
+
+/**
+ * The mesh of coloured triangle corners, three per triangle, as deck's mesh layer takes it.
+ * @param {ReadonlyArray<{point: ReadonlyArray<number>, normal: ReadonlyArray<number>, rgb: ReadonlyArray<number>}>} corners - the corners
+ * @returns {Mesh} the mesh
+ */
+export const cornersMesh = (corners) => ({
+  positions: { value: new Float32Array(corners.flatMap(({ point }) => point)), size: XYZ },
+  normals: { value: new Float32Array(corners.flatMap(({ normal }) => normal)), size: XYZ },
+  colors: { value: new Float32Array(corners.flatMap(({ rgb }) => rgb)), size: XYZ },
+});
+
+/**
  * The mesh of some parts.
  * @param {Partial<Parts>} some - the parts
  * @returns {Mesh} the mesh
@@ -756,6 +774,7 @@ const COLOUR = Object.freeze({
   chair: "#2f5fa8",
   grip: "#2a2f35",
   cabin: "#f2c500",
+  threeS: "#ef7b10",
   glass: "#2a3644",
   glassTop: "#9db3c9",
   tram: "#c8102e",
@@ -1499,28 +1518,63 @@ const cabinParts = (outline, { foot, footIn, body, glassTop, eave, eaveIn, roof,
   ],
 });
 
-// The gondola cabins built so far by how far below the rope they hang.
-/** @type {Map<number, Mesh>} */
-const CABINS = new Map();
+// CHOICE rendering, owner request: a 3S lift is a gondola grown for its thirty persons, between a gondola and an aerial tram: its cabin with its hanger and grip, and the hood of its stations, are a gondola's scaled up this many times, its cabin in its own colour.
+export const THREE_S_SCALE = 1.45;
+// The cabins drawn as a gondola's: each kind's scale of the gondola's cabin and its body's colour.
+const CABIN_KINDS = Object.freeze({
+  gondola: { scale: 1, colour: COLOUR.cabin },
+  three_s: { scale: THREE_S_SCALE, colour: COLOUR.threeS },
+});
 
 /**
- * A gondola cabin's body and its hanger post up to its grip on the rope a height above its floor.
+ * A mesh scaled about its origin, its normals kept.
+ * @param {Mesh} mesh - the mesh
+ * @param {number} scale - its scale
+ * @returns {Mesh} the scaled mesh
+ */
+const scaledMesh = (mesh, scale) =>
+  movedMesh(mesh, { point: (v) => v.map((value) => value * scale), normal: (n) => n });
+
+// The cabins built so far by their kind and how far below the rope they hang, and each kind's glass band.
+/** @type {Map<string, Mesh>} */
+const CABINS = new Map();
+/** @type {Map<string, Mesh>} */
+const CABIN_GLASSES = new Map();
+
+/**
+ * A cabin's body and its hanger post up to its grip on the rope a height above its floor: a gondola's, scaled to its kind.
+ * @param {keyof typeof CABIN_KINDS} kind - its kind
  * @param {number} hang - how far below the rope it hangs, m
  * @returns {Mesh} the cabin
  */
-const cabinOf = (hang) =>
-  memo(CABINS, hang, () =>
-    meshOf(
-      parts([
-        cabinParts(GONDOLA_OUTLINE, GONDOLA_M, COLOUR.cabin),
-        hangerParts({ y: 0, z: GONDOLA_M.roof, rope: hang, r: GONDOLA_M.hanger }),
-      ]),
+export const cabinOf = (kind, hang) =>
+  memo(CABINS, `${kind}|${String(hang)}`, () => {
+    const { scale, colour } = lookup(CABIN_KINDS, kind, "cabin kind");
+    return scaledMesh(
+      meshOf(
+        parts([
+          cabinParts(GONDOLA_OUTLINE, GONDOLA_M, colour),
+          hangerParts({ y: 0, z: GONDOLA_M.roof, rope: hang / scale, r: GONDOLA_M.hanger }),
+        ]),
+      ),
+      scale,
+    );
+  });
+
+/**
+ * A cabin's tinted glass band, darker below and paler towards its top like a reflection of the sky: a gondola's, scaled to its kind.
+ * @param {keyof typeof CABIN_KINDS} kind - its kind
+ * @returns {Mesh} the glass
+ */
+export const cabinGlassOf = (kind) =>
+  memo(CABIN_GLASSES, kind, () =>
+    scaledMesh(
+      meshOf({
+        lofts: [wall(GONDOLA_OUTLINE, [GONDOLA_M.body, GONDOLA_M.glassTop], [COLOUR.glass, COLOUR.glassTop])],
+      }),
+      lookup(CABIN_KINDS, kind, "cabin kind").scale,
     ),
   );
-// A gondola cabin's tinted glass band, darker below and paler towards its top like a reflection of the sky.
-const CABIN_GLASS_MESH = meshOf({
-  lofts: [wall(GONDOLA_OUTLINE, [GONDOLA_M.body, GONDOLA_M.glassTop], [COLOUR.glass, COLOUR.glassTop])],
-});
 
 // CHOICE rendering: an aerial tram's cabin 4.4 m tall: a red body with rounded corners, a white stripe at its waist under one tall band of tinted glass round it up to near its roof, so the guests inside stand in view, and a pale deck on its flat roof, the guest standing this far above its floor, from its own bottom, m.
 const TRAM_M = Object.freeze({
@@ -1605,30 +1659,37 @@ const tramHangerParts = (hang) => {
     limbs: [...[-1, 1].map((side) => rod(at(side, 0), at(side, 1), look)), rod(at(-1, brace), at(1, brace), look)],
   };
 };
-// A tram cabin's carriage from its joint on the track rope: the dark beam the rope runs through and its wheels either side of the rope, which its layer turns along the rope's slope there, so it follows the rope as a gondola's grip does while the cabin hangs plumb below.
-const TRAM_CARRIAGE_MESH = meshOf({
-  boxes: [
-    centredBox(
-      { x: TRAM_HANGER_M.wide / 2, y: TRAM_HANGER_M.length / 2, z0: -TRAM_HANGER_M.deep, z1: TRAM_HANGER_M.above },
-      COLOUR.carriage,
+/**
+ * A cabin's carriage from its joint on the track rope: the dark beam the rope runs through and its wheels either side of the rope, the beam as long as the tram's per wheel, which its layer turns along the rope's slope there, so it follows the rope as a gondola's grip does while the cabin hangs plumb below.
+ * @param {number} wheels - its wheels either side of the rope
+ * @returns {Mesh} the carriage
+ */
+const carriageOf = (wheels) => {
+  const length = (wheels * TRAM_HANGER_M.length) / TRAM_HANGER_M.wheels;
+  return meshOf({
+    boxes: [
+      centredBox(
+        { x: TRAM_HANGER_M.wide / 2, y: length / 2, z0: -TRAM_HANGER_M.deep, z1: TRAM_HANGER_M.above },
+        COLOUR.carriage,
+      ),
+    ],
+    prisms: Array.from({ length: wheels }, (_unused, k) => -length / 2 + ((k + HALF) * length) / wheels).flatMap((y) =>
+      [-1, 1].map((side) =>
+        wheel({
+          x: side * (TRAM_HANGER_M.wide + TRAM_HANGER_M.wheelThick) * HALF,
+          y,
+          z: 0,
+          r: TRAM_HANGER_M.wheelR,
+          thick: TRAM_HANGER_M.wheelThick,
+          colour: COLOUR.sheave,
+        }),
+      ),
     ),
-  ],
-  prisms: Array.from(
-    { length: TRAM_HANGER_M.wheels },
-    (_unused, k) => -TRAM_HANGER_M.length / 2 + ((k + HALF) * TRAM_HANGER_M.length) / TRAM_HANGER_M.wheels,
-  ).flatMap((y) =>
-    [-1, 1].map((side) =>
-      wheel({
-        x: side * (TRAM_HANGER_M.wide + TRAM_HANGER_M.wheelThick) * HALF,
-        y,
-        z: 0,
-        r: TRAM_HANGER_M.wheelR,
-        thick: TRAM_HANGER_M.wheelThick,
-        colour: COLOUR.sheave,
-      }),
-    ),
-  ),
-});
+  });
+};
+// CHOICE rendering, owner request: a tram's carriage runs on its four wheels either side of the rope, a 3S lift's, between a gondola's grip and a tram's carriage, on two.
+const TRAM_CARRIAGE_MESH = carriageOf(TRAM_HANGER_M.wheels);
+const THREE_S_CARRIAGE_MESH = carriageOf(2);
 // The tram cabins built so far by their hang, as each lift's cabins are first drawn.
 /** @type {Map<number, {body: Mesh, glass: Mesh}>} */
 const TRAM_CABINS = new Map();
@@ -1996,7 +2057,7 @@ export const TERMINAL_GAUGE_M = 5;
  * @typedef {import("./protocol.mjs").StationPlan} StationPlan
  */
 
-// CHOICE rendering: the one raised hood of every chairlift and gondola station, after the Leitner hood on its single column: owner rule, a rounded rectangle over the planner's plan, as wide along its whole length as the plan, never narrowing in plan and never wider than the station's platform, its corners rounded by this share of the smaller of its half width and half length in this many sides; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it, fixed to the rope, so the rope enters it at its end and runs inside its body to the line's end and the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, where the planner's carriers start to change speed.
+// CHOICE rendering: the one raised hood of every chairlift and gondola station, and scaled up of every 3S station, after the Leitner hood on its single column: owner rule, a rounded rectangle over the planner's plan, as wide along its whole length as the plan, never narrowing in plan and never wider than the station's platform, its corners rounded by this share of the smaller of its half width and half length in this many sides; from its underside up a pale shell rounded in by this much, one coloured stripe from this height to this one, a dark window band near its top from this height to this one, and a roof rounded in by this much at this height; its underside lies this far below the rope's level run through it, fixed to the rope, so the rope enters it at its end and runs inside its body to the line's end and the carriers swing round under it at boarding height, m. Owner rule: it rests on a rectangular concrete pillar under its body, this far ahead of the line's end and this wide across and along, and on one round pillar at its exit side, this share of a tower's column across, where the planner's carriers start to change speed, on a concrete plinth whose level top stands this far above the snow, m.
 export const HOOD = Object.freeze({
   round: 0.9,
   sides: 6,
@@ -2010,6 +2071,7 @@ export const HOOD = Object.freeze({
   belowRope: 0.8,
   column: 0.7,
   pillar: Object.freeze({ ahead: 2.5, across: 0.7, along: 1.1 }),
+  plinth: 0.5,
 });
 // The hood's concrete pillar, its foot at the snow, which its layer stretches up to the hood's underside.
 export const HOOD_PILLAR_MESH = meshOf({
@@ -2038,21 +2100,27 @@ const hoodOutline = (plan) =>
     (plan.front - plan.back) / 2,
   );
 
-// The hoods built so far by their plans.
+// The hoods built so far by their plans and scales.
 /** @type {Map<string, Mesh>} */
 const HOODS = new Map();
 
 /**
- * The raised hood over a station's plan, its origin at the line's end on its underside.
- * @param {StationPlan} plan - the planner's plan
+ * The raised hood over its plan, its origin at the line's end on its underside: the one hood scaled up to its plan, its heights and insets as much, a 3S lift's larger than a chairlift's or a gondola's.
+ * @param {StationPlan} plan - the planner's plan of the hood
+ * @param {number} scale - its scale of the one hood
  * @returns {Mesh} the hood
  */
-export const hoodOf = (plan) =>
-  memo(HOODS, `${String(plan.back)}|${String(plan.front)}|${String(plan.half)}`, () => {
-    const outline = hoodOutline(plan);
+export const hoodOf = (plan, scale) =>
+  memo(HOODS, `${String(plan.back)}|${String(plan.front)}|${String(plan.half)}|${String(scale)}`, () => {
+    const outline = hoodOutline({
+      ...plan,
+      back: plan.back / scale,
+      front: plan.front / scale,
+      half: plan.half / scale,
+    });
     const band = (/** @type {[number, number]} */ heights, /** @type {string} */ colour) =>
       wall(outline, heights, [colour, colour]);
-    return meshOf({
+    const hood = meshOf({
       lofts: [
         [
           { outline: grown(outline, -HOOD.footIn), z: 0, tilt: EDGE_TILT.down, colour: COLOUR.shell },
@@ -2072,7 +2140,31 @@ export const hoodOf = (plan) =>
         { outline: grown(outline, -HOOD.roofIn), z: HOOD.tall, facing: "up", colour: COLOUR.shell },
       ],
     });
+    return scaledMesh(hood, scale);
   });
+
+/**
+ * The scale a station kind's hood is drawn at: the one hood of a chairlift and a gondola, a 3S lift's in its hall scaled up as its cabin.
+ * @param {LiftLook["station"]} kind - a station kind with a hood
+ * @returns {number} the scale
+ */
+export const hoodScale = (kind) => {
+  switch (kind) {
+    case "housing": {
+      return 1;
+    }
+    case "hall_hood": {
+      return THREE_S_SCALE;
+    }
+    case "wheel":
+    case "hall": {
+      throw new Error(`unreachable: a ${kind} station has no hood`);
+    }
+    default: {
+      throw unreachable(kind);
+    }
+  }
+};
 // CHOICE rendering: a surface lift's bull wheel lies open at rope height on its column, as wide as the gauge: a dark rim ring this wide and tall, and a pale hub this wide on eight pale spokes this thick, m; it always lies level (owner rule), whatever its line's slope.
 const BULL_M = Object.freeze({
   rim: 0.25,
@@ -2486,8 +2578,8 @@ export const texturedOf = (triangles) => {
  * @returns {UvCorner[][]} the triangles
  */
 const fan = (points, { normal, uv }) =>
-  points.slice(1, -1).map((point, k) =>
-    [itemAt(points, 0), point, itemAt(points, k + 2)].map((corner) => ({
+  fanTriangles(points).map((triangle) =>
+    triangle.map((corner) => ({
       point: [...corner],
       normal,
       uv: uv(corner),
@@ -2580,7 +2672,7 @@ export const signpostMesh = (places, length) => {
  */
 
 /**
- * The faces a station's name is written on: both sides of a hood, or both sides and the back of a hall; none on a bull wheel.
+ * The faces a station's name is written on: both sides of a hood, or both sides and the back of a hall, a 3S lift's hall over its hood too; none on a bull wheel.
  * @param {LiftLook["station"]} kind - the station's kind
  * @param {StationPlan} plan - its plan
  * @returns {NameFace[]} the faces
@@ -2609,7 +2701,8 @@ export const nameFacesOf = (kind, plan) => {
         wall: COLOUR.shell,
       });
     }
-    case "hall": {
+    case "hall":
+    case "hall_hood": {
       // Regression: the hall's band was 3.5 m tall, so its name stood in letters four times a hood's.
       const [z0, z1] = [
         STATION_NAME_M.hallMiddle - STATION_NAME_M.band / 2,
@@ -2650,10 +2743,7 @@ export const nameMesh = (faces) =>
         uv: [u * (width / Math.max(...faces.map((face) => face.width))), (k + v) / faces.length],
       });
       const [a, b, c, d] = [corner(0, 1), corner(1, 1), corner(1, 0), corner(0, 0)];
-      return [
-        [a, b, c],
-        [a, c, d],
-      ];
+      return fanTriangles([a, b, c, d]);
     }),
   );
 
@@ -2932,8 +3022,9 @@ export const CANNON_MESH = joinedMesh([meshOf(cannonStand()), tiltedDrum(cannonD
  * @property {{height: number, middle: number}} frame - the height of its carrier and of its middle, which the ride camera frames
  * @property {boolean} towed - whether its guest stands on the snow, towed by its carrier
  * @property {"worn" | "carried"} skis - whether its guest keeps its skis on or takes them off and holds them upright beside it in the station and the carrier
- * @property {"wheel" | "housing" | "hall"} station - its stations: an open bull wheel on a column, the closed housing of a detachable lift or a hall its cabin drives into
+ * @property {"wheel" | "housing" | "hall" | "hall_hood"} station - its stations: an open bull wheel on a column, the closed housing of a detachable lift, a hall its cabin drives into, or a 3S lift's housing scaled up under an open hall with a level roof
  * @property {"column" | "lattice"} tower - its towers: a round steel column under a T head, or a steel lattice tower under a girder
+ * @property {import("./planner.mjs").LiftType} exitAs - the lift type whose tower its exit towers beyond its stations are drawn as: its own, a 3S lift's a gondola's round column on its plinth
  * @property {number} columnShare - the share of the full column and of its red pad its round towers are drawn at, a surface lift's thinner than a chairlift's or a gondola's, whole on a type of lattice towers, which have neither
  * @property {"every" | "piste"} pads - which of its round towers wear the red pad round their foot: every one, as a surface lift's groomed track is skied like a slope, or each one on a piste
  * @property {number} plinth - how high its towers' concrete plinths stand above the snow under them, where their steel starts, none for a lift whose towers show none, m
@@ -2954,7 +3045,7 @@ const carrierLook = (carrier, floor, framed) => ({
   frame: meshHeight(framed),
 });
 
-// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's track ropes, m, and a surface lift's round towers half as thick as a chairlift's or a gondola's; owner rule: the fixed design height of its towers' plinths above the snow, none for a surface lift, whose column starts at the snow, m, and a surface lift's every tower padded.
+// CHOICE rendering: each lift type's carrier, stations, towers and rope diameter: a T-bar's and a gondola's haul rope, a chairlift's, and an aerial tram's and a 3S lift's track ropes, m, and a surface lift's round towers half as thick as a chairlift's or a gondola's; owner rule: the fixed design height of its towers' plinths above the snow, none for a surface lift, whose column starts at the snow, m, and a surface lift's every tower padded; a 3S lift's cabin a gondola's scaled up on a tram's carriage, under the tram's lattice towers and their plinths.
 /** @type {Readonly<Record<import("./planner.mjs").LiftType, LiftLook>>} */
 export const LIFT_LOOK = Object.freeze({
   surface_lift: {
@@ -2967,6 +3058,7 @@ export const LIFT_LOOK = Object.freeze({
     skis: "worn",
     station: "wheel",
     tower: "column",
+    exitAs: "surface_lift",
     columnShare: 0.5,
     pads: "every",
     plinth: 0,
@@ -2983,6 +3075,7 @@ export const LIFT_LOOK = Object.freeze({
     skis: "worn",
     station: "housing",
     tower: "column",
+    exitAs: "chairlift",
     columnShare: 1,
     pads: "piste",
     plinth: 2,
@@ -2990,16 +3083,38 @@ export const LIFT_LOOK = Object.freeze({
     ropeM: 0.045,
   },
   gondola: {
-    ...carrierLook((_persons, hang) => ({ body: cabinOf(hang), glass: CABIN_GLASS_MESH }), 0, cabinOf(HANG_M)),
+    ...carrierLook(
+      (_persons, hang) => ({ body: cabinOf("gondola", hang), glass: cabinGlassOf("gondola") }),
+      0,
+      cabinOf("gondola", HANG_M),
+    ),
     towed: false,
     skis: "carried",
     station: "housing",
     tower: "column",
+    exitAs: "gondola",
     columnShare: 1,
     pads: "piste",
     plinth: 2,
     carriage: null,
     ropeM: 0.04,
+  },
+  three_s: {
+    ...carrierLook(
+      (_persons, hang) => ({ body: cabinOf("three_s", hang), glass: cabinGlassOf("three_s") }),
+      0,
+      cabinOf("three_s", THREE_S_SCALE * HANG_M),
+    ),
+    towed: false,
+    skis: "carried",
+    station: "hall_hood",
+    tower: "lattice",
+    exitAs: "gondola",
+    columnShare: 1,
+    pads: "piste",
+    plinth: 5,
+    carriage: THREE_S_CARRIAGE_MESH,
+    ropeM: 0.05,
   },
   aerial_tram: {
     ...carrierLook((_persons, hang) => tramCabinOf(hang), TRAM_M.floor, TRAM_FRAMED),
@@ -3007,6 +3122,7 @@ export const LIFT_LOOK = Object.freeze({
     skis: "carried",
     station: "hall",
     tower: "lattice",
+    exitAs: "aerial_tram",
     columnShare: 1,
     pads: "piste",
     plinth: 5,
@@ -3089,7 +3205,7 @@ export const carrierHalf = (type, persons) => Math.max(...carrierMeshes(type, pe
 const WIDEST_CHAIR_SEATS = 8;
 
 /**
- * How far a lift type's widest carrier reaches across from its rope: for a chairlift and a gondola, which share one gauge, the wider of the widest chair and the cabin; for a surface lift the wider of its T-bar and its J-bar; for an aerial tram its one cabin.
+ * How far a lift type's widest carrier reaches across from its rope: for a chairlift and a gondola, which share one gauge, the wider of the widest chair and the cabin; for a surface lift the wider of its T-bar and its J-bar; for a 3S lift and an aerial tram its one cabin.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
  * @returns {number} metres
  */
@@ -3102,7 +3218,8 @@ const widestHalf = (type) => {
     case "wheel": {
       return Math.max(...HANGER_SIZES.map((persons) => carrierHalf(type, persons)));
     }
-    case "hall": {
+    case "hall":
+    case "hall_hood": {
       return carrierHalf(type, 1);
     }
     default: {
@@ -3111,15 +3228,16 @@ const widestHalf = (type) => {
   }
 };
 /**
- * How far the supports on a lift type's line reach across from it where its carriers pass them: its towers' and, for a chairlift and a gondola, the supports under its hood too, m.
+ * How far the supports on a lift type's line reach across from it where its carriers pass them: its towers' and, for a type with a hood, the supports under its hood too, m.
  * @param {import("./planner.mjs").LiftType} type - the lift's type
  * @returns {number} metres
  */
 const coreHalf = (type) => {
   const { station } = lookup(LIFT_LOOK, type, "lift type");
   switch (station) {
-    case "housing": {
-      return Math.max(towerHalf(type), HOOD_CORE_M);
+    case "housing":
+    case "hall_hood": {
+      return Math.max(towerHalf(type), hoodScale(station) * HOOD_CORE_M);
     }
     case "wheel":
     case "hall": {
@@ -3144,8 +3262,9 @@ const CLEAR_GAUGE_M = Object.freeze(
 export const towerGauge = (type, gauge) => Math.max(gauge, lookup(CLEAR_GAUGE_M, type, "lift type"));
 
 /**
- * How far from its line a hood's plan must reach to hold a lift's ropes and carriers: half the gauge out to each rope, the widest carrier of a chairlift or gondola, the 8-seat chair, outside it, and a carrier's clearance beyond, m.
+ * How far from its line a hood's plan must reach to hold a lift's ropes and carriers: half the gauge out to each rope, its type's widest carrier outside it, a chairlift's or gondola's the 8-seat chair, and a carrier's clearance beyond, m.
+ * @param {import("./planner.mjs").LiftType} type - the lift's type, one with a hood
  * @param {number} gauge - the lift's gauge, m
  * @returns {number} metres
  */
-export const housedHalf = (gauge) => gauge / 2 + widestHalf("chairlift") + COLUMN_M.clear;
+export const housedHalf = (type, gauge) => gauge / 2 + widestHalf(type) + COLUMN_M.clear;

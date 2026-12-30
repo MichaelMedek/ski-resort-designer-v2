@@ -35,9 +35,9 @@ The progress bar follows real progress and only moves forward; a failed download
 | **Map (centre)** | The 3D terrain with slopes, lifts, nodes and proposals |
 | **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen, and in the 3D view of 🏂 Ski at the top under the menu |
 
-While the design is empty, a welcome card names the first steps.
+While the design is empty, a welcome card names the first steps, the last that 🏂 Ski starts from any node of a loaded resort.
 Drag pans the map, right-drag rotates and tilts it, the wheel zooms, and a click selects an object.
-A button is greyed out exactly while it cannot act, such as ↩️ Undo with nothing to undo or 🤝 Connect with one resort loaded, and comes back the moment it can.
+A button is greyed out exactly while it cannot act, such as ↩️ Undo with nothing to undo or 🤝 Connect with one resort loaded, and comes back the moment it can; while the app starts, the search and every button but the menu's fold are greyed out, saying so.
 Hovering a button with a mouse shows in a few words what it does, and while it is greyed out why, such as "Nothing to undo" or "Waiting for the planner"; a touch screen never pops these hints up.
 
 | Element | Appearance | Meaning |
@@ -57,7 +57,8 @@ Hovering a button with a mouse shows in a few words what it does, and while it i
 
 Type a resort name into 🔍 and choose a match with a click, or press **Enter** for the highlighted one; the search lists every named ski area in the Alps with an operating lift or a confirmed downhill piste.
 
-- The app loads exactly that resort and flies the map to it: its operating lifts, without children's lifts, and its confirmed downhill pistes, novice shown blue and expert black; an object two chosen resorts share loads once.
+- The app loads exactly that resort and flies the map to it: its operating lifts and its confirmed downhill pistes, novice shown blue and expert black, and a freeride route, as black, or a children's lift, as a surface lift, only where it makes at least its own length of the resort's slopes and lifts whole; an object two chosen resorts share loads once.
+- **Lifts load as built:** a chairlift or gondola mapped as one line through a mid station, a valley, summit or bend where its runs end or start, loads as two lifts where each holds a fair share of the line; a surface lift ends at such a station near its end, and a station that stands a little beyond its slopes moves along its line to where they come close; trams and funiculars always load whole.
 - Search again to add more resorts, and connect them yourself or with 🤝 Connect.
 - The terrain loads around the resorts, in separate patches where they lie far apart; the map shows only loaded terrain, OpenTopoMap draped over it, and nothing outside it.
 - **More terrain:** an edge of the loaded terrain lights up green under the mouse; a click loads the next stretch beyond it. This is the only way to add terrain: a sketch, lift or 🪄 Extend lasso beyond it is refused, and a 🤝 Connect lasso plans on the terrain inside it.
@@ -75,8 +76,8 @@ Type a resort name into 🔍 and choose a match with a click, or press **Enter**
 
 The menu's **📊 Resort summary** shows one connected resort at a time, a network in which you ride a lift up and ski back to it, so two loaded resorts are two entries until slopes and lifts join them.
 
-- **Resort picker:** the pill at the top names the shown resort, the largest until you choose another; click it for every connected resort, largest first, each with its unconnected share. A resort joining several loaded ones is named after all of them ("Serfaus Fiss Ladis + See").
-- **Figures:** the counts of slopes and lifts with their lengths, the elevation range, the km per difficulty and the count per lift type.
+- **Resort picker:** the pill at the top names the shown resort, the largest until you choose another; click it for every connected resort, largest first, each with its unconnected share. **🎯 Centre** beside the pill frames every slope and lift of the shown resort on the map. A resort joining several loaded ones is named after all of them ("Serfaus Fiss Ladis + See"). A loaded resort whose network falls apart into islands shows each island large enough to matter as a numbered part of its own, the largest first ("Les Portes du Soleil 1", "Les Portes du Soleil 2"), and the slopes and lifts of every smaller island as disconnected objects of the nearest resort, for you to connect, move or delete; once you join the parts again, the resort shows its name alone. Two loaded resorts of one name are numbered the same way.
+- **Figures:** the counts of slopes and lifts with their lengths, the 🏔️ elevation range, the km per difficulty and the count per lift type.
 - **Unconnected:** one ⚠️ line for each kind of nearby slopes and lifts outside every connected resort, **Disconnected** (no resort reaches them) and **Dead ends** (reached, but leading back into none), with their counts and lengths; a click opens the list of their names, and a name selects its object.
 
 While the design holds no lift circuit, the summary shows the whole design without a picker.
@@ -132,7 +133,7 @@ A mapped run that would climb over a ridge runs through a **ski tunnel**, such a
 **⚠️ Warnings** appear on the object itself once the design has a lift you can ski back to:
 
 - **Disconnected from the core area:** no resort network reaches it.
-- **One-way trip:** a resort reaches it, but no way leads back into one.
+- **One-way trip:** a resort reaches it, but no way leads back into one. A slope carries either of these two exactly where the longest stretch between two of its nodes does, so a short tail beyond a branch, such as a run's last metres to a village end, never marks a run whose longest part leads into the resort; the resort summary counts each slope by its warning.
 - **Needs pushing: N m:** a skier at a usual cruising speed would stop on its flat or climbing stretches; N is the height the pushing makes up for. Only a sketched or edited slope carries it.
 - **🚜 Heavy earthwork: up to X m vertical side cut over N m:** across a steep sidehill even its narrowest piste needs an unrealistically deep cut; X is the deepest cut and N the length affected. Your sketch is built however much earthwork it needs.
 
@@ -146,7 +147,7 @@ A mapped run that would climb over a ridge runs through a **ski tunnel**, such a
 - **✏️ Edit** sets, kept by **✔️ Apply** or Enter:
   - the name;
   - a slope's difficulty, which holds through a node drag while the slope stays within that difficulty's steepness limit or gets no steeper;
-  - a gondola's, chairlift's or surface lift's **capacity** in persons per hour, in whole steps within its type's design range; another number is refused with its reason, and the capacity holds until a station moves or the type changes. An aerial tram's capacity follows from its length, so it has none to set;
+  - a gondola's, 3S lift's, chairlift's or surface lift's **capacity** in persons per hour, in whole steps within its type's design range; another number is refused with its reason, and the capacity holds until a station moves or the type changes. An aerial tram's capacity follows from its length, so it has none to set;
   - a chairlift's **Seats per chair** or a surface lift's **Persons per bar**, one on a J-bar or two on a T-bar, holding until the type changes; the choice is greyed out while a type change waits for the planner, and a pressed type button drops it from an open edit;
   - **Rides down**, a switch on every lift type, holding until the type changes: a lift you place rides up only, and a loaded real lift, or one 🤝 Connect or 🪄 Extend builds, rides down only where no blue or red way leads from its top back to its bottom.
 
@@ -163,13 +164,14 @@ An accepted proposal first shows a placeholder such as **New funny bear Lift**, 
 
 ![Lift type buttons](images/lift-types.png)
 
-*The four lift type buttons beside ⛷️ Slope.*
+*The five lift type buttons beside ⛷️ Slope.*
 
 | Button | Type | Use |
 |---|---|---|
 | 🎿 | **Surface lift** | Short beginner areas |
 | 💺 | **Chairlift** | The standard mountain lift |
 | 🚡 | **Gondola** | Long or exposed lines |
+| 🚟 | **3S lift** | Long lines with big cabins of thirty on the tram's lattice towers |
 | 🚠 | **Aerial tram** | Very long spans over rough terrain with few, tall pylons |
 
 ![Placing a lift](images/lift-place.jpg)
@@ -180,8 +182,8 @@ Choose a type and click both stations in any order; a straight line runs from th
 The lower station becomes the bottom, and slopes' snapping applies.
 A lift shorter than its type's minimum length is refused with the reason; every other lift gets its **pylons**, and its **cable** keeps its type's clearance above the ground.
 Where two lift lines cross, the higher one carries its carriers over the other's.
-A gondola, chairlift or surface lift starts at its published **capacity**, else at the middle of its type's range; an aerial tram shuttles two cabins.
-While a lift is selected, another type button changes its type and rebuilds it, keeping the name; the panel says that it then rides up only.
+A gondola, 3S lift, chairlift or surface lift starts at its published **capacity**, else at the middle of its type's range; an aerial tram shuttles two cabins.
+While a lift is selected, another type button changes its type and rebuilds it after you confirm, keeping the name; the panel says that it then rides up only.
 
 ### Lift details
 
@@ -231,7 +233,7 @@ Every resort with a station or slope end inside the lasso is joined, one proposa
 
 - **is skied both ways:** every new lift has its own slope back to its bottom and further slopes carry you where no lift is needed, so you never ride a lift down; no proposed slope needs pushing;
 - **uses the fewest lifts:** among those, it prefers a crossing on blue and red, black only as an extra slope, then the least to build;
-- **uses real ropeways:** a chairlift or a gondola, and an aerial tram only where neither fits;
+- **uses real ropeways:** a chairlift, a gondola, a 3S lift or an aerial tram, whichever fits its line's length, steepness and rise best;
 - **stands inside the lasso:** every new station and slope lies inside it, while a lift's straight line may cross outside it, as across the gap of a C-shaped lasso;
 - **tops out where the slopes part** and climbs no higher, **shares stations** close by, and opens a blue or red slope down every other side of each new top where the terrain allows one.
 
@@ -387,7 +389,7 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 - Near a station, numbered buttons list up to nine lifts to board there, each with its name, direction (↑ or ↓) and distance to its own station.
 - First, highlighted, come the rides the design allows: every lift up from its bottom station, a lift that rides down also down from its top, and a tunnel near its portal. Then, as plain buttons, come the other lifts down from their tops, as a guest may ride any lift down. Each group is listed closest first, and the numbers run on through both.
-- A button or its number key boards the lift: the guest waits for its carrier, rides to the other station and stands on the snow where its carrier sets it down, facing the way the lift carried it. In a gondola or an aerial tram it holds its skis upright beside it; on a chairlift or a surface lift it keeps them on.
+- A button or its number key boards the lift: the guest waits for its carrier, rides to the other station and stands on the snow where its carrier sets it down, facing the way the lift carried it. In a gondola, a 3S lift or an aerial tram it holds its skis upright beside it; on a chairlift or a surface lift it keeps them on.
 - While the guest waits and rides, the panel counts down in whole seconds of simulation time, held at **×0**: **Departs in** to the pick-up by the next carrier, or an aerial tram cabin's departure, then **Arrives in** to the other station.
 - At a tunnel's portal, an arch in the rock, **Tunnel to the other portal** shows the tunnel's length and takes the guest through, facing out along the run.
 

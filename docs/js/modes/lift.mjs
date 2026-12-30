@@ -1,4 +1,4 @@
-// 🎿 💺 🚡 🚠: two clicks in any order send one place_lift request with the active type; between them a straight line follows the mouse from the first station, and from the second click the lift stands as that line until the planner has built it.
+// 🎿 💺 🚡 🚟 🚠: two clicks in any order send one place_lift request with the active type; between them a straight line follows the mouse from the first station, and from the second click the lift stands as that line until the planner has built it.
 import { buildFromClick, followPointer, lngLatOf } from "./common.mjs";
 import { present } from "../strict.mjs";
 

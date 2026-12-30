@@ -47,7 +47,7 @@ def _arc(*, line: F64) -> F64:
 
 def _no_pass_through(*, s: Session) -> bool:
     """Whether no node of the design is one where just one slope piece arrives and one leaves, without a station."""
-    return not pass_nodes(model=s.model, among=frozenset(s.model.nodes))
+    return not pass_nodes(model=s.model, among=frozenset(s.model.nodes), link_m=s.rules.hubs.link_m)
 
 
 def _save(*, s: Session) -> str:
@@ -124,7 +124,7 @@ def test_a_chain_of_three_pieces_takes_its_single_longest_piece_and_a_drawn_pass
     out = call(session=s, method="route_slope", args={"sketch": rest.tolist()}, buf=None)
     assert "state" in out, out.value
     assert s.model.slopes[out["slope_id"].text].nodes[0] == slope.nodes[-1]
-    assert pass_nodes(model=s.model, among=frozenset(s.model.nodes)) == [slope.nodes[-1]]
+    assert pass_nodes(model=s.model, among=frozenset(s.model.nodes), link_m=s.rules.hubs.link_m) == [slope.nodes[-1]]
 
 
 def _rebuilt(*, a: dict[str, Json]) -> dict[str, Json]:

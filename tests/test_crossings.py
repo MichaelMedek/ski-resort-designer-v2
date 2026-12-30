@@ -18,7 +18,7 @@ from skicore.constants import (
     LIFT_PARAMS,
     STATION_PLAN,
 )
-from skicore.derive import LiftInfo, derive, new_cache
+from skicore.derive import LiftInfo, Loaded, derive, new_cache
 from skicore.geo import F64, LocalFrame, cross2, frame_for, line_shares
 from skicore.kinds import LiftType
 from skicore.lifts import LiftGeometry, cable_heights
@@ -68,7 +68,13 @@ def _derived(*, lines: dict[str, Line], rules: Rules) -> dict[str, LiftInfo]:
             persons=None,
             rides_down=False,
         )
-    der = derive(model=b.done(), window=window, rules=rules, cache=new_cache(), progress=Recorder(events=[]))
+    der = derive(
+        model=b.done(),
+        loaded=Loaded(window=window, homes={}),
+        rules=rules,
+        cache=new_cache(),
+        progress=Recorder(events=[]),
+    )
     return {name: der.lifts[lift_id] for name, lift_id in ids.items()}
 
 

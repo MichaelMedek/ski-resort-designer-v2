@@ -101,14 +101,18 @@ TBAR_GROUND_M: Final = 2.0  # owner decision: the ground margin under a stowed T
 # from, m. CHOICE architecture, rendering: a T-bar's or a J-bar's grip 3 m above that point. Owner rule: a chair's
 # frame and a gondola's cabin, 2.15 m tall from their point to the yoke or roof as the simulator draws them, hang from
 # a rod of 3 m up to their grip, so a chair's point and a cabin's floor hang 5.15 m below the rope; an aerial tram's
-# cabin floor hangs 10 m below its track rope, its cabin and roof deck on their connector to the carriage.
+# cabin floor hangs 10 m below its track rope, its cabin and roof deck on their connector to the carriage. Owner rule:
+# a 3S lift is a gondola scaled up 1.45 times for its larger cabin, its cabin's hang, its stations' hood and the
+# height its stations hold the rope at.
 DETACHABLE_HANG_M: Final = 5.15
 TRAM_HANG_M: Final = 10.0
+THREE_S_SCALE: Final = 1.45
 CARRIER_HANG_M: Final[Mapping[LiftType, float]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 3.0,
         LiftType.CHAIRLIFT: DETACHABLE_HANG_M,
         LiftType.GONDOLA: DETACHABLE_HANG_M,
+        LiftType.THREE_S: THREE_S_SCALE * DETACHABLE_HANG_M,
         LiftType.AERIAL_TRAM: TRAM_HANG_M,
     }
 )
@@ -119,18 +123,27 @@ assert set(CARRIER_HANG_M) == set(LiftType)
 # platform, m.
 DETACHABLE_STATION_M: Final = 6.0
 BOARDING_FLOOR_M: Final = DETACHABLE_STATION_M - DETACHABLE_HANG_M
+TRAM_PARAMS: Final = LiftParams(78.0, TRAM_HANG_M + BOARDING_FLOOR_M, 100.0, float("inf"), 39.0, 0.04)
+# Owner rule: a 3S lift stands on the aerial tram's towers, so it takes the tram's pylon rules: its tallest pylon,
+# spans and sag, and its clearance keeps the tram's ground margin under its own cabins.
 LIFT_PARAMS: Final[Mapping[LiftType, LiftParams]] = MappingProxyType(
     {  # owner rule and decision pylons and cable
         LiftType.SURFACE_LIFT: LiftParams(8.0, 6.0, 30.0, 100.0, TBAR_STOWED_DROP_M + TBAR_GROUND_M, 0.035),
         LiftType.CHAIRLIFT: LiftParams(24.0, DETACHABLE_STATION_M, 50.0, 200.0, 10.4, 0.04),
         LiftType.GONDOLA: LiftParams(37.0, DETACHABLE_STATION_M, 75.0, 300.0, 13.0, 0.04),
-        LiftType.AERIAL_TRAM: LiftParams(78.0, TRAM_HANG_M + BOARDING_FLOOR_M, 100.0, float("inf"), 39.0, 0.04),
+        LiftType.THREE_S: TRAM_PARAMS._replace(
+            station_height=THREE_S_SCALE * DETACHABLE_STATION_M,
+            clearance=CARRIER_HANG_M[LiftType.THREE_S] + TRAM_PARAMS.clearance - TRAM_HANG_M,
+        ),
+        LiftType.AERIAL_TRAM: TRAM_PARAMS,
     }
 )
 assert set(LIFT_PARAMS) == set(LiftType)
 # Owner rule: the types whose rope leaves its station level to an exit tower beyond the station's front; an aerial
 # tram's track ropes run straight out of its hall.
-LEVEL_EXIT: Final[frozenset[LiftType]] = frozenset({LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA})
+LEVEL_EXIT: Final[frozenset[LiftType]] = frozenset(
+    {LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.THREE_S}
+)
 # Owner rule: a rope leaves its station at most this much steeper than the ground, the first pylon's top under the
 # line at this angle from the rope's exit; where that line reaches the top of the type's lowest pylon ends the
 # station's protected box, inside which the rope rises over the station's cut and keeps no clearance, deg.
@@ -143,13 +156,15 @@ CLEARANCE_RISE_FACTOR: Final = 2.0
 CLEARANCE_STEP_M: Final = 0.1
 # CHOICE architecture, rendering: the least distance the simulator draws between a lift's uphill and downhill rope,
 # which it widens until its type's widest carrier passes the tower columns clear, m; no planning step reads it. Owner
-# rule: a chairlift and a gondola share one gauge, which the simulator sizes for the widest chair, the 8-seater.
+# rule: a chairlift and a gondola share one gauge, which the simulator sizes for the widest chair, the 8-seater; a 3S
+# lift's is theirs scaled up.
 DETACHABLE_GAUGE_M: Final = 5.0
 TRACK_GAUGE_M: Final[Mapping[LiftType, float]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 2.0,
         LiftType.CHAIRLIFT: DETACHABLE_GAUGE_M,
         LiftType.GONDOLA: DETACHABLE_GAUGE_M,
+        LiftType.THREE_S: THREE_S_SCALE * DETACHABLE_GAUGE_M,
         LiftType.AERIAL_TRAM: 10.0,
     }
 )
@@ -183,11 +198,29 @@ TRAM_HALL_PLAN: Final = (9.0, 8.0, 9.0)  # behind the line's end, along it and h
 # frame, on ropes 6.38 m apart that clear the hood's centre pillar, so its half width holds half the gauge, half the
 # chair and the column clearance (3.19 + 2.44 + 0.05 m, held to a quarter metre).
 DETACHABLE_PLAN: Final = StationPlan(5.5, 17.6, 5.75, 8.0, notch=True)
+# Owner rule: a 3S lift's station is the gondola's hood scaled up inside the tram's open hall, whose roof stays level at
+# the tram hall's height at its back; the hall stands this far outside the hood behind it and either side, room for
+# its back wall's base and its columns, and ends with the hood at its front, m.
+THREE_S_HOOD_PLAN: Final = StationPlan(
+    THREE_S_SCALE * DETACHABLE_PLAN.back,
+    THREE_S_SCALE * DETACHABLE_PLAN.front,
+    THREE_S_SCALE * DETACHABLE_PLAN.half,
+    THREE_S_SCALE * DETACHABLE_PLAN.top,
+    notch=True,
+)
+THREE_S_HALL_MARGIN_M: Final = 1.5
 STATION_PLAN: Final[Mapping[LiftType, StationPlan]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: StationPlan(2.5, 2.5, 2.5, 6.25, notch=False),
         LiftType.CHAIRLIFT: DETACHABLE_PLAN,
         LiftType.GONDOLA: DETACHABLE_PLAN,
+        LiftType.THREE_S: StationPlan(
+            THREE_S_HOOD_PLAN.back + THREE_S_HALL_MARGIN_M,
+            THREE_S_HOOD_PLAN.front,
+            THREE_S_HOOD_PLAN.half + THREE_S_HALL_MARGIN_M,
+            TRAM_HALL_BACK_M,
+            notch=True,
+        ),
         LiftType.AERIAL_TRAM: StationPlan(
             *TRAM_HALL_PLAN,
             TRAM_HALL_BACK_M + (TRAM_HALL_PLAN[0] + TRAM_HALL_PLAN[1]) * math.tan(math.radians(STATION_ROPE_ANGLE_DEG)),
@@ -197,23 +230,26 @@ STATION_PLAN: Final[Mapping[LiftType, StationPlan]] = MappingProxyType(
 )
 assert set(STATION_PLAN) == set(LiftType)
 # ENG, the station exit tower of detachable and surface lifts (owner rule: a deflection tower a few metres beyond the
-# station): a surface lift's, chairlift's or gondola's rope runs level from its station to an exit tower this far
-# beyond the station front, m; the pylon planner's spans start there, where the rope leaves its station level.
+# station): a surface lift's, chairlift's, gondola's or 3S lift's rope runs level from its station to an exit tower this
+# far beyond the station front, m; the pylon planner's spans start there, where the rope leaves its station level.
 EXIT_TOWER_M: Final = 5.0
-# The types whose carriers detach from the haul rope in their stations, under a hood; a surface lift's hangers and an
-# aerial tram's cabins never detach.
-DETACHABLE: Final[frozenset[LiftType]] = frozenset({LiftType.CHAIRLIFT, LiftType.GONDOLA})
+# The types whose carriers detach from the haul rope in their stations, under a hood, by the plan of each one's hood;
+# a surface lift's hangers and an aerial tram's cabins never detach.
+HOOD_PLAN: Final[Mapping[LiftType, StationPlan]] = MappingProxyType(
+    {LiftType.CHAIRLIFT: DETACHABLE_PLAN, LiftType.GONDOLA: DETACHABLE_PLAN, LiftType.THREE_S: THREE_S_HOOD_PLAN}
+)
+DETACHABLE: Final[frozenset[LiftType]] = frozenset(HOOD_PLAN)
 # W: a detached carrier travels through its terminal at about 1 m/s (Wikipedia Detachable chairlift), m/s; owner rule:
-# a chairlift's chair and a gondola's cabin share this one station speed.
+# a chairlift's chair, a gondola's cabin and a 3S lift's cabin share this one station speed.
 DETACHED_SPEED_M_S: Final = 1.0
-# Owner rule: a chairlift's or gondola's hood rests at its exit side on one round steel pillar this many of its half
-# widths in from its front, between half and two thirds of the way from the station's back to its front; a detached
-# carrier runs at the station speed from the line's end to the pillar and changes to the line speed from there to the
-# front, so it leaves and enters its station at the line speed.
+# Owner rule: a chairlift's, gondola's or 3S lift's hood rests at its exit side on one round steel pillar this many of
+# its half widths in from its front, between half and two thirds of the way from the station's back to its front; a
+# detached carrier runs at the station speed from the line's end to the pillar and changes to the line speed from there
+# to the front, so it leaves and enters its station at the line speed.
 HOOD_PILLAR_HALVES: Final = 1.5
 assert all(
     1.0 / 2.0 <= (p.back + p.front - HOOD_PILLAR_HALVES * p.half) / (p.back + p.front) <= 2.0 / 3.0
-    for p in (STATION_PLAN[t] for t in DETACHABLE)
+    for p in HOOD_PLAN.values()
 )
 # CHOICE architecture: the resolution of the station placement, m. Two stations' boxes that overlap by less stand wall
 # to wall; each round of the least motion raises some pair's bound by more, so the rounds end.
@@ -224,25 +260,29 @@ MIN_LIFT_LENGTH_SPANS: Final = 3.0  # owner rule: minimum lift length = 3 s_min 
 CAPACITY_STEP_PPH: Final = 100.0
 # ENG, the design capacity range of circulating ropeways per type, its least and greatest, persons per hour: an edit
 # sets a circulating lift's capacity within it, and one with none published or set takes its middle, rounded (owner
-# design); an aerial tram's follows from its length and has none.
+# design); a 3S lift's is the chairlift's and gondola's (owner rule); an aerial tram's follows from its length and has
+# none.
 CAPACITY_RANGE_PPH: Final[Mapping[LiftType, tuple[float, float]]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: (500.0, 2000.0),
         LiftType.CHAIRLIFT: (1000.0, 4000.0),
         LiftType.GONDOLA: (1000.0, 4000.0),
+        LiftType.THREE_S: (1000.0, 4000.0),
     }
 )
 assert set(CAPACITY_RANGE_PPH) == set(LiftType) - SHUTTLES
 # ENG, the carrier sizes of the lift types' current designs: a T-bar tows two persons per hanger (W de.wikipedia
 # Schlepplift, Doppelbügel), a detachable chairlift seats six per chair (6-CLD) and a gondola ten per cabin (10-MGD),
-# W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway). Owner
-# rule: a gondola and an aerial tram always carry their type's persons, whatever a real lift publishes; a chairlift and
-# a surface lift carry their type's where they hold no published or set persons, as every drawn or proposed one.
+# W en.wikipedia Gondola lift, Chairlift; an aerial tram carries 100 per cabin (W en.wikipedia Aerial tramway) and a 3S
+# lift 30 (owner rule). Owner rule: a gondola, a 3S lift and an aerial tram always carry their type's persons, whatever
+# a real lift publishes; a chairlift and a surface lift carry their type's where they hold no published or set
+# persons, as every drawn or proposed one.
 CARRIER_PERSONS: Final[Mapping[LiftType, int]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 2,
         LiftType.CHAIRLIFT: 6,
         LiftType.GONDOLA: 10,
+        LiftType.THREE_S: 30,
         LiftType.AERIAL_TRAM: 100,
     }
 )
@@ -250,25 +290,27 @@ assert set(CARRIER_PERSONS) == set(LiftType)
 # ENG, the persons per carrier lifts of a type are built with where they differ, one of which an edit sets (owner
 # rule): a surface lift's hanger tows one on a J-bar or two on a T-bar (W de.wikipedia Schlepplift, Einerbügel and
 # Doppelbügel), a chair seats two, four, six or eight (W de.wikipedia Sesselbahn, Zweier- bis Achtersesselbahn); a
-# gondola and an aerial tram are built with one cabin each, so they have none (owner rule).
+# gondola, a 3S lift and an aerial tram are built with one cabin each, so they have none (owner rule).
 CARRIER_SIZES: Final[Mapping[LiftType, tuple[int, ...]]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: (1, 2),
         LiftType.CHAIRLIFT: (2, 4, 6, 8),
         LiftType.GONDOLA: (),
+        LiftType.THREE_S: (),
         LiftType.AERIAL_TRAM: (),
     }
 )
 assert set(CARRIER_SIZES) == set(LiftType)
 assert all(CARRIER_PERSONS[t] in sizes for t, sizes in CARRIER_SIZES.items() if sizes)
 # ENG, the design line speed of each lift type along its rope, m/s, never learned: a detachable chairlift or gondola
-# runs at 6, a surface lift at 3 and an aerial tram at 12; the one speed of a lift's ride time, its carriers and its
-# capacity, a real lift's too, whatever ride time it publishes.
+# runs at 6, a surface lift at 3, a 3S lift at 8 (owner rule) and an aerial tram at 12; the one speed of a lift's ride
+# time, its carriers and its capacity, a real lift's too, whatever ride time it publishes.
 LINE_SPEED_M_S: Final[Mapping[LiftType, float]] = MappingProxyType(
     {
         LiftType.SURFACE_LIFT: 3.0,
         LiftType.CHAIRLIFT: 6.0,
         LiftType.GONDOLA: 6.0,
+        LiftType.THREE_S: 8.0,
         LiftType.AERIAL_TRAM: 12.0,
     }
 )
@@ -291,20 +333,31 @@ ALPINFANS_LIFT_TYPE: Final[Mapping[str, LiftType]] = MappingProxyType(
         "funicular": LiftType.AERIAL_TRAM,  # owner rule: a rail shuttle loads as the aerial tram, a known limitation
     }
 )
-assert set(ALPINFANS_LIFT_TYPE.values()) == set(LiftType)
+# Owner rule: alpinfans maps a 3S lift as a gondola, so a gondola publishing at least this many places per cabin is
+# imported as a 3S lift, a funitel of as large cabins among them; every lift type is the image of the table and this.
+THREE_S_FROM: Final = "gondola"
+THREE_S_LEAST_PLACES: Final = 20.0
+assert ALPINFANS_LIFT_TYPE[THREE_S_FROM] == LiftType.GONDOLA
+assert {*ALPINFANS_LIFT_TYPE.values(), LiftType.THREE_S} == set(LiftType)
 # Owner rule: the persons per carrier a real lift's mapped type fixes alone, whatever it publishes, one of its lift
 # type's carrier sizes: every surface lift's hanger, alpinfans' j-bar and platter one, drawn as a J-bar, its t-bar
 # and every other type two, drawn as a T-bar; a real lift of every other mapped type holds its published occupancy
 # rounded to its type's carrier sizes.
 ALPINFANS_TYPE_PERSONS: Final[Mapping[str, int]] = MappingProxyType(
-    {"drag_lift": 2, "t-bar": 2, "j-bar": 1, "platter": 1}
+    {"drag_lift": 2, "t-bar": 2, "j-bar": 1, "platter": 1, "rope_tow": 2, "magic_carpet": 2}
 )
-assert set(ALPINFANS_TYPE_PERSONS) == {k for k, v in ALPINFANS_LIFT_TYPE.items() if v == LiftType.SURFACE_LIFT}
-assert all(n in CARRIER_SIZES[ALPINFANS_LIFT_TYPE[k]] for k, n in ALPINFANS_TYPE_PERSONS.items())
+assert set(ALPINFANS_TYPE_PERSONS) == {k for k, v in ALPINFANS_LIFT_TYPE.items() if v == LiftType.SURFACE_LIFT} | {
+    "rope_tow",
+    "magic_carpet",
+}
+assert all(n in CARRIER_SIZES[LiftType.SURFACE_LIFT] for n in ALPINFANS_TYPE_PERSONS.values())  # every one a hanger
 # The documented exclusions: railways are no ropeway, and the planner never designs with children's lifts (owner).
 # Material ropeways (OSM aerialway=goods) and zip lines never reach alpinfans: OpenSkiMap's closed lift-type set, which
 # this table and these exclusions cover exactly, has no type for them, so one would be an unknown type, a crash.
 ALPINFANS_EXCLUDED_LIFT_TYPES: Final = frozenset({"railway", "rope_tow", "magic_carpet"})
+# Children's lifts, imported as surface lifts only where one joins the network (owner).
+ALPINFANS_CHILDREN_LIFT_TYPES: Final = frozenset({"rope_tow", "magic_carpet"})
+assert ALPINFANS_CHILDREN_LIFT_TYPES <= ALPINFANS_EXCLUDED_LIFT_TYPES
 # alpinfans piste grade -> run class (ENG, owner): its five grades fold into the three colours, novice into blue and
 # expert into black, so every class is the image of a grade.
 ALPINFANS_DIFFICULTY: Final[Mapping[str, RunClass]] = MappingProxyType(
@@ -321,9 +374,15 @@ assert not ALPINFANS_EXCLUDED_LIFT_TYPES & set(ALPINFANS_LIFT_TYPE)
 # The planner designs with operating lifts and operating downhill runs (a documented rule of one function).
 IMPORT_STATUS: Final = frozenset({"operating"})
 IMPORT_RUN_USES: Final = frozenset({"downhill"})
-# Only confirmed pistes: a piste grade of the mapping above, never a freeride, extreme or unclassified route, and never
-# an ungroomed backcountry ski route; such routes stay in the dataset and are never shown or used.
+# Only confirmed pistes: a piste grade of the mapping above, never a freeride, extreme or unclassified route but the
+# continuation below, and never an ungroomed backcountry ski route; such routes stay in the dataset, never used.
 IMPORT_RUN_GRADES: Final = frozenset(ALPINFANS_DIFFICULTY)
+# The one unclassified piece imported: one that continues an imported graded piste of its name, its class the terrain's.
+UNCLASSIFIED_RUN_GRADE: Final = "other"
+# A freeride route, imported as black only where one joins the network, whatever use it is mapped for (owner).
+FREERIDE_RUN_GRADE: Final = "freeride"
+assert FREERIDE_RUN_GRADE not in IMPORT_RUN_GRADES
+assert UNCLASSIFIED_RUN_GRADE not in IMPORT_RUN_GRADES
 IMPORT_EXCLUDED_GROOMING: Final = frozenset({"backcountry"})
 
 # Bounded retry of external transient download failures (CHOICE architecture, as in the browser).
@@ -349,6 +408,11 @@ ROPE_Z_DECIMALS: Final = 2
 TOE_PRECISION_M: Final = 10.0**-ROPE_Z_DECIMALS  # CHOICE architecture, rendering: a toe to the heights' precision
 ROPE_ALONG_DECIMALS: Final = 2
 STITCH_TOL_M: Final = 3.0  # ENG endpoint chaining tolerance of the data build
+# ENG owner design value: the least share of a real lift's line length, or of the rise of the lift it parts from, that
+# a section of it needs to stand as a lift of its own; a smaller one is never split off, and drops off a surface lift.
+LIFT_SECTION_SHARE: Final = 0.2
+# The only lifts that ever get a mid station: an aerial tram, a funicular among them, and a surface lift never do.
+MID_STATION_LIFTS: Final = frozenset({LiftType.CHAIRLIFT, LiftType.GONDOLA})
 UNASSIGNED_CELL_DEG: Final = 0.25  # CHOICE architecture: dataset grid of the features alpinfans assigns to no area
 BUILD_LIFT_LENGTH_MIN: Final = 0.99  # MEAS data-build gate: median stitched length / alpinfans length
 BUILD_FRAGMENTED_MAX: Final = 0.02  # MEAS data-build gate: share of lifts with more than one part
@@ -422,11 +486,20 @@ PROTOCOL_SEED: Final = 20260101
 # CHOICE architecture, rendering: a lake's shore spline carries this many points from one pixel edge's midpoint to the
 # next, both ends included, so a pond of one pixel reads as a round sheet and no shore steps.
 SHORE_SPAN_POINTS: Final = 6
+# CHOICE architecture: the water inside a lake crosses the protocol as rectangles of at most this many pixel squares
+# along a row, so a large lake such as Lake Geneva stays small to send and draw while every piece stays small enough
+# for the belts near it to be found by its bounding circle.
+LAKE_RUN_SQUARES: Final = 32
 
 # --- real place names -----------------------------------------------------------------------------------------------
 # Derived from the frame's metres per degree (W equirectangular): the sphere radius whose degree of arc is
 # METRES_PER_DEG, so place distances agree with every frame.
 SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi
+
+# --- resort parts ---------------------------------------------------------------------------------------------------
+# ENG, owner design: a further island of a loaded resort is a numbered part of it where its own share of the resort's
+# slope and lift length, its circuit's and the loose objects only it reaches, is above this; a smaller one is no resort.
+ISLAND_SHARE: Final = 0.10
 
 # --- route planning -------------------------------------------------------------------------------------------------
 # Owner rule: the route planner weighs a metre walked downhill as this many metres skied, and a metre walked uphill as

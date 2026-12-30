@@ -10,6 +10,7 @@ import json
 import math
 import re
 from collections import Counter
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, assert_never, cast
@@ -39,7 +40,7 @@ from test_graph import FLAT, FRAME, net, terrain
 
 from skicore import edits, landing, router
 from skicore.api import METHODS, STEPPED, Session, new_session, steps, still_open
-from skicore.areas import run_grade, validate
+from skicore.areas import AreaData, run_grade, validate
 from skicore.capacity import (
     CapacityRange,
     capacity_range,
@@ -58,21 +59,26 @@ from skicore.constants import (
     ALPINFANS_TYPE_PERSONS,
     CAPACITY_RANGE_PPH,
     CAPACITY_STEP_PPH,
+    CARRIER_HANG_M,
     CARRIER_PERSONS,
     CARRIER_SIZES,
     COORD_DECIMALS,
     COORD_STEP_M,
     EXTENSION_MARGIN_DEG,
+    HOOD_PLAN,
+    LIFT_PARAMS,
     LINE_SPEED_M_S,
     METRES_PER_DEG,
     PERCENT,
     PROJECT_VERSION,
+    STATION_PLAN,
     STATION_TOUCH_M,
     STEEP_LONG_M,
     TRAM_DWELL_S,
     WIDTH_BAND,
     WINDOW_MARGIN_DEG,
 )
+from skicore.cores import lift_homes
 from skicore.derive import skied_as_mapped
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
@@ -81,7 +87,7 @@ from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load
 from skicore.kinds import RUN_CLASS_ORDER, SHUTTLES, LiftOrigin, LiftType, RefusalReason, RunClass
 from skicore.lifts import measure_lines
 from skicore.loading import landed_on_lines
-from skicore.model import Slope, frozen_map
+from skicore.model import Model, Slope, frozen_map, id_number
 from skicore.polyline import cumulative_length, points_to_polyline, resample_n
 from skicore.progress import Recorder
 from skicore.propose import GenLift, Proposal
@@ -99,7 +105,7 @@ elif not TYPE_CHECKING:
 else:
     assert_never(TYPE_CHECKING)
 
-LIFT_TYPES = ["surface_lift", "chairlift", "gondola", "aerial_tram"]
+LIFT_TYPES = ["surface_lift", "chairlift", "gondola", "three_s", "aerial_tram"]
 
 
 def state(*, s: Session) -> J:
@@ -872,15 +878,16 @@ def test_every_lift_rides_at_its_types_design_line_speed_whatever_ride_time_it_p
 
 
 def test_a_default_capacity_is_its_types_middle_in_whole_hundreds_and_a_held_one_stays_as_given() -> None:
-    """Owner rule: an unset gondola or chairlift carries 2500 p/h, a surface lift 1300, a held 2378 p/h stays 2378 p/h.
+    """Owner rule: an unset gondola, chairlift or 3S lift carries 2500 p/h, a surface lift 1300, a held 2378 p/h stays.
 
     An aerial tram holds no capacity at all: its capacity always follows from its ride.
     """
     defaults = {t: lift_capacity(lift_type=t, capacity=None, ride=300.0) for t in LiftType}
-    assert defaults[LiftType.GONDOLA] == defaults[LiftType.CHAIRLIFT] == pytest.approx(2500.0)
+    assert defaults[LiftType.GONDOLA] == defaults[LiftType.CHAIRLIFT] == defaults[LiftType.THREE_S]
+    assert defaults[LiftType.GONDOLA] == pytest.approx(2500.0)
     assert defaults[LiftType.SURFACE_LIFT] == pytest.approx(1300.0)
     assert defaults[LiftType.AERIAL_TRAM] == expected_capacity(lift_type=LiftType.AERIAL_TRAM, ride=300.0)
-    for t in (LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA):
+    for t in (LiftType.SURFACE_LIFT, LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.THREE_S):
         assert lift_capacity(lift_type=t, capacity=2378.0, ride=300.0) == pytest.approx(2378.0)
     with pytest.raises(ContractError, match="aerial tram"):
         lift_capacity(lift_type=LiftType.AERIAL_TRAM, capacity=2378.0, ride=300.0)
@@ -1251,11 +1258,50 @@ def test_a_capacity_set_within_its_types_range_is_the_capacity_its_carriers_deli
         assert state(s=hochzeiger).value == before.value
 
 
+def test_a_3s_lift_carries_thirty_at_eight_metres_a_second_its_capacity_set_in_the_gondolas_range(
+    hochzeiger: Session,
+) -> None:
+    """Owner rule: a 3S lift's cabin carries 30 at 8 m/s, its capacity set like a gondola's and its spacing following.
+
+    It stands on the tram's pylon rules under its own cabins' clearance, its stations' hood is a gondola's scaled up,
+    and its line is judged by the lift rules learned from the real 3S lifts, never the gondola's.
+    """
+    lid = _first_of(s=hochzeiger, lift_type=LiftType.CHAIRLIFT)
+    out = call(session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": "three_s"}, buf=None)
+    lift = _lift_of(out=out, lid=lid)
+    assert (lift["stats"]["persons"].num, lift["stats"]["line_speed"].num) == (30, 8.0)
+    assert lift["person_sizes"].value == []
+    assert_type_capacity(s=hochzeiger, lift=lift)
+    least, greatest = CAPACITY_RANGE_PPH[LiftType.GONDOLA]
+    assert CAPACITY_RANGE_PPH[LiftType.THREE_S] == (least, greatest)
+    for capacity in (least, greatest):
+        _assert_carriers_deliver(
+            s=hochzeiger, lift=_lift_of(out=_set_capacity(s=hochzeiger, lid=lid, capacity=capacity), lid=lid)
+        )
+    tram, three_s = LIFT_PARAMS[LiftType.AERIAL_TRAM], LIFT_PARAMS[LiftType.THREE_S]
+    assert (three_s.pylon_height, three_s.span_min, three_s.span_max) == (
+        tram.pylon_height,
+        tram.span_min,
+        tram.span_max,
+    )
+    assert three_s.clearance - CARRIER_HANG_M[LiftType.THREE_S] == tram.clearance - CARRIER_HANG_M[LiftType.AERIAL_TRAM]
+    assert hochzeiger.rules.lifts[LiftType.THREE_S] != hochzeiger.rules.lifts[LiftType.GONDOLA]
+    assert hochzeiger.rules.lifts[LiftType.THREE_S].n >= 1
+    rope = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"][lid]
+    hood = HOOD_PLAN[LiftType.THREE_S]
+    assert rope["hood"].value == {"back": hood.back, "front": hood.front, "half": hood.half, "top": hood.top}
+    plan = STATION_PLAN[LiftType.THREE_S]
+    assert plan.half > hood.half
+    assert plan.back > hood.back
+    assert plan.front == hood.front
+
+
 def test_an_aerial_tram_carries_its_cabins_by_its_length_and_has_no_capacity_to_set(hochzeiger: Session) -> None:
     """An aerial tram's 100-person cabins leave once per ride plus dwell; an edit that sets its capacity is refused."""
     lid = _first_of(s=hochzeiger, lift_type=LiftType.CHAIRLIFT)
     out = call(session=hochzeiger, method="change_lift_type", args={"lift_id": lid, "type": "aerial_tram"}, buf=None)
     tram = _lift_of(out=out, lid=lid)
+    assert call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["ropes"][lid]["hood"].is_null
     assert tram["capacity_range"].is_null
     assert tram["stats"]["carrier_spacing"].is_null
     assert tram["stats"]["persons"].num == CARRIER_PERSONS[LiftType.AERIAL_TRAM]
@@ -2038,6 +2084,32 @@ def test_a_lift_placed_or_retyped_beside_ischgl_lays_out_only_its_own_pylons(
     )
     assert changed == [lift_id]
     assert made == [f"{LiftType.GONDOLA.value}:{LiftOrigin.PLACED.value}"] * 2
+
+
+def test_an_edit_matches_no_real_lift_to_its_loaded_resort_again(
+    rules_text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression: every derive matched every real lift to its loaded resorts anew, which slowed each edit.
+
+    The match is kept per set of loaded areas and real lift sources: a type change matches nothing, deleting a real
+    lift matches once, and its undo reuses the match before it.
+    """
+    s = pair_session(rules_text=rules_text)
+    calls: list[int] = []
+
+    def counted(*, model: Model, areas: Collection[AreaData], tol: float, merge_m: float) -> dict[str, frozenset[str]]:
+        calls.append(1)
+        return lift_homes(model=model, areas=areas, tol=tol, merge_m=merge_m)
+
+    monkeypatch.setattr("skicore.derive.lift_homes", counted)
+    lid = min((k for k, x in s.model.lifts.items() if x.sources), key=lambda k: id_number(object_id=k))
+    other = next(t.value for t in LiftType if t != s.model.lifts[lid].lift_type)
+    call(session=s, method="change_lift_type", args={"lift_id": lid, "type": other}, buf=None)
+    assert not calls
+    call(session=s, method="delete_object", args={"object_id": lid}, buf=None)
+    assert len(calls) == 1
+    call(session=s, method="undo", args={}, buf=None)
+    assert len(calls) == 1
 
 
 def _between_nodes(*, slope: Slope) -> F64:

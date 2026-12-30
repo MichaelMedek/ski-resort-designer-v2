@@ -18,6 +18,7 @@ import {
   undoNeed,
 } from "../../../docs/js/state.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 /**
@@ -130,4 +131,21 @@ await test("a greyed control names why by the rule that greys it, an offered one
   assert.throws(() => {
     assertHintWords({ long: "one two three four five six seven eight nine ten eleven" }, "hints");
   }, /hints of more than 10 words: long/u);
+});
+
+await test("while the app boots, the search and every menu button but the fold are greyed, so no input meets a planner not yet started", () => {
+  // Regression (owner): the page showed every tool offered while the runtime and the planner were still loading.
+  const page = readFileSync(new URL("../../../docs/index.html", import.meta.url), "utf8");
+  const controls = Array.from(page.matchAll(/<(?:button|input)\b[^>]*>/gu), ([tag]) => tag).filter((tag) =>
+    /data-mode=|data-lift=|id="(?:undo|save|load|clear)"/u.test(tag),
+  );
+  assert.equal(controls.length, 15);
+  assert.ok(
+    controls.every((tag) => /\sdisabled[\s>]/u.test(tag)),
+    "every menu button starts greyed",
+  );
+  assert.match(page, /id="search"\s+type="search"\s+disabled/u, "the search starts greyed");
+  assert.doesNotMatch(page, /id="fold"[^>]*disabled/u, "the fold stays offered");
+  // Each names why while greyed, by the reason the one rule gives every greyed control.
+  assert.equal(REASON.starting, "The app is starting");
 });

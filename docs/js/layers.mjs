@@ -5,7 +5,7 @@ deck's MapLibreOverlay draws them interleaved in MapLibre's own WebGL2 context, 
 */
 import { ACCENT, INK, LIFT_COLOUR, shownHeight } from "./map.mjs";
 import { itemAt, present, unreachable } from "./strict.mjs";
-import { cross, dot, plus } from "./meshes.mjs";
+import { cornersMesh, cross, dot, fanTriangles, plus } from "./meshes.mjs";
 import { ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "./planner.mjs";
 import {
   CHANNEL_MAX,
@@ -380,29 +380,15 @@ const WHITE = rgbOf("#ffffff");
  * @param {readonly Face[]} faces - the faces
  * @returns {Mesh} the mesh
  */
-const facesMesh = (faces) => {
-  const corners = faces.flatMap(({ points, normal, hex }) => {
-    const rgb = rgbOf(hex).map((channel) => channel / CHANNEL_MAX);
-    return points
-      .slice(1, -1)
-      .flatMap((point, k) => [itemAt(points, 0), point, itemAt(points, k + 2)])
-      .map((point) => ({ point, normal, rgb }));
-  });
-  return {
-    positions: {
-      value: new Float32Array(corners.flatMap(({ point }) => point)),
-      size: XYZ,
-    },
-    normals: {
-      value: new Float32Array(corners.flatMap(({ normal }) => normal)),
-      size: XYZ,
-    },
-    colors: {
-      value: new Float32Array(corners.flatMap(({ rgb }) => rgb)),
-      size: XYZ,
-    },
-  };
-};
+const facesMesh = (faces) =>
+  cornersMesh(
+    faces.flatMap(({ points, normal, hex }) => {
+      const rgb = rgbOf(hex).map((channel) => channel / CHANNEL_MAX);
+      return fanTriangles(points)
+        .flat()
+        .map((point) => ({ point, normal, rgb }));
+    }),
+  );
 
 /**
  * A vector of unit length.

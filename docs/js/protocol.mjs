@@ -208,10 +208,12 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {Figures & {objects: LooseObject[]}} LooseList
  */
 /**
- * One core area of the summary: its own figures, and the loose objects nearest it.
+ * One core area of the summary: its own slopes, lifts and figures, and the loose objects nearest it.
  * @typedef {object} CoreSummary
  * @property {string} id - its id, kept while its lowest lift stays in it
  * @property {string} name - its unique name
+ * @property {string[]} slopes - the ids of its own slopes
+ * @property {string[]} lifts - the ids of its own lifts
  * @property {Figures} figures - the figures of its own objects
  * @property {Figures & {disconnected: LooseList, dead_ends: LooseList}} loose - the figures of its loose objects, and its disconnected objects and dead ends
  */
@@ -314,8 +316,8 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {"support" | "compression" | "combined"} TowerHold
  */
 /**
- * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers carries; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; the time between two circulating carriers, which leave its bottom station that often and so run exactly its carrier spacing apart along the rope, s (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan; how far its carriers hang below the rope, from their grip down to the point they are drawn from, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
- * @typedef {{cable: LonLatZ[], along: number[], ground: number[], persons: number, speed: number, station_speed: number, speed_change: [number, number], headway: number | null, dwell: number | null, plan: StationPlan, hang: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
+ * A lift's line as the simulator draws its ropes and hangs its carriers: sampled densely on the curve of its cable, with each point's distance from the bottom station and the terrain under it; the persons each of its carriers carries; its horizontal line speed and the speed its carriers pass through a station at, a detached carrier's or the line speed, m/s, and where along the line from each station's line end they change uniformly between the two, from a hood's round pillar to its front, m; the time between two circulating carriers, which leave its bottom station that often and so run exactly its carrier spacing apart along the rope, s (null for a shuttle); how long a shuttle's cabin stands in each station (null for circulating carriers), s; its stations' plan and the plan of the hood its carriers detach under in them, none without one; how far its carriers hang below the rope, from their grip down to the point they are drawn from, m; its exit towers as [lon, lat, foot, head] with their distances along the line, m; how each of its line pylons, in the state's order, and each exit tower holds the rope;, how far its bottom's and its top's protected box reach along the line, m, and its type's clearance, the drop of its carriers below the rope and the ground margin under them, which its lane keeps clear of trees beyond its carriers either side, m.
+ * @typedef {{cable: LonLatZ[], along: number[], ground: number[], persons: number, speed: number, station_speed: number, speed_change: [number, number], headway: number | null, dwell: number | null, plan: StationPlan, hood: StationPlan | null, hang: number, exit_towers: [number, number, number, number][], exit_along: number[], pylon_holds: TowerHold[], exit_holds: TowerHold[], boxes: [number, number], clearance: number}} SkiRope
  */
 /**
  * The plan of a lift's stations, which the simulator draws each station over and the planner's earthwork levels: how far it reaches behind the line's end and along the line, its half width and its roof's height above its platform, m.
@@ -334,7 +336,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @typedef {{slope: string, portals: [LonLatZ, LonLatZ], headings: [number, number], length: number}} SkiTunnel
  */
 /**
- * A lake whose shore the loaded terrain holds whole: its level at its lowest shore, m, its water as fans of triangles from their first point and its shore's polylines with the water on their left, each a flat list of lon and lat, both off every slope's belt and every portal's and station's platform.
+ * A lake on the loaded terrain, its water ending where the terrain ends: its level at its lowest shore there, m, its water as fans of triangles from their first point and its shore's polylines with the water on their left, each a flat list of lon and lat, both off every slope's belt and every portal's and station's platform.
  * @typedef {{level: number, water: number[][], edge: number[][]}} SkiLake
  */
 /**

@@ -496,19 +496,24 @@ export const findObject = (state, id) => {
 };
 
 /**
- * The line of a slope or lift as the map draws it: a slope's line, a lift's cable.
- * @param {NonNullable<ReturnType<typeof findObject>>} found - the object and its kind
- * @returns {import("./protocol.mjs").LonLatZ[]} the line
+ * The lines of some slopes and lifts as the map draws them, the slopes' lines first: what a 🎯 Centre frames.
+ * @param {readonly {coords: import("./protocol.mjs").LonLatZ[]}[]} slopes - the slopes
+ * @param {readonly {cable: import("./protocol.mjs").LonLatZ[]}[]} lifts - the lifts
+ * @returns {import("./protocol.mjs").LonLatZ[][]} their lines
  */
-export const lineOf = (found) => {
-  if (found.kind === "slope") {
-    return found.obj.coords;
-  } else if (found.kind === "lift") {
-    return found.obj.cable;
-  } else {
-    throw new Error("unreachable: an object is a slope or a lift");
-  }
-};
+export const linesOf = (slopes, lifts) => [...slopes.map((slope) => slope.coords), ...lifts.map((lift) => lift.cable)];
+
+/**
+ * The lines of the design's slopes and lifts of some ids, as the map draws them: what a 🎯 Centre of the design frames.
+ * @param {import("./protocol.mjs").State} state - the state
+ * @param {ReadonlySet<string>} ids - the slope and lift ids
+ * @returns {import("./protocol.mjs").LonLatZ[][]} their lines
+ */
+export const centreLines = (state, ids) =>
+  linesOf(
+    state.slopes.filter((slope) => ids.has(slope.id)),
+    state.lifts.filter((lift) => ids.has(lift.id)),
+  );
 
 /**
  * The nodes by id.
@@ -1018,6 +1023,7 @@ export const assertHintWords = (table, what) => {
  * Why a control is greyed out: the one source of every reason a control names while it cannot act.
  */
 export const REASON = Object.freeze({
+  starting: "The app is starting",
   waiting: "Waiting for the planner",
   unable: "Not possible right now",
   noTerrain: "Load a resort first",
@@ -1594,6 +1600,18 @@ export const union = (boxes) => {
   const lat = extremaOf(boxes.flatMap((box) => [box.south, box.north]));
   return { west: lon.min, south: lat.min, east: lon.max, north: lat.max };
 };
+
+/**
+ * The four corners of a box, the points a camera framing it keeps on screen.
+ * @param {Box} box - the box
+ * @returns {LonLat[]} its corners
+ */
+export const cornersOf = (box) => [
+  [box.west, box.south],
+  [box.east, box.south],
+  [box.east, box.north],
+  [box.west, box.north],
+];
 
 /**
  * A name folded for matching: decomposed, without diacritics, lower case.

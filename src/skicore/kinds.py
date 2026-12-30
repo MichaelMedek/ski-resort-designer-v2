@@ -78,15 +78,16 @@ class LiftType(StrEnum):
     SURFACE_LIFT = "surface_lift"
     CHAIRLIFT = "chairlift"
     GONDOLA = "gondola"
+    THREE_S = "three_s"
     AERIAL_TRAM = "aerial_tram"
 
 
 # The lift types of Connect's join where no lift with its own slope fits, which skiers also ride down (owner rule).
-TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
+TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.THREE_S, LiftType.AERIAL_TRAM})
 # The lift types that shuttle two cabins between the stations, one up while the other comes down.
 SHUTTLES: frozenset[LiftType] = frozenset({LiftType.AERIAL_TRAM})
 # Generated lift types, in the typing order of the extension's lift rule.
-GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM)
+GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.THREE_S, LiftType.AERIAL_TRAM)
 
 
 class LiftMeasure(StrEnum):

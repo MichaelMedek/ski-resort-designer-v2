@@ -13,7 +13,7 @@ import { readFileSync } from "node:fs";
  * @typedef {[string, string, string, number, number, [number, number, number, number], number, number]} IndexRow one row of index.json: id, name, country, lon, lat, box, lifts, downhill km
  * @typedef {{ properties: { kind: string, id: string, name: string } }} AreaFeature one feature of an area file
  * @typedef {{ features: AreaFeature[] }} AreaFile one area file
- * @typedef {{ declineNext: boolean }} Dialogs whether the next confirmation dialog is declined instead of accepted
+ * @typedef {{ declineNext: boolean, asked: string[] }} Dialogs whether the next confirmation dialog is declined instead of accepted, and every question asked so far
  */
 
 export const GRUENTEN = "Grünten";
@@ -373,8 +373,9 @@ export async function openApp(page, { overrides, hfRoot }) {
   page.on("pageerror", (error) => errors.push(error.message));
   // Confirmation dialogs are answered yes, unless a test asks to decline the next one.
   /** @type {Dialogs} */
-  const dialogs = { declineNext: false };
+  const dialogs = { declineNext: false, asked: [] };
   page.on("dialog", async (dialog) => {
+    dialogs.asked.push(dialog.message());
     if (dialogs.declineNext) {
       dialogs.declineNext = false;
       await dialog.dismiss();
@@ -579,6 +580,34 @@ export const viewport = (page) => {
   } else {
     throw new Error("unreachable: the page has a fixed viewport or not");
   }
+};
+
+/**
+ * The screen box of ground points as the map projects them now.
+ * @param {Page} page - the app page
+ * @param {readonly PlannerCoord[]} points - the points
+ * @returns {Promise<{left: number, top: number, right: number, bottom: number}>} their screen box, px
+ */
+export const screenBox = async (page, points) =>
+  page.evaluate((lonLats) => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    const projected = lonLats.map(([lon, lat]) => map.project([lon, lat]));
+    const xs = projected.map((point) => point.x);
+    const ys = projected.map((point) => point.y);
+    return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+  }, points);
+
+/**
+ * Whether a screen box lies wholly on the screen.
+ * @param {Page} page - the app page
+ * @param {{left: number, top: number, right: number, bottom: number}} box - the box, px
+ * @returns {boolean} true where it lies wholly on the screen
+ */
+export const isOnScreen = (page, box) => {
+  const screen = viewport(page);
+  return box.left >= 0 && box.top >= 0 && box.right <= screen.width && box.bottom <= screen.height;
 };
 
 /**

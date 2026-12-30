@@ -8,20 +8,22 @@ a way in one direction only, so the network gives no distance to every core, whi
 from collections import Counter
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
-from typing import Final, assert_never
+from typing import Final, TypeAliasType, assert_never
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.sparse import csr_array
 from scipy.spatial import cKDTree
 
 from skicore.areas import AreaData, importable
-from skicore.geo import F64, ball_pairs, line_segments, project_onto_segments, segments_cross
-from skicore.graph import Core, SkiGraph
-from skicore.kinds import Kind
+from skicore.constants import ISLAND_SHARE
+from skicore.errors import ContractError
+from skicore.geo import F64, LocalFrame, ball_pairs, line_segments, project_onto_segments, segments_cross
+from skicore.graph import REACH_ORDER, Core, SkiGraph, adjacency, core_of, reached
+from skicore.kinds import Kind, Reach
 from skicore.loading import Identity, lift_identity, match_sources, source_lines, unique_features
-from skicore.model import Model, id_number
+from skicore.model import Model, Slope, id_number
 from skicore.places import (
-    DIGIT,
     IndexPlaces,
     Taken,
     Tiers,
@@ -31,43 +33,87 @@ from skicore.places import (
     name_parts,
     place_index,
 )
+from skicore.polyline import cumulative_length
 
 CORE_ID_PREFIX: Final = "core-"  # a core's id names its lift of the lowest number, kept while that lift stays in it
 LOOSE: Final = -1  # the label of an object in no core
 
+Homes = TypeAliasType("Homes", Mapping[str, frozenset[str]])  # per real lift, the loaded resorts that list its feature
+# The graph's adjacency forward and backward, which tell what a way leads to from a circuit and into it.
+Ways = TypeAliasType("Ways", tuple[csr_array[np.float64, tuple[int, int]], csr_array[np.float64, tuple[int, int]]])
+
 
 @dataclass(frozen=True, eq=False)
 class CoreGroup:
-    """One core area: its own slopes and lifts, and the loose ones nearest it."""
+    """One core area: its own slopes and lifts, the loose ones nearest it, and the resorts it is a part of."""
 
     id: str
     slopes: tuple[str, ...]
     lifts: tuple[str, ...]
     loose_slopes: tuple[str, ...]  # disconnected or one-way, no nearer to another core
     loose_lifts: tuple[str, ...]
+    resorts: tuple[str, ...]  # the loaded resorts it is a part of, most of its lifts first; none: no real resort
+
+
+@dataclass(frozen=True, eq=False)
+class ResortCore:
+    """The core areas that are resorts, each with its objects in summary order, and how every object stands to them."""
+
+    core: Core
+    groups: tuple[CoreGroup, ...]
+    reaches: Mapping[str, Reach | None]  # every slope's and lift's; None while no core area exists to judge by
 
 
 @dataclass(frozen=True, eq=False)
 class _Objects:
-    """Every slope, then every lift: its id, whether it is a lift, its core label (LOOSE outside), its plan line."""
+    """Every slope, then every lift: its id, whether a lift, its core label (LOOSE outside), its plan line and ends."""
 
     ids: list[str]
     is_lift: list[bool]
     label: NDArray[np.int64]
     lines: list[F64]
+    u: NDArray[np.intp]  # graph index of the start of the stretch it is judged by
+    v: NDArray[np.intp]  # graph index of that stretch's end
+
+
+@dataclass(frozen=True, eq=False)
+class _Circuits:
+    """A design's core areas: every object, each area's lifts, the summary order and each object's own or near area."""
+
+    objs: _Objects
+    lifts: dict[int, list[str]]
+    order: list[int]
+    owner: NDArray[np.int64]
+
+
+def judged_stretch(*, slope: Slope, frame: LocalFrame) -> tuple[str, str]:
+    """The two nodes of the stretch a slope is judged by: its longest between consecutive nodes, the first of equals.
+
+    Owner rule: a slope is Disconnected or a One-way trip exactly where its longest stretch is, so a short tail never
+    marks a run whose longest part leads into the core; a lift is judged by its stations.
+
+    Args:
+        slope: The slope.
+        frame: The plane its stretches are measured in.
+    """
+    along = cumulative_length(xy=frame.xy_of(lonlat=slope.coords[:, :2]))
+    i = int(np.argmax(np.diff(along[np.asarray(slope.breaks, dtype=np.intp)])))
+    return slope.nodes[i], slope.nodes[i + 1]
 
 
 def _objects(*, model: Model, graph: SkiGraph, core: Core) -> _Objects:
-    rows = [(s.id, False, s.nodes[0], s.nodes[-1], s.coords[:, :2]) for s in model.slopes.values()]
+    rows = [(s.id, False, *judged_stretch(slope=s, frame=graph.frame), s.coords[:, :2]) for s in model.slopes.values()]
     rows += [(x.id, True, x.bottom, x.top, model.lonlats(ids=[x.bottom, x.top])) for x in model.lifts.values()]
     u = np.asarray([graph.index(node_id=r[2]) for r in rows], dtype=np.intp)
     v = np.asarray([graph.index(node_id=r[3]) for r in rows], dtype=np.intp)
-    inside = np.asarray([core.in_core(u=a, v=b) for a, b in zip(u.tolist(), v.tolist(), strict=True)], dtype=np.bool_)
+    inside = core.in_core(u=u, v=v)
     return _Objects(
         ids=[r[0] for r in rows],
         is_lift=[r[1] for r in rows],
         label=np.where(inside, core.labels[u].astype(np.int64), LOOSE),
         lines=[r[4] for r in rows],
+        u=u,
+        v=v,
     )
 
 
@@ -136,41 +182,130 @@ def _nearest_core(*, objs: _Objects, graph: SkiGraph, order: list[int]) -> NDArr
     return np.asarray(np.argmin(gap, axis=1), dtype=np.intp)
 
 
-def core_groups(
-    *, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[str, float]
-) -> tuple[CoreGroup, ...]:
-    """Every core area with its objects, the largest by lift length first; none while the design holds no core.
+def resort_core(*, model: Model, graph: SkiGraph, core: Core, lengths: Mapping[str, float], homes: Homes) -> ResortCore:
+    """The core areas that are resorts, each with its objects; none while the design holds no lift circuit.
+
+    Owner design: a loaded resort's first island in summary order is the resort itself, and each further one a part of
+    it where its own share of the resort's slope and lift length is above the island share; a smaller island is no
+    resort, so its objects are loose objects of the nearest resort. A core of no real resort is one of its own.
 
     Args:
         model: The design.
         graph: Its graph.
-        core: Its core areas.
-        lift_length: Every lift's length, m.
+        core: Every strong component holding both stations of a lift.
+        lengths: Every slope's and lift's length, m.
+        homes: Per real lift, the loaded resorts that list its feature.
 
     Returns:
-        The cores in summary order: the longest summed lift length first, then by the number of their anchor lift.
+        The core areas, and each with its own and its loose objects in summary order: the longest summed lift length
+        first, then by the number of its anchor lift.
     """
     if not core.exists:
-        return ()
+        return ResortCore(core=core, groups=(), reaches=dict.fromkeys([*model.slopes, *model.lifts]))
     elif core.exists:
-        return _groups(model=model, graph=graph, core=core, lift_length=lift_length)
+        return _resort_core(model=model, graph=graph, core=core, lengths=lengths, homes=homes)
     else:
         assert_never(core.exists)
 
 
-def _groups(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[str, float]) -> tuple[CoreGroup, ...]:
-    """The core areas of a design that holds one, each with its own objects and the loose ones nearest to it."""
+def _resort_core(
+    *, model: Model, graph: SkiGraph, core: Core, lengths: Mapping[str, float], homes: Homes
+) -> ResortCore:
+    """The resort parts of a design that holds a lift circuit, its circuits grouped anew only where one is dropped."""
+    found = _circuits(model=model, graph=graph, core=core, lift_length=lengths)
+    votes = {c: _home_resorts(lifts=found.lifts[c], model=model, homes=homes) for c in found.order}
+    islands = {rid: [c for c in found.order if rid in votes[c]] for rid in model.resort_ids}
+    length = np.asarray([lengths[k] for k in found.objs.ids], dtype=np.float64)
+    ways = (
+        adjacency(n=graph.n_nodes, u=graph.edge_u, v=graph.edge_v),
+        adjacency(n=graph.n_nodes, u=graph.edge_v, v=graph.edge_u),
+    )
+    parts = {
+        rid: _parts(islands=cs, found=found, labels=core.labels, length=length, ways=ways)
+        for rid, cs in islands.items()
+    }
+    kept = frozenset(c for c in found.order if not votes[c]) | {c for cs in parts.values() for c in cs}
+    resorts = {c: tuple(rid for rid in votes[c] if c in parts[rid]) for c in kept}
+    whole = kept == core.core_labels
+    if whole:
+        return ResortCore(
+            core=core, groups=_groups(found=found, resorts=resorts), reaches=_reaches(objs=found.objs, core=core)
+        )
+    elif not whole:
+        kept_core = core_of(graph=graph, labels=core.labels, cores=kept)
+        regrouped = _circuits(model=model, graph=graph, core=kept_core, lift_length=lengths)
+        return ResortCore(
+            core=kept_core,
+            groups=_groups(found=regrouped, resorts=resorts),
+            reaches=_reaches(objs=regrouped.objs, core=kept_core),
+        )
+    else:
+        assert_never(whole)
+
+
+def _reaches(*, objs: _Objects, core: Core) -> dict[str, Reach | None]:
+    """How every object stands to the core areas, by the stretch it is judged by."""
+    ranks = core.reaches(u=objs.u, v=objs.v)
+    return {k: REACH_ORDER[r] for k, r in zip(objs.ids, ranks.tolist(), strict=True)}
+
+
+def _parts(*, islands: list[int], found: _Circuits, labels: NDArray[np.int32], length: F64, ways: Ways) -> list[int]:
+    """A resort's islands that are parts of it, its first first: each further one, judged alone, where it matters.
+
+    An island matters where its own length, its circuit's objects and the loose objects a way joins to it and to no
+    other circuit, is above the island share of the slope and lift length of the resort's islands and the loose
+    objects nearest them.
+    """
+    total = float(length[np.isin(found.owner, islands)].sum())
+    return islands[:1] + [
+        c
+        for c in islands[1:]
+        if _own_length(label=c, found=found, labels=labels, length=length, ways=ways) > ISLAND_SHARE * total
+    ]
+
+
+def _own_length(*, label: int, found: _Circuits, labels: NDArray[np.int32], length: F64, ways: Ways) -> float:
+    """An island's own length: its circuit's objects and the loose objects a way joins to it and to no other circuit."""
+    objs = found.objs
+    mine = _joined(objs=objs, labels=labels, circuits=[label], ways=ways)
+    theirs = _joined(objs=objs, labels=labels, circuits=[c for c in found.order if c != label], ways=ways)
+    alone = (objs.label == LOOSE) & mine & ~theirs
+    return float(length[(objs.label == label) | alone].sum())
+
+
+def _joined(*, objs: _Objects, labels: NDArray[np.int32], circuits: list[int], ways: Ways) -> NDArray[np.bool_]:
+    """Per object, whether a way leads from the given circuits to its start or from its end into them."""
+    sources = np.flatnonzero(np.isin(labels, circuits))
+    forward, backward = ways
+    return reached(adj=forward, sources=sources)[objs.u] | reached(adj=backward, sources=sources)[objs.v]
+
+
+def _circuits(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[str, float]) -> _Circuits:
+    """A design's core areas with their objects, in summary order, each loose object with its nearest area."""
     objs = _objects(model=model, graph=graph, core=core)
-    lifts = {
+    lifts = _core_lifts(objs=objs, labels=core.core_labels)
+    order = _order(lifts=lifts, lift_length=lift_length)
+    return _Circuits(objs=objs, lifts=lifts, order=order, owner=_owners(objs=objs, graph=graph, order=order))
+
+
+def _core_lifts(*, objs: _Objects, labels: frozenset[int]) -> dict[int, list[str]]:
+    """Per core area, its lifts in the order of their number."""
+    return {
         label: sorted(
             (objs.ids[k] for k in np.flatnonzero(objs.label == label).tolist() if objs.is_lift[k]),
             key=lambda lid: id_number(object_id=lid),
         )
-        for label in core.core_labels
+        for label in labels
     }
-    order = sorted(
-        core.core_labels, key=lambda c: (-sum(lift_length[x] for x in lifts[c]), id_number(object_id=lifts[c][0]))
-    )
+
+
+def _order(*, lifts: Mapping[int, list[str]], lift_length: Mapping[str, float]) -> list[int]:
+    """The core areas in summary order: the longest summed lift length first, then by their anchor lift number."""
+    return sorted(lifts, key=lambda c: (-sum(lift_length[x] for x in lifts[c]), id_number(object_id=lifts[c][0])))
+
+
+def _owners(*, objs: _Objects, graph: SkiGraph, order: list[int]) -> NDArray[np.int64]:
+    """Each object's core area: its own, or for a loose one the nearest."""
     owner = objs.label.copy()
     loose = np.flatnonzero(objs.label == LOOSE)
     if loose.size:
@@ -179,27 +314,40 @@ def _groups(*, model: Model, graph: SkiGraph, core: Core, lift_length: Mapping[s
         pass  # the other case leaves everything as it is
     else:
         assert_never(loose.size)
+    return owner
+
+
+def _groups(*, found: _Circuits, resorts: Mapping[int, tuple[str, ...]]) -> tuple[CoreGroup, ...]:
+    """Every core area with its own objects, the loose ones nearest to it and its resorts, in summary order."""
+    objs = found.objs
     groups = []
-    for label in order:
+    for label in found.order:
         own = np.flatnonzero(objs.label == label).tolist()
-        near = np.flatnonzero((owner == label) & (objs.label == LOOSE)).tolist()
+        near = np.flatnonzero((found.owner == label) & (objs.label == LOOSE)).tolist()
         groups.append(
             CoreGroup(
-                id=CORE_ID_PREFIX + lifts[label][0],
+                id=CORE_ID_PREFIX + found.lifts[label][0],
                 slopes=tuple(objs.ids[k] for k in own if not objs.is_lift[k]),
                 lifts=tuple(objs.ids[k] for k in own if objs.is_lift[k]),
                 loose_slopes=tuple(objs.ids[k] for k in near if not objs.is_lift[k]),
                 loose_lifts=tuple(objs.ids[k] for k in near if objs.is_lift[k]),
+                resorts=resorts[label],
             )
         )
     return tuple(groups)
 
 
-def _homes(*, model: Model, areas: Collection[AreaData], tol: float, merge_m: float) -> dict[str, frozenset[str]]:
+def lift_homes(*, model: Model, areas: Collection[AreaData], tol: float, merge_m: float) -> dict[str, frozenset[str]]:
     """Per real lift, the loaded resorts that list its feature; a lift two resorts share is listed by both.
 
     A real lift is matched to its feature by the line it was imported with, so a data rebuild that moves a station or
     changes the id keeps its vote; one no loaded feature matches has none.
+
+    Args:
+        model: The design.
+        areas: The loaded resorts.
+        tol: The same-object tolerance that matches a real object to its loaded feature, m.
+        merge_m: The learned merge distance, which keeps a piste mapped again out of the import, m.
     """
     holders: dict[Identity, set[str]] = {}
     for a in areas:
@@ -219,13 +367,13 @@ def _homes(*, model: Model, areas: Collection[AreaData], tol: float, merge_m: fl
     }
 
 
-def _home_resorts(*, group: CoreGroup, model: Model, homes: Mapping[str, frozenset[str]]) -> list[str]:
+def _home_resorts(*, lifts: list[str], model: Model, homes: Homes) -> list[str]:
     """Every loaded resort a core's real lifts come from, most lifts first; none without real lifts.
 
     A tie goes to the first loaded; a real lift whose feature the loaded resorts no longer list votes for none.
     """
     votes: Counter[str] = Counter()
-    for lid in group.lifts:
+    for lid in lifts:
         if lid in homes:
             votes.update(homes[lid])
         elif lid not in homes:
@@ -243,16 +391,14 @@ class NameInputs:
     model: Model
     areas: Collection[AreaData]
     index: IndexPlaces
-    tol: float  # the same-object tolerance that matches a real object to its loaded feature, m
-    merge_m: float  # the learned merge distance, which keeps a piste mapped again out of the import, m
 
 
 @dataclass
 class _Namer:
-    """The names given so far and the design's places, indexed once a core first needs one."""
+    """The names the resorts hold and the design's places, indexed once a core first needs one."""
 
     inputs: NameInputs
-    taken: Taken  # the place parts of the names earlier cores hold
+    taken: Taken  # the place parts of the resorts' names, which no core of no resort takes
     places: Tiers | None
 
     def place(self, *, group: CoreGroup) -> str:
@@ -275,55 +421,68 @@ class _Namer:
         if isinstance(name, str):
             return name
         elif name is None:
-            # Every place is taken by an earlier core: a core's name only labels the summary, so it shares the nearest.
+            # Every place is taken by an earlier core: it shares the nearest, and its number tells the two apart.
             return next(name_candidates(tiers=self.places, anchors=at, noun=""))
         else:
             assert_never(name)
 
-    def free(self, *, name: str) -> bool:
-        """Whether a resort's name is free: its place parts clash with no earlier core's and it holds no number."""
-        parts = name_parts(name=name)
-        return not self.taken.clashes(parts=parts) and not DIGIT.search(name)
-
-    def take(self, *, name: str) -> str:
-        """Hold a free resort's name."""
-        self.taken.own.update(name_parts(name=name))
-        return name
-
 
 def core_names(*, groups: tuple[CoreGroup, ...], inputs: NameInputs) -> tuple[str, ...]:
-    """Every core's name, unique and without a number: its home resorts' names joined by " + ", else the nearest place.
+    """Every core's unique name: its resorts' names joined by " + ", else the nearest free place, then numbered.
 
-    A core names every home resort no earlier core holds, the one most of its lifts come from first; one with no free
-    home resort, or without real lifts, takes the nearest free place to its highest lift station.
+    A name several cores hold, a resort's parts, two loaded resorts of one name or cores that share a place, is followed
+    in each by its number among them, from 1 in summary order ("Les Portes du Soleil 2").
     """
-    homes = _homes(model=inputs.model, areas=inputs.areas, tol=inputs.tol, merge_m=inputs.merge_m)
     names = {a.id: a.name for a in inputs.areas}
-    namer = _Namer(inputs=inputs, taken=Taken(real=set(), own=set()), places=None)
-    out: list[str] = []
-    for g in groups:
-        own = _home_names(group=g, homes=homes, names=names, namer=namer)
-        if own:
-            out.append(" + ".join(own))
-        elif not own:
-            out.append(namer.place(group=g))
-        else:
-            msg = "unreachable: a core has a free home resort or none"
-            raise ValueError(msg)
-    return tuple(out)
+    held = {p for g in groups for rid in g.resorts for p in name_parts(name=names[rid])}
+    namer = _Namer(inputs=inputs, taken=Taken(real=set(), own=held), places=None)
+    return numbered(names=[_core_names(group=g, names=names, namer=namer) for g in groups])
 
 
-def _home_names(
-    *, group: CoreGroup, homes: Mapping[str, frozenset[str]], names: Mapping[str, str], namer: _Namer
-) -> list[str]:
-    """The free names of a core's home resorts, the largest first, each held as soon as it is free."""
+def _core_names(*, group: CoreGroup, names: Mapping[str, str], namer: _Namer) -> list[str]:
+    """One core's names: its resorts', a name two of them share once, or its nearest free place where it has none."""
+    real = bool(group.resorts)
+    if real:
+        return list(dict.fromkeys(names[rid] for rid in group.resorts))
+    elif not real:
+        return [namer.place(group=group)]
+    else:
+        assert_never(real)
+
+
+def numbered(*, names: list[list[str]]) -> tuple[str, ...]:
+    """Every core's name, its names joined by " + ", each that several cores hold followed by its number among them.
+
+    Two cores whose names agree hold each of them both, so each carries a number of its own there and the names differ.
+
+    Args:
+        names: Per core in summary order, its names, none twice.
+
+    Raises:
+        ContractError: Two cores came out with one name.
+    """
+    holders = Counter(n for ns in names for n in ns)
+    seen: Counter[str] = Counter()
     out: list[str] = []
-    for rid in _home_resorts(group=group, model=namer.inputs.model, homes=homes):
-        free = namer.free(name=names[rid])
-        if free:
-            out.append(namer.take(name=names[rid]))
-        elif not free:
-            continue
-        else:
-            assert_never(free)
-    return out
+    for ns in names:
+        seen.update(ns)
+        out.append(" + ".join(_numbered_name(name=n, holders=holders[n], number=seen[n]) for n in ns))
+    unique = len(set(out)) == len(out)
+    if unique:
+        return tuple(out)
+    elif not unique:
+        msg = f"two core areas share a name among {out}"
+        raise ContractError(msg)
+    else:
+        assert_never(unique)
+
+
+def _numbered_name(*, name: str, holders: int, number: int) -> str:
+    """A name, followed by its number among the cores that hold it where more than one does."""
+    alone = holders == 1
+    if alone:
+        return name
+    elif not alone:
+        return f"{name} {number}"
+    else:
+        assert_never(alone)

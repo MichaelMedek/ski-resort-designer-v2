@@ -1,5 +1,5 @@
 // The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
-import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI, LIFT_TYPES, lookup } from "../planner.mjs";
+import { COLOURS, COLOUR_EMOJI, ELEVATION_EMOJI, LIFT_EMOJI, LIFT_TYPES, lookup } from "../planner.mjs";
 import {
   assertHintWords,
   builtNeed,
@@ -17,6 +17,7 @@ import {
   toolNeed,
   undoNeed,
   kmByColour,
+  centreLines,
   liftTypeName,
   liftsByType,
   searchIndex,
@@ -30,6 +31,7 @@ import { requireElement, showHint } from "../crash.mjs";
  * @typedef {import("../protocol.mjs").State} State
  * @typedef {import("../protocol.mjs").Figures} Figures
  * @typedef {import("../protocol.mjs").CoreSummary} CoreSummary
+ * @typedef {import("../protocol.mjs").LonLatZ} LonLatZ
  * @typedef {Pick<Figures, "total_slope_length" | "total_lift_length">} Lengths
  */
 
@@ -209,10 +211,12 @@ const BUTTON_NEEDS = Object.freeze({
  * @type {Readonly<Record<string, string>>}
  */
 const MENU_HINTS = Object.freeze({
+  search: "Find a resort by name and load it",
   slope: "Draw a slope by clicking its points",
   surface_lift: "Place a surface lift: click its two stations",
   chairlift: "Place a chairlift: click its two stations",
   gondola: "Place a gondola: click its two stations",
+  three_s: "Place a 3S lift: click its two stations",
   aerial_tram: "Place an aerial tram: click its two stations",
   nodes: "Select, drag, merge and cut nodes",
   route: "Plan routes between two nodes",
@@ -224,6 +228,7 @@ const MENU_HINTS = Object.freeze({
   load: "Load a design file",
   clear: "Empty the app to its start",
   core: "Show this area's summary",
+  centre: "Frame this on the map",
   object: "Select this object on the map",
 });
 assertHintWords(MENU_HINTS, "menu hints");
@@ -246,18 +251,36 @@ const assertEveryToolHinted = () => {
 assertEveryToolHinted();
 
 /**
- * Offer a button exactly while it can act, by the one rule of every control: greyed out with the reason it cannot act as its title, else its hint.
- * @param {HTMLButtonElement} button - the button
+ * Offer a control exactly while it can act, by the one rule of every control: greyed out with the reason it cannot act as its title, else its hint.
+ * @param {HTMLButtonElement | HTMLInputElement} control - the button, or the search
  * @param {string} hint - what it does
  * @param {string | null} why - why it is greyed, null while offered
  */
-export const showOffer = (button, hint, why) => {
-  button.disabled = why !== null;
-  showHint(button, titleOf(hint, why));
+export const showOffer = (control, hint, why) => {
+  control.disabled = why !== null;
+  showHint(control, titleOf(hint, why));
 };
 
 /**
- * A menu button's hover hint, by its tool, lift type, area, loose object or id, and the fold's by its fold state.
+ * The 🎯 Centre of a card or of the resort summary, which flies the map to the lines of what it shows, a slope's or lift's line, every slope and lift of the shown proposal or of the shown resort, so they fill the free part of the screen.
+ * @param {App} app - the app
+ * @param {readonly (readonly LonLatZ[])[]} lines - the lines it frames
+ * @returns {HTMLButtonElement} the button
+ */
+export const centreButton = (app, lines) => {
+  const centre = document.createElement("button");
+  centre.className = "pill";
+  centre.textContent = "🎯 Centre";
+  centre.dataset["centre"] = "";
+  centre.addEventListener("click", () => {
+    app.actions.centre(lines);
+  });
+  showOffer(centre, lookup(MENU_HINTS, "centre", "centre"), greyedBecause(app.busy, null));
+  return centre;
+};
+
+/**
+ * A menu button's hover hint, by its tool, lift type, area, loose object, centre or id, and the fold's by its fold state.
  * @param {HTMLButtonElement} button - the button
  * @returns {string} the hint
  */
@@ -270,14 +293,31 @@ const hintOf = (button) => {
     return lookup(MENU_HINTS, "core", "area");
   } else if (button.matches("[data-object]")) {
     return lookup(MENU_HINTS, "object", "loose object");
+  } else if (button.matches("[data-centre]")) {
+    return lookup(MENU_HINTS, "centre", "centre");
   } else if (button.id === "fold") {
     return present(button.getAttribute("aria-label"), "the fold's label");
   } else if (button.id !== "fold") {
     return lookup(MENU_HINTS, button.id, "menu button");
   } else {
     throw new Error(
-      "unreachable: a menu button is a tool, a lift type, an area, a loose object, the fold or one of its own id",
+      "unreachable: a menu button is a tool, a lift type, an area, a loose object, a centre, the fold or one of its own id",
     );
+  }
+};
+
+/**
+ * Grey the search and every menu button but the fold while the app boots, each naming why by the one rule of every control, until the sidebar's first render offers each that can act.
+ */
+export const showStarting = () => {
+  const root = requireElement(document, "#sidebar", HTMLElement);
+  showOffer(
+    requireElement(root, "#search", HTMLInputElement),
+    lookup(MENU_HINTS, "search", "menu control"),
+    REASON.starting,
+  );
+  for (const button of buttons(root, "button:not(#fold)")) {
+    showOffer(button, hintOf(button), REASON.starting);
   }
 };
 
@@ -420,6 +460,7 @@ export const coreEntry = (core) => {
  * @property {string | null} selectedId - the selected slope or lift
  * @property {boolean} canSelect - whether a name selects its object: as on the map, only outside every tool and while no action is in flight
  * @property {(id: string) => void} select - select a slope or lift
+ * @property {(core: CoreSummary) => HTMLElement} frame - the 🎯 Centre that frames a core's own slopes and lifts
  */
 /**
  * The core picker: the chosen core's name, opening the list of every core with its unconnected share, the largest first; choosing one shows its summary.
@@ -608,7 +649,10 @@ function summaryOf(totals, picking) {
   const hasNoCore = !hasCores;
   if (hasCores) {
     const chosen = chosenCore(totals.cores, picking.core);
-    div.append(corePicker(totals.cores, chosen, picking));
+    const head = document.createElement("div");
+    head.className = "core-head";
+    head.append(corePicker(totals.cores, chosen, picking), picking.frame(chosen));
+    div.append(head);
     coreLines(chosen, line, { div, picking });
   } else if (hasNoCore) {
     figureLines(totals.whole, line);
@@ -626,7 +670,7 @@ function summaryOf(totals, picking) {
 function designLines(totals, line) {
   const km = kmByColour(totals.km_by_class);
   line(
-    `Elevation ${fmtM(present(totals.z_min, "the lowest node"))} – ${fmtM(present(totals.z_max, "the highest node"))}`,
+    `${ELEVATION_EMOJI} Elevation ${fmtM(present(totals.z_min, "the lowest node"))} – ${fmtM(present(totals.z_max, "the highest node"))}`,
   );
   line(COLOURS.map((colour) => `${COLOUR_EMOJI[colour]} ${km[colour].toFixed(1)} km`).join(" "));
   line(
@@ -674,6 +718,8 @@ export const createSidebar = (app) => {
         select: (id) => {
           app.actions.select(id);
         },
+        frame: (core) =>
+          centreButton(app, centreLines(present(app.state, "the state"), new Set([core.slopes, core.lifts].flat()))),
       }),
     );
   };
@@ -687,7 +733,7 @@ export const createSidebar = (app) => {
      */
     render(busy) {
       // The search loads a resort, which reads the built design, so it waits for no build.
-      search.disabled = greyedBecause(busy, builtNeed(app.building)) !== null;
+      showOffer(search, lookup(MENU_HINTS, "search", "menu control"), greyedBecause(busy, builtNeed(app.building)));
       for (const anyButton of buttons(root, "button")) {
         showOffer(anyButton, hintOf(anyButton), greyedBecause(busy, unmetOf(app, anyButton)));
       }

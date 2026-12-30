@@ -25,6 +25,7 @@ from skicore.constants import (
     GLIDE_FRICTION,
     GRAVITY_M_S2,
     HOOD_PILLAR_HALVES,
+    HOOD_PLAN,
     KMH_PER_M_S,
     LEVEL_EXIT,
     LIFT_PARAMS,
@@ -45,6 +46,7 @@ from skicore.constants import (
     TRAM_DWELL_S,
     TUCK_TOP_BLUE_KMH,
     TUCK_TOP_RED_BLACK_KMH,
+    StationPlan,
 )
 from skicore.derive import Derived, LiftInfo
 from skicore.earthwork import graded_rows
@@ -294,7 +296,7 @@ def station_motion(*, lift_type: LiftType, speed: float, length: float) -> tuple
     """
     detaches = lift_type in DETACHABLE
     if detaches:
-        plan, middle = STATION_PLAN[lift_type], length / 2.0
+        plan, middle = HOOD_PLAN[lift_type], length / 2.0
         pillar = plan.front - HOOD_PILLAR_HALVES * plan.half
         return DETACHED_SPEED_M_S, (min(pillar, middle), min(plan.front, middle))
     elif not detaches:
@@ -343,7 +345,8 @@ def _rope(*, info: LiftInfo, window: DemWindow, dwell: float | None) -> dict[str
         "speed_change": list(motion[1]),
         "headway": carrier_headway(lift_type=geo.lift_type, spacing=info.carrier_spacing),
         "dwell": dwell,
-        "plan": {"back": station.back, "front": station.front, "half": station.half, "top": station.top},
+        "plan": _plan_json(plan=station),
+        "hood": _hood_json(lift_type=geo.lift_type),
         "hang": CARRIER_HANG_M[geo.lift_type],
         "exit_towers": _towers(geo=geo, window=window, levels=info.levels),
         "exit_along": np.round(towers, ROPE_ALONG_DECIMALS).tolist(),
@@ -352,6 +355,30 @@ def _rope(*, info: LiftInfo, window: DemWindow, dwell: float | None) -> dict[str
         "boxes": np.round(np.asarray(geo.boxes), ROPE_ALONG_DECIMALS).tolist(),
         "clearance": LIFT_PARAMS[geo.lift_type].clearance,
     }
+
+
+def _plan_json(*, plan: StationPlan) -> dict[str, float]:
+    """A station's or a hood's plan as the simulator draws it over: behind and along the line, half across and up, m.
+
+    Args:
+        plan: The plan.
+    """
+    return {"back": plan.back, "front": plan.front, "half": plan.half, "top": plan.top}
+
+
+def _hood_json(*, lift_type: LiftType) -> dict[str, float] | None:
+    """The plan of the hood a lift's carriers detach under in its stations, which the simulator draws; none without one.
+
+    Args:
+        lift_type: The lift's type.
+    """
+    detaches = lift_type in DETACHABLE
+    if detaches:
+        return _plan_json(plan=HOOD_PLAN[lift_type])
+    elif not detaches:
+        return None
+    else:
+        assert_never(detaches)
 
 
 def _rope_points(*, s: F64) -> F64:
@@ -479,7 +506,8 @@ def ski_signs(
         carrier changes uniformly between the two, from a hood's round pillar to its front, "headway": s between two
         circulating carriers, which leave its bottom station that often and so run its carrier spacing apart along
         the rope, None for a shuttle, "dwell": s, None for circulating,
-        "plan": {"back", "front", "half", "top"} m, "hang": m its carriers hang below the rope,
+        "plan": {"back", "front", "half", "top"} m, "hood": the plan of the hood its carriers detach under, None
+        without one, "hang": m its carriers hang below the rope,
         "exit_towers": [[lon, lat, foot, head]] of a level rope's exit towers, "exit_along": [m],
         "pylon_holds", "exit_holds": ["support" | "compression" | "combined"] per line pylon and exit tower,
         "boxes": [bottom, top] how far each station's protected box reaches along the line, m,
@@ -491,9 +519,10 @@ def ski_signs(
         "id": slope or lift id, "rows": graded rows}], the graded surface of every surface lift's track, of every
         slope, of the level platform before every tunnel portal, of every station's platform and of the cut its rope
         leaves a station through, the tracks first,
-        "lakes": [{"level": m, "water": [[lon, lat, ...]], "edge": [[lon, lat, ...]]}], every lake whose shore the
-        terrain holds whole: its level at its lowest shore, its water as fans of triangles from their first point and
-        its shore's polylines, both off every track, every slope's belt and every portal's and station's platform,
+        "lakes": [{"level": m, "water": [[lon, lat, ...]], "edge": [[lon, lat, ...]]}], every lake on the terrain, its
+        water ending where the terrain ends: its level at its lowest shore there, its water as fans of triangles from
+        their first point and its shore's polylines, both off every track, every slope's belt and every portal's and
+        station's platform,
         "markers": {slope id: {"left": [[from, to]], "right": [[from, to]]}}, the stretches of each edge, looking
         downhill, off every other slope's belt and outside its tunnels, where its piste markers stand, m along its line,
         "tunnels": [{"slope": slope id, "portals": [[lon, lat, z]] entry and exit, "headings": [degrees] out of each
@@ -1292,10 +1321,11 @@ def _parted(*, a: _Branch, b: _Branch, off: _Clear) -> list[_Fork]:
     foot = pa + apart * share[:, None]
     # Regression (Ischgl, Greitspitz): judged only against the junction's own runs, signs stood up to 19 m inside
     # another slope's belt; the places in the fork are judged against every belt a chunk at a time, nearest first.
+    # Both judgements are per place, so a chunk after the first free place is never judged at all.
     apart_places = np.flatnonzero((clear > 0.0) & ~_in_plans(points=foot, plans=off.stations))
-    apart_places = apart_places[_in_fork(a=a, b=b, feet=foot[apart_places])]
     chunks = np.array_split(apart_places, max(1, math.ceil(apart_places.size / SIGN_CHUNK)))
-    hits = (chunk[_off_belts(points=foot[chunk], belts=off.belts)][:1] for chunk in chunks if chunk.size > 0)
+    forked = (chunk[_in_fork(a=a, b=b, feet=foot[chunk])] for chunk in chunks if chunk.size > 0)
+    hits = (chunk[_off_belts(points=foot[chunk], belts=off.belts)][:1] for chunk in forked if chunk.size > 0)
     free = next((hit for hit in hits if hit.size > 0), np.zeros(0, dtype=np.intp))
     return [_facing(a=a, b=b, at=s.item(k), foot=foot[k]) for k in free.tolist()]
 

@@ -90,7 +90,7 @@ import { mosaicRange } from "../../../docs/js/eurodem.mjs";
 import { COLOUR_HEX, LIFT_TYPES } from "../../../docs/js/planner.mjs";
 import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG, metresBetween } from "../../../docs/js/state.mjs";
 import { CANNON_LOOK } from "../../../docs/js/landscape.mjs";
-import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
+import { itemAt, numberAt, present } from "../../../docs/js/strict.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
@@ -943,7 +943,10 @@ const turnedLift = (lift, bearing) => {
 await test("a guest waits, rides and alights facing the way its lift carries it, up the line on a ride up and down it on a ride down, on every lift type and either track, so stepping off never turns it", () => {
   const circulating = straightLift(1000, HEADWAY_S);
   const lifts = [
-    .../** @type {const} */ (["surface_lift", "chairlift", "gondola"]).map((type) => ({ ...circulating, type })),
+    .../** @type {const} */ (["surface_lift", "chairlift", "gondola", "three_s"]).map((type) => ({
+      ...circulating,
+      type,
+    })),
     {
       ...circulating,
       type: /** @type {const} */ ("aerial_tram"),
@@ -1008,7 +1011,10 @@ const DRAWN_NEAR_M = 50;
 await test("a guest rides exactly where its carrier is drawn at every frame of every simulation speed, on every lift type, up and down", () => {
   const circulating = straightLift(1000, HEADWAY_S);
   const lifts = [
-    .../** @type {const} */ (["surface_lift", "chairlift", "gondola"]).map((type) => ({ ...circulating, type })),
+    .../** @type {const} */ (["surface_lift", "chairlift", "gondola", "three_s"]).map((type) => ({
+      ...circulating,
+      type,
+    })),
     {
       ...circulating,
       type: /** @type {const} */ ("aerial_tram"),
@@ -1097,12 +1103,21 @@ const legsHalfAt = (points, z) =>
     ...points.filter((point) => Math.abs(itemAt(point, 2) - z) < 0.2).map((point) => Math.abs(itemAt(point, 0))),
   );
 
-await test("an aerial tram's towers are steel lattice towers, bays stretched to the planner's height under a girder at the rope, their legs splaying wide towards their foot, every other lift's round columns", () => {
+await test("an aerial tram's and a 3S lift's towers are steel lattice towers, bays stretched to the planner's height under a girder at the rope, their legs splaying wide towards their foot, every other lift's round columns, and every exit tower a round column", () => {
   assert.deepEqual(Object.fromEntries(LIFT_TYPES.map((type) => [type, LIFT_LOOK[type].tower])), {
     surface_lift: "column",
     chairlift: "column",
     gondola: "column",
+    three_s: "lattice",
     aerial_tram: "lattice",
+  });
+  // Owner rule: a 3S lift's exit tower at its station is a gondola's round column on its plinth, every other type's its own.
+  assert.deepEqual(Object.fromEntries(LIFT_TYPES.map((type) => [type, LIFT_LOOK[type].exitAs])), {
+    surface_lift: "surface_lift",
+    chairlift: "chairlift",
+    gondola: "gondola",
+    three_s: "gondola",
+    aerial_tram: "aerial_tram",
   });
   const heights = Array.from({ length: 39 }, (_unused, k) => 5 + 2.5 * k);
   for (const height of heights) {
@@ -1169,6 +1184,7 @@ const planLift = ({ type, gauge, sizes }, { persons, half }) =>
         stats: { gauge },
         person_sizes: sizes,
         plan: { ...HOODED_PLAN, half },
+        hood: { ...HOODED_PLAN, half },
       })
     ),
     /** @type {import("../../../docs/js/protocol.mjs").SkiRope} */ (/** @type {unknown} */ ({ persons })),
@@ -1268,7 +1284,7 @@ await test("a surface lift's round towers are thinner than a chairlift's or a go
   assert.equal(LIFT_LOOK.chairlift.columnShare, LIFT_LOOK.gondola.columnShare);
   assert.deepEqual(
     LIFT_TYPES.map((type) => LIFT_LOOK[type].pads),
-    ["every", "piste", "piste", "piste"],
+    ["every", "piste", "piste", "piste", "piste"],
   );
   // The thinner column leaves a T-bar more room on the surface lift's gauge than a chairlift's column would.
   const tbar = LIFT_LOOK.surface_lift.carrier(2, 3).body;
@@ -1316,7 +1332,9 @@ await test("a hood is as wide along its whole length as the planner's plan, neve
   assert.throws(() => planLift({ type: "gondola", gauge: 5, sizes: [] }, { persons: 10, half: needed - 0.1 }));
   assert.equal(planLift(chairlift, { persons: 2, half: needed }).gauge, gauge);
   const plan = HOODED_PLAN;
-  const ring = meshPoints(hoodOf(plan)).filter((point) => Math.abs(itemAt(point, 2) - HOOD.stripeFrom) < TOLERANCE_M);
+  const ring = meshPoints(hoodOf(plan, 1)).filter(
+    (point) => Math.abs(itemAt(point, 2) - HOOD.stripeFrom) < TOLERANCE_M,
+  );
   assert.ok(Math.abs(Math.max(...ring.map((point) => Math.abs(itemAt(point, 0)))) - plan.half) < TOLERANCE_M);
   // Its straight sides keep that width from behind the line's end to past the middle of its plan.
   const sides = ring
@@ -1325,7 +1343,7 @@ await test("a hood is as wide along its whole length as the planner's plan, neve
   assert.ok(Math.min(...sides) < 0 && Math.max(...sides) > plan.front / 2);
 });
 
-await test("a hood stands fixed to its rope on its concrete pillar from the snow and on its round pillar on its plinth where the carriers start to change speed", () => {
+await test("a hood stands fixed to its rope on its concrete pillar from the snow and its round pillar on its plinth, the round one where the carriers start to change speed", () => {
   // A chairlift station facing north up snow that rises 30 % northwards.
   const snow = (/** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */ at) =>
     1500 + (at[1] - 47) * MILLIDEGREE_M * 1000 * 0.3;
@@ -1338,6 +1356,7 @@ await test("a hood stands fixed to its rope on its concrete pillar from the snow
     type: "chairlift",
     gauge: 5,
     plan: { back: 5, front: 16, half: 5, top: 8 },
+    hood: { back: 5, front: 16, half: 5, top: 8 },
     box: 24,
     hang: 5,
     rope: 1505,
@@ -1346,9 +1365,9 @@ await test("a hood stands fixed to its rope on its concrete pillar from the snow
     speed: 6,
   };
   const { floor, height, pillar, column } = housingFit(station, snow);
-  // The concrete pillar stands on the snow, the round one on its plinth's top, a chairlift's plinth height above it.
+  // Owner rule: inside the station the concrete pillar stands on the snow and the round one on a plinth whose top stands a fixed height above it, on every type.
   assert.ok(Math.abs(pillar.at[2] - snow(pillar.at)) < TOLERANCE_M);
-  assert.ok(Math.abs(column.at[2] - snow(column.at) - LIFT_LOOK.chairlift.plinth) < TOLERANCE_M);
+  assert.ok(Math.abs(column.at[2] - snow(column.at) - HOOD.plinth) < TOLERANCE_M);
   assert.ok(Math.abs(pillar.at[2] + pillar.length - floor) < TOLERANCE_M);
   assert.ok(Math.abs(column.at[2] + column.length - floor) < TOLERANCE_M);
   assert.ok(Math.abs((column.at[1] - 47) * MILLIDEGREE_M * 1000 - station.pillar) < TOLERANCE_M);
@@ -1597,7 +1616,7 @@ await test("each side of a sign is topped by the board of the run it branches on
  */
 const rideOf = (type) => ({ lift: { type }, departs: 10 });
 
-await test("a guest takes its skis off and holds them upright for a gondola or a tram, from boarding to stepping off, and keeps them on for a chairlift or a surface lift", () => {
+await test("a guest takes its skis off and holds them upright for a gondola, a 3S lift or a tram, from boarding to stepping off, and keeps them on for a chairlift or a surface lift", () => {
   // The guest is seen waiting at 5 s and riding at 15 s.
   assert.equal(guestPose(null, 0), "skis");
   assert.deepEqual(
@@ -1606,6 +1625,7 @@ await test("a guest takes its skis off and holds them upright for a gondola or a
       surface_lift: ["skis", "skis"],
       chairlift: ["skis", "seated"],
       gondola: ["carrying", "carrying"],
+      three_s: ["carrying", "carrying"],
       aerial_tram: ["carrying", "carrying"],
     },
   );
@@ -1648,7 +1668,7 @@ await test("every station mesh, a hall's glass too, is a non-empty set of whole 
   const meshes = {
     ...hallOf(hall),
     saddles: hallSaddlesOf(hall, 10, 0.3),
-    hood: hoodOf(HOODED_PLAN),
+    hood: hoodOf(HOODED_PLAN, 1),
     wheel: BULL_WHEEL_MESH,
   };
   for (const [name, mesh] of Object.entries(meshes)) {
@@ -1820,9 +1840,13 @@ await test("a carrier's grip and a tram's carriage follow the rope's slope: its 
   assert.ok(Math.abs(carrierAt(lift, { s: 100, strand: -1 }).pitch + climb) < 1e-6);
   assert.ok(Math.abs(carrierAt(lift, { s: 0, strand: 1 }).pitch - climb) < 1e-6);
   assert.ok(Math.abs(carrierAt(lift, { s: 200, strand: -1 }).pitch + climb) < 1e-6);
-  // A tram's carriage is drawn apart, so its cabin hangs plumb while the carriage turns with the rope.
-  assert.ok(LIFT_LOOK.aerial_tram.carriage !== null);
-  assert.ok(LIFT_TYPES.filter((type) => type !== "aerial_tram").every((type) => LIFT_LOOK[type].carriage === null));
+  // A tram's and a 3S lift's carriage is drawn apart, so its cabin hangs plumb while the carriage turns with the rope; owner rule: the 3S carriage runs on half the tram's wheels, as long as they need.
+  /** @type {Set<string>} */
+  const ridden = new Set(["three_s", "aerial_tram"]);
+  const reach = (/** @type {import("../../../docs/js/planner.mjs").LiftType} */ type) =>
+    Math.max(...meshPoints(present(LIFT_LOOK[type].carriage, `the ${type} carriage`)).map((point) => itemAt(point, 1)));
+  assert.ok(Math.abs(reach("three_s") - reach("aerial_tram") / 2) < TOLERANCE_M);
+  assert.ok(LIFT_TYPES.filter((type) => !ridden.has(type)).every((type) => LIFT_LOOK[type].carriage === null));
 });
 
 /**
@@ -1838,6 +1862,7 @@ await test("a tower's steel starts on its concrete plinth, whose level top stand
     surface_lift: 0,
     chairlift: 2,
     gondola: 2,
+    three_s: 5,
     aerial_tram: 5,
   });
   /** @type {import("../../../docs/js/ski.mjs").Pylon} */
@@ -1849,12 +1874,22 @@ await test("a tower's steel starts on its concrete plinth, whose level top stand
     pitch: 0,
     gauge: 5,
     type: "chairlift",
+    drawnAs: "chairlift",
     hold: "support",
   };
   assert.ok(Math.abs(plinthTopOf(column, sloped) - (1500 + 2)) < TOLERANCE_M);
-  // A surface lift's column starts at the snow.
-  assert.ok(Math.abs(plinthTopOf({ ...column, type: "surface_lift" }, sloped) - 1500) < TOLERANCE_M);
-  const lattice = { ...column, type: /** @type {const} */ ("aerial_tram"), height: 50 };
+  // A surface lift's column starts at the snow, and a 3S lift's exit tower stands on a gondola's plinth.
+  assert.ok(
+    Math.abs(plinthTopOf({ ...column, type: "surface_lift", drawnAs: "surface_lift" }, sloped) - 1500) < TOLERANCE_M,
+  );
+  const exit = { ...column, type: /** @type {const} */ ("three_s"), drawnAs: LIFT_LOOK.three_s.exitAs };
+  assert.ok(Math.abs(plinthTopOf(exit, sloped) - (1500 + 2)) < TOLERANCE_M);
+  const lattice = {
+    ...column,
+    type: /** @type {const} */ ("aerial_tram"),
+    drawnAs: /** @type {const} */ ("aerial_tram"),
+    height: 50,
+  };
   assert.ok(Math.abs(plinthTopOf(lattice, () => 1500) - (1500 + 5)) < TOLERANCE_M);
   // On the slope the uphill legs' snow sets the footings' top, so no leg is buried.
   const { feet } = latticeBodyOf(lattice.height - LATTICE_DROP_M);

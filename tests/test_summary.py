@@ -10,11 +10,13 @@ import pytest
 from backtest import call
 from conftest import J, booted_session, decoded, load_area, meta_of, pair_session
 from sets import HF_DIR, area_json, area_window
+from test_whole_resorts import CONNECTED_SHARE, connectivity
 
 from skicore.api import Session
 from skicore.areas import validate
 from skicore.constants import COORD_DECIMALS
-from skicore.cores import NameInputs, core_names
+from skicore.cores import NameInputs, core_names, lift_homes
+from skicore.derive import Loaded, derive
 from skicore.errors import ContractError
 from skicore.jsonvalue import Json, json_arr, json_nums, json_obj, json_str, load_json
 from skicore.kinds import LiftType
@@ -129,10 +131,12 @@ def test_a_core_keeps_its_home_resort_name_after_a_rebuild_moves_its_lift_statio
         )
         for a in s.areas.values()
     ]
-    inputs = NameInputs(
-        model=s.model, areas=rebuilt, index=s.index, tol=same_object_tol(rules=s.rules), merge_m=s.rules.hubs.merge_m
+    homes = lift_homes(model=s.model, areas=rebuilt, tol=same_object_tol(rules=s.rules), merge_m=s.rules.hubs.merge_m)
+    derived = derive(
+        model=s.model, loaded=Loaded(window=s.win(), homes=homes), rules=s.rules, cache=s.cache, progress=s.progress
     )
-    assert core_names(groups=s.der().cores, inputs=inputs) == ("Flumserberg", "Pizol")
+    inputs = NameInputs(model=s.model, areas=rebuilt, index=s.index)
+    assert core_names(groups=derived.cores, inputs=inputs) == ("Flumserberg", "Pizol")
 
 
 ISCHGL = "af-pin26"
@@ -152,6 +156,45 @@ ISCHGL_DEAD_ENDS = frozenset(
         "Samnaun Dorf \u2013 Talstation Ravaisch",
     }
 )
+
+
+PORTES_DU_SOLEIL = "70b5c16a6a584808d97c9084dd340e4c8605acdb"
+MAYRHOFEN = "0e7ba1fd10a2afbc6e188d1f9936f843cc665583"
+
+
+def test_a_resort_of_two_islands_shows_two_numbered_parts_and_its_stubs_as_disconnected(rules_text: str) -> None:
+    """Regression (owner): Les Portes du Soleil showed four resorts, its Morzine island and two stubs named by places.
+
+    Morzine and Les Gets, which skiers reach by bus, is part 2; the single-lift stubs are no resort, so their objects
+    are listed as disconnected, and still at least the connected share of the slopes and lifts are not Disconnected.
+    """
+    s, state = _loaded(rules_text=rules_text, ids=[PORTES_DU_SOLEIL])
+    summary = json_obj(value=state["summary"], where="summary")
+    cores = [json_obj(value=c, where="core") for c in json_arr(value=summary["cores"], where="cores")]
+    assert [str(c["name"]) for c in cores] == ["Les Portes du Soleil 1", "Les Portes du Soleil 2"]
+    gone = [
+        o
+        for c in cores
+        for o in json_arr(
+            value=json_obj(value=json_obj(value=c["loose"], where="loose")["disconnected"], where="d")["objects"],
+            where="objects",
+        )
+    ]
+    assert [o for o in gone if json_obj(value=o, where="o")["kind"] == "lift"]
+    assert connectivity(s=s)[0] >= CONNECTED_SHARE
+
+
+def test_mayrhofens_ahorn_island_is_its_second_part(rules_text: str) -> None:
+    """Owner design: the Ahorn, which no run joins to the Penken and Rastkogel network, is Mayrhofen Hippach 2."""
+    s, state = _loaded(rules_text=rules_text, ids=[MAYRHOFEN])
+    summary = json_obj(value=state["summary"], where="summary")
+    cores = [json_obj(value=c, where="core") for c in json_arr(value=summary["cores"], where="cores")]
+    assert [str(c["name"]) for c in cores] == ["Mayrhofen Hippach 1", "Mayrhofen Hippach 2"]
+    (ahorn,) = [k for k, x in s.der().lifts.items() if x.name == "Ahornbahn"]
+    (penken,) = [k for k, x in s.der().lifts.items() if x.name == "Penkenbahn"]
+    first, second = s.der().cores
+    assert penken in first.lifts
+    assert ahorn in second.lifts
 
 
 @pytest.mark.slow
@@ -214,6 +257,9 @@ def _named_cores(*, s: Session) -> list[J]:
         assert {t.value: shown[t.value].num for t in LiftType} == {t.value: by_type[t.value] for t in LiftType}
         assert core["figures"]["n_lifts"].num == len(group.lifts)
         assert core["figures"]["n_slopes"].num == len(group.slopes)
+        # The core names its own slopes and lifts, which its 🎯 Centre frames.
+        assert [v.text for v in core["slopes"].items] == list(group.slopes)
+        assert [v.text for v in core["lifts"].items] == list(group.lifts)
     return cores
 
 

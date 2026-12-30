@@ -275,10 +275,12 @@ def _loose_list(*, model: Model, d: Derived, group: CoreGroup, reach: Reach) -> 
 
 
 def core_json(*, model: Model, d: Derived, group: CoreGroup, name: str) -> dict[str, object]:
-    """One core of the summary: its own figures, and the figures and list of the loose objects nearest it."""
+    """One core of the summary: its own slopes, lifts and figures, and the loose objects nearest it, with figures."""
     return {
         "id": group.id,
         "name": name,
+        "slopes": list(group.slopes),
+        "lifts": list(group.lifts),
         "figures": _figures(model=model, d=d, slopes=group.slopes, lifts=group.lifts),
         "loose": {
             **_figures(model=model, d=d, slopes=group.loose_slopes, lifts=group.loose_lifts),

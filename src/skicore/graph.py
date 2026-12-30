@@ -50,6 +50,8 @@ class EdgeKind(StrEnum):
     WALK = "walk"
 
 
+# How an object stands to the core areas, by the rank Core.reaches gives it: inside one, a dead end, disconnected.
+REACH_ORDER: Final[tuple[Reach, ...]] = tuple(Reach)
 # Each edge kind's code in SkiGraph.edge_code, in the kinds' order.
 EDGE_CODE: Final[Mapping[EdgeKind, int]] = MappingProxyType({k: code for code, k in enumerate(EdgeKind)})
 
@@ -303,19 +305,104 @@ def _walked(*, walks: _WalkSet, z: F64) -> _Walked:
 
 
 @dataclass(frozen=True, eq=False)
+class _Transfers:
+    """Per model node whether a completing transfer may leave it and lead into it, and the ends of a runless station's.
+
+    A real station no slope holds is joined to the real run nodes within the link distance both ways.
+    """
+
+    out_of: Arr
+    into: Arr
+    run_node: Arr  # a node of a real run
+    runless: Arr  # a real lift station no slope holds
+
+    def allowed(self, *, u: I64, v: I64) -> Arr:
+        """Per walk u -> v whether the second pass may build it, its distance and ground aside."""
+        station_walk = self.out_of[u] & self.into[v]
+        to_runless = self.run_node[u] & self.runless[v] & self.into[v]
+        from_runless = self.runless[u] & self.out_of[u] & self.run_node[v]
+        return np.asarray(station_walk | to_runless | from_runless)
+
+
+@dataclass(frozen=True, eq=False)
 class _WalkEnds:
     """Where a walk may lead: the lift stations among the model nodes, those of real lifts, the slopes and the rides."""
 
     stations: _Stations
-    real: _Stations  # the stations of the imported lifts only, the one place a completing transfer joins
+    real: _Transfers  # the stations of the imported lifts only, the one place a completing transfer joins
     slopes: _Edges
     lifts: _Edges
+    gap: F64  # per candidate pair, the distance of its ends measured at their real lifts' own mapped stations
+
+
+def _mapped_gaps(*, model: Model, index: Mapping[str, int], pairs: Pairs, merge_m: float) -> F64:
+    """Per pair the least distance between its ends' places: each node, and every real lift's mapped station on it.
+
+    A node holding several lifts' stations sits at their median; each real lift's station as mapped, within the merge
+    distance of its node, is where that lift's riders leave or board, so two stations are measured there.
+
+    Args:
+        model: The design.
+        index: The graph index of every model node.
+        pairs: The candidate pairs.
+        merge_m: The learned merge distance, m.
+    """
+    place, start, count = _places(model=model, index=index, merge_m=merge_m)
+    ci, cj = count[pairs.i], count[pairs.j]
+    combos = ci * cj
+    first = np.cumsum(combos) - combos
+    row = np.repeat(np.arange(pairs.i.size, dtype=np.intp), combos)
+    k = np.arange(row.size, dtype=np.intp) - first[row]
+    d = pair_distance(a=place[start[pairs.i][row] + k // cj[row]], b=place[start[pairs.j][row] + k % cj[row]])
+    return np.asarray(np.minimum.reduceat(d, first), dtype=np.float64).reshape(-1)
+
+
+def _places(*, model: Model, index: Mapping[str, int], merge_m: float) -> tuple[F64, Ints, Ints]:
+    """Every node's places, grouped by node: the node, then its real lifts' mapped stations within the merge distance.
+
+    Returns:
+        The places' lon/lat, and each node's first place and number of places.
+    """
+    nodes = model.lonlats(ids=index)
+    ends = [
+        (index[n], s.line[k]) for x in model.lifts.values() for s in x.sources for k, n in ((0, x.bottom), (-1, x.top))
+    ]
+    at = np.asarray([k for k, _ in ends], dtype=np.intp)
+    mapped = np.asarray([ll for _, ll in ends], dtype=np.float64).reshape(-1, 2)
+    on = pair_distance(a=nodes[at], b=mapped) <= merge_m
+    owner = np.concatenate((np.arange(len(index), dtype=np.intp), at[on]))
+    order = np.argsort(owner, kind="stable")
+    count = np.bincount(owner, minlength=len(index)).astype(np.intp)
+    return np.vstack((nodes, mapped[on]))[order], np.cumsum(count) - count, count
 
 
 def _real_lifts(*, model: Model) -> Model:
     """The design with its imported lifts only: a placed, generated or proposed lift takes no part in a transfer."""
     real = {k: x for k, x in model.lifts.items() if x.origin == LiftOrigin.REAL}
     return replace(model, lifts=frozen_map(d=real))
+
+
+def _transfers(*, model: Model, index: Mapping[str, int]) -> _Transfers:
+    """The nodes a completing transfer leaves and the real lift stations it enters.
+
+    Owner rule: a transfer leaves a station where riders leave a real lift, or the end of a real run, and enters a
+    station where riders board a real lift or a real run starts; a real station at which no run ends is joined both
+    ways to the node the import gave it on the nearest real run; a drawn or proposed object takes no part.
+    """
+    real = _stations(model=_real_lifts(model=model), index=index)
+    runs = [x.nodes for x in model.slopes.values() if x.sources]  # a real run has its imported sources
+    ends, starts, on_run, held = np.zeros((4, len(index)), dtype=np.bool_)
+    ends[np.asarray([index[n[-1]] for n in runs], dtype=np.intp)] = True
+    starts[np.asarray([index[n[0]] for n in runs], dtype=np.intp)] = True
+    on_run[np.asarray([index[k] for n in runs for k in n], dtype=np.intp)] = True
+    held[np.asarray([index[k] for x in model.slopes.values() for k in x.nodes], dtype=np.intp)] = True
+    station = real.leave | real.board
+    return _Transfers(
+        out_of=real.leave | ends,
+        into=real.board | (station & starts),
+        run_node=on_run,
+        runless=station & ~held,
+    )
 
 
 def _slope_reached(*, slopes: _Edges, n: int, u: I64, v: I64) -> Arr:
@@ -345,7 +432,8 @@ def _walk_edges(*, pairs: Pairs, lonlat: F64, z: F64, ends: _WalkEnds, on: tuple
     v = np.concatenate((pairs.j, pairs.i)).astype(np.int64)
     keep = np.concatenate((w.ij, w.ji))
     keep[keep] = ~_slope_reached(slopes=ends.slopes, n=z.size, u=u[keep], v=v[keep])
-    station_pair = np.tile(pairs.transfer & w.sound, 2) & ends.real.leave[u] & ends.real.board[v]
+    linked = (ends.gap <= rules.hubs.link_m) & w.sound
+    station_pair = np.tile(linked, 2) & ends.real.allowed(u=u, v=v)
     built = _completing_transfers(
         walk=(u, v), z=z, candidate=station_pair, kept=keep, ways=_concat(parts=[ends.slopes, ends.lifts])
     )
@@ -366,13 +454,15 @@ def _completing_transfers(*, walk: tuple[I64, I64], z: F64, candidate: Arr, kept
     """The climbing transfers the second pass builds: each only where no way leads from its start to its end otherwise.
 
     Owner rule: the walk rule stands first; for the import of real resorts only, a walk out of a station riders leave a
-    real lift at into another real lift's station riders board, within the link distance, is then built even though it
-    climbs, least climb first; a slope node, a drawn lift and a proposed one never take part, so planning builds none.
+    real lift at, or out of the end of a real run, into another real lift's station riders board or a real run starts
+    at, within the link distance measured at the lifts' own mapped stations, is then built even though it climbs, least
+    climb first, and so is the walk either way between a real station no run reaches and a real run's node within the
+    link distance; any other slope node, a drawn lift and a proposed one never take part, so planning builds none.
 
     Args:
         walk: Every walk's start and end (graph nodes).
         z: Every graph node's height.
-        candidate: Per walk whether it is such a station transfer on sound ground.
+        candidate: Per walk whether it is such a transfer on sound ground.
         kept: Per walk whether the walk rule keeps it.
         ways: The slope edges and the rides.
     """
@@ -564,9 +654,10 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
     pairs = _pairs(model=model, index=index, search=search, rules=rules, stations=stations)
     ends = _WalkEnds(
         stations=stations,
-        real=_stations(model=_real_lifts(model=model), index=index),
+        real=_transfers(model=model, index=index),
         slopes=_slope_edges(runs=runs, stops=_run_stops(runs=runs, junctions=junctions, n_model=len(ids))),
         lifts=_lift_edges(model=model, index=index, lonlat=lonlat, z=z),
+        gap=_mapped_gaps(model=model, index=index, pairs=pairs, merge_m=rules.hubs.merge_m),
     )
     walked = _walked(walks=_walk_edges(pairs=pairs, lonlat=lonlat, z=z, ends=ends, on=(window, rules)), z=z)
     edges = _concat(parts=[ends.slopes, ends.lifts, walked.edges])
@@ -655,42 +746,37 @@ class Core:
     reached: NDArray[np.bool_]  # per graph node: whether a way from a core area leads to it
     feeds: NDArray[np.bool_]  # per graph node: whether a way from it leads into a core area
 
-    def reach(self, *, u: int, v: int) -> Reach:
-        """How an object from u to v stands to the core areas.
+    def reaches(self, *, u: Ints, v: Ints) -> Ints:
+        """How each object, judged by its stretch from u to v, stands to the core areas, as its rank in REACH_ORDER.
 
-        A way from a core to its start, or from its end into a core, makes an outside object a one-way dead end; only
-        one no way joins to a core either way is disconnected, so a feeder lift into a core is one-way.
-
-        Args:
-            u: Graph index of its start.
-            v: Graph index of its end.
-
-        Returns:
-            Inside a core, a dead end or disconnected.
-        """
-        inside = self.in_core(u=u, v=v)
-        reached = bool(self.reached.item(u)) or bool(self.feeds.item(v))
-        if inside:
-            return Reach.CORE
-        elif reached:
-            return Reach.DEAD_END
-        elif not reached:
-            return Reach.DISCONNECTED
-        else:
-            assert_never(reached)
-
-    def in_core(self, *, u: int, v: int) -> bool:
-        """Whether an object from u to v lies inside one core area.
+        A way from a core to its start, or from its end into a core, makes an outside stretch a one-way dead end; only
+        one no way joins to a core either way is disconnected, so a feeder lift into a core is one-way. A slope is
+        judged by its longest stretch between consecutive nodes, a lift by its stations.
 
         Args:
-            u: Graph index of its start.
-            v: Graph index of its end.
+            u: Graph index of each stretch's start.
+            v: Graph index of each stretch's end.
 
         Returns:
-            True when both ends lie in one core component.
+            Per object, the rank of inside a core, a dead end or disconnected.
         """
-        lu = self.labels.item(u)
-        return lu in self.core_labels and lu == self.labels.item(v)
+        ranks = np.full(u.size, REACH_ORDER.index(Reach.DISCONNECTED), dtype=np.intp)
+        ranks[self.reached[u] | self.feeds[v]] = REACH_ORDER.index(Reach.DEAD_END)
+        ranks[self.in_core(u=u, v=v)] = REACH_ORDER.index(Reach.CORE)
+        return ranks
+
+    def in_core(self, *, u: Ints, v: Ints) -> NDArray[np.bool_]:
+        """Whether each object or stretch from u to v lies inside one core area.
+
+        Args:
+            u: Graph index of each start.
+            v: Graph index of each end.
+
+        Returns:
+            True where both ends lie in one core component.
+        """
+        lu = self.labels[u]
+        return np.asarray(np.isin(lu, list(self.core_labels)) & (lu == self.labels[v]), dtype=np.bool_)
 
 
 def core(*, graph: SkiGraph, model: Model) -> Core:
@@ -702,9 +788,38 @@ def core(*, graph: SkiGraph, model: Model) -> Core:
         graph: The resort graph.
         model: The design model whose lifts are counted.
     """
-    labels, cores = core_labels(graph=graph, model=model)
+    return core_on(graph=graph, model=model, edges=np.ones(graph.edge_u.size, dtype=np.bool_))
+
+
+def core_on(*, graph: SkiGraph, model: Model, edges: Arr) -> Core:
+    """The core areas of the graph on the given edges only, as a rule asks what a design would be without some of them.
+
+    Args:
+        graph: The resort graph.
+        model: The design model whose lifts are counted.
+        edges: Per edge whether it is used.
+    """
+    labels = strong_labels(graph=graph, keep=edges)
+    return _core_on(
+        graph=graph, labels=labels, cores=_lift_circuits(graph=graph, model=model, labels=labels), edges=edges
+    )
+
+
+def core_of(*, graph: SkiGraph, labels: NDArray[np.int32], cores: frozenset[int]) -> Core:
+    """The core areas of the given strong components, with what leads from them and what leads into them.
+
+    Args:
+        graph: The resort graph.
+        labels: Each graph node's strong-component label.
+        cores: The labels of the components that are core areas.
+    """
+    return _core_on(graph=graph, labels=labels, cores=cores, edges=np.ones(graph.edge_u.size, dtype=np.bool_))
+
+
+def _core_on(*, graph: SkiGraph, labels: NDArray[np.int32], cores: frozenset[int], edges: Arr) -> Core:
+    """The core areas of the given strong components, with what leads from and into them over the used edges."""
     sources = np.flatnonzero(np.isin(labels, list(cores)))
-    n, u, v = graph.n_nodes, graph.edge_u, graph.edge_v
+    n, u, v = graph.n_nodes, graph.edge_u[edges], graph.edge_v[edges]
     return Core(
         labels=labels,
         core_labels=cores,
@@ -717,11 +832,16 @@ def core(*, graph: SkiGraph, model: Model) -> Core:
 def core_labels(*, graph: SkiGraph, model: Model) -> tuple[NDArray[np.int32], frozenset[int]]:
     """Each graph node's strong-component label, and the labels of the components holding both stations of a lift."""
     labels = scc_labels(graph=graph)
+    return labels, _lift_circuits(graph=graph, model=model, labels=labels)
+
+
+def _lift_circuits(*, graph: SkiGraph, model: Model, labels: NDArray[np.int32]) -> frozenset[int]:
+    """The labels of the strong components holding both stations of a lift."""
     lifts = list(model.lifts.values())
     bottom = labels[np.asarray([graph.index(node_id=x.bottom) for x in lifts], dtype=np.intp)].astype(np.int64)
     top = labels[np.asarray([graph.index(node_id=x.top) for x in lifts], dtype=np.intp)].astype(np.int64)
     per = np.bincount(bottom[bottom == top], minlength=int(np.amax(labels, initial=-1)) + 1)
-    return labels, frozenset(np.flatnonzero(per).tolist())
+    return frozenset(np.flatnonzero(per).tolist())
 
 
 def reached(*, adj: csr_array[np.float64, tuple[int, int]], sources: Ints) -> Arr:

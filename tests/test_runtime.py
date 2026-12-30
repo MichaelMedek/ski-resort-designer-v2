@@ -27,6 +27,7 @@ from skicore.constants import (
     EXTENSION_MARGIN_DEG,
     RETRIES,
     RETRY_BACKOFF_S,
+    THREE_S_SCALE,
     WINDOW_MARGIN_DEG,
 )
 from skicore.jsonvalue import load_json
@@ -91,6 +92,7 @@ def test_the_app_window_margins_equal_the_constants_module() -> None:
     ("module", "name", "value"),
     [
         ("hf.mjs", "RETRIES", RETRIES),
+        ("meshes.mjs", "THREE_S_SCALE", THREE_S_SCALE),
         ("hf.mjs", "BACKOFF_S", RETRY_BACKOFF_S),
         ("eurodem.mjs", "width", DEM_WIDTH),
         ("eurodem.mjs", "height", DEM_HEIGHT),

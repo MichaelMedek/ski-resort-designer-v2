@@ -2,7 +2,8 @@
 """Station placement: every station moved from its node clear of every other by the least motion, and its platform.
 
 Two stations' protected boxes that overlap are parted along the line through their centres by the least displacement
-along it that parts them, shared equally, each station moving only sideways or forward into its own lift's line;
+along it that parts them, shared equally, each station moving only sideways or forward into its own lift's line; two
+lifts sharing both their nodes part square to their common line in one side order at both ends, so they never cross;
 neighbouring platforms too close for a bank share one level.
 """
 
@@ -19,6 +20,7 @@ from scipy.sparse.csgraph import connected_components
 from skicore.constants import BANK_SLOPE, STATION_PLAN, STATION_TOUCH_M, StationPlan
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.lifts import LiftGeometry, crossed
+from skicore.model import id_number
 
 
 def station_end(*, geo: LiftGeometry, top: bool) -> tuple[float, float, float]:
@@ -124,6 +126,8 @@ class _Boxes:
     corners: F64  # (n, 4, 2), in the order station_footprint lists them, m
     axis: F64  # (n, 2), the unit direction from each station into its own lift's line
     lift: NDArray[np.intp]  # (n,), which lift each station belongs to
+    up: F64  # (m, 2), the unit direction of each lift's line from its bottom to its top
+    side: NDArray[np.intp]  # (m, m), of two lifts sharing both nodes 1 where the first stands left, -1 right; else 0
 
     @property
     def centre(self) -> F64:
@@ -131,21 +135,78 @@ class _Boxes:
         return np.asarray(self.corners.mean(axis=1))
 
 
-def _boxes(*, geos: Mapping[str, LiftGeometry]) -> _Boxes:
-    """Every station's protected box at its node, in key order, so nothing depends on the order lifts are given in."""
+def _boxes(*, geos: Mapping[str, LiftGeometry], imported: Mapping[str, F64]) -> _Boxes:
+    """Every station's protected box at its node, in key order, so nothing depends on the order lifts are given in.
+
+    Args:
+        geos: The lifts built between their nodes, by lift id.
+        imported: Each lift's imported stations (lon, lat), (k, 2); none for a drawn or proposed lift.
+    """
     frame = lifts_frame(geos=geos)
-    keys = [(lift_id, top) for lift_id in sorted(geos) for top in (False, True)]
+    ids = sorted(geos)
+    keys = [(lift_id, top) for lift_id in ids for top in (False, True)]
     axes = [station_axis(geo=geos[lift_id], top=top, frame=frame) for lift_id, top in keys]
     corners = [
         station_footprint(at=at, d=d, plan=protected_box(geo=geos[lift_id], top=top), shift=(0.0, 0.0))
         for (at, d), (lift_id, top) in zip(axes, keys, strict=True)
     ]
+    # Each lift's nodes as given: lifts sharing a node hold its very coordinates.
+    ends = np.asarray([[geos[lift_id].bottom[:2], geos[lift_id].top[:2]] for lift_id in ids])
+    bottom = frame.xy_of(lonlat=ends[:, 0])
+    line = frame.xy_of(lonlat=ends[:, 1]) - bottom
+    up = np.asarray(line / np.linalg.norm(line, axis=1, keepdims=True))
+    offset, known = _offsets(bottom=bottom, up=up, mapped=[frame.xy_of(lonlat=imported[k]) for k in ids])
     return _Boxes(
         keys=keys,
         corners=np.asarray(corners),
         axis=np.asarray([d for _at, d in axes]),
-        lift=np.repeat(np.arange(len(geos)), 2),
+        lift=np.repeat(np.arange(len(ids)), 2),
+        up=up,
+        side=_side_order(ids=ids, twin=np.all(ends[:, None] == ends[None, :], axis=(2, 3)), offset=offset, known=known),
     )
+
+
+def _offsets(*, bottom: F64, up: F64, mapped: list[F64]) -> tuple[F64, NDArray[np.bool_]]:
+    """Each lift's signed mean offset of its imported stations left of its line looking up, m, and whether it has any.
+
+    Args:
+        bottom: Each lift's bottom node in the frame, (m, 2), m.
+        up: Each lift's unit direction from its bottom to its top, (m, 2).
+        mapped: Each lift's imported stations in the frame, (k, 2), m; none for a drawn or proposed lift.
+    """
+    count = np.asarray([p.shape[0] for p in mapped])
+    owner = np.repeat(np.arange(count.size), count)
+    points = np.vstack([np.zeros((0, 2)), *mapped])
+    across = np.column_stack([-up[:, 1], up[:, 0]])
+    total = np.zeros(count.size)
+    np.add.at(total, owner, np.einsum("kd,kd->k", points - bottom[owner], across[owner]))
+    known = count > 0
+    return np.divide(total, count, out=np.zeros(count.size), where=known), known
+
+
+def _side_order(*, ids: list[str], twin: NDArray[np.bool_], offset: F64, known: NDArray[np.bool_]) -> NDArray[np.intp]:
+    """Per pair of lifts sharing both nodes 1 where the first stands left of the second looking up, -1 right; else 0.
+
+    Owner rule: one order over every group of lifts sharing both nodes, so no three ever stand in a cycle: left to
+    right by the imported offset, the lifts whose offsets chain within the placement's resolution, or a group holding
+    a lift without one, tied and ranked by id number.
+
+    Args:
+        ids: The lift ids, sorted.
+        twin: Per pair of lifts whether they share both their bottom and their top node, (m, m).
+        offset: Each lift's signed mean offset of its imported stations left of its line, (m,), m.
+        known: Whether each lift has imported stations, (m,).
+    """
+    near = np.abs(offset[:, None] - offset[None, :]) <= STATION_TOUCH_M
+    _count, tie = connected_components(twin & (near | ~known[:, None] | ~known[None, :]), directed=False)
+    level = (np.bincount(tie, weights=offset) / np.bincount(tie))[tie]
+    _groups, group = connected_components(twin, directed=False)
+    paired = twin.sum(axis=1) > 1
+    number = np.zeros(len(ids), dtype=np.intp)
+    number[paired] = [id_number(object_id=k) for k, p in zip(ids, paired.tolist(), strict=True) if p]
+    position = np.empty(len(ids), dtype=np.intp)
+    position[np.lexsort((number, -level, group))] = np.arange(len(ids))
+    return np.asarray(np.where(twin, np.sign(position[None, :] - position[:, None]), 0), dtype=np.intp)
 
 
 def _overlaps(*, boxes: _Boxes, motion: F64) -> list[tuple[int, int]]:
@@ -161,6 +222,26 @@ def _overlaps(*, boxes: _Boxes, motion: F64) -> list[tuple[int, int]]:
 
 
 def _direction(*, boxes: _Boxes, pair: tuple[int, int]) -> F64:
+    """The unit direction the pair's first station parts from its second: by side order for twins, else by centres.
+
+    Owner rule: two lifts whose bottom stations share one node and whose top stations share another keep one side
+    order at both ends, so they stand parallel and never cross; every other pair parts along the line through the
+    centres. A twin pair's direction is its own alone, so a third lift at one of its nodes follows it.
+    """
+    i, j = pair
+    a, b = boxes.lift[i], boxes.lift[j]
+    side = int(boxes.side[a, b])
+    twins = bool(side != 0 and boxes.keys[i][1] == boxes.keys[j][1])
+    if twins:
+        # Their lines coincide, so both ends part square to it, the side order's left lift to the left looking up.
+        return np.asarray(side * _left(d=boxes.up[a]))
+    elif not twins:
+        return _centred(boxes=boxes, pair=pair)
+    else:
+        assert_never(twins)
+
+
+def _centred(*, boxes: _Boxes, pair: tuple[int, int]) -> F64:
     """The unit direction the pair's first station parts from its second: the nearest the line through their centres.
 
     Owner rule: each station moves only sideways or forward into its own lift's line, never back, so the first moves
@@ -260,12 +341,16 @@ def _solved(*, boxes: _Boxes, bounds: Mapping[tuple[int, int], float]) -> F64:
     return motion
 
 
-def station_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool], tuple[float, float]]:
+def station_shifts(
+    *, geos: Mapping[str, LiftGeometry], imported: Mapping[str, F64]
+) -> dict[tuple[str, bool], tuple[float, float]]:
     """How far each station moves from its node, forward into its own line or aside, so no two protected boxes overlap.
 
     Owner rule: every pair of overlapping boxes of two lifts is parted along the line through their centres by the
     least displacement along it that parts them, shared equally, each station moving only sideways or forward into its
     own lift's line, never back; where that line would move one back, along the nearest direction moving neither back.
+    Two lifts sharing both their nodes part square to their common line, the one whose imported line lies left of it
+    left at both ends, by one order over each group of such lifts with ties ranked by id number.
 
     Several pairs take the least total square of motion parting each by its displacement; a pair left or made
     overlapping raises its displacement and all are solved again. Each round raises one by more than the resolution and
@@ -276,16 +361,17 @@ def station_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool]
 
     Args:
         geos: Every lift built between its nodes, by lift id; at least one.
+        imported: Each lift's imported stations (lon, lat), (k, 2); none for a drawn or proposed lift.
 
     Returns:
         Per (lift id, whether the top station) the move forward into its line and to its left, m.
     """
-    boxes = _boxes(geos=geos)
+    boxes = _boxes(geos=geos, imported=imported)
     links = _lift_pairs(boxes=boxes, pairs=_overlaps(boxes=boxes, motion=np.zeros_like(boxes.axis)))
-    shifts, crossing = _grouped_shifts(geos=geos, boxes=boxes, links=links)
+    shifts, crossing = _grouped_shifts(geos=geos, imported=imported, boxes=boxes, links=links)
     while crossing.size:
         links = np.vstack([links, crossing])
-        shifts, crossing = _grouped_shifts(geos=geos, boxes=boxes, links=links)
+        shifts, crossing = _grouped_shifts(geos=geos, imported=imported, boxes=boxes, links=links)
     return shifts
 
 
@@ -296,12 +382,13 @@ def _lift_pairs(*, boxes: _Boxes, pairs: list[tuple[int, int]]) -> NDArray[np.in
 
 
 def _grouped_shifts(
-    *, geos: Mapping[str, LiftGeometry], boxes: _Boxes, links: NDArray[np.intp]
+    *, geos: Mapping[str, LiftGeometry], imported: Mapping[str, F64], boxes: _Boxes, links: NDArray[np.intp]
 ) -> tuple[dict[tuple[str, bool], tuple[float, float]], NDArray[np.intp]]:
     """Every station's shift, each group of lifts the links join solved alone, and the lift pairs groups meet at.
 
     Args:
         geos: Every lift built between its nodes, by lift id.
+        imported: Each lift's imported stations (lon, lat), (k, 2); none for a drawn or proposed lift.
         boxes: Every station's protected box in the frame of all lifts, which only tells which boxes meet.
         links: Pairs of lifts whose stations' boxes meet, (k, 2) lift indices of the boxes.
     """
@@ -311,7 +398,8 @@ def _grouped_shifts(
     _, group = connected_components(joined, directed=False)
     shifts: dict[tuple[str, bool], tuple[float, float]] = {}
     for g in np.unique(group).tolist():
-        shifts |= _solved_shifts(geos={lifts[i]: geos[lifts[i]] for i in np.flatnonzero(group == g).tolist()})
+        members = {lifts[i]: geos[lifts[i]] for i in np.flatnonzero(group == g).tolist()}
+        shifts |= _solved_shifts(geos=members, imported=imported)
     motion = np.asarray(
         [shifts[key][0] * boxes.axis[k] + shifts[key][1] * _left(d=boxes.axis[k]) for k, key in enumerate(boxes.keys)]
     ).reshape(-1, 2)
@@ -319,9 +407,11 @@ def _grouped_shifts(
     return shifts, met[group[met[:, 0]] != group[met[:, 1]]]
 
 
-def _solved_shifts(*, geos: Mapping[str, LiftGeometry]) -> dict[tuple[str, bool], tuple[float, float]]:
+def _solved_shifts(
+    *, geos: Mapping[str, LiftGeometry], imported: Mapping[str, F64]
+) -> dict[tuple[str, bool], tuple[float, float]]:
     """The shifts of one group of lifts, its boxes in a frame of its own lifts, by the rounds that raise each pair."""
-    boxes = _boxes(geos=geos)
+    boxes = _boxes(geos=geos, imported=imported)
     bounds: dict[tuple[int, int], float] = {}
     motion = np.zeros_like(boxes.axis)
     over = _overlaps(boxes=boxes, motion=motion)

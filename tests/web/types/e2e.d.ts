@@ -106,6 +106,8 @@ interface PlannerLooseList extends PlannerCounts {
 interface PlannerCore {
   id: string;
   name: string;
+  slopes: string[];
+  lifts: string[];
   figures: PlannerCounts;
   loose: PlannerCounts & { disconnected: PlannerLooseList; dead_ends: PlannerLooseList };
 }

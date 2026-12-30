@@ -27,6 +27,7 @@ import { pisteEdges } from "./ski.mjs";
 /**
  * @typedef {import("./protocol.mjs").Box} Box
  * @typedef {import("./protocol.mjs").LonLat} LonLat
+ * @typedef {import("./protocol.mjs").LonLatZ} LonLatZ
  * @typedef {import("./state.mjs").NodeCollection} NodeCollection
  */
 /**
@@ -1162,15 +1163,31 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     hit,
     freePadding,
     /**
-     * Fly the camera to a box inside the part of the map the menu and the tool card leave free.
-     * @param {Box} bounds - the box
+     * Fly the camera so ground points fill the part of the map the menu and the tool card leave free, every one on the screen under the camera's tilt.
+     * MapLibre fits their box as if it looked straight down, so the points are measured under the tilted target with MapLibre's own projection, unseen as no frame renders between the two jumps, and the camera backs off once by their overflow.
+     * @param {readonly (LonLat | LonLatZ)[]} points - the points, at least one
      */
-    flyTo(bounds) {
-      map.fitBounds([bounds.west, bounds.south, bounds.east, bounds.north], {
-        padding: freePadding(),
-        pitch: 55,
-        duration: 1200,
-      });
+    flyTo(points) {
+      const [lons, lats] = [points.map((point) => point[0]), points.map((point) => point[1])];
+      const box = /** @type {[number, number, number, number]} */ ([
+        Math.min(...lons),
+        Math.min(...lats),
+        Math.max(...lons),
+        Math.max(...lats),
+      ]);
+      const fit = { padding: freePadding(), pitch: 55 };
+      const target = defined(map.cameraForBounds(box, fit), "the camera of the points");
+      const here = { center: map.getCenter(), zoom: map.getZoom(), pitch: map.getPitch(), bearing: map.getBearing() };
+      map.jumpTo({ ...target, pitch: fit.pitch });
+      const shown = points.map((point) => map.project([point[0], point[1]]));
+      map.jumpTo(here);
+      const { top, bottom, left, right } = fit.padding;
+      const free = { x: (container.clientWidth - left - right) / 2, y: (container.clientHeight - top - bottom) / 2 };
+      const overflow = Math.max(
+        1,
+        ...shown.map(({ x, y }) => Math.max(Math.abs(x - left - free.x) / free.x, Math.abs(y - top - free.y) / free.y)),
+      );
+      map.fitBounds(box, { ...fit, maxZoom: defined(target.zoom, "its zoom") - Math.log2(overflow), duration: 1200 });
     },
   };
 };

@@ -1,5 +1,5 @@
 // After a resort load the camera frames the resort's lifts and slopes in the part of the screen the floating panels leave free, on a desktop and on a phone (needs the cached DEM file).
-import { GRUENTEN, appState, expectHealthy, openApp, searchAndLoad } from "./helpers.mjs";
+import { GRUENTEN, appState, expectHealthy, openApp, screenBox, searchAndLoad } from "./helpers.mjs";
 import { expect, test } from "@playwright/test";
 import { FIXTURE_HF } from "./routes.mjs";
 import { present } from "../../../docs/js/strict.mjs";
@@ -19,16 +19,10 @@ const FILL_SHARE = 0.4;
  */
 const objectsOnScreen = async (page) => {
   const state = await appState(page);
-  const points = [...state.slopes.flatMap((slope) => slope.coords), ...state.lifts.flatMap((lift) => lift.cable)];
-  return page.evaluate((lonLats) => {
-    const { map } =
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.view;
-    const projected = lonLats.map(([lon, lat]) => map.project([lon, lat]));
-    const xs = projected.map((point) => point.x);
-    const ys = projected.map((point) => point.y);
-    return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-  }, points);
+  return screenBox(page, [
+    ...state.slopes.flatMap((slope) => slope.coords),
+    ...state.lifts.flatMap((lift) => lift.cable),
+  ]);
 };
 
 /**

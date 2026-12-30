@@ -18,7 +18,7 @@ from sets import index_row
 from test_graph import SOELDEN, app_load
 
 from skicore.api import Session
-from skicore.areas import RealRun, importable, operating, validate
+from skicore.areas import RealRun, importable, mapped_lift_type, operating, validate
 from skicore.constants import ALPINFANS_LIFT_TYPE, METRES_PER_DEG
 from skicore.errors import ContractError
 from skicore.geo import F64, frame_for, pair_distance
@@ -216,7 +216,36 @@ def test_every_alpinfans_shuttle_type_loads_and_builds_as_an_aerial_tram(rules_t
     lid = next(k for k, x in s.model.lifts.items() if x.source_id == _props(feat=lift)["id"])
     assert s.model.lifts[lid].lift_type == LiftType.AERIAL_TRAM
     assert s.der().lifts[lid].geo.lift_type == LiftType.AERIAL_TRAM
-    assert {t.value for t in LiftType} == {"surface_lift", "chairlift", "gondola", "aerial_tram"}
+    assert {t.value for t in LiftType} == {"surface_lift", "chairlift", "gondola", "three_s", "aerial_tram"}
+
+
+@pytest.mark.parametrize(
+    ("af_type", "places", "lift_type"),
+    [
+        ("gondola", 28.0, LiftType.THREE_S),
+        ("gondola", 20.0, LiftType.THREE_S),
+        ("gondola", 19.0, LiftType.GONDOLA),
+        ("gondola", 0.0, LiftType.GONDOLA),
+        ("mixed_lift", 28.0, LiftType.GONDOLA),
+        ("cable_car", 30.0, LiftType.AERIAL_TRAM),
+    ],
+)
+def test_an_alpinfans_gondola_of_twenty_places_or_more_loads_as_a_3s_lift(
+    rules_text: str, af_type: str, places: float, lift_type: LiftType
+) -> None:
+    """Owner rule: alpinfans maps a 3S lift as a gondola, so a gondola of at least 20 places per cabin is a 3S lift.
+
+    A funitel of as large cabins loads as one too; a gondola of fewer or unpublished places, any other type, and a
+    cable car of as many keep their own type.
+    """
+    assert mapped_lift_type(af_type=af_type, occupancy=places) == lift_type
+    area = copy.deepcopy(load_area(name="hochzeiger"))
+    lift = _first(area=area, kind="lift")
+    _props(feat=lift)["type"] = af_type
+    _props(feat=lift)["occupancy"] = places
+    s = loaded_session(rules_text=rules_text, areas=[area], win=load_window(name="hochzeiger"))
+    lid = next(k for k, x in s.model.lifts.items() if x.source_id == _props(feat=lift)["id"])
+    assert s.model.lifts[lid].lift_type == lift_type
 
 
 def _area_of(*, aid: str, features: list[Json]) -> Area:

@@ -78,7 +78,7 @@ const figuresOf = (counts, metres) => ({
   z_min: 1352,
   z_max: 2850,
   km_by_class: { blue: 0, red: metres.slopes / 1000, black: 0 },
-  lifts_by_type: { surface_lift: 0, chairlift: counts.lifts, gondola: 0, aerial_tram: 0 },
+  lifts_by_type: { surface_lift: 0, chairlift: counts.lifts, gondola: 0, three_s: 0, aerial_tram: 0 },
   ...lengths(metres.slopes, metres.lifts),
 });
 
@@ -137,6 +137,7 @@ const builtSummary = ({ disconnected, deadEnds, canSelect, hovers }) => {
     selectedId: null,
     canSelect,
     select: () => true,
+    frame: () => /** @type {HTMLElement} */ (/** @type {unknown} */ (new FakeElement("button"))),
   };
   const saved = /** @type {Document} */ (Reflect.get(globalThis, "document"));
   const savedMedia = /** @type {typeof matchMedia} */ (Reflect.get(globalThis, "matchMedia"));
@@ -164,7 +165,7 @@ const builtSummary = ({ disconnected, deadEnds, canSelect, hovers }) => {
  */
 const shownLines = ({ disconnected, deadEnds }) =>
   builtSummary({ disconnected, deadEnds, canSelect: true, hovers: true })
-    .children.filter((child) => child.className !== "core-picker")
+    .children.filter((child) => child.className !== "core-head")
     .map((child) => lineText(child));
 
 /**
@@ -179,7 +180,7 @@ const looseNames = (div) =>
 
 const FIGURES = [
   "⛷️ 192 slopes (145.7 km) · 42 lifts (58.0 km)",
-  "Elevation 1,352 m – 2,850 m",
+  "🏔️ Elevation 1,352 m – 2,850 m",
   "🔵 0.0 km 🔴 145.7 km ⚫ 0.0 km",
   "💺 42 Chairlift",
 ];

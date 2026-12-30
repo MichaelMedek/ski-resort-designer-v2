@@ -4,7 +4,8 @@
 Every pair of overlapping boxes is parted along the line through their centres by the least displacement along it that
 parts them, shared equally between the two, each station moving only sideways or forward into its own lift's line and
 never back: side by side where lines arrive side by side, each a little short of the node where they meet head on, and
-smoothly between. The synthetic lifts run down from one node on an east-west crest, mirror images of each other.
+smoothly between; two lifts sharing both their nodes keep one side order at both ends, so they never cross. The
+synthetic lifts run down from one node on an east-west crest, mirror images of each other.
 """
 
 import itertools
@@ -12,11 +13,11 @@ import itertools
 import numpy as np
 import pytest
 from backtest import session_for
-from sets import area, area_json, area_window
+from sets import area, area_json, area_window, index
 
 from skicore.constants import DEM_CELL_ARCSEC, DEM_TIE_X_ARCSEC, DEM_TIE_Y_ARCSEC, STATION_TOUCH_M
 from skicore.errors import Done
-from skicore.geo import F64, LocalFrame
+from skicore.geo import F64, LocalFrame, crossing_pairs
 from skicore.kinds import LiftOrigin, LiftType
 from skicore.lifts import LiftGeometry, LiftLine, crossed, straight
 from skicore.rules import Rules
@@ -29,6 +30,7 @@ from skicore.stations import (
     station_footprint,
     station_plan,
     station_shifts,
+    stepped_ends,
 )
 from skicore.terrain import DemRect, DemWindow
 
@@ -37,6 +39,8 @@ CREST_I, CREST_J = 15, 20
 # The crest's flanks fall this much per metre north and south of it; along it the terrain is level.
 FLANK = 0.35
 LIFT_M = 700.0
+# How far apart two lifts sharing both nodes were mapped, either side of their common line, m.
+MAPPED_APART_M = 10.0
 ISCHGL = "af-pin26"
 
 
@@ -58,6 +62,11 @@ def _crest() -> DemWindow:
 
 def _gondolas(*, bearings: dict[str, float], rules: Rules) -> dict[str, LiftGeometry]:
     """Gondolas from the crest's node down along compass bearings (degrees clockwise from north), by lift id."""
+    return _lifts(bearings=bearings, lift_type=LiftType.GONDOLA, rules=rules)
+
+
+def _lifts(*, bearings: dict[str, float], lift_type: LiftType, rules: Rules) -> dict[str, LiftGeometry]:
+    """Lifts of one type from the crest node down along compass bearings (degrees clockwise from north), by lift id."""
     window = _crest()
     node = _centre(i=CREST_I, j=CREST_J)
     frame = LocalFrame(lon0=node.item(0), lat0=node.item(1))
@@ -66,7 +75,7 @@ def _gondolas(*, bearings: dict[str, float], rules: Rules) -> dict[str, LiftGeom
         towards = LIFT_M * np.asarray([np.sin(np.radians(bearing)), np.cos(np.radians(bearing))])
         bottom = frame.lonlat_of(xy=towards[None, :])[0]
         built = straight(
-            line=LiftLine(a=bottom, b=node, lift_type=LiftType.GONDOLA, origin=LiftOrigin.PLACED),
+            line=LiftLine(a=bottom, b=node, lift_type=lift_type, origin=LiftOrigin.PLACED),
             window=window,
             rules=rules,
         )
@@ -75,9 +84,19 @@ def _gondolas(*, bearings: dict[str, float], rules: Rules) -> dict[str, LiftGeom
     return out
 
 
+def _unmapped(*, geos: dict[str, LiftGeometry]) -> dict[str, F64]:
+    """Every lift without imported stations, as a drawn lift is."""
+    return {k: np.zeros((0, 2)) for k in geos}
+
+
+def _shifts(*, geos: dict[str, LiftGeometry]) -> dict[tuple[str, bool], tuple[float, float]]:
+    """Each station's move from its node, every lift drawn."""
+    return station_shifts(geos=geos, imported=_unmapped(geos=geos))
+
+
 def _moved_boxes(*, geos: dict[str, LiftGeometry]) -> dict[str, F64]:
     """Each lift's top protected box where station placement moves it, in one frame."""
-    shifts = station_shifts(geos=geos)
+    shifts = _shifts(geos=geos)
     frame = lifts_frame(geos=geos)
     return {lift_id: _top_box(geo=geo, frame=frame, shift=shifts[lift_id, True]) for lift_id, geo in geos.items()}
 
@@ -99,7 +118,7 @@ def _assert_wall_to_wall(*, boxes: dict[str, F64]) -> None:
 
 def test_two_lifts_arriving_side_by_side_stand_side_by_side_wall_to_wall(rules: Rules) -> None:
     geos = _gondolas(bearings={"east": 178.0, "west": 182.0}, rules=rules)
-    shifts = station_shifts(geos=geos)
+    shifts = _shifts(geos=geos)
     (east_forward, east_left), (west_forward, west_left) = shifts["east", True], shifts["west", True]
     # Facing into its line, due south, a lift's left is east: each moves sideways to its own line's side.
     assert east_left > 0.0 > west_left
@@ -111,7 +130,7 @@ def test_two_lifts_arriving_side_by_side_stand_side_by_side_wall_to_wall(rules: 
 
 def test_two_lifts_meeting_head_on_each_stop_equally_short_and_just_touch(rules: Rules) -> None:
     geos = _gondolas(bearings={"north": 0.0, "south": 180.0}, rules=rules)
-    shifts = station_shifts(geos=geos)
+    shifts = _shifts(geos=geos)
     (north_forward, north_left), (south_forward, south_left) = shifts["north", True], shifts["south", True]
     assert north_forward > 1.0
     assert north_forward == pytest.approx(south_forward, abs=0.01)
@@ -125,7 +144,7 @@ def test_the_motion_turns_continuously_from_side_by_side_to_head_on(rules: Rules
     moves = []
     for half in halves.tolist():
         geos = _gondolas(bearings={"east": 180.0 - half, "west": 180.0 + half}, rules=rules)
-        forward, left = station_shifts(geos=geos)["east", True]
+        forward, left = _shifts(geos=geos)["east", True]
         moves.append((forward, left))
         _assert_wall_to_wall(boxes=_moved_boxes(geos=geos))
     forward, side = np.abs(np.asarray(moves)).T
@@ -142,7 +161,7 @@ def test_the_motion_turns_continuously_from_side_by_side_to_head_on(rules: Rules
 
 def test_three_stations_at_one_node_all_stand_apart(rules: Rules) -> None:
     geos = _gondolas(bearings={"a": 120.0, "b": 180.0, "c": 240.0}, rules=rules)
-    shifts = station_shifts(geos=geos)
+    shifts = _shifts(geos=geos)
     assert all(shifts[lift_id, True][0] >= 0.0 for lift_id in geos)
     _assert_wall_to_wall(boxes=_moved_boxes(geos=geos))
 
@@ -150,14 +169,107 @@ def test_three_stations_at_one_node_all_stand_apart(rules: Rules) -> None:
 def test_station_placement_depends_on_no_order(rules: Rules) -> None:
     bearings = {"a": 120.0, "b": 178.0, "c": 182.0, "d": 240.0, "e": 0.0}
     geos = _gondolas(bearings=bearings, rules=rules)
-    shifts = station_shifts(geos=geos)
+    shifts = _shifts(geos=geos)
     for order in itertools.islice(itertools.permutations(geos), 1, None, 23):
-        assert station_shifts(geos={k: geos[k] for k in order}) == shifts
+        assert _shifts(geos={k: geos[k] for k in order}) == shifts
     # Renamed in reverse, each lift still moves as before.
     renamed = {f"z{9 - k}": geos[lift_id] for k, lift_id in enumerate(sorted(geos))}
-    moved = station_shifts(geos=renamed)
+    moved = _shifts(geos=renamed)
     for k, lift_id in enumerate(sorted(geos)):
         assert np.allclose(moved[f"z{9 - k}", True], shifts[lift_id, True], atol=1e-6)
+
+
+def _stepped(*, geos: dict[str, LiftGeometry], imported: dict[str, F64]) -> dict[str, F64]:
+    """Each lift's bottom and top where station placement moves them, (2, 2) in the frame of all lifts."""
+    shifts = station_shifts(geos=geos, imported=imported)
+    frame = lifts_frame(geos=geos)
+    return {
+        k: frame.xy_of(lonlat=np.vstack(stepped_ends(geo=g, shifts=(shifts[k, False], shifts[k, True]))))
+        for k, g in geos.items()
+    }
+
+
+def _across(*, line: F64, points: F64) -> F64:
+    """How far each point (k, 2) lies left of a line (2, 2) from its bottom to its top, looking up, m."""
+    up = line[1] - line[0]
+    return np.asarray((points - line[0]) @ (np.asarray([-up[1], up[0]]) / np.hypot(*up)))
+
+
+def _assert_parallel(*, ends: dict[str, F64], left: str, right: str) -> None:
+    """The two lines (2, 2) never meet in plan, and the left one stands left of the other at both ends, looking up."""
+    a, b = ends[left], ends[right]
+    i, _j = crossing_pairs(a0=a[:1], a1=a[1:], b0=b[:1], b1=b[1:])
+    assert i.size == 0
+    assert np.all(_across(line=a, points=a) - _across(line=a, points=b) > 0.0)
+
+
+def _mapped_apart(*, geos: dict[str, LiftGeometry], east: dict[str, float]) -> dict[str, F64]:
+    """Each lift imported on its own line moved east by a distance, m; looking up the line, due north, left is west."""
+    node = _centre(i=CREST_I, j=CREST_J)
+    frame = LocalFrame(lon0=node.item(0), lat0=node.item(1))
+    return {
+        k: frame.lonlat_of(xy=frame.xy_of(lonlat=np.vstack([g.bottom[:2], g.top[:2]])) + np.asarray([east[k], 0.0]))
+        for k, g in geos.items()
+    }
+
+
+def _assert_left_to_right(*, ends: dict[str, F64], order: list[str]) -> None:
+    """Every two of the lifts stand parallel, each left of every one after it in the order."""
+    for n, left in enumerate(order):
+        for right in order[n + 1 :]:
+            _assert_parallel(ends=ends, left=left, right=right)
+
+
+def test_two_drawn_lifts_sharing_both_nodes_stand_parallel_the_first_left_at_both_ends(rules: Rules) -> None:
+    geos = _lifts(bearings={"l1": 180.0, "l2": 180.0}, lift_type=LiftType.SURFACE_LIFT, rules=rules)
+    _assert_left_to_right(ends=_stepped(geos=geos, imported=_unmapped(geos=geos)), order=["l1", "l2"])
+
+
+def test_the_lift_imported_on_the_left_stands_left_at_both_ends(rules: Rules) -> None:
+    geos = _lifts(bearings={"l1": 180.0, "l2": 180.0}, lift_type=LiftType.SURFACE_LIFT, rules=rules)
+    # l2 was mapped west of l1, so it stands left though l1 comes first.
+    imported = _mapped_apart(geos=geos, east={"l1": MAPPED_APART_M, "l2": -MAPPED_APART_M})
+    _assert_left_to_right(ends=_stepped(geos=geos, imported=imported), order=["l2", "l1"])
+
+
+def test_three_drawn_lifts_sharing_both_nodes_stand_in_id_number_order(rules: Rules) -> None:
+    # Regression: ranked by string order, l20 stood left of l5.
+    geos = _lifts(bearings={"l1": 180.0, "l5": 180.0, "l20": 180.0}, lift_type=LiftType.SURFACE_LIFT, rules=rules)
+    _assert_left_to_right(ends=_stepped(geos=geos, imported=_unmapped(geos=geos)), order=["l1", "l5", "l20"])
+
+
+def test_three_lifts_mapped_within_a_hair_of_each_other_stand_in_one_order(rules: Rules) -> None:
+    # Regression: l5 lies clear of l1 but each within the resolution of l20, which pairwise closed a cycle; the
+    # offsets chain into one tie, ranked by id number.
+    geos = _lifts(bearings={"l1": 180.0, "l5": 180.0, "l20": 180.0}, lift_type=LiftType.SURFACE_LIFT, rules=rules)
+    imported = _mapped_apart(geos=geos, east={"l1": 0.0, "l20": -0.2, "l5": -0.4})
+    _assert_left_to_right(ends=_stepped(geos=geos, imported=imported), order=["l1", "l5", "l20"])
+
+
+def test_a_third_lift_at_the_top_follows_the_parallel_pair(rules: Rules) -> None:
+    geos = _lifts(bearings={"l1": 180.0, "l2": 180.0, "l3": 200.0}, lift_type=LiftType.SURFACE_LIFT, rules=rules)
+    _assert_left_to_right(ends=_stepped(geos=geos, imported=_unmapped(geos=geos)), order=["l1", "l2"])
+    _assert_wall_to_wall(boxes=_moved_boxes(geos=geos))
+
+
+def test_the_chalet_neuf_pair_at_les_portes_du_soleil_stands_parallel_as_mapped(rules_text: str) -> None:
+    resort = next(row.id for row in index() if row.name == "Les Portes du Soleil")
+    a = area(area_id=resort)
+    s = session_for(rules_text=rules_text, areas=[area_json(area_id=resort)], win=area_window(boxes=(a.bbox,)))
+    lifts = s.der().lifts
+    pick = {str(lift.name): k for k, lift in s.model.lifts.items()}
+    pair = (pick["Chalet Neuf 1"], pick["Chalet Neuf 2"])
+    first = s.model.lifts[pair[0]]
+    assert all((s.model.lifts[k].bottom, s.model.lifts[k].top) == (first.bottom, first.top) for k in pair)
+    frame = lifts_frame(geos={k: lifts[k].geo for k in pair})
+    axis = frame.xy_of(lonlat=np.vstack([s.model.nodes[first.bottom].lonlat, s.model.nodes[first.top].lonlat]))
+    mapped = {
+        k: float(_across(line=axis, points=frame.xy_of(lonlat=s.model.lifts[k].sources[0].line)).mean()) for k in pair
+    }
+    # The lift mapped left of the other stands left at both ends.
+    left, right = sorted(pair, key=lambda k: -mapped[k])
+    ends = {k: frame.xy_of(lonlat=np.vstack([lifts[k].geo.bottom[:2], lifts[k].geo.top[:2]])) for k in pair}
+    _assert_parallel(ends=ends, left=left, right=right)
 
 
 def _pardatschgrat(*, rules_text: str) -> tuple[dict[str, LiftGeometry], LocalFrame, F64, tuple[str, str]]:

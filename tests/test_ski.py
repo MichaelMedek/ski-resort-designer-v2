@@ -681,9 +681,10 @@ def test_a_detached_carrier_changes_speed_inside_its_station_between_the_round_p
     for lift in lifts:
         rope, kind = ropes[lift["id"].text], LiftType(lift["type"].text)
         seen.add(kind)
-        plan, (pillar, front) = rope["plan"], rope["speed_change"].floats
-        back, ahead = plan["back"].num, plan["front"].num
-        if kind in {LiftType.CHAIRLIFT, LiftType.GONDOLA}:
+        pillar, front = rope["speed_change"].floats
+        if kind in {LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.THREE_S}:
+            # A detached carrier changes speed along its hood, a 3S lift's inside its hall.
+            back, ahead = rope["hood"]["back"].num, rope["hood"]["front"].num
             assert rope["station_speed"].num == pytest.approx(1.0)
             assert rope["speed"].num > rope["station_speed"].num
             assert front == pytest.approx(ahead)
@@ -691,6 +692,7 @@ def test_a_detached_carrier_changes_speed_inside_its_station_between_the_round_p
         elif kind in {LiftType.SURFACE_LIFT, LiftType.AERIAL_TRAM}:
             assert rope["station_speed"].num == pytest.approx(rope["speed"].num)
             assert (pillar, front) == (0.0, 0.0)
+            assert rope["hood"].is_null
         else:
             assert_never(kind)
     assert {LiftType.CHAIRLIFT, LiftType.GONDOLA} <= seen

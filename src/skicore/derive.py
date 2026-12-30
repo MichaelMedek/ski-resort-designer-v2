@@ -7,13 +7,14 @@ It derives classes, lift geometry, graph, core flags, capacities, widths, names 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import assert_never
+from typing import TypeAliasType, assert_never
 
 import numpy as np
 
+from skicore.areas import AreaData
 from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, carriers, held_carriers, lift_capacity
 from skicore.classify import classify
-from skicore.cores import CoreGroup, core_groups
+from skicore.cores import CoreGroup, Homes, ResortCore, lift_homes, resort_core
 from skicore.crossings import crossing_covers, laying_order, lift_crossings
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
 from skicore.errors import ContractError
@@ -64,6 +65,9 @@ from skicore.terrain import DemWindow
 from skicore.tunnels import Tunnel, find_tunnels, passed, through_tunnels
 from skicore.width import run_widths
 
+# The loaded area ids, and every real lift's id with its source id.
+HomesKey = TypeAliasType("HomesKey", tuple[tuple[str, ...], tuple[tuple[str, str], ...]])
+
 
 @dataclass
 class DeriveCache:
@@ -78,6 +82,9 @@ class DeriveCache:
     # The lift keys the derivation before the last one used, kept through one more pruning, so an undo, which derives
     # that design again, reuses its layouts instead of laying every lift out anew.
     previous_lifts: set[tuple[str, bytes]]
+    # The loaded resorts of every real lift, by the loaded areas and the real lifts' sources: the latest and the one
+    # before it, so an edit matches no lift again and an undo of a deletion reuses the match before it.
+    homes: dict[HomesKey, Homes]
 
 
 def new_cache() -> DeriveCache:
@@ -90,7 +97,33 @@ def new_cache() -> DeriveCache:
         mapped={},
         graded=new_graded_memo(),
         previous_lifts=set(),
+        homes={},
     )
+
+
+def cached_homes(
+    *, cache: DeriveCache, model: Model, areas: Mapping[str, AreaData], tol: float, merge_m: float
+) -> Homes:
+    """Per real lift, the loaded resorts that list its feature, matched once per set of areas and real lift sources.
+
+    Args:
+        cache: The session's cache, which keeps the latest match and the one before it.
+        model: The design.
+        areas: The loaded resorts by id.
+        tol: The same-object tolerance that matches a real lift to its loaded feature, m.
+        merge_m: The learned merge distance, which keeps a piste mapped again out of the import, m.
+    """
+    key = (tuple(sorted(areas)), tuple(sorted((x.id, s.id) for x in model.lifts.values() for s in x.sources)))
+    hit = key in cache.homes
+    if hit:
+        homes = cache.homes[key]
+    elif not hit:
+        homes = lift_homes(model=model, areas=list(areas.values()), tol=tol, merge_m=merge_m)
+    else:
+        assert_never(hit)
+    before = [(k, v) for k, v in cache.homes.items() if k != key]
+    cache.homes = dict([*before[-1:], (key, homes)])
+    return homes
 
 
 def in_core(*, reach: Reach | None) -> bool | None:
@@ -128,7 +161,7 @@ class SlopeInfo:
     run_class: RunClass
     m: LineMeasure
     width: F64  # terrain-feasible, never above it
-    reach: Reach | None  # None while no core area exists to judge by
+    reach: Reach | None  # its longest segment's; None while no core area exists to judge by
     push: float | None  # m of head a skier pushes on a slope that is not real, beyond the height noise; else None
     earthwork: SideCut | None  # the side cut of a slope off its mapped line needing unrealistic earthwork; else None
     name: str
@@ -161,6 +194,14 @@ class LiftInfo:
     def in_core(self) -> bool | None:
         """Whether the lift lies inside a core area; None while none exists."""
         return in_core(reach=self.reach)
+
+
+@dataclass(frozen=True, eq=False)
+class Loaded:
+    """What a design is derived on: the loaded terrain, and per real lift the loaded resorts that list its feature."""
+
+    window: DemWindow
+    homes: Homes  # which tell a resort's islands
 
 
 @dataclass(frozen=True, eq=False)
@@ -353,7 +394,10 @@ def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: SlopeGrading,
     if not base:
         return _Stood(geos={}, levels={}, keys=set())
     elif base:
-        shifts = station_shifts(geos=base)
+        shifts = station_shifts(
+            geos=base,
+            imported={k: np.vstack([np.zeros((0, 2)), *(s.line for s in model.lifts[k].sources)]) for k in base},
+        )
         stepped = {
             k: _rebuilt(
                 lift=model.lifts[k],
@@ -488,22 +532,12 @@ def _same_way(*, built: LiftGeometry, line: F64, geo: LiftGeometry) -> LiftGeome
 class _Network:
     """The derived network every slope and lift reads its flags from."""
 
-    graph: SkiGraph
-    core: Core
     widths: Mapping[str, F64]  # every slope's terrain-feasible width per vertex
     pushes: Mapping[str, float | None]  # every slope's push beyond the height noise, by its entry head
     earthworks: Mapping[str, SideCut | None]  # every slope's side cut where it needs unrealistic earthwork
     segments: Mapping[str, tuple[SegmentInfo, ...]]  # every slope's segments with their own figures and warnings
     tunnels: Mapping[str, tuple[Tunnel, ...]]  # every slope's tunnels its line passes through
-
-    def reach(self, *, u: str, v: str) -> Reach | None:
-        """How an object from u to v stands to the core areas; None without a core."""
-        if not self.core.exists:
-            return None
-        elif self.core.exists:
-            return self.core.reach(u=self.graph.index(node_id=u), v=self.graph.index(node_id=v))
-        else:
-            assert_never(self.core.exists)
+    reaches: Mapping[str, Reach | None]  # every slope's and lift's; None while no core area exists to judge by
 
 
 def _measures(
@@ -664,7 +698,7 @@ def _slope_info(*, slope: Slope, m: LineMeasure, run_class: RunClass, net: _Netw
         run_class=run_class,
         m=m,
         width=net.widths[slope.id],
-        reach=net.reach(u=slope.nodes[0], v=slope.nodes[-1]),
+        reach=net.reaches[slope.id],
         push=net.pushes[slope.id],
         earthwork=net.earthworks[slope.id],
         segments=net.segments[slope.id],
@@ -690,7 +724,7 @@ def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: 
         capacity_range=capacity_range(lift_type=lift.lift_type),
         notes=notes,
         warnings=warnings,
-        reach=net.reach(u=lift.bottom, v=lift.top),
+        reach=net.reaches[lift.id],
         name=name,
         levels=stood.levels[lift.id],
     )
@@ -714,12 +748,20 @@ def _skied(
     }
 
 
-def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache, progress: Progress) -> Derived:
+def _resorts(
+    *, model: Model, graph: SkiGraph, measures: Mapping[str, LineMeasure], stood: _Stood, homes: Homes
+) -> ResortCore:
+    """The core areas that are resorts, each loaded resort's islands weighed by their slope and lift length."""
+    lengths = {k: m.length for k, m in measures.items()} | {k: g.length for k, g in stood.geos.items()}
+    return resort_core(model=model, graph=graph, core=core(graph=graph, model=model), lengths=lengths, homes=homes)
+
+
+def derive(*, model: Model, loaded: Loaded, rules: Rules, cache: DeriveCache, progress: Progress) -> Derived:
     """Everything derived from the model, recomputed from geometry after each edit.
 
     Args:
         model: The design model.
-        window: The loaded terrain window.
+        loaded: The loaded terrain window and the loaded resorts of its real lifts.
         rules: The learned rules.
         cache: Geometry memoised across derivations, pruned to this model.
         progress: Receives the classify, lift and network stages.
@@ -728,23 +770,23 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
         The graph, the core and per-slope and per-lift information.
     """
     slopes = list(model.slopes.values())
-    measures = _measures(slopes=slopes, window=window, rules=rules, cache=cache, progress=progress)
+    measures = _measures(slopes=slopes, window=loaded.window, rules=rules, cache=cache, progress=progress)
     classes = {s.id: slope_class(slope=s, m=measures[s.id], rules=rules) for s in slopes}
     graded = SlopeGrading(
         widths=run_widths(cross={s.id: measures[s.id].cross for s in slopes}, classes=classes, runs=rules.runs),
         tunnels={
-            s.id: line_tunnels(coords=s.coords, sources=s.sources, window=window, rules=rules, cache=cache)
+            s.id: line_tunnels(coords=s.coords, sources=s.sources, window=loaded.window, rules=rules, cache=cache)
             for s in slopes
         },
     )
     stood = _stood(
         model=model,
-        base=_geometries(model=model, window=window, rules=rules, cache=cache, progress=progress),
+        base=_geometries(model=model, window=loaded.window, rules=rules, cache=cache, progress=progress),
         slopes=graded,
-        builds=_Builds(window=window, rules=rules, cache=cache, keys=set()),
+        builds=_Builds(window=loaded.window, rules=rules, cache=cache, keys=set()),
     )
-    graph = build_graph(model=model, window=window, rules=rules)
-    the_core = core(graph=graph, model=model)
+    graph = build_graph(model=model, window=loaded.window, rules=rules)
+    resorts = _resorts(model=model, graph=graph, measures=measures, stood=stood, homes=loaded.homes)
     progress.advance(stage=Stage.NETWORK, done=1, total=1)
     skied = _skied(model=model, graph=graph, measures=measures, rules=rules, cache=cache)
     pushes = {s.id: needs_push(m=measures[s.id], rules=rules, skied=skied[s.id]) for s in slopes}
@@ -763,13 +805,12 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
         for s in slopes
     }
     net = _Network(
-        graph=graph,
-        core=the_core,
         widths=graded.widths,
         pushes=pushes,
         earthworks=earthworks,
         segments=segments,
         tunnels=graded.tunnels,
+        reaches=resorts.reaches,
     )
     slope_info = {s.id: _slope_info(slope=s, m=measures[s.id], run_class=classes[s.id], net=net) for s in slopes}
     lift_info = {
@@ -783,10 +824,7 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
         for x in model.lifts.values()
     }
     _prune(cache=cache, model=model, lift_keys=stood.keys)
-    groups = core_groups(
-        model=model, graph=graph, core=the_core, lift_length={k: g.length for k, g in stood.geos.items()}
-    )
-    return Derived(graph=graph, core=the_core, cores=groups, slopes=slope_info, lifts=lift_info)
+    return Derived(graph=graph, core=resorts.core, cores=resorts.groups, slopes=slope_info, lifts=lift_info)
 
 
 def renamed(*, derived: Derived, names: Mapping[str, str]) -> Derived:

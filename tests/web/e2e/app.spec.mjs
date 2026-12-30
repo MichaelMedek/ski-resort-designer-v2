@@ -14,11 +14,13 @@ import {
   expectHealthy,
   holdPlanner,
   holdablePlanner,
+  isOnScreen,
   lasso,
   lassoBox,
   openApp,
   project,
   releaseHeld,
+  screenBox,
   searchAndLoad,
   waitCameraRest,
   waitNamed,
@@ -48,6 +50,7 @@ import { ROUTE_CAPS, shownRoute } from "../../../docs/js/ui/panel.mjs";
 /**
  * @typedef {import("@playwright/test").Page} Page
  * @typedef {import("./helpers.mjs").AreaFile} AreaFile
+ * @typedef {import("./helpers.mjs").Dialogs} Dialogs
  */
 
 const ACTION_MS = 240_000;
@@ -279,16 +282,59 @@ async function expectTypeChanged(page, changed, lift, type) {
 }
 
 /**
- * Change the selected lift into the other type with its lift-type button.
+ * The question a lift-type button asks before it changes a built lift's type.
+ * @param {PlannerLift} lift - the lift
+ * @param {string} button - the label of the new type's button, its type's name
+ * @returns {string} the question
+ */
+const typeQuestion = (lift, button) =>
+  `Change the lift type of ${lift.name} from ${lookup(LIFT_NAME, lift.type, "lift type")} to ${button}?`;
+
+/**
+ * Change the selected lift into the other type with its lift-type button, which asks first and changes it once confirmed.
  * @param {Page} page - the app page
  * @param {PlannerLift} lift - the selected lift
+ * @param {Dialogs} dialogs - the page's confirmation dialogs
  * @returns {Promise<PlannerLift>} the lift before the change
  */
-async function changeType(page, lift) {
+async function changeType(page, lift, dialogs) {
   const other = otherType(lift.type);
   await act(page, async () => page.getByRole("button", { name: other.button }).click());
+  expect(dialogs.asked.at(-1)).toBe(typeQuestion(lift, other.button));
   await expectTypeChanged(page, liftById(await appState(page), lift.id), lift, other.type);
   return lift;
+}
+
+/**
+ * Check the confirmation of a type change: the selected lift's own type button asks nothing and opens its tool, as with no lift selected, which a second press leaves; another type's button asks first, and declining changes nothing.
+ * @param {Page} page - the app page
+ * @param {{selected: string | null, near: [number, number], dialogs: Dialogs}} asking - the selected lift, a point of its line that selects it again, and the page's confirmation dialogs
+ * @returns {Promise<PlannerLift>} the lift selected again, unchanged
+ */
+async function expectTypeAsked(page, { selected, near, dialogs }) {
+  const asked = dialogs.asked.length;
+  const ownType = page.getByRole("button", {
+    name: lookup(LIFT_NAME, liftById(await appState(page), selected).type, "lift type"),
+  });
+  await act(page, async () => ownType.click());
+  await act(page, async () => ownType.click());
+  expect(dialogs.asked).toHaveLength(asked);
+  await act(page, async () => clickAt(page, await project(page, ...near)));
+  const unchanged = await appState(page);
+  const own = liftById(
+    unchanged,
+    await page.evaluate(
+      () =>
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.selectedId,
+    ),
+  );
+  dialogs.declineNext = true;
+  await page.getByRole("button", { name: otherType(own.type).button }).click();
+  await expect.poll(() => dialogs.declineNext).toBe(false);
+  expect(dialogs.asked).toHaveLength(asked + 1);
+  expect(await appState(page)).toEqual(unchanged);
+  return own;
 }
 
 /**
@@ -476,23 +522,6 @@ const objectIds = (state) =>
 const proposalIds = (state) => state.proposals.map((proposal) => proposal.id);
 
 /**
- * The screen box of ground points as the map projects them now.
- * @param {Page} page - the app page
- * @param {readonly PlannerCoord[]} points - the points
- * @returns {Promise<{left: number, top: number, right: number, bottom: number}>} their screen box, px
- */
-const screenBox = async (page, points) =>
-  page.evaluate((lonLats) => {
-    const { map } =
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.view;
-    const projected = lonLats.map(([lon, lat]) => map.project([lon, lat]));
-    const xs = projected.map((point) => point.x);
-    const ys = projected.map((point) => point.y);
-    return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
-  }, points);
-
-/**
  * Turn the camera down onto a corner of the terrain clear of every line, which leaves the shown proposal off the screen, then press 🎯 Centre in the head of the proposal card, beside its ✖️ Close as on a slope's or lift's card: the camera flies to the proposal, every point of its slopes and lifts on the screen and their middle in the part of the map between the menu and the card.
  * Regression (owner): a proposal lost among many could not be found again; its 🎯 Centre frames it by the very code that frames a slope or lift.
  * @param {Page} page - the app page
@@ -504,14 +533,8 @@ async function expectProposalCentred(page) {
     await page.evaluate(() => /** @type {typeof globalThis & HarnessGlobals} */ (globalThis).harnessApp.proposal),
   );
   const points = [...shown.slopes.flatMap((slope) => slope.coords), ...shown.lifts.flatMap((lift) => lift.cable)];
-  const screen = viewport(page);
-  /**
-   * Whether a screen box lies wholly on the screen.
-   * @param {{left: number, top: number, right: number, bottom: number}} box - the box
-   */
-  const isOnScreen = (box) => box.left >= 0 && box.top >= 0 && box.right <= screen.width && box.bottom <= screen.height;
   await viewAndSettle(page, { center: [EMPTY_CORNER[0], EMPTY_CORNER[1]], zoom: 17, pitch: 0, bearing: 0 });
-  expect(isOnScreen(await screenBox(page, points))).toBe(false);
+  expect(isOnScreen(page, await screenBox(page, points))).toBe(false);
   const head = page.locator("#panel-body .panel-head");
   await expect(head.getByRole("button")).toHaveText(["🎯 Centre", "✖️ Close"]);
   await act(page, async () => head.getByRole("button", { name: "🎯 Centre" }).click());
@@ -519,7 +542,7 @@ async function expectProposalCentred(page) {
   const framed = await screenBox(page, points);
   const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
   const card = present(await page.locator("#panel").boundingBox(), "the card");
-  expect(isOnScreen(framed)).toBe(true);
+  expect(isOnScreen(page, framed)).toBe(true);
   const middle = (framed.left + framed.right) / 2;
   expect(middle).toBeGreaterThan(menu.x + menu.width);
   expect(middle).toBeLessThan(card.x);
@@ -676,7 +699,11 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   await expect(page.locator("#panel")).toContainText(
     `${lookup(LIFT_EMOJI, liftById(await appState(page), selected).type, "lift type")} Lift`,
   );
-  const lift = await changeType(page, liftById(await appState(page), selected));
+  const lift = await changeType(
+    page,
+    await expectTypeAsked(page, { selected, near: [nearLon, nearLat], dialogs }),
+    dialogs,
+  );
   // Regression: re-entering the derived capacity shown did not set it, since the form compared numbers.
   expect(await keptCapacity(page, lift.id)).toBeNull();
   await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
@@ -1286,7 +1313,7 @@ async function setRidesDown(page, isChecked) {
 test("the rides-down switch: a chairlift set to ride down rides down until a type change, and a surface lift's is set and cleared too", async ({
   page,
 }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, ZUGSPITZE);
   const lifts = (await appState(page)).lifts;
   const chair = itemAt(
@@ -1322,7 +1349,7 @@ test("the rides-down switch: a chairlift set to ride down rides down until a typ
   // Owner rule: a type change sets the lift to ride up only, whatever its new type.
   await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
   await selectLift(page, chair);
-  await changeType(page, liftById(await appState(page), chair.id));
+  await changeType(page, liftById(await appState(page), chair.id), dialogs);
   expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
   expect(liftById(await appState(page), chair.id).rides_down).toBe(false);

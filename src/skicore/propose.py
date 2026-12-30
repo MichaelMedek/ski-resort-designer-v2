@@ -82,7 +82,7 @@ from skicore.lifts import (
     straight,
 )
 from skicore.loading import landed_on_lines
-from skicore.model import Builder, Lift, Model, Node, Slope
+from skicore.model import Builder, Lift, Model, Node, Slope, frozen_map
 from skicore.patterns import (
     Adjacency,
     edge_adjacency,
@@ -140,11 +140,8 @@ _BRAID_CROSSINGS: Final = 2  # a line crossed a second time is crossed again: th
 # A lift leads somewhere when its top offers a second way beside the slope it brings skiers to (owner rule).
 LEADS_SOMEWHERE = 2
 
-# Generated lifts are chairlifts and gondolas; an aerial tram serves only a line beyond both their extremes.
-PREFERRED_TYPES: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA)
-LAST_RESORT_TYPE = LiftType.AERIAL_TRAM
-assert {*PREFERRED_TYPES, LAST_RESORT_TYPE} == set(GENERATABLE)
-assert len(PREFERRED_TYPES) + 1 == len(GENERATABLE)
+# Owner rule: a generated lift is never a surface lift, and no generatable type is preferred over another.
+assert LiftType.SURFACE_LIFT not in GENERATABLE
 
 
 @dataclass(frozen=True, eq=False)
@@ -861,7 +858,7 @@ def _top_cells(*, fld: RunField, pattern: Pattern, cells: NDArray[np.intp]) -> N
 def _station_commonness(*, ctx: Ctx, tops: NDArray[np.intp]) -> F64:
     """The log of how common each candidate's lift top is as a station; it ranks and never gates.
 
-    Its top's slope and elevation for the more common preferred type. How far the top lies from the network is the
+    Its top's slope and elevation for the type it is most common for. How far the top lies from the network is the
     length of its lift, which the lift's own commonness ranks, so it enters no second time here.
 
     Args:
@@ -874,7 +871,7 @@ def _station_commonness(*, ctx: Ctx, tops: NDArray[np.intp]) -> F64:
     per_type = [
         log_upper(x=steep, q=tables.lifts[t][LiftMeasure.TOP_SLOPE])
         + log_upper(x=z, q=tables.lifts[t][LiftMeasure.TOP_ELEV])
-        for t in PREFERRED_TYPES
+        for t in GENERATABLE
     ]
     return np.asarray(np.maximum.reduce(per_type), dtype=np.float64)
 
@@ -927,8 +924,10 @@ def candidates(*, ctx: Ctx, fld: RunField, pattern: Pattern, net: Network) -> li
             assert_never(pattern)
         rho = realism_of(drop=dz, cost=fld.dist[cells], run_class=fld.run_class, rules=ctx.rules)
         station = _station_commonness(ctx=ctx, tops=_top_cells(fld=fld, pattern=pattern, cells=cells))
-        # A small drop ranks as rare as a real chairlift's vertical that small; it is never cut off.
-        drop = log_low(x=dz, q=ctx.rules.commonness.lifts[LiftType.CHAIRLIFT][LiftMeasure.VERTICAL])
+        # A small drop ranks as rare as a real lift's vertical that small, of the type it is most common for; it is
+        # never cut off, and no type is preferred over another.
+        tables = ctx.rules.commonness.lifts
+        drop = np.maximum.reduce([log_low(x=dz, q=tables[t][LiftMeasure.VERTICAL]) for t in GENERATABLE])
         # Typicality: the vertical a slopeline opens, never capped, where real runs face, times min(rho, 1); the
         # networks enter through the drop and the station commonness alone.
         alpha = aspect_weight(bearing=pg.terrain.fall_bearing[pg.cy[cells], pg.cx[cells]], rules=ctx.rules)
@@ -1413,22 +1412,14 @@ def horizon(*, rules: Rules) -> float:
 def preferred_masks(*, lines: Lines, rules: Rules) -> dict[LiftType, NDArray[np.bool_]]:
     """Per generatable type, which lines a generated lift of that type may serve: the owner's type rule only.
 
-    A chairlift or gondola serves lines inside its p1-p99 length, inclination and vertical; an aerial tram lines in the
-    horizon and its own p1-p99 ranges that carry a p99 warning as both. Every other learned measure only ranks.
+    Every type serves the lines inside its own p1-p99 length, inclination and vertical, none preferred over another;
+    of the types a line admits the type posterior ranks, and every other learned measure only ranks.
 
     Args:
         lines: The measured lines.
         rules: The planner parameters.
     """
-    out = {t: extreme_mask(lines=lines, lift_type=t, rules=rules) for t in PREFERRED_TYPES}
-    served: NDArray[np.bool_] = np.logical_or.reduce(tuple(out.values()))
-    out[LAST_RESORT_TYPE] = (
-        ~served
-        & extreme_mask(lines=lines, lift_type=LAST_RESORT_TYPE, rules=rules)
-        & (lines.length <= horizon(rules=rules))
-        & (lines.rise > 0)
-    )
-    return {t: out[t] for t in GENERATABLE}
+    return {t: extreme_mask(lines=lines, lift_type=t, rules=rules) for t in GENERATABLE}
 
 
 def _pair_key(*, bottom_ll: F64, top_ll: F64) -> bytes:
@@ -1866,11 +1857,15 @@ def further_runs(
     _, lift_top = bottom_top(pattern=stations.pattern, fresh=stations.fresh, near=stations.near)
     for r in runs_in:
         _, (far_xy, far_z) = _ends(run=r, pattern=stations.pattern)
-        far = _node(nodes=nodes, model=model, ctx=ctx, xy=far_xy, z=far_z)
+        placed = dict(nodes)
+        far = _node(nodes=placed, model=model, ctx=ctx, xy=far_xy, z=far_z)
         bottom, top = bottom_top(pattern=stations.pattern, fresh=stations.fresh, near=far)
-        if top == bottom:
+        # Owner rule: a run ends on a node it shares, so one whose far end would stand alone is never made.
+        loose = not shared_node(ctx=ctx, model=model, nodes=(nodes, placed), ref=far)
+        if top == bottom or loose:
             continue
-        elif top != bottom:
+        elif top != bottom and not loose:
+            nodes.update(placed)
             made.append(
                 snapped_run(
                     ctx=ctx,
@@ -1886,25 +1881,61 @@ def further_runs(
     return [g for g in made if isinstance(g, GenRun) and g.run.m.length >= STEEP_SHORT_M]
 
 
-def _chair_built(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> bool:
-    """Whether the type rule admits a chairlift on the line and its build holds there.
+def shared_node(*, ctx: Ctx, model: Model, nodes: tuple[Mapping[str, Node], Mapping[str, Node]], ref: str) -> bool:
+    """Whether a run's end is a node it shares: of the design, of its system already, or one splitting a slope's line.
+
+    A new node splits a line where it lands on it (`landing_place`), by the very test landing decides that with; one
+    that lands on none stands alone, and a run ending there ends on nothing.
+
+    Args:
+        ctx: The extension state: the learned merge distance.
+        model: The grown model.
+        nodes: The system's own nodes before the end was placed, and with it.
+        ref: The end's node id.
+    """
+    before, placed = nodes
+    known = ref in model.nodes or ref in before
+    if known:
+        return True
+    elif not known:
+        at = placed[ref].lonlat
+        return nearest_slope(model=model, lonlat=at, within=ctx.rules.hubs.merge_m, besides=frozenset()) is not None
+    else:
+        assert_never(known)
+
+
+def _refused_types(*, ctx: Ctx, bottom_ll: F64, top_ll: F64) -> list[LiftType]:
+    """The types the type rule admits on a line whose own build refuses it there.
 
     Args:
         ctx: The extension state.
         bottom_ll: The bottom station (lon, lat).
         top_ll: The top station (lon, lat).
     """
-    chair = LiftType.CHAIRLIFT
-    return chair in preferred_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll) and isinstance(
-        generated_lift(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, lift_type=chair), LiftGeometry
+    fit = preferred_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll)
+    return [t for t in fit if generated_lift(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, lift_type=t) is None]
+
+
+def _stands_as(*, ctx: Ctx, bottom_ll: F64, top_ll: F64, lift_type: LiftType) -> bool:
+    """Whether the type rule admits a type on the line and its build holds there.
+
+    Args:
+        ctx: The extension state.
+        bottom_ll: The bottom station (lon, lat).
+        top_ll: The top station (lon, lat).
+        lift_type: The type.
+    """
+    return lift_type in preferred_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll) and isinstance(
+        generated_lift(ctx=ctx, bottom_ll=bottom_ll, top_ll=top_ll, lift_type=lift_type), LiftGeometry
     )
 
 
 def _on_crest(*, ctx: Ctx, model: Model, at: tuple[dict[str, Node], SystemStations]) -> Node | None:
-    """A new top moved back along its line onto the line's highest ground, when only there a chairlift stands.
+    """A new top moved back along its line onto the line's highest ground, when only there a type it admits stands.
 
-    Real chairlift tops are the highest ground of their line (their learned overshoot), so a top a step beyond a crest
-    refuses a chairlift that a top on the crest admits; the counter-descent stays a gate of the moved line's build.
+    Real tops are the highest ground of their line (each type's learned overshoot), so a top a step beyond a crest
+    refuses a type that a top on the crest admits, whichever of the generatable types it is; the counter-descent stays
+    a gate of the moved line's build.
 
     Args:
         ctx: The extension state.
@@ -1912,23 +1943,21 @@ def _on_crest(*, ctx: Ctx, model: Model, at: tuple[dict[str, Node], SystemStatio
         at: The system's own nodes and its lift's stations.
 
     Returns:
-        The top on the crest, or None when the fresh station is no new top, the type rule admits no chairlift on its
-        line, a chairlift stands where it is, the top is the crest, or no chairlift stands on the moved line.
+        The top on the crest, or None when the fresh station is no new top, every type the line admits stands where
+        it is, the top is the crest, or none of the types refused there stands on the moved line.
     """
     nodes, stations = at
     if stations.pattern != Pattern.NEW_TOP or stations.fresh not in nodes:
         return None
     elif stations.fresh in nodes:
         top, bottom_ll = nodes[stations.fresh], node_of(nodes=nodes, model=model, ref=stations.near).lonlat
-        chair = LiftType.CHAIRLIFT
-        chaired = chair not in preferred_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top.lonlat) or _chair_built(
-            ctx=ctx, bottom_ll=bottom_ll, top_ll=top.lonlat
-        )
-        if chaired:
+        refused = _refused_types(ctx=ctx, bottom_ll=bottom_ll, top_ll=top.lonlat)
+        if not refused:
             return None
-        elif not chaired:
+        elif refused:
             ll = crest_top(window=ctx.window, bottom_ll=bottom_ll, top_ll=top.lonlat, rules=ctx.rules)
-            stays = bool(np.array_equal(ll, top.lonlat) or not _chair_built(ctx=ctx, bottom_ll=bottom_ll, top_ll=ll))
+            stands = any(_stands_as(ctx=ctx, bottom_ll=bottom_ll, top_ll=ll, lift_type=x) for x in refused)
+            stays = bool(np.array_equal(ll, top.lonlat) or not stands)
             if stays:
                 return None
             elif not stays:
@@ -1937,7 +1966,8 @@ def _on_crest(*, ctx: Ctx, model: Model, at: tuple[dict[str, Node], SystemStatio
             else:
                 assert_never(stays)
         else:
-            assert_never(chaired)
+            msg = "unreachable: some admitted type is refused there or none"
+            raise ValueError(msg)
     else:
         msg = "unreachable: the fresh station is a new top or not"
         raise ValueError(msg)
@@ -3957,6 +3987,43 @@ class _Grown:
     labels: NDArray[np.int32]
 
 
+def split_on_lines(*, model: Model, nodes: list[str], window: DemWindow) -> Model:
+    """The design with every slope line a proposal's new node stands on split there by it: one build, judged and kept.
+
+    Owner rule (any number of resorts): a run of a proposal ends on a node it shares, a node on a slope's line being
+    one the proposal itself splits that line at; its admission judges the design this builds, and its accept builds it.
+
+    Args:
+        model: The design with the proposals applied.
+        nodes: The proposals' new nodes.
+        window: The loaded DEM window a new vertex stands on.
+    """
+    out = model
+    for nid in nodes:
+        out = _split_by_node(model=out, nid=nid, window=window)
+    return out
+
+
+def _split_by_node(*, model: Model, nid: str, window: DemWindow) -> Model:
+    """The design with every slope line a node stands on led through it, but where a chain node of the line stands.
+
+    A chain node there is that place already, so the line keeps it and no two nodes merge.
+    """
+    out, apart = model, frozenset[str]()
+    on = nearest_slope(model=out, lonlat=out.nodes[nid].lonlat, within=COORD_STEP_M, besides=frozenset({nid}))
+    while isinstance(on, str):
+        at = landing_vertex(model=out, slope_id=on, at=out.nodes[nid].lonlat, merge_m=COORD_STEP_M, window=window)
+        if isinstance(at, str):
+            apart |= {on}
+        elif isinstance(at, tuple):
+            out = line_through(model=out, slope_id=on, node_id=nid, window=window)
+        else:
+            assert_never(at)
+        view = replace(out, slopes=frozen_map(d={k: x for k, x in out.slopes.items() if k not in apart}))
+        on = nearest_slope(model=view, lonlat=out.nodes[nid].lonlat, within=COORD_STEP_M, besides=frozenset({nid}))
+    return out
+
+
 def grown_with(*, ctx: Ctx, prop: Proposal) -> _Grown:
     """The design with the earlier proposals and one more."""
     return grown_design(ctx=ctx, proposals=[*ctx.proposals, prop])
@@ -3976,7 +4043,10 @@ def grown_design(*, ctx: Ctx, proposals: list[Proposal]) -> _Grown:
     # By content: a proposal copied with its dependencies set applies the same nodes, runs and lifts.
     key: _GateKey = (id(ctx.model), id(ctx.window), *((p.id, id(p.nodes), id(p.runs), id(p.lifts)) for p in proposals))
     if key not in ctx.grown:
-        model = working_model(base=ctx.model, proposals=proposals)
+        applied = working_model(base=ctx.model, proposals=proposals)
+        # Judged as accept builds it: the very split of every line a new node of the design stands on.
+        own = sorted(set(applied.nodes) - set(ctx.model.nodes))
+        model = split_on_lines(model=applied, nodes=own, window=ctx.window)
         graph = build_graph(model=model, window=ctx.window, rules=ctx.rules)
         ctx.grown.clear()
         ctx.grown[key] = _Grown(held=held, model=model, graph=graph, labels=scc_labels(graph=graph))
@@ -4352,8 +4422,8 @@ def in_room(*, ctx: Ctx, room_lifts: float) -> bool:
 def _ranked(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> tuple[list[tuple[System, System]], list[System]]:
     """The round's systems that newly serve terrain, best first, each typed under the mix and rescored on it.
 
-    Scores are linear in new terrain, so each is rescaled to the cells it newly serves; as in Connect, a tram-only
-    system follows every chairlift or gondola one. Equal keys keep their order (a stable sort).
+    Scores are linear in new terrain, so each is rescaled to the cells it newly serves; no lift type ranks before
+    another. Equal keys keep their order (a stable sort).
 
     Args:
         ctx: The extension state.
@@ -4372,12 +4442,12 @@ def _ranked(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> tuple[list[t
         for s, opens, t in typed
         if t is not None
     ]
-    order = sorted(ranked, key=lambda x: (x[2].lift.geo.lift_type == LAST_RESORT_TYPE, -x[0]))
+    order = sorted(ranked, key=lambda x: -x[0])
     return [(origin, sys) for _, origin, sys in order], [s for s, _ in serving]
 
 
 def _leading_first(*, ctx: Ctx, ranked: list[tuple[System, System]]) -> Iterator[tuple[System, System]]:
-    """The ranked systems, those whose top leads somewhere first, each part in rank order and trams still last.
+    """The ranked systems, those whose top leads somewhere first, each part in rank order.
 
     Lazy: a round admits its first system that passes, so whether a top leads is found only up to that one.
 
@@ -4385,17 +4455,16 @@ def _leading_first(*, ctx: Ctx, ranked: list[tuple[System, System]]) -> Iterator
         ctx: The extension state.
         ranked: (system as pending, system as typed and rescored), best first.
     """
-    for tram in (False, True):
-        later: list[tuple[System, System]] = []
-        for x in (x for x in ranked if (x[1].lift.geo.lift_type == LAST_RESORT_TYPE) == tram):
-            first = leads(ctx=ctx, sys=x[1])
-            if first:
-                yield x
-            elif not first:
-                later.append(x)
-            else:
-                assert_never(first)
-        yield from later
+    later: list[tuple[System, System]] = []
+    for x in ranked:
+        first = leads(ctx=ctx, sys=x[1])
+        if first:
+            yield x
+        elif not first:
+            later.append(x)
+        else:
+            assert_never(first)
+    yield from later
 
 
 def _best(*, ctx: Ctx, pending: list[System], adm: _Admitting) -> Proposal | None:
@@ -4829,15 +4898,18 @@ def resolve(*, ref: str, mapping: dict[str, str]) -> str:
 
 
 def accept(
-    *, model: Model, proposals: list[Proposal], ids: set[str], accepted: dict[str, str]
+    *, model: Model, proposals: list[Proposal], ids: set[str], accepted: dict[str, str], window: DemWindow
 ) -> tuple[Model, dict[str, str]]:
     """Turn proposals into normal objects in admission order, each after every proposal it builds on.
+
+    Every slope line a new node stands on is split there by it, as its admission judged it (`split_on_lines`).
 
     Args:
         model: The design.
         proposals: Every open proposal, each after the proposals it builds on.
         ids: The ids of the proposals to accept, with every open proposal they build on (`with_dependencies`).
         accepted: The mapping of earlier accepts.
+        window: The loaded DEM window a new vertex stands on.
 
     Returns:
         The design with the proposals and the extended mapping.
@@ -4845,6 +4917,7 @@ def accept(
     done = {k.split(":", 1)[0] for k in accepted}
     mapping = dict(accepted)
     b = Builder.of(model=model)
+    before = set(model.nodes)
     for p in (p for p in proposals if p.id in ids):
         on = set(p.depends_on) <= done
         if on:
@@ -4855,7 +4928,8 @@ def accept(
             raise ValueError(msg)
         else:
             assert_never(on)
-    return b.done(), mapping
+    built = b.done()
+    return split_on_lines(model=built, nodes=sorted(set(built.nodes) - before), window=window), mapping
 
 
 def _build_proposal(*, b: Builder, p: Proposal, mapping: dict[str, str]) -> None:

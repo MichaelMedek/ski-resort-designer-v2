@@ -1,11 +1,12 @@
 # Copyright (c) 2026 Michael Medek
-"""Lakes: every mapped lake under the loaded terrain as one flat sheet of water at the lowest point of its shore.
+"""Lakes: every mapped lake on the loaded terrain as one flat sheet of water at the lowest point of its shore there.
 
-A lake is a 4-connected set of the water mask's pixels. Its shore runs at the half level between a marked and an
-unmarked pixel centre, through the midpoints of the pixel edges between them, rounded by the Catmull-Rom spline through
-those midpoints, each span inside its square of four pixel centres. Its level is the lowest natural terrain on that
-shore; a lake whose shore leaves the loaded terrain has none. Its water is that region less every slope's belt and every
-station's platform, which override it.
+A lake is a 4-connected set of the water mask's pixels, of which only those whose centre the loaded terrain holds count.
+Its shore runs at the half level between a marked and an unmarked pixel centre, through the midpoints of the pixel edges
+between them, rounded by the Catmull-Rom spline through those midpoints, each span inside its square of four pixel
+centres; where the loaded terrain ends inside the lake its water ends too, with no shore there. Its level is the lowest
+natural terrain on its shore on the loaded terrain; a lake with no shore there has none. Its water is that region less
+every slope's belt and every station's platform, which override it.
 """
 
 import itertools
@@ -18,10 +19,11 @@ from numpy.typing import NDArray
 from scipy import ndimage
 from scipy.spatial import cKDTree
 
-from skicore.constants import ROPE_LONLAT_DECIMALS, ROPE_Z_DECIMALS, SHORE_SPAN_POINTS
+from skicore.constants import LAKE_RUN_SQUARES, ROPE_LONLAT_DECIMALS, ROPE_Z_DECIMALS, SHORE_SPAN_POINTS
 from skicore.errors import ContractError
 from skicore.geo import F64
 from skicore.jsonvalue import Json, json_keys, json_str
+from skicore.junctions import ranks
 from skicore.landscape import MASK_SIDE, ROW_KEYS, Cell, MaskLayer, need, parse_cell_key, validate_cell
 from skicore.terrain import ARCSEC_PER_DEG, DemWindow, elevation
 
@@ -73,11 +75,13 @@ assert all(sum(len(r.corners) for r in runs) == case.bit_count() for case, runs 
 
 @dataclass(frozen=True)
 class Lakes:
-    """The lakes under the loaded terrain whose shore it holds whole, in lon and lat.
+    """The lakes on the loaded terrain, in lon and lat.
 
     Attributes:
-        level: Per lake its level, the lowest natural terrain on its shore, m; NaN where the shore leaves the terrain.
-        spans: Per span of every held shore its points, (spans, SHORE_SPAN_POINTS, 2), from one pixel edge to the next.
+        level: Per lake its level, the lowest natural terrain on its shore on the loaded terrain, m; inf where it has
+            no shore there.
+        spans: Per span of the shore of every lake with a level its points, (spans, SHORE_SPAN_POINTS, 2), from one
+            pixel edge to the next; none where the loaded terrain ends inside the lake.
         span_lake: The lake of each span.
         pieces: The held water's pieces, each a fan of triangles from its first point, grouped by their number of
             points: the lake of each piece and its points, (pieces, points, 2).
@@ -142,6 +146,7 @@ class _Squares:
     at: NDArray[np.intp]  # (n, 2) the column and row of each square's south-west corner in the grid
     leave: NDArray[np.int64]  # (n,) the midpoint its shore leaves the square's boundary at
     enter: NDArray[np.int64]  # (n,) the midpoint it comes back at
+    cut: NDArray[np.bool_]  # (n,) whether a corner of the square is water off the loaded terrain, so no shore
 
 
 def _key(*, at: NDArray[np.intp], edge: int, stride: int) -> NDArray[np.int64]:
@@ -150,14 +155,23 @@ def _key(*, at: NDArray[np.intp], edge: int, stride: int) -> NDArray[np.int64]:
     return np.asarray(doubled[:, 1] * stride + doubled[:, 0], dtype=np.int64)
 
 
-def _squares(*, grid: NDArray[np.bool_], stride: int) -> tuple[list[_Squares], NDArray[np.intp]]:
-    """Every square of four pixel centres on a shore, by case and run, and the corner of every square inside a lake."""
+def _squares(
+    *, grid: NDArray[np.bool_], lost: NDArray[np.bool_], stride: int
+) -> tuple[list[_Squares], NDArray[np.bool_]]:
+    """Every square of four pixel centres on a shore, by case and run, and which squares lie inside a lake.
+
+    Args:
+        grid: The water on the loaded terrain, rows south to north.
+        lost: The water off it.
+        stride: The keys' row stride.
+    """
     code = (
         grid[:-1, :-1].astype(np.uint8)
         | grid[:-1, 1:].astype(np.uint8) << 1
         | grid[1:, 1:].astype(np.uint8) << 2
         | grid[1:, :-1].astype(np.uint8) << 3
     )
+    cut = lost[:-1, :-1] | lost[:-1, 1:] | lost[1:, 1:] | lost[1:, :-1]
     rows, columns = np.nonzero(code)
     cases = code[rows, columns]
     at = np.column_stack((columns, rows))
@@ -167,11 +181,29 @@ def _squares(*, grid: NDArray[np.bool_], stride: int) -> tuple[list[_Squares], N
             at=at[cases == case],
             leave=_key(at=at[cases == case], edge=run.leave, stride=stride),
             enter=_key(at=at[cases == case], edge=run.enter, stride=stride),
+            cut=cut[rows[cases == case], columns[cases == case]],
         )
         for case, runs in _CASES.items()
         for run in runs
     ]
-    return groups, at[cases == _INTERIOR]
+    return groups, code == _INTERIOR
+
+
+def _interior(*, inside: NDArray[np.bool_]) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
+    """The squares inside a lake joined west to east along each row into runs of at most LAKE_RUN_SQUARES squares.
+
+    One rectangle per run instead of a quadrilateral per square keeps a large lake's water small for the protocol.
+
+    Returns:
+        Each run's first square's south-west corner as column and row in the grid, (runs, 2), and its squares.
+    """
+    rows, columns = np.nonzero(inside)  # row by row, west to east
+    k = np.arange(rows.size)
+    joined = np.zeros(rows.size, dtype=np.bool_)
+    joined[1:] = (rows[1:] == rows[:-1]) & (columns[1:] == columns[:-1] + 1)
+    first = np.maximum.accumulate(np.where(joined, 0, k))  # the first square of each square's unbroken stretch
+    starts = np.flatnonzero((k - first) % LAKE_RUN_SQUARES == 0)
+    return np.column_stack((columns[starts], rows[starts])), np.diff(np.append(starts, rows.size))
 
 
 def _spline(*, p0: F64, p1: F64, p2: F64, p3: F64) -> F64:
@@ -227,25 +259,82 @@ def _pieces(
     return pieces
 
 
+def _on_terrain(*, grid: NDArray[np.bool_], origin: NDArray[np.intp], window: DemWindow) -> NDArray[np.bool_]:
+    """The water whose pixel centre the loaded terrain holds."""
+    rows, columns = np.nonzero(grid)
+    held = np.zeros_like(grid)
+    z = elevation(
+        window=window, lon=(columns + origin[0] + 0.5) / ARCSEC_PER_DEG, lat=(rows + origin[1] + 0.5) / ARCSEC_PER_DEG
+    )
+    held[rows, columns] = np.isfinite(z)
+    return held
+
+
+def _interior_piece(
+    *, inside: NDArray[np.bool_], labels: NDArray[np.intp], origin: NDArray[np.intp]
+) -> tuple[NDArray[np.intp], F64]:
+    """The lake of each interior square and its four corners, in arc seconds east and north.
+
+    Args:
+        inside: The squares whose four corners are all marked.
+        labels: The lake label of every pixel, 0 off every lake.
+        origin: The global pixel column and row of the grid's first pixel.
+    """
+    at, size = _interior(inside=inside)
+    corners = at[:, None, :] + _CORNERS * np.column_stack((size, np.ones_like(size)))[:, None, :]
+    return labels[at[:, 1], at[:, 0]] - 1, np.asarray(corners + origin + 0.5, dtype=np.float64)
+
+
+def _real_spans(
+    *, groups: Sequence[_Squares], spans: Sequence[F64], pieces: Sequence[tuple[NDArray[np.intp], F64]]
+) -> tuple[F64, NDArray[np.intp]]:
+    """The shore spans that are real shore, none cut where the water leaves the loaded terrain, and their lakes.
+
+    Args:
+        groups: The shore squares of each run.
+        spans: Each run's shore spans in arc seconds.
+        pieces: The water pieces, the shore runs' first and in their order.
+    """
+    real = np.concatenate([~g.cut for g in groups])
+    shore = np.concatenate(spans)[real] / ARCSEC_PER_DEG
+    return shore, np.concatenate([lake for lake, _ in pieces[: len(groups)]])[real]
+
+
+def _levels(*, count: int, lakes: NDArray[np.intp], shore: F64, window: DemWindow) -> F64:
+    """Each lake's level, the lowest of its shore's points on the loaded terrain; infinite where none lies on it.
+
+    Args:
+        count: The number of lakes.
+        lakes: The lake of each shore span.
+        shore: The shore spans' points in lon and lat.
+        window: The loaded terrain.
+    """
+    level = np.full(count, np.inf)
+    # The shore's points off the loaded terrain hold no height, so the lowest of the rest is its level.
+    np.fmin.at(level, lakes, np.fmin.reduce(elevation(window=window, lon=shore[..., 0], lat=shore[..., 1]), axis=1))
+    return level
+
+
 def trace(*, masks: Sequence[tuple[Cell, NDArray[np.bool_]]], window: DemWindow) -> Lakes:
-    """The lakes of the water masks whose shore lies whole on the loaded terrain, at their levels.
+    """The lakes of the water masks on the loaded terrain, at their levels, their water ending where the terrain does.
+
+    A lake is labelled over its whole mask, so its parts on the loaded terrain share one level.
 
     Args:
         masks: Each landscape cell under the loaded terrain and its water mask, rows north to south.
         window: The loaded terrain.
     """
-    grid, origin = _grid(masks=masks)
-    marked, count = ndimage.label(grid)
+    wet, origin = _grid(masks=masks)
+    marked, count = ndimage.label(wet)
     labels = np.asarray(marked, dtype=np.intp)
+    grid = _on_terrain(grid=wet, origin=origin, window=window)
     stride = 2 * grid.shape[1] + 1
-    groups, inside = _squares(grid=grid, stride=stride)
+    groups, inside = _squares(grid=grid, lost=wet & ~grid, stride=stride)
     spans = _shore(groups=groups, stride=stride, origin=origin)
     pieces = _pieces(groups=groups, spans=spans, labels=labels, origin=origin)
-    pieces.append((labels[inside[:, 1], inside[:, 0]] - 1, inside[:, None, :] + _CORNERS + origin + 0.5))
-    shore = np.concatenate(spans) / ARCSEC_PER_DEG
-    lakes = np.concatenate([lake for lake, _ in pieces[: len(groups)]])
-    level = np.full(count, np.inf)
-    np.minimum.at(level, lakes, np.min(elevation(window=window, lon=shore[..., 0], lat=shore[..., 1]), axis=1))
+    pieces.append(_interior_piece(inside=inside, labels=labels, origin=origin))
+    shore, lakes = _real_spans(groups=groups, spans=spans, pieces=pieces)
+    level = _levels(count=count, lakes=lakes, shore=shore, window=window)
     held = np.isfinite(level)
     return Lakes(
         level=level,
@@ -277,37 +366,163 @@ def belts_of(*, earthwork: Sequence[Mapping[str, object]]) -> F64:
     return triangles
 
 
-def _area(*, points: F64) -> float:
-    """Twice the signed area of a polygon, positive anticlockwise."""
-    x, y = points[:, 0], points[:, 1]
-    return float(np.sum(x * np.roll(y, -1) - np.roll(x, -1) * y))
+def _edges(*, triangles: F64) -> F64:
+    """Each corner's edge to the next corner of its triangle, along the second last axis."""
+    return np.concatenate((triangles[..., 1:, :], triangles[..., :1, :]), axis=-2) - triangles
 
 
 def _left(*, points: F64, triangle: F64) -> F64:
     """Per point and per edge of an anticlockwise triangle how far it lies left of the edge, (points, 3)."""
-    e = np.roll(triangle, -1, axis=0) - triangle
+    e = _edges(triangles=triangle)
     d = points[:, None, :] - triangle[None, :, :]
     return np.asarray(e[None, :, 0] * d[..., 1] - e[None, :, 1] * d[..., 0])
 
 
-def _half(*, polygon: F64, left: F64) -> F64:
-    """The part of a convex polygon where a line's left distance, given per point, is not negative."""
-    kept = left >= 0.0
-    crosses = kept != np.roll(kept, -1)
-    share = np.divide(left, left - np.roll(left, -1), out=np.zeros_like(left), where=crosses)
-    cross = polygon + (np.roll(polygon, -1, axis=0) - polygon) * share[:, None]
-    return np.stack((polygon, cross), axis=1).reshape(-1, 2)[np.stack((kept, crosses), axis=1).reshape(-1)]
+@dataclass(frozen=True, eq=False)
+class _Rings:
+    """Convex pieces of water in one array, each padded with zeros to the widest: its vertices, their count, its fan."""
+
+    xy: F64  # (pieces, width, 2) lon and lat; every slot past a piece's count holds 0
+    count: NDArray[np.intp]  # (pieces,) each piece's number of vertices
+    fan: NDArray[np.intp]  # (pieces,) the fan each piece is water of
+
+    def take(self, *, at: NDArray[np.intp] | NDArray[np.bool_]) -> "_Rings":
+        """The pieces at the given indices or flags, in order."""
+        return _Rings(xy=self.xy[at], count=self.count[at], fan=self.fan[at])
 
 
-def _without(*, polygon: F64, triangle: F64) -> list[F64]:
-    """The convex pieces of a convex polygon outside an anticlockwise triangle, beyond each of its edges in turn."""
-    pieces = []
-    rest = polygon
+def _successor(*, count: NDArray[np.intp], width: int) -> NDArray[np.intp]:
+    """Per piece and vertex slot the slot of the next vertex round the piece's own ring; slot 0 past its count."""
+    slot = np.arange(1, width + 1)[None, :]
+    return np.asarray(np.where(slot < count[:, None], slot, 0), dtype=np.intp)
+
+
+def _packed(*, points: F64, keep: NDArray[np.bool_], fan: NDArray[np.intp]) -> _Rings:
+    """Each piece of the kept vertices of its row, in their order."""
+    count = np.asarray(np.sum(keep, axis=1), dtype=np.intp)
+    rows, cols = np.nonzero(keep)
+    xy = np.zeros((count.size, int(count.max(initial=0)), 2))
+    xy[rows, (np.cumsum(keep, axis=1) - 1)[rows, cols]] = points[rows, cols]
+    return _Rings(xy=xy, count=count, fan=fan)
+
+
+def _halves(*, rings: _Rings, left: F64) -> _Rings:
+    """Each piece's part where a line's left distance, given per vertex slot, is not negative.
+
+    Each vertex is followed by its edge's crossing of the line, and of both the kept ones stay, in that order.
+    """
+    pieces, width = rings.xy.shape[:2]
+    after = _successor(count=rings.count, width=width)
+    real = np.arange(width)[None, :] < rings.count[:, None]
+    kept = (left >= 0.0) & real
+    crosses = (kept != np.take_along_axis(kept, after, axis=1)) & real
+    share = np.divide(left, left - np.take_along_axis(left, after, axis=1), out=np.zeros(left.shape), where=crosses)
+    cross = rings.xy + (np.take_along_axis(rings.xy, after[..., None], axis=1) - rings.xy) * share[..., None]
+    keep = np.concatenate((kept[..., None], crosses[..., None]), axis=2).reshape(pieces, 2 * width)
+    both = np.concatenate((rings.xy, cross), axis=2).reshape(pieces, 2 * width, 2)
+    return _packed(points=both, keep=keep, fan=rings.fan)
+
+
+def _areas(*, rings: _Rings) -> F64:
+    """Twice each piece's signed area, positive anticlockwise; 0 for a piece of fewer than three vertices.
+
+    Summed along rows of one length at a time: a row sum then adds each row exactly as the sum of that row alone does.
+    """
+    x, y = rings.xy[..., 0], rings.xy[..., 1]
+    after = _successor(count=rings.count, width=rings.xy.shape[1])
+    terms = x * np.take_along_axis(y, after, axis=1) - np.take_along_axis(x, after, axis=1) * y
+    area = np.zeros(rings.count.size)
+    for n in np.unique(rings.count[rings.count >= _TRIANGLE]).tolist():
+        rows = np.flatnonzero(rings.count == n)
+        area[rows] = np.sum(np.ascontiguousarray(terms[rows, :n]), axis=1)
+    return area
+
+
+def _widened(*, rings: _Rings, width: int) -> F64:
+    """The pieces' vertices padded with zeros to a width."""
+    return np.pad(rings.xy, ((0, 0), (0, width - rings.xy.shape[1]), (0, 0)))
+
+
+def _outside(*, rings: _Rings, triangles: F64) -> _Rings:
+    """Each piece's convex pieces outside its own anticlockwise triangle, beyond each of the triangle's edges in turn.
+
+    Of each piece's three, in edge order, those of at least three vertices and a positive area stay.
+
+    Args:
+        rings: The pieces.
+        triangles: Per piece its triangle, (pieces, 3, 2).
+    """
+    edge = _edges(triangles=triangles)
+    parts = []
+    rest = rings
     for k in range(_TRIANGLE):
-        left = _left(points=rest, triangle=triangle)[:, k]
-        pieces.append(_half(polygon=rest, left=-left))
-        rest = _half(polygon=rest, left=left)
-    return [p for p in pieces if p.shape[0] >= _TRIANGLE and _area(points=p) > 0.0]
+        x, y = rest.xy[..., 0], rest.xy[..., 1]
+        dx, dy = x - triangles[:, k, 0, None], y - triangles[:, k, 1, None]
+        left = edge[:, k, 0, None] * dy - edge[:, k, 1, None] * dx
+        parts.append(_halves(rings=rest, left=-left))
+        rest = _halves(rings=rest, left=left)
+    width = max(part.xy.shape[1] for part in parts)
+    xy = np.stack([_widened(rings=part, width=width) for part in parts], axis=1)
+    cut = _Rings(
+        xy=xy.reshape(rings.count.size * _TRIANGLE, width, 2),
+        count=np.column_stack([part.count for part in parts]).reshape(-1),
+        fan=np.repeat(rings.fan, _TRIANGLE),
+    )
+    return cut.take(at=(cut.count >= _TRIANGLE) & (_areas(rings=cut) > 0.0))
+
+
+def _merged(*, parts: Sequence[_Rings]) -> _Rings:
+    """The pieces of every part in one, by fan; a fan's pieces, all in one part, keep their order."""
+    width = max((part.xy.shape[1] for part in parts), default=0)
+    fan = np.concatenate([part.fan for part in parts])
+    order = np.argsort(fan, kind="stable")
+    return _Rings(
+        xy=np.concatenate([_widened(rings=part, width=width) for part in parts])[order],
+        count=np.concatenate([part.count for part in parts])[order],
+        fan=fan[order],
+    )
+
+
+def _water_off(*, fans: F64, near: list[list[int]], belts: F64) -> _Rings:
+    """The fans' water off their near belt triangles, every fan's pieces cut by its next belt in one turn.
+
+    A fan no belt meets stays whole; every other is cut into its triangles, which its belts cut in their order.
+
+    Args:
+        fans: The fans, each a convex polygon of the same number of points, (fans, points, 2).
+        near: Per fan the belts that may meet it, ascending.
+        belts: Every belt triangle, anticlockwise, (belts, 3, 2).
+    """
+    reach = np.asarray([len(x) for x in near], dtype=np.intp)
+    belt_of = np.zeros((reach.size, int(reach.max(initial=0))), dtype=np.intp)
+    belt_of[np.repeat(np.arange(reach.size), reach), ranks(counts=reach)] = np.fromiter(
+        itertools.chain.from_iterable(near), dtype=np.intp, count=int(np.sum(reach))
+    )
+    whole = np.flatnonzero(reach == 0)
+    cut = np.flatnonzero(reach > 0)
+    corners = fans.shape[1] - 2  # the triangles of a fan from its first point
+    sel = fans[cut]
+    first = np.broadcast_to(sel[:, :1], (cut.size, corners, 2))
+    triangles = np.stack((first, sel[:, 1:-1], sel[:, 2:]), axis=2).reshape(cut.size * corners, _TRIANGLE, 2)
+    done = [_Rings(xy=fans[whole], count=np.full(whole.size, fans.shape[1], dtype=np.intp), fan=whole)]
+    live = _Rings(
+        xy=triangles, count=np.full(triangles.shape[0], _TRIANGLE, dtype=np.intp), fan=np.repeat(cut, corners)
+    )
+    for turn in range(belt_of.shape[1]):
+        ends = reach[live.fan] == turn  # every belt of these fans has cut them
+        done.append(live.take(at=ends))
+        live = live.take(at=~ends)
+        live = _outside(rings=live, triangles=belts[belt_of[live.fan, turn]])
+    done.append(live)
+    return _merged(parts=done)
+
+
+def _flats(*, rings: _Rings) -> list[list[float]]:
+    """Each piece's points as one flat list of lon and lat, to a centimetre."""
+    real = np.arange(rings.xy.shape[1])[None, :] < rings.count[:, None]
+    values: list[float] = np.round(rings.xy, ROPE_LONLAT_DECIMALS)[real].ravel().tolist()
+    ends = np.cumsum(2 * rings.count)
+    return [values[a:b] for a, b in zip((ends - 2 * rings.count).tolist(), ends.tolist(), strict=True)]
 
 
 def _near(*, items: F64, belts: F64) -> list[list[int]]:
@@ -324,20 +539,6 @@ def _near(*, items: F64, belts: F64) -> list[list[int]]:
         for item in found:
             near[item].append(b)
     return near
-
-
-def _fan_off(*, fan: F64, belts: F64) -> list[F64]:
-    """A fan's water off some belt triangles: the fan whole where none meets it, else its triangles' convex pieces."""
-    if belts.shape[0] == 0:
-        return [fan]
-    elif belts.shape[0] > 0:
-        pieces = [np.stack((fan[0], fan[m], fan[m + 1])) for m in range(1, fan.shape[0] - 1)]
-        for belt in belts:
-            pieces = [piece for p in pieces for piece in _without(polygon=p, triangle=belt)]
-        return pieces
-    else:
-        msg = "unreachable: a belt meets the fan or none does"
-        raise ValueError(msg)
 
 
 def _inside(*, a: F64, b: F64, triangle: F64) -> tuple[float, float]:
@@ -401,8 +602,9 @@ def lakes_json(*, lakes: Lakes, earthwork: Sequence[Mapping[str, object]]) -> li
     water: dict[int, list[list[float]]] = {int(lake): [] for lake in held}
     edge: dict[int, list[list[float]]] = {int(lake): [] for lake in held}
     for of, group in lakes.pieces:
-        for lake, fan, near in zip(of, group, _near(items=group, belts=belts), strict=True):
-            water[int(lake)].extend(_flat(points=piece) for piece in _fan_off(fan=fan, belts=belts[near]))
+        rings = _water_off(fans=group, near=_near(items=group, belts=belts), belts=belts)
+        for fan, flat in zip(rings.fan.tolist(), _flats(rings=rings), strict=True):
+            water[int(of[fan])].append(flat)
     for lake, span, near in zip(lakes.span_lake, lakes.spans, _near(items=lakes.spans, belts=belts), strict=True):
         edge[int(lake)].extend(_flat(points=line) for line in _line_off(line=span, belts=belts[near]))
     return [

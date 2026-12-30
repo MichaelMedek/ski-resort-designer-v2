@@ -11,9 +11,10 @@ from typing import assert_never
 import numpy as np
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import dijkstra
+from scipy.spatial import cKDTree
 
 from skicore.edits import EditContext, joined_at
-from skicore.geo import Arr
+from skicore.geo import Arr, frame_for
 from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph
 from skicore.model import Model, id_number
 from skicore.walks import WalkKind
@@ -22,14 +23,41 @@ I64 = NDArray[np.int64]
 RIDES = frozenset({EdgeKind.LIFT, EdgeKind.LIFT_DOWN})  # the edges a skier rides, never skis or walks
 
 
-def pass_nodes(*, model: Model, among: frozenset[str]) -> list[str]:
+def runless_station_nodes(*, model: Model, link_m: float) -> frozenset[str]:
+    """The node of every real lift station no slope holds: the nearest node of a real run within the link distance.
+
+    Owner rule (real resorts stay whole): the import gives such a station a node on the nearest real run, where a walk
+    joins them, so that node matters as a junction does.
+
+    Args:
+        model: The design.
+        link_m: The learned link distance, m.
+    """
+    held = {n for s in model.slopes.values() for n in s.nodes}
+    stations = sorted({n for x in model.lifts.values() if x.sources for n in (x.bottom, x.top)} - held)
+    on_runs = sorted({n for s in model.slopes.values() if s.sources for n in s.nodes})
+    found = bool(stations) and bool(on_runs)
+    if not found:
+        return frozenset()
+    elif found:
+        a, b = model.lonlats(ids=stations), model.lonlats(ids=on_runs)
+        frame = frame_for(lonlat=np.vstack((a, b)))
+        d, k = cKDTree(frame.xy_of(lonlat=b)).query(frame.xy_of(lonlat=a))
+        return frozenset(on_runs[j] for j in np.asarray(k)[np.asarray(d) <= link_m].tolist())
+    else:
+        assert_never(found)
+
+
+def pass_nodes(*, model: Model, among: frozenset[str], link_m: float) -> list[str]:
     """The given nodes where exactly one slope piece arrives and one leaves and no lift has a station, in id order.
 
-    A slope's first node has a piece leaving it, its last one a piece arriving and each inner chain node one of each.
+    A slope's first node has a piece leaving it, its last one a piece arriving and each inner chain node one of each;
+    the node a real station no slope holds walks to is no pass-through node.
 
     Args:
         model: The design.
         among: The nodes that may be pass-through nodes.
+        link_m: The learned link distance, m.
     """
     ids = sorted(model.nodes)
     index = {n: k for k, n in enumerate(ids)}
@@ -40,7 +68,8 @@ def pass_nodes(*, model: Model, among: frozenset[str]) -> list[str]:
     arrive = np.bincount(np.asarray(last + inner, dtype=np.intp), minlength=len(ids))
     leave = np.bincount(np.asarray(first + inner, dtype=np.intp), minlength=len(ids))
     station = np.isin(ids, [n for x in model.lifts.values() for n in (x.bottom, x.top)])
-    through = (arrive == 1) & (leave == 1) & ~station & np.isin(ids, sorted(among))
+    kept = np.isin(ids, sorted(runless_station_nodes(model=model, link_m=link_m)))
+    through = (arrive == 1) & (leave == 1) & ~station & ~kept & np.isin(ids, sorted(among))
     return sorted((ids[k] for k in np.flatnonzero(through).tolist()), key=lambda n: id_number(object_id=n))
 
 
@@ -138,7 +167,7 @@ def without_passes(*, model: Model, made: frozenset[str], ctx: EditContext) -> M
         made: The nodes the import made.
         ctx: The terrain window, rules and derive cache.
     """
-    candidates = pass_nodes(model=model, among=made)
+    candidates = pass_nodes(model=model, among=made, link_m=ctx.rules.hubs.link_m)
     graph = build_graph(model=model, window=ctx.window, rules=ctx.rules)
     needed = needed_by_lifts(graph=graph, nodes=candidates)
     return joined_at(model=model, nodes=frozenset(candidates) - needed, ctx=ctx)

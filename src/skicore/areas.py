@@ -13,15 +13,21 @@ from numpy.typing import NDArray
 from scipy.spatial import cKDTree
 
 from skicore.constants import (
+    ALPINFANS_CHILDREN_LIFT_TYPES,
+    ALPINFANS_DIFFICULTY,
     ALPINFANS_EXCLUDED_LIFT_TYPES,
     ALPINFANS_LIFT_TYPE,
+    FREERIDE_RUN_GRADE,
     IMPORT_EXCLUDED_GROOMING,
     IMPORT_RUN_GRADES,
     IMPORT_RUN_USES,
     IMPORT_STATUS,
+    THREE_S_FROM,
+    THREE_S_LEAST_PLACES,
+    UNCLASSIFIED_RUN_GRADE,
 )
 from skicore.errors import ContractError
-from skicore.geo import F64, REACH_ROW_VALUES, frame_for, line_segments, reach_intervals, row_blocks
+from skicore.geo import F64, REACH_ROW_VALUES, frame_for, line_segments, pair_distance, reach_intervals, row_blocks
 from skicore.jsonvalue import (
     Json,
     json_arr,
@@ -35,7 +41,7 @@ from skicore.jsonvalue import (
     json_str,
     json_with_keys,
 )
-from skicore.kinds import LiftType, PlaceKind
+from skicore.kinds import LiftType, PlaceKind, RunClass
 from skicore.polyline import distinct_points, segment_lengths
 
 AREA_KEYS = frozenset({"type", "id", "name", "bbox", "features", "places"})
@@ -118,6 +124,8 @@ class AreaData:
     runs: tuple[RealRun, ...]
     excluded: tuple[str, ...]  # source ids of the lifts outside the lift-type table, listed to the user
     places: tuple[RealPlace, ...]  # the named terrain points within the area's terrain window
+    children: tuple[RealLift, ...]  # its children's lifts as surface lifts, imported only where one joins
+    joining: tuple[RealRun | RealLift, ...]  # the freeride routes and children's lifts that join its network
 
 
 def base_id(*, source_id: str) -> str:
@@ -176,6 +184,7 @@ class _Collect:
     lifts: list[RealLift]
     runs: list[RealRun]
     excluded: list[str]
+    children: list[RealLift]
     # (kind, id, geometry): alpinfans ids are not unique, so only the same feature twice is a duplicate.
     seen: set[tuple[str, str, str]]
 
@@ -198,23 +207,14 @@ def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: 
     _texts(obj=p, texts=LIFT_TEXTS, required=LIFT_REQUIRED, where=where)
     sid = _str(obj=p, key="id", where=where)
     af_type = _str(obj=p, key="type", where=where)
-    if af_type in ALPINFANS_EXCLUDED_LIFT_TYPES:
+    if af_type in ALPINFANS_CHILDREN_LIFT_TYPES:
+        out.excluded.append(sid)
+        out.children.append(_real_lift(p=p, parts=parts, where=where, typed=(af_type, LiftType.SURFACE_LIFT)))
+    elif af_type in ALPINFANS_EXCLUDED_LIFT_TYPES:
         out.excluded.append(sid)
     elif af_type in ALPINFANS_LIFT_TYPE:
-        out.lifts.append(
-            RealLift(
-                source_id=sid,
-                name=_opt_str(obj=p, key="name", where=where),
-                af_type=af_type,
-                lift_type=ALPINFANS_LIFT_TYPE[af_type],
-                status=_opt_str(obj=p, key="status", where=where),
-                capacity=_num(obj=p, key="capacity", where=where),
-                duration=_num(obj=p, key="duration", where=where),
-                occupancy=_num(obj=p, key="occupancy", where=where),
-                length=_num(obj=p, key="length", where=where),
-                parts=parts,
-            )
-        )
+        lift_type = mapped_lift_type(af_type=af_type, occupancy=_num(obj=p, key="occupancy", where=where))
+        out.lifts.append(_real_lift(p=p, parts=parts, where=where, typed=(af_type, lift_type)))
     elif af_type not in ALPINFANS_LIFT_TYPE:
         msg = f"{where}: lift type {af_type!r} is outside the lift-type table"
         raise ContractError(msg)
@@ -222,6 +222,39 @@ def _typed_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, out: 
         msg = f"unreachable: lift type {af_type!r} is excluded, in the table or outside it"
         raise ValueError(msg)
     return sid
+
+
+def mapped_lift_type(*, af_type: str, occupancy: float) -> LiftType:
+    """The planner's lift type of a lift of the lift-type table: its type's, a gondola of large cabins a 3S lift's.
+
+    Args:
+        af_type: Its alpinfans type, one of the lift-type table.
+        occupancy: Its published places per cabin, 0 for unpublished.
+    """
+    large = af_type == THREE_S_FROM and occupancy >= THREE_S_LEAST_PLACES
+    if large:
+        return LiftType.THREE_S
+    elif not large:
+        return ALPINFANS_LIFT_TYPE[af_type]
+    else:
+        assert_never(large)
+
+
+def _real_lift(*, p: dict[str, Json], parts: tuple[F64, ...], where: str, typed: tuple[str, LiftType]) -> RealLift:
+    """A lift feature with its mapped alpinfans type and the planner's lift type it is imported as."""
+    af_type, lift_type = typed
+    return RealLift(
+        source_id=_str(obj=p, key="id", where=where),
+        name=_opt_str(obj=p, key="name", where=where),
+        af_type=af_type,
+        lift_type=lift_type,
+        status=_opt_str(obj=p, key="status", where=where),
+        capacity=_num(obj=p, key="capacity", where=where),
+        duration=_num(obj=p, key="duration", where=where),
+        occupancy=_num(obj=p, key="occupancy", where=where),
+        length=_num(obj=p, key="length", where=where),
+        parts=parts,
+    )
 
 
 def _run(*, p: dict[str, Json], line: F64, where: str) -> RealRun:
@@ -316,7 +349,7 @@ def _collection(*, area: dict[str, Json]) -> AreaData:
         raise ContractError(msg)
     elif ordered:
         features = json_arr(value=area["features"], where=f"{where0}.features")
-        out = _Collect(lifts=[], runs=[], excluded=[], seen=set())
+        out = _Collect(lifts=[], runs=[], excluded=[], children=[], seen=set())
         for i, feat in enumerate(features):
             _feature(feat=feat, where=f"{where0}.features[{i}]", out=out)
         return AreaData(
@@ -327,6 +360,8 @@ def _collection(*, area: dict[str, Json]) -> AreaData:
             runs=tuple(out.runs),
             excluded=tuple(out.excluded),
             places=_places(value=area["places"], where=f"{where0}.places"),
+            children=tuple(out.children),
+            joining=(),
         )
     else:
         assert_never(ordered)
@@ -373,6 +408,24 @@ def run_grade(*, run: RealRun) -> str:
         assert_never(run.diff)
 
 
+def run_class(*, run: RealRun) -> RunClass | None:
+    """The class an imported run publishes: its grade's, or None for an unclassified continuation, the terrain's.
+
+    Args:
+        run: An imported run.
+    """
+    grade = run_grade(run=run)
+    if grade in ALPINFANS_DIFFICULTY:
+        return ALPINFANS_DIFFICULTY[grade]
+    elif grade == UNCLASSIFIED_RUN_GRADE:
+        return None
+    elif grade == FREERIDE_RUN_GRADE:
+        return RunClass.BLACK  # a freeride route that joins the network is imported as black
+    else:
+        msg = f"unreachable: run {run.source_id} of grade {grade} is imported"
+        raise ValueError(msg)
+
+
 def operating(*, area: AreaData) -> AreaData:
     """Keep the kinds of features the planner designs with: what the data build, the search index and learning read.
 
@@ -412,7 +465,64 @@ def importable(*, area: AreaData, merge_m: float) -> AreaData:
     """
     used = operating(area=area)
     again = mapped_again(lines=[x.lonlat for x in used.runs], merge_m=merge_m)
-    return replace(used, runs=tuple(x for x, twice in zip(used.runs, again.tolist(), strict=True) if not twice))
+    kept = tuple(x for x, twice in zip(used.runs, again.tolist(), strict=True) if not twice)
+    runs = kept + _continuations(area=area, kept=kept, merge_m=merge_m)
+    joining_runs = tuple(x for x in area.joining if isinstance(x, RealRun))
+    joining_lifts = tuple(x for x in area.joining if isinstance(x, RealLift))
+    return replace(used, runs=runs + joining_runs, lifts=used.lifts + joining_lifts)
+
+
+def joining_candidates(*, area: AreaData) -> tuple[RealRun | RealLift, ...]:
+    """The operating freeride routes, whatever use they are mapped for, and children's lifts not admitted yet.
+
+    Owner rule (import): each joins the network where, judged alone against the resort without any of them, it takes
+    slopes and lifts at least as long as itself out of Disconnected and Dead ends.
+
+    Args:
+        area: A validated area.
+    """
+    runs = tuple(x for x in area.runs if x.status in IMPORT_STATUS and x.diff == FREERIDE_RUN_GRADE)
+    lifts = tuple(x for x in area.children if x.status in IMPORT_STATUS)
+    held = {id(x) for x in area.joining}
+    every: tuple[RealRun | RealLift, ...] = (*runs, *lifts)
+    return tuple(x for x in every if id(x) not in held)
+
+
+def _continuations(*, area: AreaData, kept: tuple[RealRun, ...], merge_m: float) -> tuple[RealRun, ...]:
+    """The operating unclassified downhill pieces that continue a kept graded piste of their name.
+
+    Owner rule (import): such a piece shares an end of that piste within the merge distance; one mapped again beside the
+    pistes kept stays out like any other.
+
+    Args:
+        area: A validated area.
+        kept: Its graded pistes the import keeps.
+        merge_m: The learned merge distance, m.
+    """
+    loose = [
+        x
+        for x in area.runs
+        if x.status in IMPORT_STATUS
+        and x.use in IMPORT_RUN_USES
+        and x.diff == UNCLASSIFIED_RUN_GRADE
+        and x.groom not in IMPORT_EXCLUDED_GROOMING
+        and x.name
+    ]
+    ends: dict[str, list[F64]] = {}
+    for x in kept:
+        ends.setdefault(str(x.name), []).append(x.lonlat[[0, -1]])
+    named = [x for x in loose if x.name in ends]
+    meets = [_meets(at=x.lonlat[[0, -1]], ends=np.vstack(ends[str(x.name)]), merge_m=merge_m) for x in named]
+    joined = [x for x, met in zip(named, meets, strict=True) if met]
+    again = mapped_again(lines=[x.lonlat for x in kept] + [x.lonlat for x in joined], merge_m=merge_m)[len(kept) :]
+    return tuple(x for x, twice in zip(joined, again.tolist(), strict=True) if not twice)
+
+
+def _meets(*, at: F64, ends: F64, merge_m: float) -> bool:
+    """Whether either of a line's two ends lies within the merge distance of one of the given ends."""
+    a = np.repeat(at, len(ends), axis=0)
+    b = np.tile(ends, (len(at), 1))
+    return bool(np.any(pair_distance(a=a, b=b) <= merge_m))
 
 
 def mapped_again(*, lines: list[F64], merge_m: float) -> NDArray[np.bool_]:
@@ -454,7 +564,7 @@ def _kept_first(*, xy: list[F64], merge_m: float) -> NDArray[np.bool_]:
     return again
 
 
-def _pieces(*, xy: list[F64], step: float) -> tuple[F64, F64, NDArray[np.intp]]:
+def line_pieces(*, xy: list[F64], step: float) -> tuple[F64, F64, NDArray[np.intp]]:
     """Every segment of the lines cut into equal pieces no longer than the step, the lines unchanged.
 
     Returns:
@@ -474,7 +584,7 @@ def _covering(*, xy: list[F64], rank: NDArray[np.intp], reach: float) -> list[tu
     A piece no longer than the reach comes within reach of another only where their midpoints lie within twice the
     reach, so a k-d tree of the midpoints finds every pair that can matter.
     """
-    p0, p1, owner = _pieces(xy=xy, step=reach)
+    p0, p1, owner = line_pieces(xy=xy, step=reach)
     near = cKDTree((p0 + p1) / 2).query_pairs(r=2.0 * reach, output_type="ndarray").astype(np.intp)
     a = np.concatenate((near[:, 0], near[:, 1]))
     b = np.concatenate((near[:, 1], near[:, 0]))

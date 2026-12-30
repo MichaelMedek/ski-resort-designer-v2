@@ -17,6 +17,7 @@ import {
   segmentGap,
 } from "./state.mjs";
 import { ContractError, arrayOf, exactKeys, numbersOf } from "./hf.mjs";
+import { cornersMesh, fanTriangles } from "./meshes.mjs";
 import { TILE_PX, faceLonLat, faceTiles, tileHeights, tileLat, tileLon } from "./drape.mjs";
 import { itemAt, memo, numberAt, unreachable } from "./strict.mjs";
 
@@ -1356,6 +1357,9 @@ const edgeCorners = (flat, level) => {
   });
 };
 
+// White, which a mesh layer's colour turns into the lakes' water.
+const WHITE_RGB = Object.freeze([1, 1, 1]);
+
 /**
  * The flat sheets of every lake's water at its level, each fan a face looking up, with the edge it reaches into the ground with along its shore, as deck's mesh layer takes them: lon, lat and height per corner, each face's normal and white, which the layer colours.
  * @param {readonly SkiLake[]} lakes - the planner's lakes
@@ -1363,27 +1367,12 @@ const edgeCorners = (flat, level) => {
  */
 export const lakeSheets = (lakes) => {
   const corners = lakes.flatMap(({ level, water, edge }) => [
-    ...water.flatMap((fan) => {
-      const points = pairsOf(fan).map(([lon, lat]) => [lon, lat, level]);
-      return points
-        .slice(1, -1)
-        .flatMap((point, k) => [itemAt(points, 0), point, itemAt(points, k + 2)])
-        .map((at) => ({ at, normal: UP }));
-    }),
+    ...water.flatMap((fan) =>
+      fanTriangles(pairsOf(fan).map(([lon, lat]) => [lon, lat, level]))
+        .flat()
+        .map((at) => ({ at, normal: UP })),
+    ),
     ...edge.flatMap((line) => edgeCorners(line, level)),
   ]);
-  return {
-    positions: {
-      value: new Float32Array(corners.flatMap(({ at }) => at)),
-      size: XYZ,
-    },
-    normals: {
-      value: new Float32Array(corners.flatMap(({ normal }) => normal)),
-      size: XYZ,
-    },
-    colors: {
-      value: new Float32Array(corners.length * XYZ).fill(1),
-      size: XYZ,
-    },
-  };
+  return cornersMesh(corners.map(({ at, normal }) => ({ point: at, normal, rgb: WHITE_RGB })));
 };

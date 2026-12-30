@@ -267,7 +267,7 @@ test("a lift's type change stands in at once, and a lift placed right after it i
   page,
 }) => {
   await page.addInitScript(holdablePlanner);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const { top, bottom } = await runEnds(page);
   const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
@@ -278,10 +278,14 @@ test("a lift's type change stands in at once, and a lift placed right after it i
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.gondola }).click());
   const [nearLon, nearLat] = itemAt(lift.cable, Math.max(1, Math.round(lift.cable.length * 0.1)));
   await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
+  const { name } = defined(
+    (await appState(page)).lifts.find((candidate) => candidate.id === lift.id),
+    `the placed lift ${lift.id}`,
+  );
   await watchBuilding(page);
   const done = await doneCount(page);
   await holdPlanner(page);
-  // The type change, closing the lift's panel, the gondola tool and a new lift's two stations, without any wait.
+  // The confirmed type change, closing the lift's panel, the gondola tool and a new lift's two stations, without any wait.
   await page.getByRole("button", { name: LIFT_NAME.chairlift }).click();
   await page.getByRole("button", { name: "✖️ Close" }).click();
   await page.getByRole("button", { name: LIFT_NAME.gondola }).click();
@@ -302,6 +306,10 @@ test("a lift's type change stands in at once, and a lift placed right after it i
     expect(built.pylons.length).toBeGreaterThan(0);
   }
   expect(await mostBuilding(page)).toBe(2);
+  // Only the built lift's type change asked first; placing a lift with a type button never asks.
+  expect(dialogs.asked).toEqual([
+    `Change the lift type of ${name} from ${LIFT_NAME.gondola} to ${LIFT_NAME.chairlift}?`,
+  ]);
   await expectHealthy(page, errors);
 });
 

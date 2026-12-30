@@ -29,6 +29,7 @@
         <input
           id="search"
           type="search"
+          disabled
           placeholder="🔍 Search a resort, Enter loads it"
           autocomplete="off"
           spellcheck="false"
@@ -37,29 +38,30 @@
       </div>
       <section>
         <div class="modes">
-          <button class="pill" data-mode="slope">⛷️ Slope</button>
+          <button class="pill" disabled data-mode="slope">⛷️ Slope</button>
           <div class="lift-types">
-            <button class="pill" data-lift="surface_lift" aria-label="Surface lift">🎿</button>
-            <button class="pill" data-lift="chairlift" aria-label="Chairlift">💺</button>
-            <button class="pill" data-lift="gondola" aria-label="Gondola">🚡</button>
-            <button class="pill" data-lift="aerial_tram" aria-label="Aerial tram">🚠</button>
+            <button class="pill" disabled data-lift="surface_lift" aria-label="Surface lift">🎿</button>
+            <button class="pill" disabled data-lift="chairlift" aria-label="Chairlift">💺</button>
+            <button class="pill" disabled data-lift="gondola" aria-label="Gondola">🚡</button>
+            <button class="pill" disabled data-lift="three_s" aria-label="3S lift">🚟</button>
+            <button class="pill" disabled data-lift="aerial_tram" aria-label="Aerial tram">🚠</button>
           </div>
-          <button class="pill" data-mode="nodes">🔗 Node editor</button>
-          <button class="pill" data-mode="route">🧭 Route planner</button>
-          <button class="pill" data-mode="ski">🏂 Ski</button>
-          <button class="pill" data-mode="connect">🤝 Connect</button>
-          <button class="pill" data-mode="extend">🪄 Extend</button>
+          <button class="pill" disabled data-mode="nodes">🔗 Node editor</button>
+          <button class="pill" disabled data-mode="route">🧭 Route planner</button>
+          <button class="pill" disabled data-mode="ski">🏂 Ski</button>
+          <button class="pill" disabled data-mode="connect">🤝 Connect</button>
+          <button class="pill" disabled data-mode="extend">🪄 Extend</button>
         </div>
         <div class="row">
-          <button class="pill" id="undo">↩️ Undo</button>
+          <button class="pill" disabled id="undo">↩️ Undo</button>
         </div>
       </section>
       <section>
         <h2>💾 Resort data</h2>
         <div class="row">
-          <button class="pill" id="save">💾 Save</button>
-          <button class="pill" id="load">📂 Load</button>
-          <button class="pill" id="clear">🗑️ Clear</button>
+          <button class="pill" disabled id="save">💾 Save</button>
+          <button class="pill" disabled id="load">📂 Load</button>
+          <button class="pill" disabled id="clear">🗑️ Clear</button>
           <input type="file" id="load-file" accept=".json,application/json" hidden />
         </div>
       </section>
@@ -79,6 +81,7 @@
         </li>
         <li><strong>🤝 Load several resorts</strong> to join them with Connect.</li>
         <li><strong>🗺️ Click an edge</strong> of the loaded terrain to load more of the map beyond it.</li>
+        <li><strong>🏂 Ski</strong> a loaded resort from any node.</li>
       </ol>
     </div>
 

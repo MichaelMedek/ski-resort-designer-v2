@@ -18,10 +18,11 @@ from numpy.typing import NDArray
 from skicore import edits, extension, landing, project
 from skicore.areas import AreaData, validate
 from skicore.cores import NameInputs, core_names
-from skicore.derive import DeriveCache, Derived, derive, new_cache, own_name, renamed, with_names
+from skicore.derive import DeriveCache, Derived, Loaded, cached_homes, derive, new_cache, own_name, renamed, with_names
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame
 from skicore.graph import EdgeKind, build_graph
+from skicore.joining import with_joining
 from skicore.jsonvalue import (
     Json,
     json_arr,
@@ -39,7 +40,7 @@ from skicore.jsonvalue import (
 )
 from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
 from skicore.lakes import water_masks
-from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
+from skicore.loading import AreaLoad, at_crossings, import_areas, same_object_tol, with_inner_stations
 from skicore.model import Lift, Model, Slope, empty_model, frozen_map, id_kind, id_number, successor
 from skicore.passes import without_passes
 from skicore.patterns import no_way_back
@@ -131,12 +132,19 @@ class Session:
         Owner rule: slopes join only by a shared node, so what lies within the merge distance of a slope line lands on
         it as a chain node, and slopes that cross, touch or pass within it of each other share a node there.
         """
-        stations = {n for x in model.lifts.values() for n in (x.bottom, x.top)}
-        ends = {n for x in model.slopes.values() for n in (x.nodes[0], x.nodes[-1])}
-        on = landed_on_lines(model=model, nodes=sorted(stations | ends), window=self.win(), rules=self.rules)
-        return landing.shared_crossings(
-            model=on, window=self.win(), spacing=self.rules.calibration.grid_route_m, merge_m=self.rules.hubs.merge_m
+        return at_crossings(model=model, window=self.win(), rules=self.rules)
+
+    def _derive(self, *, model: Model, areas: Mapping[str, AreaData]) -> Derived:
+        """Derive a design on the loaded terrain, each real lift matched to the loaded resorts that list its feature."""
+        homes = cached_homes(
+            cache=self.cache,
+            model=model,
+            areas=areas,
+            tol=same_object_tol(rules=self.rules),
+            merge_m=self.rules.hubs.merge_m,
         )
+        loaded = Loaded(window=self.win(), homes=homes)
+        return derive(model=model, loaded=loaded, rules=self.rules, cache=self.cache, progress=self.progress)
 
     def _derive_named(self, *, model: Model, areas: Mapping[str, AreaData]) -> tuple[Model, Derived]:
         """Name every unnamed object after its nearest place, then derive; the name is the object's from then on.
@@ -147,8 +155,7 @@ class Session:
         crossed = self._crossed(model=model)
         names = object_names(model=crossed, areas=list(areas.values()))
         named = with_names(model=crossed, names=names)
-        derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
-        return named, derived
+        return named, self._derive(model=named, areas=areas)
 
     def _commit(self, *, model: Model, undoable: bool, areas: Mapping[str, AreaData]) -> None:
         """Make a model, named after the places of the areas it is loaded with, the session's design.
@@ -234,13 +241,7 @@ class Session:
             memo = self.core_memo
             areas = tuple(sorted(self.areas))
             if memo is None or memo.derived is not self.derived or memo.areas != areas:
-                inputs = NameInputs(
-                    model=self.model,
-                    areas=self.areas.values(),
-                    index=self.index,
-                    tol=same_object_tol(rules=self.rules),
-                    merge_m=self.rules.hubs.merge_m,
-                )
+                inputs = NameInputs(model=self.model, areas=self.areas.values(), index=self.index)
                 memo = CoreMemo(
                     derived=self.derived, areas=areas, names=core_names(groups=self.derived.cores, inputs=inputs)
                 )
@@ -420,6 +421,11 @@ class Session:
             self.model,
             alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
         )
+        data = with_joining(
+            areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
+            design=(base, list(self.areas.values())),
+            on=(self.win(), self.rules),
+        )
         load = AreaLoad(areas=data, loaded=list(self.areas.values()))
         imported = import_areas(model=base, load=load, window=self.win(), rules=self.rules, progress=self.progress)
         crossed = self._crossed(model=imported)
@@ -449,9 +455,7 @@ class Session:
     def set_dem(self, *, dem_meta: dict[str, Json], buf: NDArray[np.float32]) -> Response:
         """Grow the terrain window and derive the design on it again."""
         self._set_window(dem_meta=dem_meta, buf=buf)
-        self.derived = derive(
-            model=self.model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress
-        )
+        self.derived = self._derive(model=self.model, areas=self.areas)
         return self._ok()
 
     def route_slope(self, *, sketch: list[list[float]]) -> Response:
@@ -802,7 +806,9 @@ class Session:
             return self._refused(r=Refusal(reason=RefusalReason.PROPOSAL_CLOSED, detail={}))
         elif known:
             taken = with_dependencies(proposals=self.proposals, ids=set(proposal_ids))
-            built = accept(model=self.model, proposals=self.proposals, ids=taken, accepted=self.accepted)
+            built = accept(
+                model=self.model, proposals=self.proposals, ids=taken, accepted=self.accepted, window=self.win()
+            )
             return self._accepted(res=built, ids=frozenset(taken))
         else:
             assert_never(known)
@@ -818,7 +824,7 @@ class Session:
         )
         # Each accepted object holds a placeholder at once; name_objects names it after this answer, never before.
         named = with_names(model=crossed, names=_placeholder_names(model=crossed))
-        derived = derive(model=named, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
+        derived = self._derive(model=named, areas=self.areas)
         self._keep(model=named, derived=derived, undoable=True, proposals=open_props, accepted=accepted)
         return self._ok()
 
@@ -919,7 +925,7 @@ class Session:
             # out is never handed out again, so an edit queued behind the undo that names it is refused as gone.
             counters = {k: max(n, self.model.counters[k]) for k, n in step.model.counters.items()}
             model = replace(step.model, counters=frozen_map(d=counters))
-            derived = derive(model=model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
+            derived = self._derive(model=model, areas=self.areas)
             # The proposals open before the action, on the nodes accepted then.
             self._keep(model=model, derived=derived, undoable=False, proposals=step.proposals, accepted=step.accepted)
             return self._ok()
@@ -985,6 +991,12 @@ class Session:
         """A saved design on its terrain window, re-matched to the loaded data."""
         self.window = None
         self._set_window(dem_meta=dem_meta, buf=buf)
+        # The areas as a resort import reads them, so the stored design re-matches the very features it was built from.
+        data = with_joining(
+            areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
+            design=(empty_model(alpinfans_version=stored.alpinfans_version), []),
+            on=(self.win(), self.rules),
+        )
         project.check_heights(model=stored, window=self.win())
         project.check_ends(model=stored, rules=self.rules)
         model = project.rematch(

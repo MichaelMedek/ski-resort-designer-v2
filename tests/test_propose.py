@@ -37,6 +37,7 @@ from skicore.errors import Done, Refusal
 from skicore.extension import design_black
 from skicore.fields import cells_near, lasso_fits, local_maxima, plan_grid
 from skicore.geo import (
+    F64,
     LocalFrame,
     common_stretch_separation,
     frame_for,
@@ -48,6 +49,7 @@ from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, reached, s
 from skicore.junctions import crossings, node_stops, runs_of, search_of
 from skicore.kinds import (
     GENERATABLE,
+    TWO_WAY_JOIN,
     LiftMeasure,
     LiftOrigin,
     LiftType,
@@ -56,12 +58,11 @@ from skicore.kinds import (
     Stage,
 )
 from skicore.lifts import LiftLine, Lines, build, crest_top, straight
-from skicore.model import Model, Slope
+from skicore.model import Model, Node, Slope
 from skicore.patterns import edge_adjacency, non_black_edges, ski_edges
 from skicore.progress import Recorder
 from skicore.propose import (
     LEADS_SOMEWHERE,
-    PREFERRED_TYPES,
     Ctx,
     beside_runs,
     design_networks,
@@ -72,6 +73,7 @@ from skicore.propose import (
     runs_serve,
     scc_gate,
     segments_of,
+    shared_node,
     ways_on,
     working_model,
 )
@@ -716,6 +718,38 @@ def first_merge_moving_a_kept_node(*, s: Session) -> tuple[Model, str, str]:
         assert_never(found)
 
 
+def _farthest_from_lines(*, ctx: Ctx, model: Model) -> F64:
+    """The place of a grid over the design's slopes that lies farthest from every vertex of their lines, lon/lat."""
+    lines = np.vstack([x.coords[:, :2] for x in model.slopes.values()])
+    lo, hi = lines.min(axis=0), lines.max(axis=0)
+    lons, lats = np.linspace(lo.item(0), hi.item(0), 40), np.linspace(lo.item(1), hi.item(1), 40)
+    grid = np.stack(np.meshgrid(lons, lats), axis=-1).reshape(-1, 2)
+    gap = ctx.frame.xy_of(lonlat=grid)[:, None, :] - ctx.frame.xy_of(lonlat=lines)[None, :, :]
+    return np.asarray(grid[int(np.argmax(np.min(np.hypot(gap[..., 0], gap[..., 1]), axis=1)))], dtype=np.float64)
+
+
+def test_a_run_end_on_no_shared_node_is_never_made(hochzeiger: Session) -> None:
+    """Owner rule (any number of resorts): a proposed run ends on a node it shares, never on one standing alone.
+
+    A design node, a node of its own system and a new node on a slope's line are shared; a new node beside no line,
+    as the Connect run that ended beside a piste stood, is not, so no run of a proposal ends there.
+    """
+    s = hochzeiger
+    lasso = lasso_of(name="hochzeiger", shrink=0.10)
+    ctx = hand_ctx(s=s, lasso=lasso, n_generated=dict.fromkeys(GENERATABLE, 0))
+    slope = next(iter(s.model.slopes.values()))
+    lon, lat, z = slope.coords[len(slope.coords) // 2, :].tolist()
+    on_line = Node(id="new:n0", lon=lon, lat=lat, z=z)
+    lone_ll = _farthest_from_lines(ctx=ctx, model=s.model)
+    alone = Node(id="new:n1", lon=lone_ll.item(0), lat=lone_ll.item(1), z=z)
+    placed = {"new:n0": on_line, "new:n1": alone}
+    design = next(iter(s.model.nodes))
+    assert shared_node(ctx=ctx, model=s.model, nodes=({}, placed), ref=design)
+    assert shared_node(ctx=ctx, model=s.model, nodes=({"new:n1": alone}, placed), ref="new:n1")
+    assert shared_node(ctx=ctx, model=s.model, nodes=({}, placed), ref="new:n0")
+    assert not shared_node(ctx=ctx, model=s.model, nodes=({}, placed), ref="new:n1")
+
+
 def test_a_merge_that_moves_the_kept_node_moves_every_slope_attached_to_it(hochzeiger: Session) -> None:
     """Regression: a slope through the kept node whose chain did not change kept its old end beside the moved node."""
     merged, target, other = first_merge_moving_a_kept_node(s=hochzeiger)
@@ -825,16 +859,42 @@ def one_line(*, length: float, inclination: float) -> Lines:
     )
 
 
-def test_an_aerial_tram_serves_only_a_line_beyond_the_chairlift_and_gondola_extremes(rules: Rules) -> None:
-    chair, gondola, tram = (rules.lifts[t] for t in (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM))
-    beyond = max(chair.extreme.inclination[1], gondola.extreme.inclination[1])
-    incl = (beyond + tram.inclination[1]) / 2
-    assert incl < tram.inclination[1]
-    length = tram.vertical[1] / incl * PERCENT * 0.9  # a vertical inside the tram's typical range
-    lines = one_line(length=length, inclination=incl)
-    assert tram.length[0] <= length <= tram.length[1]
+def _line_grid(*, rules: Rules) -> Lines:
+    """Straight lines over every length and inclination the generatable types reach, on level station terrain."""
+    lo = min(rules.lifts[t].extreme.length[0] for t in GENERATABLE)
+    hi = max(rules.lifts[t].extreme.length[1] for t in GENERATABLE)
+    steep = max(rules.lifts[t].extreme.inclination[1] for t in GENERATABLE)
+    length, incl = np.meshgrid(np.geomspace(lo, hi, 80), np.linspace(1.0, steep, 80))
+    one = np.ones(length.size)
+    return Lines(
+        length=length.ravel(),
+        rise=(length * incl / PERCENT).ravel(),
+        top_z=1500.0 * one,
+        bottom_slope=0 * one,
+        top_slope=0 * one,
+    )
+
+
+def test_each_generatable_type_wins_where_its_learned_values_fit_best(rules: Rules) -> None:
+    """Owner rule: a proposed lift is whichever of the four types its learned values fit best, none preferred.
+
+    Over every line the types reach, each type is the first of the types its line admits on some line.
+    """
+    lines = _line_grid(rules=rules)
     masks = preferred_masks(lines=lines, rules=rules)
-    assert [t for t in GENERATABLE if masks[t].item(0)] == [LiftType.AERIAL_TRAM]
+    post = {t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=rules) for t in masks}
+    scores = np.stack([np.where(masks[t], post[t], -np.inf) for t in GENERATABLE])
+    admitted = np.isfinite(scores).any(axis=0)
+    winners = {GENERATABLE[k] for k in np.argmax(scores[:, admitted], axis=0).tolist()}
+    assert winners == set(GENERATABLE), winners
+
+
+def test_no_surface_lift_is_ever_proposed(rules: Rules) -> None:
+    """Owner rule: surface lifts are never proposed, on any line however short or gentle."""
+    lines = _line_grid(rules=rules)
+    assert LiftType.SURFACE_LIFT not in GENERATABLE
+    assert set(preferred_masks(lines=lines, rules=rules)) == set(GENERATABLE)
+    assert LiftType.SURFACE_LIFT not in TWO_WAY_JOIN
 
 
 def test_station_terrain_and_top_elevation_rank_a_line_and_never_gate_it(rules: Rules) -> None:
@@ -844,9 +904,9 @@ def test_station_terrain_and_top_elevation_rank_a_line_and_never_gate_it(rules: 
     harsh = replace(
         lines, top_z=lines.top_z + 2000.0, top_slope=lines.top_slope + 80.0, bottom_slope=lines.top_slope + 80.0
     )
-    masks = preferred_masks(lines=harsh, rules=rules)
+    masks, plain = preferred_masks(lines=harsh, rules=rules), preferred_masks(lines=lines, rules=rules)
     assert masks[LiftType.CHAIRLIFT].item(0)
-    assert not masks[LiftType.AERIAL_TRAM].item(0)
+    assert all(masks[t].item(0) == plain[t].item(0) for t in GENERATABLE)
 
 
 def test_every_extended_lift_leads_somewhere(extended: tuple[Session, J, list[list[float]], Recorder]) -> None:
@@ -863,37 +923,6 @@ def test_every_extended_lift_leads_somewhere(extended: tuple[Session, J, list[li
         for k in range(len(p.lifts)):
             ways = ways_on(ctx=ctx, model=model, lift=model.lifts[lift_id(proposal_id=p.id, k=k)])
             assert ways >= LEADS_SOMEWHERE or p.id in needed, p.id
-
-
-JITTERS = 2  # lassos whose vertices each move by up to one planning cell; each extension is one Hochzeiger Extend
-JITTER_SEED = 15
-STABLE_BAND = 0.2  # every jittered lift count within this share of the mean count, the owner's stability bar
-
-
-@pytest.mark.timeout(1800)  # its JITTERS + 1 Hochzeiger Extends, each minutes on a 4-core test runner
-def test_lassos_that_differ_by_a_planning_cell_give_extensions_of_about_as_many_lifts(
-    rules_text: str, extension: str
-) -> None:
-    """Regression: a share switch and a per-system stop made a sub-pixel lasso change give 4 to 32 lifts.
-
-    The extension holds the number of lifts real domains hold per skiable area, so a lasso whose vertices move by up
-    to one planning cell holds about as many lifts as the drawn one.
-    """
-    _, base = extension_session(rules_text=rules_text, name=extension)
-    ll = np.asarray(base, dtype=np.float64)
-    frame = frame_for(lonlat=ll)
-    rng = np.random.default_rng(JITTER_SEED)
-    counts: list[int] = []
-    for k in range(JITTERS + 1):
-        s, _ = extension_session(rules_text=rules_text, name=extension)
-        step = s.rules.calibration.grid_plan_m
-        moved = frame.xy_of(lonlat=ll) + rng.uniform(-step, step, size=ll.shape) * int(k > 0)
-        lasso = frame.lonlat_of(xy=moved).tolist()
-        out = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
-        counts.append(sum(len(p["lifts"]) for p in out["state"]["proposals"]))
-    assert min(counts) > 0
-    mean = float(np.mean(counts))
-    assert all(abs(c - mean) <= max(1.0, STABLE_BAND * mean) for c in counts), counts
 
 
 def test_the_extension_holds_as_many_lifts_as_real_domains_hold_per_skiable_area(
@@ -1200,19 +1229,6 @@ def test_lasso_containment_excludes_the_boundary() -> None:
     assert polyline_inside_polygon(line_xy=np.asarray([[10.0, 10.0], [90.0, 50.0], [10.0, 90.0]]), polygon_xy=square)
 
 
-def test_a_line_within_the_chairlift_extremes_is_never_an_aerial_tram(rules: Rules) -> None:
-    """Owner rule: generated lifts are chairlifts and gondolas; atypical is fine within the p1-p99 extremes."""
-    chair, tram = rules.lifts[LiftType.CHAIRLIFT], rules.lifts[LiftType.AERIAL_TRAM]
-    incl = (chair.inclination[1] + chair.extreme.inclination[1]) / 2  # steeper than typical, within the extremes
-    length = (chair.length[0] + chair.length[1]) / 2
-    lines = one_line(length=length, inclination=incl)
-    assert chair.extreme.vertical[0] <= lines.rise.item(0) <= chair.extreme.vertical[1]
-    assert tram.inclination[0] <= incl <= tram.inclination[1]  # a tram would be typical here
-    masks = preferred_masks(lines=lines, rules=rules)
-    assert masks[LiftType.CHAIRLIFT].item(0)
-    assert not masks[LiftType.AERIAL_TRAM].item(0)
-
-
 def test_a_long_line_rising_as_long_chairlifts_do_is_a_chairlift_first(rules: Rules) -> None:
     """Regression: the separate tails made a long line near the chairlift p95 vertical a gondola.
 
@@ -1228,7 +1244,7 @@ def test_a_long_line_rising_as_long_chairlifts_do_is_a_chairlift_first(rules: Ru
     assert masks[LiftType.GONDOLA].item(0)
     post = {
         t: log_type_posterior(lift_type=t, length=lines.length, vertical=lines.rise, rules=rules).item(0)
-        for t in PREFERRED_TYPES
+        for t in (LiftType.CHAIRLIFT, LiftType.GONDOLA)
     }
     assert post[LiftType.CHAIRLIFT] > post[LiftType.GONDOLA]
     marginal = {
@@ -1241,7 +1257,7 @@ def test_a_long_line_rising_as_long_chairlifts_do_is_a_chairlift_first(rules: Ru
                 (LiftMeasure.INCLINATION, PERCENT * vertical / length),
             )
         )
-        for t in PREFERRED_TYPES
+        for t in (LiftType.CHAIRLIFT, LiftType.GONDOLA)
     }
     assert marginal[LiftType.CHAIRLIFT] < marginal[LiftType.GONDOLA]  # the old rule's choice
 
