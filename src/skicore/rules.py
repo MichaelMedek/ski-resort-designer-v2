@@ -5,7 +5,6 @@ Any missing, extra or mistyped key is a ContractError.
 """
 
 import itertools
-import math
 from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from functools import cached_property
@@ -202,7 +201,7 @@ class Calibration:
 
     @property
     def router_w_sketch(self) -> float:
-        """The sketch weight: a move at the corridor's edge costs one metre more per metre."""
+        """The sketch weight: a move one sketch precision off the sketch costs one metre more per metre."""
         return ROUTER_UNIT_WEIGHT
 
     @property
@@ -239,12 +238,6 @@ class Calibration:
     def grade_uphill_slope(self) -> float:
         """The slope of the below-flat term at level ground per percentage point, carried on uphill."""
         return 2.0 * self.grade_flat_w * self.grade_flat
-
-    @property
-    def escalation_count(self) -> int:
-        """The doublings until the grade weight at the cap exceeds 1 plus the cross, sketch and back weights."""
-        others = 1.0 + self.router_w_cross + self.router_w_sketch + self.router_w_back
-        return math.floor(math.log2(max(others / self.grade_above_w, 1.0))) + 1
 
     @property
     def learn_gradient_m(self) -> float:

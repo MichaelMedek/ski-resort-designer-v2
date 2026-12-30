@@ -144,7 +144,7 @@ $`e`$ is the height uncertainty of a place known only to the resolution of the g
 
 No value is fitted, and no learning step runs any part of the planner.
 The routing step is the theory step $`h_1`$ (*Local metric frame*), and the router weights and grade-term constants of *Edge cost* are theory values: the unit weights, and the coefficients that standardise a term by the flat grade $`g_f`$ or the turn limit $`\delta_{\max}`$.
-The escalation count of *Penalty escalation for the long-window cap* follows from the unit weights, and the route budget $`E_{\max}`$ of *State graph* is the corridor bound at the longest real sketch length $`L_{\max}`$ (LRN: the longest sketch of $`n_{\text{sk}}`$ points of a real learning run), the learned corridor and the turn limit.
+The escalation count of *Penalty escalation for the long-window cap* follows from the unit weights and the sketch's precision, and the route budget $`E_{\max}`$ of *State graph* is the corridor bound at the longest real sketch length $`L_{\max}`$ (LRN: the longest sketch of $`n_{\text{sk}}`$ points of a real learning run), the learned corridor and the turn limit.
 The planner derives every one of them from the learned values it reads; none is stored beside them.
 The over-cap and below-flat grade terms have a single coefficient each, per squared percentage point, a weight and a scale entering only as their ratio $`w / s^2`$.
 
@@ -173,10 +173,10 @@ The router turns a sketch into **one** realistic descending run near it; the ske
 For a move of length $`\Delta s`$ with along-grade $`g`$, cross-slope $`c`$, distance $`d`$ to the sketch, backtracking indicator $`b`$ and heading change $`\Delta\theta`$:
 
 ```math
-\text{cost} = \Delta s\left[1 + w_g P_g(g) + w_x\,P_x(c) + w_e\,e_\kappa(c) + w_d\left(\frac{d}{W_c}\right)^2 + w_b\,b\right] + w_\theta\,h\left(\frac{16\,\Delta\theta}{360°}\right)^2
+\text{cost} = \Delta s\left[1 + w_g P_g(g) + w_x\,P_x(c) + w_e\,e_\kappa(c) + w_d\left(\frac{d}{s_d}\right)^2 + w_b\,b\right] + w_\theta\,h\left(\frac{16\,\Delta\theta}{360°}\right)^2
 ```
 
-with $`w_g = 1`$ initially and $`360° / 16`$ the mean spacing of the 16 headings.
+with $`w_g = 1`$ initially, $`360° / 16`$ the mean spacing of the 16 headings and $`s_d`$ the sketch's precision: the merge distance $`d_{\text{merge}}`$ (LRN reuse) for a drawn sketch, within which a line is the sketched line, and the corridor half-width $`W_c`$ for a generated line, which only its corridor bounds.
 Every term costs one metre per metre at the bound real runs keep (ENG, unit weight): $`w_x = w_e = w_d = w_b = 1`$ and $`w_\theta = \left(360° / (16\,\delta_{\max})\right)^2`$, a turn at the turn limit costing one routing step.
 
 **Grade term** around the class target $`t`$ and cap $`\bar g = \text{cap100}`$, with the flat grade $`g_f`$ (LRN: p5 along-grade of real learning runs) and the constants $`a_0, \dots, a_5`$ of theory (ENG): $`a_2 = a_3 = 1`$; $`a_4 = a_5 = 1 / g_f^2`$; $`a_0 = a_2 + a_5\,g_f^2`$ and $`a_1 = 2\,a_5\,g_f`$, carrying the below-flat part on uphill:
@@ -202,7 +202,7 @@ $`P_g`$ is continuous at $`\bar g`$ and at $`g = 0`$ and minimal at $`t`$: a qua
 ### Penalty escalation for the long-window cap
 
 While the path has steep300 > cap300, $`w_g \leftarrow 2w_g`$ and the search runs again (W exterior penalty method; doubling as in exponential search, W Bentley and Yao 1976).
-Doubling stops at the escalation count $`n_{\text{esc}} = \min\{n : a_3\,2^n > 1 + w_x + w_d + w_b\}`$ (ENG, from the unit weights), a heuristic without guarantee.
+Doubling stops at the escalation count $`n_{\text{esc}} = \min\{n : a_3\,2^n > 1 + w_x + w_d\,(W_c / s_d)^2 + w_b\}`$ (ENG, from the unit weights), when the grade weight at the cap outweighs every other term at its bound, the sketch term at the corridor's edge, a heuristic without guarantee.
 If the last escalation misses the cap, the class is refused and the refusal reports the smallest steep300 found next to cap300.
 
 Each escalated search is bounded by the cost $`U`$ of the previous path at the doubled weight, and the first by exponential search from $`U_0 = \max(\lVert x_{\text{end}} - x_{\text{start}} \rVert, h)`$, every edge costing at least its length (ENG, exact); a search bounded by $`U \ge d^*`$ returns the unbounded path, and beyond the sum of all edge costs runs unbounded, so an unsettled end is unreachable.

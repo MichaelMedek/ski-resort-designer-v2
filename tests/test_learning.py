@@ -27,7 +27,7 @@ from skicore.areas import validate
 from skicore.constants import STEEP_LONG_M
 from skicore.jsonvalue import json_nums, json_obj
 from skicore.kinds import GENERATABLE, Kind, RunClass
-from skicore.router import grade_penalty
+from skicore.router import escalation_doublings, grade_penalty
 from skicore.rules import Rules
 
 
@@ -145,7 +145,8 @@ def test_the_router_weights_are_theory_values_derived_at_load_and_no_planner_run
 
     Owner rule: no learning step runs the planner. Every term costs one metre per metre at its bound, so the grade
     term is continuous at level ground and at the cap, and the escalation stops after the doublings by which the grade
-    weight at the cap exceeds the other unit terms.
+    weight at the cap exceeds the other terms at their bounds: the unit terms for a generated line, whose precision is
+    its corridor, more for a drawn sketch held within the merge distance.
     """
     cal = rules.calibration
     run = rules.runs[RunClass.RED]
@@ -154,7 +155,15 @@ def test_the_router_weights_are_theory_values_derived_at_load_and_no_planner_run
     p = grade_penalty(g=g, run=run, rules=rules)
     assert p.item(0) == pytest.approx(p.item(1), abs=1e-6)
     assert p.item(2) == pytest.approx(p.item(3), abs=1e-6)
-    others = 1.0 + cal.router_w_cross + cal.router_w_sketch + cal.router_w_back
-    n = cal.escalation_count
-    assert cal.grade_above_w * 2.0 ** (n - 1) <= others < cal.grade_above_w * 2.0**n
+    generated = 1.0 + cal.router_w_cross + cal.router_w_sketch + cal.router_w_back
+    drawn = (
+        1.0
+        + cal.router_w_cross
+        + cal.router_w_sketch * (cal.corridor_max_m / rules.hubs.merge_m) ** 2
+        + cal.router_w_back
+    )
+    for others in (generated, drawn):
+        n = escalation_doublings(others=others, cal=cal)
+        assert cal.grade_above_w * 2.0 ** (n - 1) <= others < cal.grade_above_w * 2.0**n
+    assert escalation_doublings(others=drawn, cal=cal) > escalation_doublings(others=generated, cal=cal)
     assert cal.grid_route_m == cal.learn_resample_m

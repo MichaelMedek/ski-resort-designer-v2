@@ -96,6 +96,7 @@ class Corridor:
     c: F64  # cross-slope per move
     base: F64  # per edge, the class-independent cost: length, sketch distance, backtracking and turn
     move_base: F64  # per move, its class-independent cost without a turn, the least of its edges'
+    sketch_bound: float  # the standardised sketch distance at the corridor's edge, (W_c / s)^2
     n_states: int
     start: int
     end_states: Ints
@@ -314,10 +315,13 @@ def _cross_slope(*, cells: _Cells, moves: _Moves) -> F64:
     return c
 
 
-def _move_base(*, cells: _Cells, moves: _Moves, cal: Calibration) -> F64:
-    """The class-independent cost per move: its length weighted by sketch distance and backtracking."""
+def _move_base(*, cells: _Cells, moves: _Moves, cal: Calibration, scale: float) -> F64:
+    """The class-independent cost per move: its length weighted by sketch distance and backtracking.
+
+    A move one sketch precision off the sketch costs one metre more per metre (theory, unit weight).
+    """
     ms, md = moves.src, moves.dst
-    far = ((cells.dist[cells.cy, cells.cx] / cells.width) ** 2)[md]  # per cell, then per move
+    far = ((cells.dist[cells.cy, cells.cx] / scale) ** 2)[md]  # per cell, then per move
     s_near = cells.s_near[cells.cy, cells.cx]
     back = (s_near[md] < s_near[ms]).astype(np.float64)
     per_m = 1.0 + cal.router_w_sketch * far + cal.router_w_back * back
@@ -357,14 +361,20 @@ def _edges(*, moves: _Moves, n: int, c_start: int, cal: Calibration) -> tuple[In
     return count, np.concatenate((into[on], first)), cost
 
 
-def build_corridor(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rules: Rules) -> Corridor | None:
+def build_corridor(
+    *, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rules: Rules, generated: bool
+) -> Corridor | None:
     """The corridor state graph of a sketch, built once and reused for every class.
+
+    The sketch term is standardised by the sketch's own precision: a drawn sketch is precise to the merge
+    distance, within which a line is the sketched line, a generated line only to its corridor (theory).
 
     Args:
         window: The loaded DEM window.
         frame: The local metric frame.
         sketch_xy: The oriented sketch, (n, 2) local metres.
         rules: The planner rules.
+        generated: Whether the sketch is the planner's own line rather than a drawn one.
 
     Returns:
         The corridor, or None when no corridor cell lies at its start or end.
@@ -374,13 +384,34 @@ def build_corridor(*, window: DemWindow, frame: LocalFrame, sketch_xy: F64, rule
     if cells is None:
         return None
     elif isinstance(cells, _Cells):
-        return _corridor_of(cells=cells, frame=frame, sketch_xy=sketch_xy, cal=cal)
+        scale = _sketch_scale(cells=cells, generated=generated, rules=rules)
+        return _corridor_of(cells=cells, frame=frame, sketch_xy=sketch_xy, cal=cal, scale=scale)
     else:
         assert_never(cells)
 
 
-def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calibration) -> Corridor | None:
-    """The corridor over its cells, or None when no corridor cell lies at the sketch's start or end."""
+def _sketch_scale(*, cells: _Cells, generated: bool, rules: Rules) -> float:
+    """The distance off the sketch at which the sketch term costs one metre more per metre: its precision, m."""
+    if generated:
+        return cells.width
+    elif not generated:
+        return rules.hubs.merge_m
+    else:
+        assert_never(generated)
+
+
+def _corridor_of(
+    *, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calibration, scale: float
+) -> Corridor | None:
+    """The corridor over its cells, or None when no corridor cell lies at the sketch's start or end.
+
+    Args:
+        cells: The corridor cells.
+        frame: The local metric frame.
+        sketch_xy: The oriented sketch, (n, 2) local metres.
+        cal: The router values.
+        scale: The sketch's precision, the distance off it at which the sketch term costs one metre per metre.
+    """
     c_start = _nearest_cell(cell_xy=cells.cell_xy, p=sketch_xy[0, :], step=cal.grid_route_m)
     c_end = _nearest_cell(cell_xy=cells.cell_xy, p=sketch_xy[-1, :], step=cal.grid_route_m)
     if c_start < 0 or c_end < 0:
@@ -388,7 +419,7 @@ def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calib
     elif not (c_start < 0 or c_end < 0):
         moves = _moves(cells=cells, cal=cal)
         c = _cross_slope(cells=cells, moves=moves)
-        move_base = _move_base(cells=cells, moves=moves, cal=cal)
+        move_base = _move_base(cells=cells, moves=moves, cal=cal, scale=scale)
         n = cells.cy.size
         count, e_move, turn_cost = _edges(moves=moves, n=n, c_start=c_start, cal=cal)
         n_states = n * N_HEAD + 1
@@ -407,6 +438,7 @@ def _corridor_of(*, cells: _Cells, frame: LocalFrame, sketch_xy: F64, cal: Calib
             c=c,
             base=move_base[e_move] + turn_cost,
             move_base=move_base,
+            sketch_bound=(cells.width / scale) ** 2,
             n_states=n_states,
             start=n_states - 1,
             end_states=c_end * N_HEAD + np.arange(N_HEAD),
@@ -701,7 +733,8 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
     fixed = np.maximum(cor.base + (terms - rate * cor.toward)[cor.move], 0.0)
     known: Ints | None = None  # the escalation's previous path, costed at the new weight, bounds the next search
     weights = fixed + w_g * graded
-    for _ in range(cal.escalation_count + 1):
+    others = 1.0 + cal.router_w_cross + cal.router_w_sketch * cor.sketch_bound + cal.router_w_back
+    for _ in range(escalation_doublings(others=others, cal=cal) + 1):
         solved = _solve(cor=cor, weights=weights, known=known, rate=rate, factor=cal.escalation_factor)
         if solved is None or (m := finish_line(window=window, frame=cor.frame, path_xy=solved.xy, rules=rules)) is None:
             return ClassRoute(run=None, path=None, best_steep300=best)
@@ -716,6 +749,17 @@ def route_class(*, window: DemWindow, cor: Corridor, run_class: RunClass, rules:
         else:
             assert_never(admitted)
     return ClassRoute(run=None, path=None, best_steep300=best)
+
+
+def escalation_doublings(*, others: float, cal: Calibration) -> int:
+    """The doublings until the grade weight at the cap exceeds the other terms of a corridor at their bounds.
+
+    Args:
+        others: The other terms per metre at their bounds: the length's one, the cross-slope and backtracking
+            weights and the sketch term at the corridor's edge.
+        cal: The router values.
+    """
+    return math.floor(math.log2(max(others / cal.grade_above_w, 1.0))) + 1
 
 
 def _closest(*, m: LineMeasure, cap300: float, best: float | None) -> float | None:
@@ -752,7 +796,7 @@ def class_path(
     """
     if (
         not sketch_fits(sketch_xy=sketch_xy, rules=rules)
-        or (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)) is None
+        or (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules, generated=True)) is None
     ):
         return None
     elif isinstance(cor, Corridor):
@@ -800,7 +844,7 @@ def route_auto(
     """
     if not sketch_fits(sketch_xy=sketch_xy, rules=rules):
         return Refusal(reason=RefusalReason.SKETCH_TOO_LARGE, detail={})
-    elif (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules)) is None:
+    elif (cor := build_corridor(window=window, frame=frame, sketch_xy=sketch_xy, rules=rules, generated=False)) is None:
         return Refusal(reason=RefusalReason.NO_FEASIBLE_CLASS, detail={})
     elif isinstance(cor, Corridor):
         return _route_classes(window=window, cor=cor, rules=rules, classes=classes)

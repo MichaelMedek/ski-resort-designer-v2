@@ -504,7 +504,7 @@ def _segment_corridor(*, frame: LocalFrame, sketch_xy: F64, ctx: EditContext) ->
     """The corridor of a re-routed segment; None for one of no length, beyond the planning budget or off the terrain."""
     routable = float(cumulative_length(xy=sketch_xy)[-1]) > 0 and sketch_fits(sketch_xy=sketch_xy, rules=ctx.rules)
     if routable:
-        return build_corridor(window=ctx.window, frame=frame, sketch_xy=sketch_xy, rules=ctx.rules)
+        return build_corridor(window=ctx.window, frame=frame, sketch_xy=sketch_xy, rules=ctx.rules, generated=False)
     elif not routable:
         return None
     else:

@@ -335,7 +335,7 @@ def _router_one(task: tuple[str, str, str, F64, F64]) -> RouterRun:
     frame = area_frame(a=a)
     real_m = measure(window=win, frame=frame, xy=real_xy, gradient_h=rules.calibration.learn_gradient_m)
     cls = RunClass(label)
-    cor = build_corridor(window=win, frame=frame, sketch_xy=sk, rules=rules)
+    cor = build_corridor(window=win, frame=frame, sketch_xy=sk, rules=rules, generated=False)
     forced: RoutedRun | None
     if cor is None:
         forced = None
