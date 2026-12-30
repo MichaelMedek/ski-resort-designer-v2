@@ -3,9 +3,10 @@
 
 import hashlib
 import itertools
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import cached_property
-from typing import Final, TypeAliasType, cast
+from typing import Final, TypeAliasType, TypeVar, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -18,6 +19,8 @@ from skicore.kinds import COMPASS_ORDER
 # whose type object carries numpy's Any-typed constructor, while a declared alias is a pure type.
 F64 = TypeAliasType("F64", NDArray[np.float64])
 Arr = TypeAliasType("Arr", NDArray[np.bool_])
+K = TypeVar("K")
+V = TypeVar("V")
 
 # Floor of a squared length or a length (m², m): a zero-length segment or direction projects onto its one point
 # instead of dividing by zero.
@@ -40,6 +43,18 @@ def content_key(*, arrays: tuple[F64, ...]) -> bytes:
         h.update(a.size.to_bytes(_KEY_BYTES))
         h.update(np.ascontiguousarray(a, dtype=np.float64))
     return h.digest()
+
+
+def memoized(*, table: dict[K, V], key: K, make: Callable[[], V]) -> V:
+    """The table's value at the key, made and kept on its first use."""
+    known = key in table
+    if known:
+        return table[key]
+    elif not known:
+        table[key] = make()
+        return table[key]
+    else:
+        assert_never(known)
 
 
 def lon_scale(*, lat: F64) -> F64:

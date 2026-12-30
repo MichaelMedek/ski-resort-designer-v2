@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 
 from skicore.constants import STATION_PLAN
 from skicore.earthwork import graded_rows
-from skicore.geo import F64, TINY, frame_for
+from skicore.geo import F64, TINY, content_key, frame_for, memoized
 from skicore.kinds import LiftType
 from skicore.lifts import LiftGeometry
 from skicore.loading import same_object_tol
@@ -202,14 +202,7 @@ class SlopeRows:
     portals: list[F64]
 
 
-def slope_rows(
-    *,
-    slope: Slope,
-    half: F64,
-    levels: Mapping[tuple[str, bool], float],
-    rock: Rock,
-    on: tuple[DemWindow, float],
-) -> SlopeRows:
+def slope_rows(*, line: F64, half: F64, rock: Rock, on: tuple[DemWindow, float]) -> SlopeRows:
     """The graded rows of every stretch of a slope on the surface and of every tunnel portal's level platform.
 
     A tunnel's stretch runs through the rock and takes no earthwork. A portal stands on a level platform before it,
@@ -218,13 +211,11 @@ def slope_rows(
     has the slope at its own end where it meets a tunnel's run at that run's portal.
 
     Args:
-        slope: The slope.
+        line: The slope's line, flush with the station platforms at its nodes.
         half: Its half width at each vertex, m.
-        levels: Every station platform's level by its node and whether it is a top station, m.
         rock: Where its line runs through the rock, and the portals.
         on: The loaded terrain and the distance between two samples of a bank, m.
     """
-    line = flush_line(slope=slope, levels=levels)
     xy = frame_for(lonlat=line[:, :2]).xy_of(lonlat=line[:, :2])
     platforms = {
         portal: _portal_line(line=line, xy=xy, half=half, portal=portal)
@@ -385,6 +376,63 @@ class StoodLifts:
 
 
 @dataclass(frozen=True, eq=False)
+class GradedMemo:
+    """Every slope's and platform's graded rows by everything they are graded from, across derivations.
+
+    A derivation grades anew only the pieces an edit changed; the memo keeps what the last derivation used, as the next
+    one repeats it wherever the design stayed.
+    """
+
+    slopes: dict[bytes, SlopeRows]
+    platforms: dict[bytes, F64]
+    used: set[bytes]
+
+
+def new_graded_memo() -> GradedMemo:
+    """An empty memo, one per derive cache."""
+    return GradedMemo(slopes={}, platforms={}, used=set())
+
+
+def prune_graded(*, memo: GradedMemo) -> None:
+    """Keep only the graded rows the last derivation used."""
+    for key in [k for k in memo.slopes if k not in memo.used]:
+        del memo.slopes[key]
+    for key in [k for k in memo.platforms if k not in memo.used]:
+        del memo.platforms[key]
+    memo.used.clear()
+
+
+def _graded_key(*, on: tuple[DemWindow, float], arrays: tuple[F64, ...]) -> bytes:
+    """Everything a graded piece is graded from: its own values, the loaded terrain's placement and the bank step.
+
+    A bank runs out over the loaded terrain only, so a grown window grades a piece anew.
+    """
+    window, step = on
+    placement = np.asarray([[r.row0, r.col0, r.rows, r.cols] for r in window.rects], dtype=np.float64)
+    return content_key(arrays=(placement, np.asarray([step], dtype=np.float64), *arrays))
+
+
+def _memo_slope_rows(*, line: F64, half: F64, rock: Rock, on: tuple[DemWindow, float], memo: GradedMemo) -> SlopeRows:
+    """A slope's graded rows, graded once per exact line, half width, rock and terrain."""
+    portals = np.asarray([p for pair in rock.portals for p in pair], dtype=np.float64)
+    arrays = (line, half, rock.under.astype(np.float64), portals, np.asarray(rock.ends, dtype=np.float64))
+    key = _graded_key(on=on, arrays=arrays)
+    memo.used.add(key)
+    return memoized(table=memo.slopes, key=key, make=lambda: slope_rows(line=line, half=half, rock=rock, on=on))
+
+
+def _memo_platform_rows(
+    *, geo: LiftGeometry, top: bool, level: float, on: tuple[DemWindow, float], memo: GradedMemo
+) -> F64:
+    """A station's platform rows, graded once per exact station line, plan, level and terrain."""
+    plan = STATION_PLAN[geo.lift_type]
+    fixed = np.asarray([plan.back, plan.front, plan.half, geo.length, level, float(top)], dtype=np.float64)
+    key = _graded_key(on=on, arrays=(geo.cable[:, :2], geo.along, fixed))
+    memo.used.add(key)
+    return memoized(table=memo.platforms, key=key, make=lambda: platform_rows(geo=geo, top=top, level=level, on=on))
+
+
+@dataclass(frozen=True, eq=False)
 class Graded:
     """A design's graded pieces in grading order: every surface lift's track, every slope, every station's platform.
 
@@ -401,33 +449,36 @@ class Graded:
         return [*self.tracks.values(), *slopes, *self.platforms.values()]
 
 
-def graded_design(*, model: Model, lifts: StoodLifts, slopes: SlopeGrading, window: DemWindow, rules: Rules) -> Graded:
+def graded_design(
+    *, model: Model, lifts: StoodLifts, slopes: SlopeGrading, on: tuple[DemWindow, Rules], memo: GradedMemo
+) -> Graded:
     """Every surface lift's track, every slope's and portal's rows and every station's platform, graded as built.
 
     Args:
         model: The design.
         lifts: Every lift built where its stations stand, and its platforms' levels.
         slopes: Every slope's width and tunnels.
-        window: The loaded terrain.
-        rules: The learned rules, for the bank step and the tolerance of one object.
+        on: The loaded terrain, and the learned rules for the bank step and the tolerance of one object.
+        memo: The graded rows kept across derivations.
     """
-    on = (window, rules.calibration.learn_gradient_m)
+    window, rules = on
+    banks = (window, rules.calibration.learn_gradient_m)
     at = node_levels(model=model, levels=lifts.levels)
     nodes = portal_nodes(model=model, tunnels=slopes.tunnels, rules=rules)
     return Graded(
-        tracks=surface_tracks(geos=lifts.geos, on=on),
+        tracks=surface_tracks(geos=lifts.geos, on=banks),
         slopes={
-            sid: slope_rows(
-                slope=s,
+            sid: _memo_slope_rows(
+                line=flush_line(slope=s, levels=at),
                 half=slopes.widths[sid] / HALVES,
-                levels=at,
                 rock=rock_of(slope=s, tunnels=slopes.tunnels[sid], rules=rules, nodes=nodes),
-                on=on,
+                on=banks,
+                memo=memo,
             )
             for sid, s in model.slopes.items()
         },
         platforms={
-            (k, top): platform_rows(geo=g, top=top, level=lifts.levels[k][int(top)], on=on)
+            (k, top): _memo_platform_rows(geo=g, top=top, level=lifts.levels[k][int(top)], on=banks, memo=memo)
             for k, g in lifts.geos.items()
             for top in (False, True)
         },

@@ -1,4 +1,4 @@
-// The landscape cells: the contract every cell holds and the crash on a broken one, the forest mask's rows north to south, the ski scene's tiles of the forest floor shown on the loaded terrain only, its trees beyond every piste, every lift's lane and every lake, its snow cannons, bushes and rocks on the open ground in that order by the fall line's grade, and the planner's lakes: the basins they sink the scene's terrain into and the flat sheets of their water.
+// The landscape cells: the contract every cell holds and the crash on a broken one, the forest mask's rows north to south, the ski scene's tiles of the forest floor shown on the loaded terrain only, its trees beyond every piste, every lift's lane and every lake, its snow cannons along the slopes' left edges, then its bushes and rocks on the open ground in that order by the fall line's grade, and the planner's lakes: the basins they sink the scene's terrain into and the flat sheets of their water.
 import {
   CANNON_LOOK,
   LAKE_LOOK,
@@ -7,7 +7,6 @@ import {
   MASK_SIDE,
   TREE_LOOK,
   basinRange,
-  cannonsNear,
   cannonsOf,
   cellsOver,
   cellsUnder,
@@ -17,6 +16,7 @@ import {
   lakeIndexOf,
   lakeSheets,
   lakesNear,
+  offOtherBelts,
   openGround,
   openShares,
   landscapePixels,
@@ -30,7 +30,6 @@ import {
   basinRimAt,
   drapeOf,
   gradedHeights,
-  gradingOf,
   tileLat,
   tileLon,
   tileX,
@@ -287,7 +286,13 @@ const placesOf = (trees) =>
 await test("conifers stand repeatably only on the mapped forest near the guest, on the terrain, and never in a clearing", async () => {
   const cell = await parseCell(validCell(), KEY);
   const at = /** @type {const} */ ([10.105, 47.105]);
-  const trees = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []) });
+  const trees = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([], [], []),
+    cannons: [],
+  });
   // Every forest pixel of the square holds its trees, and the square lies well within the trees' distance.
   assert.equal(trees.count, 36 * 36 * TREE_LOOK.perPixel);
   assert.ok(
@@ -296,7 +301,13 @@ await test("conifers stand repeatably only on the mapped forest near the guest, 
   );
   assert.equal(trees.at[2], 1500 - TREE_LOOK.sinkM);
   assert.ok(stretchOf(trees, 0).up >= TREE_LOOK.lowM + TREE_LOOK.sinkM - 1e-3);
-  const again = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []) });
+  const again = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([], [], []),
+    cannons: [],
+  });
   assert.deepEqual([...again.at], [...trees.at], "the same places on every load");
   // A piste across the square clears its trees: a piece of earthwork whose rows run from bank to bank.
   const piste = {
@@ -315,23 +326,29 @@ await test("conifers stand repeatably only on the mapped forest near the guest, 
       ],
     ],
   };
-  const cleared = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([piste], [], []) });
+  const cleared = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([piste], [], []),
+    cannons: [],
+  });
   assert.ok(cleared.count < trees.count);
   assert.ok(
     placesOf(cleared).every(([, lat]) => lat < 47.104 || lat > 47.106),
     "none on the piste or its banks",
   );
   // Far from the forest, and beyond the terrain, no tree stands.
-  const far = forestTrees({ cells: [cell], at: [10.2, 47.2], heightAt: () => 1500, clearings: new Map() });
+  const far = forestTrees({ cells: [cell], at: [10.2, 47.2], heightAt: () => 1500, clearings: new Map(), cannons: [] });
   assert.equal(far.count, 0);
-  const beyond = forestTrees({ cells: [cell], at, heightAt: () => NaN, clearings: new Map() });
+  const beyond = forestTrees({ cells: [cell], at, heightAt: () => NaN, clearings: new Map(), cannons: [] });
   assert.equal(beyond.count, 0);
 });
 
 await test("no conifer stands in a lift's lane: the strip along its line from station to station, its half width either side", async () => {
   const cell = await parseCell(validCell(), KEY);
   const at = /** @type {const} */ ([10.105, 47.105]);
-  const all = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []) });
+  const all = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []), cannons: [] });
   // A lift running diagonally across the forest square from its south-west corner to its north-east corner, 15 m either side.
   const lane = {
     line: /** @type {const} */ ([
@@ -340,7 +357,13 @@ await test("no conifer stands in a lift's lane: the strip along its line from st
     ]),
     half: 15,
   };
-  const cleared = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [lane], []) });
+  const cleared = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([], [lane], []),
+    cannons: [],
+  });
   const metresPerLon = METRES_PER_DEGREE * Math.cos(47.1 * RAD_PER_DEG);
   const [lineEast, lineNorth] = [0.01 * metresPerLon, 0.01 * METRES_PER_DEGREE];
   const length = Math.hypot(lineEast, lineNorth);
@@ -373,6 +396,36 @@ await test("no conifer stands in a lift's lane: the strip along its line from st
     "trees stand close beside it",
   );
   assert.equal(cleared.count, placesOf(all).filter((place) => !inLane(place)).length, "every tree beyond it stands");
+});
+
+await test("no conifer's crown reaches a snow cannon standing in the forest, and the forest stands on round it", async () => {
+  // Regression: trees knew nothing of the cannons, so a cannon beside a piste through the forest had a tree through it.
+  const cell = await parseCell(validCell(), KEY);
+  const at = /** @type {const} */ ([10.105, 47.105]);
+  const all = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []), cannons: [] });
+  // The cannon stands right on a tree's foot.
+  const foot = itemAt(placesOf(all), 0);
+  const cannon = { lon: numberAt(foot, 0), lat: numberAt(foot, 1), heading: 0 };
+  const kept = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([], [], []),
+    cannons: [cannon],
+  });
+  const metresPerLon = METRES_PER_DEGREE * Math.cos(cannon.lat * RAD_PER_DEG);
+  const apart = (/** @type {[number, number]} */ [lon, lat]) =>
+    Math.hypot((lon - cannon.lon) * metresPerLon, (lat - cannon.lat) * METRES_PER_DEGREE);
+  const widest = CANNON_LOOK.reachM + (TREE_LOOK.highM * TREE_LOOK.crownShare) / 2;
+  assert.ok(
+    placesOf(all).some((place) => apart(place) <= widest),
+    "the forest holds trees where the cannon stands",
+  );
+  assert.ok(
+    placesOf(kept).every((place) => apart(place) > CANNON_LOOK.reachM),
+    "none over its footprint",
+  );
+  assert.ok(kept.count < all.count && kept.count > 0, "only the trees round the cannon give way");
 });
 
 // A lake as the planner sends it over the forest square's south-west quarter: its water one square fan, its shore anticlockwise round it with the water on its left.
@@ -545,8 +598,14 @@ await test("a lake's sheet lies flat at its level, looking up, and its edge reac
 await test("no conifer stands in a lake's water", async () => {
   const cell = await parseCell(validCell(), KEY);
   const at = /** @type {const} */ ([10.105, 47.105]);
-  const all = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []) });
-  const dry = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], [SQUARE_LAKE]) });
+  const all = forestTrees({ cells: [cell], at, heightAt: () => 1500, clearings: clearingsOf([], [], []), cannons: [] });
+  const dry = forestTrees({
+    cells: [cell],
+    at,
+    heightAt: () => 1500,
+    clearings: clearingsOf([], [], [SQUARE_LAKE]),
+    cannons: [],
+  });
   assert.ok(
     placesOf(all).some(([lon, lat]) => within(LAKE_BOX, lon, lat)),
     "the forest holds trees where the lake lies",
@@ -612,14 +671,24 @@ await test("rocks and bushes stand sparsely and repeatably on the open ground on
     "on the open ground beside the forest and the water only",
   );
   // Far sparser than a forest, whose every pixel holds its trees.
-  const forest = forestTrees({ ...low, clearings: clearingsOf([], [], []) });
+  const forest = forestTrees({ ...low, clearings: clearingsOf([], [], []), cannons: [] });
   assert.ok(places.length < forest.count / TREE_LOOK.perPixel);
-  // A rock is a third to a whole tree's height, a bush a quarter of one, each partly sunk into the terrain.
-  for (const k of Array.from({ length: rocks.count }, (_unused, index) => index)) {
-    const { up } = stretchOf(rocks, k);
-    const height = up / (1 + OPEN_LOOK.sinkShare);
-    assert.ok(height >= TREE_LOOK.lowM * OPEN_LOOK.rockLow - 1e-6 && height <= TREE_LOOK.highM + 1e-6);
-  }
+  // A rock is a bush's to a full tree's height, spread over that whole range, a bush a quarter of a tree's, each partly sunk into the terrain.
+  const rockHeights = Array.from(
+    { length: rocks.count },
+    (_unused, k) => stretchOf(rocks, k).up / (1 + OPEN_LOOK.sinkShare),
+  );
+  const [lowest, tallest] = [TREE_LOOK.lowM * OPEN_LOOK.bushHeight, TREE_LOOK.highM];
+  assert.ok(rockHeights.every((height) => height >= lowest - 1e-6 && height <= tallest + 1e-6));
+  const third = (tallest - lowest) / 3;
+  assert.ok(
+    rockHeights.some((height) => height < lowest + third),
+    "some rocks as low as a bush",
+  );
+  assert.ok(
+    rockHeights.some((height) => height > tallest - third),
+    "some rocks as tall as a tree",
+  );
   // At and above their height no bush stands, and every rock stays, joined by those the bushes kept away.
   const high = openGround({ ...low, heightAt: () => OPEN_LOOK.bushBelowM });
   assert.equal(high.bushes.count, 0);
@@ -727,48 +796,6 @@ await test("the open ground is placed in order, snow cannons, bushes, rocks, non
 });
 
 /**
- * A slope's drawn belt along a line of places in metres east and north of an origin: per vertex its left toe, left edge, right edge and right toe square to the line, the bisector at a bend, and its end rows repeating its end vertices', as a belt without end banks has them.
- * @param {readonly [number, number]} origin - lon and lat
- * @param {readonly (readonly [number, number])[]} line - the line, m east and north
- * @param {{half: number, bank: number}} size - the belt's half width and each bank's run, m
- * @returns {import("../../../docs/js/drape.mjs").Grading} the belt as the scene draws it
- */
-const beltAlong = ([lon, lat], line, { half, bank }) => {
-  const metresPerLon = METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG);
-  /**
-   * The unit direction of a step.
-   * @param {readonly number[]} from - its start, m
-   * @param {readonly number[]} to - its end, m
-   * @returns {[number, number]} its direction
-   */
-  const along = (from, to) => {
-    const [east, north] = [itemAt(to, 0) - itemAt(from, 0), itemAt(to, 1) - itemAt(from, 1)];
-    return [east / Math.hypot(east, north), north / Math.hypot(east, north)];
-  };
-  const rows = line.map((point, k) => {
-    const [into, out] = [
-      along(itemAt(line, Math.max(k - 1, 0)), itemAt(line, Math.max(k, 1))),
-      along(itemAt(line, Math.min(k, line.length - 2)), itemAt(line, Math.min(k + 1, line.length - 1))),
-    ];
-    // The left normal of the bisector of the two steps.
-    const [east, north] = [-(into[1] + out[1]), into[0] + out[0]];
-    const left = [east / Math.hypot(east, north), north / Math.hypot(east, north)];
-    return [half + bank, half, -half, -half - bank].map(
-      (offset) =>
-        /** @type {const} */ ([
-          lon + (point[0] + offset * numberAt(left, 0)) / metresPerLon,
-          lat + (point[1] + offset * numberAt(left, 1)) / METRES_PER_DEGREE,
-          1500,
-        ]),
-    );
-  });
-  return itemAt(
-    gradingOf([{ kind: "slope", id: "belt", rows: [itemAt(rows, 0), ...rows, itemAt(rows, -1)] }], () => 1500),
-    0,
-  );
-};
-
-/**
  * A place in metres east and north of an origin, lon and lat.
  * @param {readonly [number, number]} origin - lon and lat
  * @param {readonly [number, number]} metres - east and north, m
@@ -781,104 +808,63 @@ const placeAt = ([lon, lat], [east, north]) => [
 
 // An open stretch of the test cell, far from its forest and its lake.
 const OPEN = /** @type {const} */ ([10.2, 47.2]);
-// A slope turning left by a quarter turn, right by a quarter turn 300 m on, left by an eighth 100 m after that, and then by less than a corner's turn.
-const BENDS = /** @type {const} */ ([
-  [0, 0],
-  [300, 0],
-  [300, 300],
-  [400, 300],
-  [500, 400],
-  [600, 450],
-]);
-const BELT = Object.freeze({ half: 10, bank: 6 });
-const NOTHING = Object.freeze({ boxes: [], signs: [], poles: [] });
+const NOTHING = Object.freeze({ boxes: [], signs: [] });
 
-await test("snow cannons stand at the slopes' corners just beyond the outer bank facing the piste, the sharpest first, far apart, and only where nothing else stands", async () => {
-  const cell = await parseCell(validCell(), KEY);
-  const belt = beltAlong(OPEN, BENDS, BELT);
-  const args = {
-    pieces: [belt],
-    cells: [cell],
-    clearings: clearingsOf([belt], [], []),
-    taken: NOTHING,
-    merge: MERGE_M,
-  };
-  const cannons = cannonsOf(args);
-  // The first bend's outer side is its south-east, the second's its north-west; the eighth turn after it stands too near the second, and the last bend is no corner.
-  const beyond = (BELT.half + BELT.bank + CANNON_LOOK.offM) / Math.SQRT2;
-  const expected = [placeAt(OPEN, [300 + beyond, -beyond]), placeAt(OPEN, [300 - beyond, 300 + beyond])];
-  assert.equal(cannons.length, 2);
-  // Each faces back across the piste: the first corner's north-west, the second's south-east.
-  for (const [place, heading] of /** @type {const} */ ([
-    [itemAt(expected, 0), -45],
-    [itemAt(expected, 1), 135],
-  ])) {
-    const at = cannons.filter(({ lon, lat }) => distanceBetween([lon, lat], place) < 0.01);
-    assert.equal(at.length, 1, "a cannon at its corner");
-    assert.ok(Math.abs(itemAt(at, 0).heading - heading) < 1e-3);
-  }
-  assert.ok(
-    distanceBetween(
-      [itemAt(cannons, 0).lon, itemAt(cannons, 0).lat],
-      [itemAt(cannons, 1).lon, itemAt(cannons, 1).lat],
-    ) >= CANNON_LOOK.apartM,
-  );
-  // Without its own belt's clearing the cannons stand alike: each stands clear of its own bank.
-  assert.deepEqual(cannonsOf({ ...args, clearings: clearingsOf([], [], []) }), cannons);
-  // A lift's lane past the first corner, a station's box over the second, a signpost by the first and a piste marker by the second each take their corner; a corner taken makes room for the next one along.
-  const [first, second] = [itemAt(expected, 0), itemAt(expected, 1)];
-  const lane = { line: [placeAt(OPEN, [300 + beyond + 4, -300]), placeAt(OPEN, [300 + beyond + 4, 300])], half: 2 };
-  const laned = cannonsOf({ ...args, clearings: clearingsOf([belt], [lane], []) });
-  assert.equal(laned.length, 1);
-  assert.ok(distanceBetween([itemAt(laned, 0).lon, itemAt(laned, 0).lat], second) < 0.01, "only the second corner's");
-  const box = /** @type {const} */ ([
-    [-2, -2],
-    [2, -2],
-    [2, 2],
-    [-2, 2],
-  ]).map((corner) => placeAt(second, corner));
-  const boxed = cannonsOf({ ...args, taken: { ...NOTHING, boxes: [box] } });
-  assert.equal(boxed.length, 2, "the eighth turn's corner stands once the second's is taken");
-  assert.ok(
-    boxed.every(({ lon, lat }) => distanceBetween([lon, lat], second) > 1),
-    "no cannon in the station's box",
-  );
-  const signed = cannonsOf({ ...args, taken: { ...NOTHING, signs: [placeAt(first, [0, MERGE_M - 1])] } });
-  assert.ok(
-    signed.every(({ lon, lat }) => distanceBetween([lon, lat], first) > 1),
-    "none within the merge distance of a signpost",
-  );
-  const marked = cannonsOf({ ...args, taken: { ...NOTHING, poles: [placeAt(second, [CANNON_LOOK.reachM - 1, 0])] } });
-  assert.ok(
-    marked.every(({ lon, lat }) => distanceBetween([lon, lat], second) > 1),
-    "none by a piste marker",
-  );
-  // A corner beside the forest holds none, one farther east does.
-  const edge = /** @type {const} */ ([10.11, 47.105]);
-  const byForest = /** @type {const} */ ([
-    [12, -100],
-    [12, 0],
-    [112, 0],
-  ]);
-  const wooded = beltAlong(edge, byForest, BELT);
-  assert.equal(cannonsOf({ ...args, pieces: [wooded], clearings: clearingsOf([wooded], [], []) }).length, 0);
-  const open = beltAlong(
-    edge,
-    byForest.map(([east, north]) => /** @type {const} */ ([east + 100, north])),
-    BELT,
-  );
-  assert.equal(cannonsOf({ ...args, pieces: [open], clearings: clearingsOf([open], [], []) }).length, 1);
-  // Placed near the guest on the drawn terrain, each facing its bearing: a yaw turns anticlockwise.
-  const placed = cannonsNear(cannons, {
-    at: placeAt(OPEN, [300, 150]),
-    heightAt: () => 1700,
-    clearings: args.clearings,
+await test("snow cannons stand at their places along the slopes' left edges, each left out where a lift lane, a lake, a station's box or a signpost stands, and none moves to make room", () => {
+  // Five places 300 m apart due east, each facing north across its piste.
+  const sites = [0, 1, 2, 3, 4].map((k) => {
+    const [lon, lat] = placeAt(OPEN, [k * 300, 0]);
+    return { lon, lat, heading: 0 };
   });
-  assert.equal(placed.count, 2);
-  assert.equal(placed.at[2], 1700, "on the drawn terrain");
-  assert.deepEqual(
-    [0, 1].map((k) => Math.round(stretchOf(placed, k).yaw)).toSorted((low, high) => low - high),
-    [-135, 45],
-  );
-  assert.equal(cannonsNear(cannons, { at: [10.1, 47], heightAt: () => 1700, clearings: args.clearings }).count, 0);
+  const args = { sites, lanes: [], lakes: [], taken: NOTHING, merge: MERGE_M };
+  assert.deepEqual(cannonsOf(args), sites, "on open ground every place holds its cannon");
+  // A lane passing beside the first within the cannon's reach, a lake under the second, a station's box over the third and a signpost by the fourth.
+  const lane = {
+    line: [placeAt(OPEN, [CANNON_LOOK.reachM - 1, -100]), placeAt(OPEN, [CANNON_LOOK.reachM - 1, 100])],
+    half: 1,
+  };
+  const lake = {
+    level: 1490,
+    water: [
+      [
+        ...placeAt(OPEN, [290, -10]),
+        ...placeAt(OPEN, [310, -10]),
+        ...placeAt(OPEN, [310, 10]),
+        ...placeAt(OPEN, [290, 10]),
+      ],
+    ],
+    edge: [],
+  };
+  const box = /** @type {const} */ ([
+    [598, -2],
+    [602, -2],
+    [602, 2],
+    [598, 2],
+  ]).map((corner) => placeAt(OPEN, corner));
+  const sign = placeAt(OPEN, [900, MERGE_M - 1]);
+  const standing = cannonsOf({ ...args, lanes: [lane], lakes: [lake], taken: { boxes: [box], signs: [sign] } });
+  assert.deepEqual(standing, [itemAt(sites, 4)], "only the last place stands, in its own place");
+  // A signpost beyond the merge distance takes none.
+  const far = cannonsOf({ ...args, taken: { ...NOTHING, signs: [placeAt(OPEN, [900, MERGE_M + 1])] } });
+  assert.deepEqual(far, sites);
+});
+
+// Regression: a cannon just beyond one piste's left edge stood on a neighbouring piste that ran close beside that edge without meeting it.
+await test("a snow cannon stands beside its own piste's edge, and none stands on another piste running close beside that edge", () => {
+  /**
+   * A straight belt due east, its line this far north of the open stretch, as wide as twice its half width.
+   * @param {number} north - its line north of the open stretch, m
+   * @param {number} half - its half width, m
+   * @returns {import("../../../docs/js/landscape.mjs").Lane} the belt
+   */
+  const belt = (north, half) => ({ line: [placeAt(OPEN, [-200, north]), placeAt(OPEN, [200, north])], half });
+  // Its own piste 15 m wide either side, its left edge the cannon's place out south of it.
+  const ownBelt = belt(-(15 + CANNON_LOOK.outM), 15);
+  const own = clearingsOf([], [ownBelt], []);
+  const [lon, lat] = placeAt(OPEN, [0, 0]);
+  const sites = [{ lon, lat, heading: 180 }];
+  const apart = clearingsOf([], [ownBelt, belt(CANNON_LOOK.reachM + 1 + 10, 10)], []);
+  assert.deepEqual(offOtherBelts(sites, { own, belts: apart }), sites, "its own belt under its footprint takes none");
+  const close = clearingsOf([], [ownBelt, belt(CANNON_LOOK.reachM - 1 + 10, 10)], []);
+  assert.deepEqual(offOtherBelts(sites, { own, belts: close }), [], "another piste within its reach takes it");
 });

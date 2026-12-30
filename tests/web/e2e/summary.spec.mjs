@@ -161,18 +161,22 @@ test("a chosen resort an undo removes is forgotten, so loading it again shows th
   expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, ZUGSPITZE);
+  const first = loadedSummary(await appState(page)).cores.map((core) => core.id);
   await searchAndLoad(page, GRUENTEN);
   const both = loadedSummary(await appState(page)).cores;
-  expect(both).toHaveLength(2);
-  const [largest, other] = [itemAt(both, 0), itemAt(both, 1)];
+  // The Zugspitze brings its own resorts, among them a tram no mapped run reaches; the Grünten adds exactly one.
+  const added = both.filter((core) => !first.includes(core.id));
+  expect(added).toHaveLength(1);
+  const [largest, other] = [itemAt(both, 0), itemAt(added, 0)];
+  expect(largest.id).not.toBe(other.id);
   await pickCore(page, other.id);
   await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${other.name}`);
   await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
   const left = loadedSummary(await appState(page)).cores.map((core) => core.id);
-  expect(left).toEqual([largest.id]);
+  expect(left).toEqual(first);
   await searchAndLoad(page, GRUENTEN);
   const again = loadedSummary(await appState(page)).cores.map((core) => core.id);
-  expect(again).toEqual([largest.id, other.id]);
+  expect(again).toEqual(both.map((core) => core.id));
   await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${largest.name}`);
   await expectHealthy(page, errors);
 });

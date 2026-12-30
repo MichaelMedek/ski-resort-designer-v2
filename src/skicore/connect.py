@@ -28,7 +28,7 @@ from skicore.constants import (
     STEEP_LONG_M,
     STEEP_SHORT_M,
 )
-from skicore.derive import measure_slope, memoized, slope_class
+from skicore.derive import measure_slope, slope_class
 from skicore.earthwork import graded_share
 from skicore.errors import ContractError
 from skicore.fields import PLAN_VALUES, RunField, bounded_slopelines, cells_near, local_maxima, run_field
@@ -37,6 +37,7 @@ from skicore.geo import (
     Arr,
     bearing_of,
     compass_sector,
+    memoized,
     pair_distance,
     points_in_polygon,
     polyline_inside_polygon,

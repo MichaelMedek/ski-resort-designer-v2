@@ -187,9 +187,9 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {{args: Record<string, never>, result: Record<string, never>}} drop - forget the terrain, as the planner does for a design without terrain
  * @property {{args: {z: number, x: number, y: number}, result: import("./landscape.mjs").LandscapeImage}} landscape - the ski scene's tile of the forest floor of the landscape the worker holds
  * @property {{args: Record<string, never>, result: import("./protocol.mjs").WaterCell[]}} enter - the ski scene's entry: download the landscape under the loaded terrain, hold it for the scene's tiles and trees and answer the water of its cells, which the planner shapes into lakes
- * @property {{args: import("./landscape.mjs").Layout, result: import("./meshes.mjs").Mesh}} lay - lay the landscape out on the graded ground: nothing stands on the planner's earthwork, in a lift's lane or in a lake, the snow cannons stand at the slopes' corners where nothing else does, and the answer is the sheets of the lakes' water
+ * @property {{args: import("./landscape.mjs").Layout, result: import("./meshes.mjs").Mesh}} lay - lay the landscape out on the graded ground: nothing stands on the planner's earthwork, in a lift's lane or in a lake, the rocks and bushes keep clear of the snow cannons that stand, and the answer is the sheets of the lakes' water
  * @property {{args: Record<string, never>, result: Record<string, never>}} leave - the ski scene's exit: forget the landscape
- * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Scatter}} trees - the ski scene's trees, snow cannons, rocks and bushes near a point
+ * @property {{args: {lon: number, lat: number}, result: import("./landscape.mjs").Scatter}} trees - the ski scene's trees, rocks and bushes near a point
  */
 
 const MOUSE_EVENTS = /** @type {const} */ (["click", "dblclick", "mousedown", "mousemove", "mouseup"]);

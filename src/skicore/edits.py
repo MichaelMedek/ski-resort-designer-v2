@@ -25,7 +25,7 @@ from skicore.kinds import (
     RunClass,
 )
 from skicore.landing import EditResult, point_z, points_z
-from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build
+from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build, straight
 from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of, successor
 from skicore.polyline import (
     LineMeasure,
@@ -561,8 +561,9 @@ def place_lift(*, model: Model, a: F64, b: F64, lift_type: LiftType, ctx: EditCo
             return Refusal(reason=RefusalReason.SAME_STATION, detail={})
         elif not same:
             pa, pb = (_station_point(model=model, node=n, click=p) for n, p in ((na, a), (nb, b)))
+            # Judged without its layout: every placed lift gets one (owner rule), which the derivation lays out once.
             line = LiftLine(a=pa, b=pb, lift_type=lift_type, origin=LiftOrigin.PLACED)
-            geo = build(line=line, window=window, rules=rules)
+            geo = straight(line=line, window=window, rules=rules)
             if geo.kind == Outcome.REFUSED:
                 return geo
             elif geo.kind == Outcome.DONE:
@@ -679,13 +680,15 @@ def _same_place(*, a: Node, b: Node) -> bool:
     return (a.lon, a.lat, a.z) == (b.lon, b.lat, b.z)
 
 
-def _edited_build(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) -> Done[LiftGeometry] | Refusal:
-    """A lift after the user's edit, judged as the user placed it, so the edit is refused and never breaks a contract.
+def _rebuild_ok(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, had_solution: bool) -> Refusal | None:
+    """A moved or retyped lift must still be buildable; a short real lift only refuses if it loses a layout it had.
 
-    Only a real lift shorter than three minimum spacings keeps the straight cable its data gives it, on known terrain.
+    The edited line is judged as the user placed it, so the edit is refused and never breaks a contract. Every placed
+    lift gets a layout (owner rule), so its line is judged without one and the derivation lays it out once; only a real
+    lift shorter than three minimum spacings, which keeps the straight cable its data gives it, is laid out here.
     """
     a, b = model.nodes[lift.bottom].lonlat, model.nodes[lift.top].lonlat
-    placed = build(
+    placed = straight(
         line=LiftLine(a=a, b=b, lift_type=lift.lift_type, origin=LiftOrigin.PLACED), window=window, rules=rules
     )
     short_real = (
@@ -694,18 +697,28 @@ def _edited_build(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) 
         and placed.reason == RefusalReason.LIFT_TOO_SHORT
     )
     if short_real:
-        return build(
+        real = build(
             line=LiftLine(a=a, b=b, lift_type=lift.lift_type, origin=LiftOrigin.REAL), window=window, rules=rules
         )
+        return _lost_layout(geo=real, had_solution=had_solution)
     elif not short_real:
-        return placed
+        return _refusal_of(judged=placed)
     else:
         assert_never(short_real)
 
 
-def _rebuild_ok(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, had_solution: bool) -> Refusal | None:
-    """A moved or retyped lift must still be buildable; a short real lift only refuses if it loses a layout it had."""
-    geo = _edited_build(lift=lift, model=model, window=window, rules=rules)
+def _refusal_of(*, judged: Done[LiftGeometry] | Refusal) -> Refusal | None:
+    """The refusal of a judged lift line, or None where it is built."""
+    if judged.kind == Outcome.REFUSED:
+        return judged
+    elif judged.kind == Outcome.DONE:
+        return None
+    else:
+        assert_never(judged)
+
+
+def _lost_layout(*, geo: Done[LiftGeometry] | Refusal, had_solution: bool) -> Refusal | None:
+    """The refusal of a short real lift's rebuild: it refuses, or it loses the layout it had."""
     if geo.kind == Outcome.REFUSED:
         return geo
     elif geo.kind == Outcome.DONE:

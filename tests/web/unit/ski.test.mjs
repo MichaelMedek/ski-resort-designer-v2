@@ -6,6 +6,7 @@ import {
   alightingOf,
   boardAt,
   boardingsNear,
+  cannonSitesOf,
   carrierAt,
   carrierPlaces,
   carrierPlacesNear,
@@ -89,6 +90,7 @@ import { boundedHeights, gradedHeights, gradingOf } from "../../../docs/js/drape
 import { mosaicRange } from "../../../docs/js/eurodem.mjs";
 import { COLOUR_HEX, LIFT_TYPES } from "../../../docs/js/planner.mjs";
 import { EARTH_CIRCUMFERENCE_M, RAD_PER_DEG, metresBetween } from "../../../docs/js/state.mjs";
+import { CANNON_LOOK } from "../../../docs/js/landscape.mjs";
 import { itemAt, numberAt } from "../../../docs/js/strict.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -213,6 +215,36 @@ await test("a merged piste carries markers only on the stretches of its edges th
   );
   assert.ok(lefts.length < all.filter((pole) => pole.edge === "left").length);
   assert.deepEqual(polesOf(slope, { left: [], right: [] }), [], "a piste wholly inside others carries none");
+});
+
+// A run due north, 1000 m long.
+/** @type {import("../../../docs/js/protocol.mjs").LonLatZ[]} */
+const LONG_NORTHWARDS = [
+  [10, 47, 2000],
+  [10, 47 + 1000 / 111_320, 1700],
+];
+
+await test("snow cannons stand by the markers' stepping: one every cannon step on the left edge only, just beyond its markers, facing across the piste, and none where the markers leave that edge", () => {
+  const slope = { coords: LONG_NORTHWARDS, along: cumulative(LONG_NORTHWARDS), width: [30, 30] };
+  const cannons = cannonSitesOf(slope, WHOLE_EDGES);
+  assert.equal(cannons.length, Math.floor(1000 / CANNON_LOOK.stepM) + 1);
+  const poles = polesOf({ ...slope, class: "red", name: "Test Run" }, WHOLE_EDGES).filter(
+    (pole) => pole.edge === "left",
+  );
+  for (const [k, cannon] of cannons.entries()) {
+    const [west, north] = metresBetween(itemAt(LONG_NORTHWARDS, 0), [cannon.lon, cannon.lat, 0]);
+    assert.ok(Math.abs(north - k * CANNON_LOOK.stepM) < 0.01, "one every cannon step along the line");
+    assert.ok(Math.abs(west + 15 + CANNON_LOOK.outM) < 0.01, "on the left, just beyond the edge");
+    assert.equal(cannon.heading, 90, "facing across the piste");
+    // Beside its edge's marker at the same distance along, the very stepping the markers stand by.
+    const pole = poles.find((p) => Math.abs(metresBetween(itemAt(LONG_NORTHWARDS, 0), p.from)[1] - north) < 0.01);
+    assert.ok(pole !== undefined);
+    assert.ok(Math.abs(metresBetween(pole.from, [cannon.lon, cannon.lat, 0])[0] + CANNON_LOOK.outM) < 0.01);
+  }
+  // Another slope's belt along the left edge to 400 m takes the cannons there; the right edge carries none.
+  const merged = cannonSitesOf(slope, { left: [[400, 1e6]], right: [[0, 1e6]] });
+  assert.deepEqual(merged, cannons.slice(2));
+  assert.deepEqual(cannonSitesOf(slope, { left: [], right: [[0, 1e6]] }), []);
 });
 
 await test("piste poles stand in pairs, one at each edge of the slope's width, in the slope's colour", () => {

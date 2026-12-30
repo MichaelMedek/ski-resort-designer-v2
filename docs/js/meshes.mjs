@@ -2746,67 +2746,181 @@ export const meshRoom = (mesh) =>
 
 // --- the snow cannon ------------------------------------------------------------------------------------------------
 
-// CHOICE rendering: a fan-gun snow cannon of the ski scene in metres, a comic model of three parts facing along its own y axis: a square yellow post this half wide from this far in the ground up into its drum; a yellow drum this long along the line and this wide either side, its bottom this high at its back, this tall, rising this much to its front; and the dark opening of its fan in its front, inset this far from the drum's sides, top and bottom and reaching from this far inside the drum to this far beyond its front.
+// CHOICE rendering: a fan-gun snow cannon of the ski scene in metres, a comic model facing along its own y axis: a round yellow drum of this radius and this half length, pivoted on its axis at this height and tilted up towards its open front by this angle, degrees, a silver grill ring this wide round its front standing this far proud of the drum, and its dark mouth opening inside the ring at this share of the drum's radius and narrowing to this share of it this deep inside, where a still silver propeller stands this far behind the front: a hub of this radius reaching this far ahead of its blades, and this many blades each this half wide and this thick, out to this share of the drum's radius and pitched by this angle, degrees; under the drum a round yellow post of this radius from this far in the ground up into a black yoke: a crossbar this thick and this half long along the line, this far below the drum, a plate this thick and this half long along either side of the drum, rising this far above its pivot, and a black pin of this radius through the plates on the drum's pivot, standing this far out of them.
 const CANNON = Object.freeze({
-  postHalf: 0.16,
+  drumR: 0.6,
+  halfLong: 0.85,
+  pivot: 2.7,
+  tiltDeg: 18,
+  ringWide: 0.14,
+  ringProud: 0.06,
+  mouthShare: 0.86,
+  floorShare: 0.76,
+  mouthDeep: 0.45,
+  fanBehind: 0.28,
+  hubR: 0.1,
+  hubAhead: 0.06,
+  blades: 3,
+  bladeHalf: 0.13,
+  bladeThick: 0.025,
+  bladeShare: 0.74,
+  pitchDeg: 30,
+  postR: 0.12,
   postFrom: -0.6,
-  postTo: 2.2,
-  halfLong: 0.9,
-  halfWide: 0.62,
-  bottom: 1.55,
-  tall: 1.25,
-  rise: 0.84,
-  inset: 0.12,
-  inside: 0.08,
-  beyond: 0.05,
-  hex: Object.freeze({ post: "#e0a019", drum: "#f3c516", opening: "#2a2f33" }),
+  yokeThick: 0.12,
+  yokeHalf: 0.16,
+  gap: 0.04,
+  plate: 0.08,
+  plateHalf: 0.12,
+  plateAbove: 0.12,
+  pinR: 0.06,
+  pinOut: 0.04,
+  hex: Object.freeze({
+    post: "#e0a019",
+    drum: "#f3c516",
+    ring: "#aab2b9",
+    mouth: "#1b1f22",
+    fan: "#e6eaed",
+    yoke: "#22262a",
+  }),
 });
 
-/**
- * The height of the bottom of the cannon's drum at a distance along its line, rising from its back to its front.
- * @param {number} y - the distance along the line from the post, m
- * @returns {number} the height, m
- */
-const drumBottomAt = (y) => CANNON.bottom + ((y + CANNON.halfLong) * CANNON.rise) / (2 * CANNON.halfLong);
+// The drum's tilt, radians, the places along its axis of its back, its grill ring, its mouth's floor and its propeller, and the radii of its ring, its mouth and its mouth's floor, m.
+const CANNON_TILT = CANNON.tiltDeg * RAD_PER_DEG;
+const DRUM_AT = Object.freeze({
+  back: -CANNON.halfLong,
+  ring: CANNON.halfLong - CANNON.ringWide,
+  floor: CANNON.halfLong - CANNON.mouthDeep,
+  fan: CANNON.halfLong - CANNON.fanBehind,
+});
+const DRUM_R = Object.freeze({
+  ring: CANNON.drumR + CANNON.ringProud,
+  mouth: CANNON.drumR * CANNON.mouthShare,
+  floor: CANNON.drumR * CANNON.floorShare,
+});
+// The top of the yoke's crossbar, the gap below the tilted drum's underside over the crossbar's length along, and the inner face of its plates across, m.
+const YOKE_TOP =
+  CANNON.pivot - CANNON.drumR / Math.cos(CANNON_TILT) - CANNON.yokeHalf * Math.tan(CANNON_TILT) - CANNON.gap;
+const PLATE_IN = CANNON.drumR + CANNON.gap;
 
 /**
- * A snow cannon, three plain parts on the prisms every station's parts are built of: its post, its drum tilted up towards its front, and the dark opening in the drum's front.
+ * The cannon's drum turned from its own frame, its axis upright through its pivot and its front up, into the cannon's: its axis tilted up from the line ahead by the drum's tilt and its pivot at the pivot's height.
+ * @param {Mesh} mesh - the drum in its own frame
+ * @returns {Mesh} the drum in the cannon's frame
  */
-export const CANNON_MESH = meshOf({
-  boxes: [
-    centredBox({ x: CANNON.postHalf, y: CANNON.postHalf, z0: CANNON.postFrom, z1: CANNON.postTo }, CANNON.hex.post),
-  ],
-  prisms: [
-    alongPrism(
-      {
-        y0: -CANNON.halfLong,
-        y1: CANNON.halfLong,
-        z0: [drumBottomAt(-CANNON.halfLong), drumBottomAt(CANNON.halfLong)],
-        z1: [drumBottomAt(-CANNON.halfLong) + CANNON.tall, drumBottomAt(CANNON.halfLong) + CANNON.tall],
-        w0: -CANNON.halfWide,
-        w1: CANNON.halfWide,
-      },
-      CANNON.hex.drum,
+const tiltedDrum = (mesh) => {
+  const [cos, sin] = [Math.cos(CANNON_TILT), Math.sin(CANNON_TILT)];
+  const turn = (/** @type {number[]} */ [x = 0, y = 0, z = 0]) => [x, y * sin + z * cos, z * sin - y * cos];
+  return movedMesh(mesh, { point: (v) => plus(turn(v), UP, CANNON.pivot), normal: turn });
+};
+
+/**
+ * One blade of the cannon's propeller in the drum's own frame: a thin slab out from inside its hub along y, its chord pitched out of the plane across the drum's axis.
+ * @returns {Prism} the blade
+ */
+const cannonBlade = () => {
+  const pitch = CANNON.pitchDeg * RAD_PER_DEG;
+  const corner = (/** @type {number} */ chord, /** @type {number} */ thick) =>
+    /** @type {[number, number]} */ ([
+      chord * CANNON.bladeHalf * Math.cos(pitch) - (thick * CANNON.bladeThick * Math.sin(pitch)) / 2,
+      DRUM_AT.fan + chord * CANNON.bladeHalf * Math.sin(pitch) + (thick * CANNON.bladeThick * Math.cos(pitch)) / 2,
+    ]);
+  return {
+    points: [corner(-1, -1), corner(1, -1), corner(1, 1), corner(-1, 1)],
+    u: 0,
+    v: 2,
+    w: 1,
+    w0: CANNON.hubR / 2,
+    w1: CANNON.drumR * CANNON.bladeShare,
+    colour: CANNON.hex.fan,
+  };
+};
+
+/**
+ * The cannon's drum in its own frame: its yellow shell closed at its back, the silver grill ring round and across its front, its dark mouth narrowing to its floor, and in it the still propeller, one blade pointing up.
+ * @returns {Mesh} the drum
+ */
+const cannonDrum = () => {
+  const { drum, ring, mouth } = CANNON.hex;
+  const [shell, lip] = [circle(CANNON.drumR, ORIGIN), circle(DRUM_R.ring, ORIGIN)];
+  const [opening, floor] = [circle(DRUM_R.mouth, ORIGIN), circle(DRUM_R.floor, ORIGIN)];
+  const ringFrom = DRUM_AT.ring - CANNON.ringProud;
+  // The mouth's inner face looks in towards the axis and out of the front.
+  const inward = Math.atan2(DRUM_R.mouth - DRUM_R.floor, -CANNON.mouthDeep);
+  const body = meshOf({
+    lofts: [
+      wall(shell, [DRUM_AT.back, ringFrom], [drum, drum]),
+      [
+        { outline: shell, z: ringFrom, tilt: 0, colour: ring },
+        { outline: lip, z: DRUM_AT.ring, tilt: 0, colour: ring },
+        { outline: lip, z: CANNON.halfLong, tilt: 0, colour: ring },
+        { outline: opening, z: CANNON.halfLong, tilt: QUARTER_TURN, colour: ring },
+      ],
+      [
+        { outline: floor, z: DRUM_AT.floor, tilt: inward, colour: mouth },
+        { outline: opening, z: CANNON.halfLong, tilt: inward, colour: mouth },
+      ],
+    ],
+    caps: [
+      { outline: shell, z: DRUM_AT.back, facing: "down", colour: drum },
+      { outline: floor, z: DRUM_AT.floor, facing: "up", colour: mouth },
+    ],
+    limbs: [rod([0, 0, 0], [0, 0, DRUM_AT.fan + CANNON.hubAhead], { r: CANNON.hubR, colour: CANNON.hex.fan })],
+  });
+  const blade = meshOf({ prisms: [cannonBlade()] });
+  return joinedMesh([
+    body,
+    ...Array.from({ length: CANNON.blades }, (_unused, k) =>
+      yawedMesh(blade, { x: 0, angle: Math.PI * (1 + (2 * k) / CANNON.blades) }),
     ),
-    alongPrism(
+  ]);
+};
+
+/**
+ * The cannon's round yellow post and the black yoke on it that holds the drum by its pivot.
+ * @returns {Partial<Parts>} the parts
+ */
+const cannonStand = () => {
+  const plateOut = PLATE_IN + CANNON.plate;
+  const crossbar = {
+    x: PLATE_IN + CANNON.plate / 2,
+    y: CANNON.yokeHalf,
+    z0: YOKE_TOP - CANNON.yokeThick,
+    z1: YOKE_TOP,
+  };
+  const pin = plateOut + CANNON.pinOut;
+  return parts([
+    columnParts(
       {
-        y0: CANNON.halfLong - CANNON.inside,
-        y1: CANNON.halfLong + CANNON.beyond,
-        z0: [
-          drumBottomAt(CANNON.halfLong - CANNON.inside) + CANNON.inset,
-          drumBottomAt(CANNON.halfLong + CANNON.beyond) + CANNON.inset,
-        ],
-        z1: [
-          drumBottomAt(CANNON.halfLong - CANNON.inside) + CANNON.tall - CANNON.inset,
-          drumBottomAt(CANNON.halfLong + CANNON.beyond) + CANNON.tall - CANNON.inset,
-        ],
-        w0: CANNON.inset - CANNON.halfWide,
-        w1: CANNON.halfWide - CANNON.inset,
+        x: 0,
+        r0: CANNON.postR,
+        r1: CANNON.postR,
+        z0: CANNON.postFrom,
+        z1: YOKE_TOP - CANNON.yokeThick / 2,
+        capped: true,
       },
-      CANNON.hex.opening,
+      CANNON.hex.post,
     ),
-  ],
-});
+    {
+      boxes: [
+        centredBox(crossbar, CANNON.hex.yoke),
+        ...[-1, 1].map((side) =>
+          box(
+            [Math.min(side * PLATE_IN, side * plateOut), -CANNON.plateHalf, YOKE_TOP - CANNON.yokeThick / 2],
+            [Math.max(side * PLATE_IN, side * plateOut), CANNON.plateHalf, CANNON.pivot + CANNON.plateAbove],
+            CANNON.hex.yoke,
+          ),
+        ),
+      ],
+      limbs: [rod([-pin, 0, CANNON.pivot], [pin, 0, CANNON.pivot], { r: CANNON.pinR, colour: CANNON.hex.yoke })],
+    },
+  ]);
+};
+
+/**
+ * A snow cannon, on the parts every tower and carrier is built of: its round yellow drum tilted up towards its open front, with its silver grill ring and its still propeller, held in a black yoke on a round yellow post.
+ */
+export const CANNON_MESH = joinedMesh([meshOf(cannonStand()), tiltedDrum(cannonDrum())]);
 
 // --- each lift type's look ------------------------------------------------------------------------------------------
 

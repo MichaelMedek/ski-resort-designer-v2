@@ -18,7 +18,7 @@ from skicore.constants import LIFT_PARAMS, LINE_SPEED_M_S, MIN_LIFT_LENGTH_SPANS
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.kinds import LiftMeasure, LiftOrigin, LiftType, RefusalReason
-from skicore.pylons import Ground, PylonSolution, place, station_boxes
+from skicore.pylons import Ground, PylonSolution, place, place_over, station_boxes
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation, gradient_at, patch_edges
 
@@ -92,14 +92,29 @@ NO_GRADED: Final = np.zeros((0, 9))
 
 
 @dataclass(frozen=True, eq=False)
+class Passes:
+    """Where a lift's line passes over the lanes of lower lifts, each stretch as shares of its line from its bottom."""
+
+    ropes: F64  # (m, 4) each stretch [t0, t1] its carriers pass over a lower rope, and that rope's top at its ends, m
+    lanes: F64  # (k, 2) each stretch [t0, t1] of the line inside a lower lift's lane, where none of its pylons stands
+
+
+NO_PASSES: Final = Passes(ropes=np.zeros((0, 4)), lanes=np.zeros((0, 2)))
+
+
+@dataclass(frozen=True, eq=False)
 class Beneath:
-    """What a lift's cable clears beyond its stations' boxes besides the terrain: other stations and the earthwork."""
+    """What a lift's cable clears beyond its stations' boxes besides the terrain.
+
+    The other stations, the graded earthwork, and the ropes of the lifts it passes over where their lines cross.
+    """
 
     covers: F64  # (k, 9) each other station's four plan corners (lon, lat) in plan order and its top's height
     graded: F64  # (k, 9) each graded triangle's three corners, lon, lat and height
+    passes: Passes  # where it passes over the lanes of lower lifts
 
 
-NOTHING_BENEATH: Final = Beneath(covers=NO_COVERS, graded=NO_GRADED)
+NOTHING_BENEATH: Final = Beneath(covers=NO_COVERS, graded=NO_GRADED, passes=NO_PASSES)
 
 
 @dataclass(frozen=True, eq=False)
@@ -111,6 +126,7 @@ class _Profile:
     s: F64  # (n,) horizontal distance from the bottom station, m
     ground: F64  # (n,) terrain height, NaN on no-data
     surface: Ground  # the exact bilinear terrain along the whole line
+    passes: Passes  # where it passes over lower lanes, each stretch in metres from the bottom station
 
 
 def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, beneath: Beneath) -> _Profile:
@@ -118,7 +134,8 @@ def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, beneath: Beneat
 
     The positions place the pylons; the exact bilinear terrain between them, through every patch-edge crossing and
     piece middle, raised to the graded fills over it, is what the cable must clear, and so are the tops of the other
-    stations the covers name. No-data stays NaN and is judged by the lift's origin.
+    stations the covers name and the ropes of the lifts it passes over. No-data stays NaN and is judged by the lift's
+    origin.
     """
     # The frame's scale sits at the stations' mean latitude, so the built length is the pair distance every lift
     # measure uses, in learning, in candidate checks and here.
@@ -141,26 +158,51 @@ def _profile(*, window: DemWindow, a: F64, b: F64, rules: Rules, beneath: Beneat
         covers=_cover_spans(frame=frame, start=xy[0, :], d=d, covers=beneath.covers)[0],
         fills=_graded_spans(frame=frame, start=xy[0, :], d=d, graded=beneath.graded)[0],
     )
-    return _Profile(frame=frame, pts=xy[0, :] + t[:, None] * d, s=t * length, ground=ground, surface=surface)
+    return _Profile(
+        frame=frame,
+        pts=xy[0, :] + t[:, None] * d,
+        s=t * length,
+        ground=ground,
+        surface=surface,
+        passes=Passes(
+            ropes=beneath.passes.ropes * np.asarray([length, length, 1.0, 1.0]),
+            lanes=beneath.passes.lanes * length,
+        ),
+    )
 
 
-def graded_under(*, a: F64, b: F64, graded: F64) -> F64:
+@dataclass(frozen=True, eq=False)
+class GradedPlan:
+    """Every graded triangle with its bounds in plan, measured once for every lift line asking what it passes over."""
+
+    graded: F64  # (k, 9) each triangle's three corners, lon, lat and height
+    lo: F64  # (k, 2) its least lon and lat
+    hi: F64  # (k, 2) its greatest lon and lat
+
+
+def graded_plan(*, graded: F64) -> GradedPlan:
+    """The graded triangles with their bounds in plan.
+
+    Args:
+        graded: Each graded triangle's three corners, lon, lat and height, (k, 9).
+    """
+    corners = graded.reshape(-1, 3, 3)[:, :, :2]
+    return GradedPlan(graded=graded, lo=corners.min(axis=1), hi=corners.max(axis=1))
+
+
+def graded_under(*, a: F64, b: F64, plan: GradedPlan) -> F64:
     """The graded triangles a straight line from a to b (lon, lat) passes over.
 
     Args:
         a: One end (lon, lat).
         b: The other end (lon, lat).
-        graded: Each graded triangle's three corners, lon, lat and height, (k, 9).
+        plan: Every graded triangle with its bounds in plan.
     """
-    corners = graded.reshape(-1, 3, 3)
     ends = np.vstack([a, b])
-    near = np.all(
-        (corners[:, :, :2].max(axis=1) >= ends.min(axis=0)) & (corners[:, :, :2].min(axis=1) <= ends.max(axis=0)),
-        axis=1,
-    )
+    near = np.all((plan.hi >= ends.min(axis=0)) & (plan.lo <= ends.max(axis=0)), axis=1)
     frame = frame_for(lonlat=ends)
     xy = frame.xy_of(lonlat=ends)
-    candidates = graded[near]
+    candidates = plan.graded[near]
     return candidates[_graded_spans(frame=frame, start=xy[0], d=xy[1] - xy[0], graded=candidates)[1]]
 
 
@@ -337,24 +379,24 @@ def cable_heights(*, geo: LiftGeometry, at: F64) -> F64:
         assert_never(sol)
 
 
-def _pylons(*, origin: LiftOrigin, ground: Ground, lift_type: LiftType, laid: bool) -> PylonSolution | None:
+def _pylons(*, origin: LiftOrigin, prof: _Profile, lift_type: LiftType, laid: bool) -> PylonSolution | None:
     """The pylon layout of a built lift, or none for a proposal's straight cable."""
     if laid:
-        return _layout(origin=origin, ground=ground, lift_type=lift_type)
+        return _layout(origin=origin, prof=prof, lift_type=lift_type)
     elif not laid:
         return None
     else:
         assert_never(laid)
 
 
-def _layout(*, origin: LiftOrigin, ground: Ground, lift_type: LiftType) -> PylonSolution | None:
+def _layout(*, origin: LiftOrigin, prof: _Profile, lift_type: LiftType) -> PylonSolution | None:
     """Lay out the pylons; every lift gets a layout and none is refused or stops a load for one (owner rule).
 
     Only a real lift shorter than three minimum spacings keeps a straight cable (None) where no layout keeps the full
     clearance.
     """
-    sol = _placed_over(ground=ground, lift_type=lift_type)
-    short = float(ground.s[-1]) < min_length(lift_type=lift_type)
+    sol = _crossing_over(ground=prof.surface, passes=prof.passes, lift_type=lift_type)
+    short = float(prof.surface.s[-1]) < min_length(lift_type=lift_type)
     straight = origin == LiftOrigin.REAL and short and not sol.full
     if straight:
         return None
@@ -362,6 +404,37 @@ def _layout(*, origin: LiftOrigin, ground: Ground, lift_type: LiftType) -> Pylon
         return sol
     else:
         assert_never(straight)
+
+
+def _crossing_over(*, ground: Ground, passes: Passes, lift_type: LiftType) -> PylonSolution:
+    """The layout clearing the ropes the line passes over too where it keeps the full clearance, else the one without.
+
+    Owner rule: where two lift lines cross, the one whose rope runs higher there carries its carriers over the other's
+    rope and carriers by its clearance; a crossing no layout clears so never lowers the layout's clearance.
+
+    Args:
+        ground: The terrain under the line with the other stations under it and the graded fills over it.
+        passes: Where the line passes over lower lanes, each stretch in metres from the bottom station.
+        lift_type: The lift type whose pylon parameters apply.
+    """
+    crossing = passes.lanes.size > 0
+    if crossing:
+        over = place_over(ground=ground, ropes=passes.ropes, lanes=passes.lanes, lift_type=lift_type)
+        return _over_or_placed(over=over, ground=ground, lift_type=lift_type)
+    elif not crossing:
+        return _placed_over(ground=ground, lift_type=lift_type)
+    else:
+        assert_never(crossing)
+
+
+def _over_or_placed(*, over: PylonSolution | None, ground: Ground, lift_type: LiftType) -> PylonSolution:
+    """A layout over the crossings where one keeps the full clearance, else the one over the stations and terrain."""
+    if isinstance(over, PylonSolution):
+        return over
+    elif over is None:
+        return _placed_over(ground=ground, lift_type=lift_type)
+    else:
+        assert_never(over)
 
 
 def _placed_over(*, ground: Ground, lift_type: LiftType) -> PylonSolution:
@@ -649,7 +722,7 @@ def _laid(
     """The geometry of an acceptable lift line from its bottom to its top station."""
     (a, za), (b, zb) = ends
     lift_type = line.lift_type
-    sol = _pylons(origin=line.origin, ground=prof.surface, lift_type=lift_type, laid=laid)
+    sol = _pylons(origin=line.origin, prof=prof, lift_type=lift_type, laid=laid)
     bottom = np.asarray((a.item(0), a.item(1), za), dtype=np.float64)
     top = np.asarray((b.item(0), b.item(1), zb), dtype=np.float64)
     built = _Built(bottom=bottom, top=top, prof=prof, sol=sol)

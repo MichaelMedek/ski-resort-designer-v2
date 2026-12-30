@@ -133,6 +133,111 @@ function instrument() {
 }
 
 /**
+ * Install in the page, before any app code runs, a planner worker whose requests a test can hold back and send on later in the order they were made: `harnessHold(only)` holds every request of the method `only`, or every request where `only` is null, and `harnessRelease()` sends the held ones on and holds none from then on. Only the planner's requests wait; the terrain worker's pass.
+ */
+export function holdablePlanner() {
+  const harness =
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis);
+  /** @type {(() => void)[]} */
+  const held = [];
+  /** @type {{ holding: boolean, only: string | null }} */
+  const hold = { holding: false, only: null };
+  harness.harnessHold = (only) => {
+    hold.holding = true;
+    hold.only = only;
+  };
+  harness.harnessRelease = () => {
+    hold.holding = false;
+    for (const send of held.splice(0)) {
+      send();
+    }
+  };
+  /**
+   * Whether a request waits while the hold lasts: any request, or one of the held method.
+   * @param {unknown} message - the request
+   * @returns {boolean} whether it waits
+   */
+  const waits = (message) =>
+    hold.holding &&
+    (hold.only === null ||
+      (typeof message === "object" && message !== null && "method" in message && message.method === hold.only));
+  /**
+   * A worker that holds back the planner's requests while a hold lasts.
+   */
+  class HoldingWorker extends Worker {
+    /**
+     * A worker of the page; the planner is the one of the module worker.mjs.
+     * @param {string | URL} url - its script
+     * @param {WorkerOptions} [options] - its options
+     */
+    constructor(url, options) {
+      super(url, options);
+      this.isPlanner = String(url).endsWith("/worker.mjs");
+    }
+
+    /**
+     * Post a message to the worker, or hold it back while a hold lasts.
+     * @override
+     * @param {unknown} message - the message
+     * @param {Transferable[] | StructuredSerializeOptions} [transfer] - what it transfers
+     */
+    postMessage(message, transfer) {
+      const isHeld = this.isPlanner && waits(message);
+      if (isHeld) {
+        held.push(() => {
+          this.pass(message, transfer);
+        });
+      } else if (!isHeld) {
+        this.pass(message, transfer);
+      } else {
+        throw new Error("unreachable: a message is held or not");
+      }
+    }
+
+    /**
+     * Post a message on as the worker itself does.
+     * @param {unknown} message - the message
+     * @param {Transferable[] | StructuredSerializeOptions} [transfer] - what it transfers
+     */
+    pass(message, transfer) {
+      if (Array.isArray(transfer)) {
+        super.postMessage(message, { transfer });
+      } else if (!Array.isArray(transfer)) {
+        super.postMessage(message, transfer);
+      } else {
+        throw new Error("unreachable: a message transfers a list or takes options");
+      }
+    }
+  }
+  globalThis.Worker = HoldingWorker;
+}
+
+/**
+ * Hold every planner request from now on, so each build the next actions queue stays queued until `releaseHeld` sends it on, whatever the planner's speed; the page needs `holdablePlanner` installed.
+ * @param {Page} page - the app page
+ */
+export async function holdPlanner(page) {
+  await page.evaluate(() => {
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessHold(null);
+  });
+}
+
+/**
+ * Wait until the app has completed more than `count` actions, the builds they queued still held, then send the held planner requests on.
+ * @param {Page} page - the app page
+ * @param {number} count - the actions completed before, as `waitSettled` takes it
+ */
+export async function releaseHeld(page, count) {
+  await waitDone(page, count + 1);
+  await page.evaluate(() => {
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessRelease();
+  });
+}
+
+/**
  * The action-completion counter on <body>.
  * @param {Page} page - the app page
  * @returns {Promise<number>} the number of completed actions
@@ -703,6 +808,9 @@ async function framedCorners(page, lonLats) {
   throw new Error(`${String(FRAME_STEPS)} zoom steps did not frame ${JSON.stringify(lonLats)}`);
 }
 
+// The pixels by which each corner of a framed lasso lies beyond its box, so the lasso holds the whole box.
+const LASSO_OUT_PX = 3;
+
 /**
  * Frame a box beside the side panels and close a lasso of the tool `label` along its corners with real clicks.
  * Resolves when the extension has finished, after at most `ms`, with the milliseconds from the closing double-click to its end.
@@ -730,7 +838,18 @@ export async function lassoBox(page, label, [west, south, east, north], ms) {
     [east, north],
     [west, north],
   ];
-  const corners = await framedCorners(page, lonLats);
+  const framed = await framedCorners(page, lonLats);
+  // Regression: the app reads each click off the terrain drawn under it, a pixel's ground either way, so the lasso it got
+  // lay up to 15 m inside the box, and a must-join pair's join along the box's edge fell outside; each corner now lies a
+  // few pixels beyond the box, away from its centre, so the lasso holds the whole box.
+  const centre = {
+    x: framed.reduce((sum, point) => sum + point.x, 0) / framed.length,
+    y: framed.reduce((sum, point) => sum + point.y, 0) / framed.length,
+  };
+  const corners = framed.map((point) => ({
+    x: point.x + Math.sign(point.x - centre.x) * LASSO_OUT_PX,
+    y: point.y + Math.sign(point.y - centre.y) * LASSO_OUT_PX,
+  }));
   await enterMode(page, label);
   for (const corner of corners.slice(0, -1)) {
     await act(page, async () => clickAt(page, corner));

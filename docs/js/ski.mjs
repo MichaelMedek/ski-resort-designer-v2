@@ -32,6 +32,7 @@ import {
   unit,
 } from "./meshes.mjs";
 import { itemAt, memo, present, unreachable } from "./strict.mjs";
+import { CANNON_LOOK } from "./landscape.mjs";
 
 /**
  * @typedef {import("./protocol.mjs").LonLatZ} LonLatZ
@@ -248,6 +249,26 @@ const segmentHeading = (coords, vertex) => {
  */
 const isOnStretch = (stretches, distance) => stretches.some(([from, to]) => distance >= from && distance <= to);
 
+// The side of a slope's line each of its edges lies on, looking downhill: right positive.
+const EDGE_SIDE = Object.freeze({ left: -1, right: 1 });
+
+/**
+ * The places along a slope's edges at every step of its line from its start, by which its piste markers and its snow cannons stand: at each multiple of the step along the line, on each edge whose stretches hold that distance, this far beyond the edge, out from the line.
+ * @param {Pick<Slope, "coords" | "along" | "width">} slope - the slope
+ * @param {{stepM: number, outM: number, edges: ReadonlyArray<readonly ["left" | "right", readonly (readonly [number, number])[]]>}} steps - the step along the line and how far beyond the edge, m, and each edge with the stretches where something stands on it
+ * @returns {{k: number, edge: "left" | "right", where: Along, offset: number}[]} each place's step, its edge, the point and heading on the line there and how far to the right of the line it stands, m
+ */
+export const edgeSteps = (slope, { stepM, outM, edges }) => {
+  const count = Math.floor(itemAt(slope.along, -1) / stepM) + 1;
+  return Array.from({ length: count }, (_unused, k) => k * stepM).flatMap((distance, k) => {
+    const where = pointAt(slope.coords, slope.along, distance);
+    const out = valueAt(slope.width, slope.along, distance) / 2 + outM;
+    return edges
+      .filter(([, stretches]) => isOnStretch(stretches, distance))
+      .map(([edge]) => ({ k, edge, where, offset: lookup(EDGE_SIDE, edge, "slope edge") * out }));
+  });
+};
+
 /**
  * The piste markers of a slope, French style: a jalon in its colour at each edge of its width every pole step, the right one looking downhill with an orange top, only where the planner finds that edge on no other slope's belt, so a merged piste carries markers at its outer edges only; every plate step the pole carries a round plate in its colour with the run's name alone, since many runs are named by numbers.
  * @param {Pick<Slope, "coords" | "along" | "width" | "class" | "name">} slope - the slope
@@ -256,35 +277,47 @@ const isOnStretch = (stretches, distance) => stretches.some(([from, to]) => dist
  */
 export const polesOf = (slope, markers) => {
   const colour = rgbOf(lookup(COLOUR_HEX, slope.class, "run class"));
-  const count = Math.floor(itemAt(slope.along, -1) / POLES.stepM) + 1;
   const name = slope.name.toUpperCase();
-  return Array.from({ length: count }, (_unused, k) => k * POLES.stepM).flatMap((distance, k) => {
-    const where = pointAt(slope.coords, slope.along, distance);
-    const half = valueAt(slope.width, slope.along, distance) / 2;
-    const edges = /** @type {const} */ ([
-      ["left", -half, markers.left],
-      ["right", half, markers.right],
-    ]).filter((edge) => isOnStretch(edge[2], distance));
-    return edges.map(([edge, offset]) => ({
-      from: sideways(where, offset, 0),
-      to: sideways(where, offset, POLES.m),
-      plate: sideways(
-        {
-          at: sideways(where, offset, POLES.plateM),
-          heading: where.heading + QUARTER_TURN_DEG,
-        },
-        POLES.faceM,
-        0,
-      ),
-      colour,
-      runClass: slope.class,
-      edge,
-      hasPlate: k % POLES.plateEvery === 0,
-      name,
-      key: `${slope.class}|${name}`,
-    }));
-  });
+  return edgeSteps(slope, {
+    stepM: POLES.stepM,
+    outM: 0,
+    edges: [
+      ["left", markers.left],
+      ["right", markers.right],
+    ],
+  }).map(({ k, edge, where, offset }) => ({
+    from: sideways(where, offset, 0),
+    to: sideways(where, offset, POLES.m),
+    plate: sideways(
+      {
+        at: sideways(where, offset, POLES.plateM),
+        heading: where.heading + QUARTER_TURN_DEG,
+      },
+      POLES.faceM,
+      0,
+    ),
+    colour,
+    runClass: slope.class,
+    edge,
+    hasPlate: k % POLES.plateEvery === 0,
+    name,
+    key: `${slope.class}|${name}`,
+  }));
 };
+
+/**
+ * The snow cannons along a slope, placed by the very stepping its piste markers stand by (edgeSteps): one every cannon step on its left edge looking downhill, where its markers stand, just beyond the marker line, facing across the piste towards its line.
+ * @param {Pick<Slope, "coords" | "along" | "width">} slope - the slope
+ * @param {import("./protocol.mjs").SkiMarkers} markers - the stretches of its edges where its markers stand
+ * @returns {import("./landscape.mjs").Cannon[]} its cannons
+ */
+export const cannonSitesOf = (slope, markers) =>
+  edgeSteps(slope, { stepM: CANNON_LOOK.stepM, outM: CANNON_LOOK.outM, edges: [["left", markers.left]] }).map(
+    ({ where, offset }) => {
+      const [lon, lat] = sideways(where, offset, 0);
+      return { lon, lat, heading: where.heading + QUARTER_TURN_DEG };
+    },
+  );
 
 /**
  * A pole stood on the snow as drawn under its foot, its top and its plate as high above the snow as above the slope's line.
@@ -1229,6 +1262,20 @@ export const laneOf = (lift) => ({
 });
 
 /**
+ * A slope's belt as strips along its line, each segment's strip half the wider of its two ends' widths either side of it, so the strips hold the piste's whole width.
+ * @param {Pick<Slope, "coords" | "width">} slope - the slope
+ * @returns {import("./landscape.mjs").Lane[]} its belt's strips
+ */
+export const beltOf = (slope) =>
+  slope.coords.slice(0, -1).map(([lon0, lat0], k) => {
+    const [lon1, lat1] = itemAt(slope.coords, k + 1);
+    return {
+      line: [/** @type {const} */ ([lon0, lat0]), /** @type {const} */ ([lon1, lat1])],
+      half: Math.max(itemAt(slope.width, k), itemAt(slope.width, k + 1)) / 2,
+    };
+  });
+
+/**
  * One stage of a carrier's way up a lift's line, its speed changing uniformly in time from its start to its end: where it starts, m from the bottom station, when a carrier reaches it, s after it left the bottom, its length, m, how long it takes, s, and its speeds at its start and its end, m/s.
  * @typedef {{s0: number, t0: number, length: number, time: number, from: number, to: number}} Stage
  */
@@ -2062,8 +2109,11 @@ export const fallOn = (falling, { dt, glide, snow }) =>
     once: (now, step) => fallOnce(now, { dt: step, glide, snow }),
   });
 
-// CHOICE controls, after the free cameras of games: a flight moves at this speed while forward or backward is held, m/s, and turns at the standing skier's rate.
-export const FLY_M_S = 30;
+// The km/h of one m/s.
+export const KMH_PER_M_S = 3.6;
+// Owner design: a flight moves at this speed while forward or backward is held, km/h, and turns at the standing skier's rate.
+const FLY_KMH = 120;
+export const FLY_M_S = FLY_KMH / KMH_PER_M_S;
 
 /**
  * The speed straight up that carries a guest lifting off into a flight to rest a height above where it lifts off, against gravity and the upright air's drag, the fall mirrored: from dv/dt = -g - β v² / 2 the height is ln(1 + β v² / 2g) / β.

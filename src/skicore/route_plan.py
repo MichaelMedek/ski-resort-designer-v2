@@ -114,7 +114,7 @@ def _order(*, costs: _Costs, criterion: Criterion) -> tuple[NDArray[np.int64], .
         assert_never(criterion)
 
 
-def _matrix(*, graph: SkiGraph, on: Arr, weight: F64) -> tuple[csr_array[np.float64, tuple[int, int]], Arr]:
+def pair_matrix(*, graph: SkiGraph, on: Arr, weight: F64) -> tuple[csr_array[np.float64, tuple[int, int]], Arr]:
     """The edges in `on` with their weights, one entry per node pair at its least weight, and which edges those are.
 
     Args:
@@ -150,7 +150,7 @@ def _least(*, graph: SkiGraph, on: Arr, c: NDArray[np.int64], node: int) -> F64:
         msg = "a route cost exceeds the exact range of the search"
         raise ContractError(msg)
     elif not exceeds:
-        mat, _ = _matrix(graph=graph, on=on, weight=c.astype(np.float64) * n + 1.0)
+        mat, _ = pair_matrix(graph=graph, on=on, weight=c.astype(np.float64) * n + 1.0)
         return np.floor(np.asarray(dijkstra(mat, directed=True, indices=node)) / n)
     else:
         assert_never(exceeds)
@@ -173,7 +173,7 @@ def _tight(*, graph: SkiGraph, usable: Arr, order: tuple[NDArray[np.int64], ...]
 def _best(*, graph: SkiGraph, on: Arr, order: tuple[NDArray[np.int64], ...], start: int, end: int) -> Path | None:
     """The lexicographically least route along the given edges, the fewest edges last; None where none leads there."""
     tight = _tight(graph=graph, usable=on, order=order, start=start)
-    mat, stored = _matrix(graph=graph, on=tight, weight=np.ones(on.size))
+    mat, stored = pair_matrix(graph=graph, on=tight, weight=np.ones(on.size))
     dist, pred = dijkstra(mat, directed=True, indices=start, return_predecessors=True)
     reached = bool(np.isfinite(dist[end]))
     if not reached:

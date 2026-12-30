@@ -564,6 +564,9 @@ assert set(NAME_TYPE_NOUNS) == {Kind.LIFT, Kind.SLOPE}
 
 # Owner rule: a junction's sign lists at most this many lifts on each of its two sides.
 SIGN_LIFTS: Final = 5
+# ENG, owner design: a sign stands at a fork whose usefulness, its commitment times its length, each running from 0 to
+# 1, reaches this share, the middle of both.
+SIGN_KEEP: Final = 0.5
 # CHOICE architecture, rendering: a slope's edges, where its piste markers stand, are judged against every other
 # slope's belt this often, m, and this many places at a time; no planning step reads them.
 MARKER_STEP_M: Final = 1.0

@@ -1,9 +1,9 @@
 # Copyright (c) 2026 Michael Medek
-"""The guest's view of the resort graph: per node the ways a skier leaves it, and a sign wherever slopes split.
+"""The guest's view of the resort graph: per node the ways a skier leaves it, and a sign at every fork that matters.
 
 A way is a run sub-edge, a lift ride up or a two-way lift's ride down. A sign stands in the fork where the slopes
-leaving a node part into a left and a right side, each listing the nearest lifts its slopes reach on skis and on foot.
-Ropes, carriers, speeds, dwell and the glide constants come along.
+leaving a node part into a left and a right side, each listing the nearest lifts its slopes reach on skis and on foot,
+wherever that choice matters (*signposts*). Ropes, carriers, speeds, dwell and the glide constants come along.
 """
 
 import itertools
@@ -15,7 +15,6 @@ from typing import assert_never
 
 import numpy as np
 from numpy.typing import NDArray
-from scipy.sparse import csr_array
 from scipy.sparse.csgraph import dijkstra
 
 from skicore.capacity import carrier_headway
@@ -59,6 +58,7 @@ from skicore.grading import (
     StoodLifts,
     flush_line,
     graded_design,
+    new_graded_memo,
     node_levels,
     outward,
     runs_of,
@@ -75,8 +75,9 @@ from skicore.model import Model, Slope
 from skicore.polyline import cumulative_length, points_at, points_to_polyline
 from skicore.progress import Progress
 from skicore.pylons import PylonSolution
-from skicore.route_plan import walk_leg
-from skicore.rules import Rules
+from skicore.route_plan import pair_matrix, walk_leg
+from skicore.rules import HubRules, Rules
+from skicore.signposts import GROUND, RIDES, Choice, arrival_heading, ground_of, matters
 from skicore.state import ll
 from skicore.stations import station_end, station_plan
 from skicore.terrain import DemWindow, elevation
@@ -85,9 +86,6 @@ from skicore.width import HALVES
 # The edges a guest takes: skied, ridden up and ridden down a lift that runs both ways; where a walk joins a station the
 # guest skis or poles there itself.
 _GUEST = frozenset({EdgeKind.SLOPE, EdgeKind.LIFT, EdgeKind.LIFT_DOWN})
-_RIDES = frozenset({EdgeKind.LIFT, EdgeKind.LIFT_DOWN})
-# The edges that lead on to the next lift without riding one.
-_ON_FOOT_OR_SKIS = frozenset({EdgeKind.SLOPE, EdgeKind.WALK})
 
 
 def edge_line(*, model: Model, derived: Derived, edge: int) -> list[list[float]]:
@@ -459,7 +457,7 @@ def ski_signs(
     rules: Rules,
     progress: Progress,
 ) -> dict[str, object]:
-    """Per graph node that a guest leaves, its position and its ways, and a sign at every node where slopes split.
+    """Per graph node that a guest leaves, its position and its ways, and a sign at every fork whose choice matters.
 
     The signs report their progress fork by fork and then one step per further part, so the loading bar moves.
 
@@ -503,12 +501,6 @@ def ski_signs(
         level of the platform it stands on and facing along the run away from the tunnel, along that platform.
     """
     g = derived.graph
-    # The signs read the boardings the design allows: every lift's bottom and the top of a lift that also rides down.
-    ride = g.of_kind(kinds=_RIDES)
-    ground = g.of_kind(kinds=_ON_FOOT_OR_SKIS)
-    boards = np.flatnonzero(ride)
-    names = [g.edge_entity[x] for x in boards]
-    reach = _Reach(ground=ground, stations=g.edge_u[boards], lifts=names, titles=[derived.lifts[x].name for x in names])
     leaving = _leaving(model=model, derived=derived)
     at = ll(a=np.column_stack((g.lonlat, g.z)))
     window, masks = land
@@ -527,7 +519,7 @@ def ski_signs(
     steps = _Steps(progress=progress, total=len(forks) + len(later), done=0)
     signs: dict[str, object] = {
         "nodes": {name: {"at": at[g.index(node_id=name)], **out.json()} for name, out in leaving.items()},
-        "signs": _signs(model=model, derived=derived, reach=reach, forks=forks, steps=steps),
+        "signs": _signs(model=model, derived=derived, hubs=rules.hubs, forks=forks, steps=steps),
         "glide": _glide(rules=rules),
         "board_m": rules.hubs.merge_m,
     }
@@ -601,8 +593,8 @@ def _earthwork(*, model: Model, derived: Derived, window: DemWindow, rules: Rule
                 widths={sid: info.width for sid, info in derived.slopes.items()},
                 tunnels={sid: info.tunnels for sid, info in derived.slopes.items()},
             ),
-            window=window,
-            rules=rules,
+            on=(window, rules),
+            memo=new_graded_memo(),
         )
         return _pieces(graded=graded, derived=derived, on=(window, rules.calibration.learn_gradient_m))
     else:
@@ -756,6 +748,22 @@ class _Reach:
     stations: NDArray[np.int64]
     lifts: list[str]
     titles: list[str]
+
+
+def _reach_of(*, derived: Derived) -> _Reach:
+    """What the signs read of the network: the boardings the design allows and the edges skied or walked.
+
+    A lift's boardings are its bottom and, for a lift that also rides down, its top.
+    """
+    g = derived.graph
+    boards = np.flatnonzero(g.of_kind(kinds=RIDES))
+    names = [g.edge_entity[x] for x in boards]
+    return _Reach(
+        ground=g.of_kind(kinds=GROUND),
+        stations=g.edge_u[boards],
+        lifts=names,
+        titles=[derived.lifts[x].name for x in names],
+    )
 
 
 @dataclass(frozen=True)
@@ -981,28 +989,13 @@ def _off_belts(*, points: F64, belts: _Belts) -> NDArray[np.bool_]:
 
 @dataclass(frozen=True)
 class _Sign:
-    """A junction's sign: its fork, its left and right side and how many slopes leave the junction."""
+    """A junction's sign: its fork, its sides, the slope edges its top boards name and how many slopes leave it."""
 
     fork: _Fork
     left: dict[str, list[str]]
     right: dict[str, list[str]]
+    ways: tuple[int, int]
     runs: int
-
-
-def _ground_lengths(*, graph: SkiGraph, keep: NDArray[np.bool_]) -> csr_array[np.float64, tuple[int, int]]:
-    """The kept edges weighted by length, the shortest edge per node pair.
-
-    Args:
-        graph: The ski graph.
-        keep: Which edges to keep.
-    """
-    u, v, w = graph.edge_u[keep], graph.edge_v[keep], graph.edge_length[keep]
-    order = np.lexsort((w, v, u))
-    pair = np.column_stack((u[order], v[order]))
-    first = np.ones(order.size, dtype=np.bool_)
-    first[1:] = np.any(pair[1:] != pair[:-1], axis=1)
-    pick = order[first]
-    return csr_array((w[pick], (u[pick], v[pick])), shape=(graph.n_nodes, graph.n_nodes))
 
 
 def _forks(*, graph: SkiGraph) -> dict[int, list[int]]:
@@ -1014,20 +1007,21 @@ def _forks(*, graph: SkiGraph) -> dict[int, list[int]]:
 
 
 def _signs(
-    *, model: Model, derived: Derived, reach: _Reach, forks: dict[int, list[int]], steps: _Steps
+    *, model: Model, derived: Derived, hubs: HubRules, forks: dict[int, list[int]], steps: _Steps
 ) -> dict[str, object]:
     """Every junction's sign, one per fork: where slopes leave a node towards different nodes, in the fork they part.
 
-    Every fork has one. Junctions mapped close together part at the same fork, which keeps the sign of the junction
-    with more slopes; no sign stands on any slope's belt or in a station's plan, so a fork whose branches never part
-    off every belt has its sign at the nearest such place beside the pistes.
+    Owner rule (Ischgl): a sign stands at every fork whose choice matters and at no other (*signposts*). Junctions
+    mapped close together part at the same fork, which keeps the sign of the junction with more slopes; no sign stands
+    on any slope's belt or in a station's plan, so a fork whose branches never part off every belt has its sign at the
+    nearest such place beside the pistes. Each faces the skiers who arrive at its fork.
 
     Args:
         model: The design.
         derived: Its derivation.
-        reach: The edges skied or walked and the boarding stations.
+        hubs: The learned merge, link and walk distances a fork's choice is judged by.
         forks: The slope edges leaving every fork, by node index.
-        steps: Counts one step per fork whose sign stands.
+        steps: Counts one step per fork judged.
 
     Returns:
         {node id: {"at": [lon, lat, z], "heading": degrees, "left": side, "right": side}}, each side {"lifts": [lift
@@ -1038,14 +1032,18 @@ def _signs(
     stations = _station_plans(derived=derived, frame=frame)
     belts = _belts(model=model, derived=derived, frame=frame)
     runs = _runs(graph=g)
+    reach = _reach_of(derived=derived)
+    ground = ground_of(derived=derived, frame=frame)
     signs: dict[str, _Sign] = {}
     for u, edges in forks.items():
-        signs[g.node_ids[u]] = _sign(
+        sign = _sign(
             branches=[_branch(model=model, derived=derived, edge=e, on=(runs, frame)) for e in edges],
             graph=g,
             reach=reach,
             clear=_Clear(belts=belts, stations=stations),
         )
+        choice = Choice(junction=u, ways=sign.ways, lifts=(sign.left["lifts"], sign.right["lifts"]))
+        signs |= {name: sign for name in [g.node_ids[u]] if matters(choice=choice, ground=ground, hubs=hubs)}
         steps.advance()
     return {
         node: {
@@ -1053,7 +1051,16 @@ def _signs(
                 *np.round(frame.lonlat_of(xy=sign.fork.at[None, :2])[0], ROPE_LONLAT_DECIMALS).tolist(),
                 round(sign.fork.at.item(2), ROPE_Z_DECIMALS),
             ],
-            "heading": round(sign.fork.heading, ROPE_Z_DECIMALS),
+            "heading": round(
+                arrival_heading(
+                    model=model,
+                    derived=derived,
+                    junction=g.index(node_id=node),
+                    frame=frame,
+                    fallback=sign.fork.heading,
+                ),
+                ROPE_Z_DECIMALS,
+            ),
             "left": sign.left,
             "right": sign.right,
         }
@@ -1217,6 +1224,7 @@ def _sign(*, branches: list[_Branch], graph: SkiGraph, reach: _Reach, clear: _Cl
         fork=_fork(a=left[-1], b=right[0], off=clear),
         left=_side(branches=left, onto=left[-1], graph=graph, reach=reach),
         right=_side(branches=right, onto=right[0], graph=graph, reach=reach),
+        ways=(left[-1].edge, right[0].edge),
         runs=len(branches),
     )
 
@@ -1425,7 +1433,7 @@ def _side(*, branches: list[_Branch], onto: _Branch, graph: SkiGraph, reach: _Re
     """
     junction = graph.edge_u.item(onto.edge)
     away = reach.ground & (graph.edge_u != junction) & (graph.edge_v != junction)
-    ways = _ground_lengths(graph=graph, keep=away)
+    ways = pair_matrix(graph=graph, on=away, weight=graph.edge_length)[0]
     dist = np.asarray(dijkstra(ways, directed=True, indices=graph.edge_v.item(onto.edge)), dtype=np.float64)
     dist = dist[reach.stations]
     order = np.lexsort((np.asarray(reach.titles, dtype=np.str_), dist))

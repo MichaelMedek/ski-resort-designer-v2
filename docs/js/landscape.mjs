@@ -1,5 +1,5 @@
 /*
-The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake, and on the open ground beside them the snow cannons at the slopes' corners, then the bushes and then the rocks.
+The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake, the snow cannons along the slopes' left edges, and on the open ground beside them the bushes and then the rocks.
 The planner's lakes: their basins sunk into the scene's drawn terrain and the flat sheets of their water.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
@@ -75,11 +75,11 @@ const RGBA = 4;
  * @typedef {{count: number, at: Float64Array, matrix: Float32Array}} Placed
  */
 /**
- * What the ski scene stands on the landscape near the guest: the trees on the forest, and the snow cannons, rocks and bushes on the open ground beside it.
- * @typedef {{trees: Placed, cannons: Placed, rocks: Placed, bushes: Placed}} Scatter
+ * What the terrain worker stands on the landscape near the guest: the trees on the forest, and the rocks and bushes on the open ground beside it.
+ * @typedef {{trees: Placed, rocks: Placed, bushes: Placed}} Scatter
  */
 /**
- * A snow cannon the scene stands beside a slope's corner: its foot, lon and lat, and the bearing it faces, degrees clockwise from north.
+ * A snow cannon the scene stands beside a slope's left edge: its foot, lon and lat, and the bearing it faces, degrees clockwise from north.
  * @typedef {{lon: number, lat: number, heading: number}} Cannon
  */
 
@@ -498,8 +498,8 @@ const BIN_STRIDE = 1_000_000;
  * @property {number} half - its half width, m
  */
 /**
- * How the ski scene lays its landscape out: every lift's lane, where no tree stands, what else stands where a snow cannon would, and the planner's merge distance, m, which the cannons keep from every signpost and the rocks and bushes from what was placed before them.
- * @typedef {{lanes: ReadonlyArray<Lane>, taken: Taken, merge: number}} Layout
+ * How the ski scene lays its landscape out: every lift's lane, where no tree stands, the snow cannons that stand, and the planner's merge distance, m, which the rocks and bushes keep from what was placed before them.
+ * @typedef {{lanes: ReadonlyArray<Lane>, cannons: ReadonlyArray<Cannon>, merge: number}} Layout
  */
 
 /**
@@ -820,22 +820,35 @@ const nearTo = (things, [lon, lat]) => things.filter((thing) => metresApart(thin
  */
 const standing = (things, ground) => grounded(nearTo(things, ground.at), ground);
 
+// Owner design: a snow cannon stands every this many metres along each slope's left edge looking downhill, by the very stepping its piste markers stand by. CHOICE drawing: its foot stands this far beyond the marker line on that edge, m, so the cannon never stands on the piste or on a marker; nothing else stands within this reach of its foot, m, judged at its foot and this many places round it, and no signpost within the merge distance.
+export const CANNON_LOOK = Object.freeze({
+  stepM: 300,
+  outM: 2.5,
+  reachM: 3,
+  ring: 12,
+});
+
 /**
- * The ski scene's trees near a point: on every pixel the mapped forest mask marks, never on water, a few conifers at repeatable places, each standing on the drawn terrain, beyond every clearing and within the trees' distance of the point.
+ * The ski scene's trees near a point: on every pixel the mapped forest mask marks, never on water, a few conifers at repeatable places, each standing on the drawn terrain, beyond every clearing, with no crown over a snow cannon's footprint, and within the trees' distance of the point.
  * @param {object} args - where and on what the trees stand
  * @param {readonly LandscapeCell[]} args.cells - the loaded cells
  * @param {readonly [number, number]} args.at - the point, lon and lat
  * @param {(lon: number, lat: number) => number} args.heightAt - the drawn terrain's height, NaN beyond the loaded terrain
  * @param {Clearings} args.clearings - where no tree stands
+ * @param {readonly Cannon[]} args.cannons - the cannons that stand, which every tree gives way round
  * @returns {Placed} the trees
  */
-export const forestTrees = ({ cells, at, heightAt, clearings }) => {
+export const forestTrees = ({ cells, at, heightAt, clearings, cannons }) => {
   const box = reachBox(at, TREE_LOOK.nearM);
   const trees = standing(
     cells
       .filter((cell) => overlaps(cell.box, box))
       .flatMap((cell) => dryPixels(cell, box, 1).flatMap(({ column, row }) => pixelTrees(cell, column, row))),
     { at, heightAt, clearings },
+  ).filter((tree) =>
+    cannons.every(
+      (cannon) => metresApart(tree, cannon) > CANNON_LOOK.reachM + (tree.height * TREE_LOOK.crownShare) / 2,
+    ),
   );
   return placedOf(
     trees.map(({ lon: treeLon, lat: treeLat, height, turn, ground }) => ({
@@ -848,94 +861,10 @@ export const forestTrees = ({ cells, at, heightAt, clearings }) => {
 
 // --- the snow cannons ---------------------------------------------------------------------------------------------
 
-// CHOICE drawing: a snow cannon stands at a corner of a slope's drawn belt, a vertex row where its line turns by more than this, degrees, this far beyond the drawn toe of the bank on the outer side of the turn, m, facing back across the piste; nothing else stands within this reach of its foot, m, judged at its foot and this many places round it, no signpost within the merge distance and no forest within that reach and the widest crown's half width beyond; owner design: no two cannons stand closer than this, m.
-export const CANNON_LOOK = Object.freeze({
-  turnDeg: 30,
-  offM: 4,
-  reachM: 3,
-  ring: 12,
-  apartM: 200,
-});
-// The half width of the widest crown, m, by which a cannon keeps off the forest beyond its reach, as trees stand anywhere inside their pixels.
-const CROWN_HALF_M = (TREE_LOOK.highM * TREE_LOOK.crownShare) / 2;
-// A drawn row holds a belt's left toe, left edge, right edge and right toe, looking along its line; the outer side of a right turn is its left edge and toe, of a left turn its right ones.
-const ROW = Object.freeze({
-  leftToe: 0,
-  leftEdge: 1,
-  rightEdge: 2,
-  rightToe: 3,
-});
-const OUTER_SIDES = Object.freeze([
-  Object.freeze([ROW.leftEdge, ROW.leftToe]),
-  Object.freeze([ROW.rightEdge, ROW.rightToe]),
-]);
-
 /**
- * What else stands where a snow cannon would: every station's protected box, its corners round it, and the foot of every signpost and every piste marker, lon and lat.
- * @typedef {{boxes: ReadonlyArray<Polygon>, signs: ReadonlyArray<readonly [number, number]>, poles: ReadonlyArray<readonly [number, number]>}} Taken
+ * What else stands where a snow cannon would: every station's protected box, its corners round it, and the foot of every signpost, lon and lat.
+ * @typedef {{boxes: ReadonlyArray<Polygon>, signs: ReadonlyArray<readonly [number, number]>}} Taken
  */
-/**
- * A corner of a slope where a snow cannon may stand: the cannon's foot and the bearing it faces, and how far the line turns there, degrees.
- * @typedef {Cannon & {turn: number}} Corner
- */
-
-/**
- * The corners of one drawn slope belt where a cannon may stand: at every vertex row inside it where the line turns by more than the corner turn, the offset beyond the toe of the outer side's bank, square to the line there, facing back across the piste.
- * @param {readonly (readonly import("./drape.mjs").GradePoint[])[]} rows - the belt's drawn rows, its end banks first and last
- * @returns {Corner[]} the corners, along the line
- */
-const cornersOf = (rows) => {
-  const body = rows.slice(1, -1);
-  const origin = itemAt(itemAt(body, 0), ROW.leftEdge);
-  const [lon0, lat0] = [numberAt(origin, 0), numberAt(origin, 1)];
-  const metresPerLon = metresPerLonAt(lat0);
-  /**
-   * A point of the belt in metres east and north of its first vertex row's left edge.
-   * @param {import("./drape.mjs").GradePoint} point - the point
-   * @returns {[number, number]} metres east and north
-   */
-  const metres = (point) => metresBetween(origin, point);
-  const centres = body.map((row) => {
-    const [left, right] = [metres(itemAt(row, ROW.leftEdge)), metres(itemAt(row, ROW.rightEdge))];
-    return /** @type {[number, number]} */ ([(left[0] + right[0]) / 2, (left[1] + right[1]) / 2]);
-  });
-  return body.slice(1, -1).flatMap((row, k) => {
-    const [before, here, after] = [itemAt(centres, k), itemAt(centres, k + 1), itemAt(centres, k + 2)];
-    const [into, out] = [
-      [here[0] - before[0], here[1] - before[1]],
-      [after[0] - here[0], after[1] - here[1]],
-    ];
-    // The turn into the next segment, anticlockwise positive.
-    const turn =
-      Math.atan2(
-        numberAt(into, 0) * numberAt(out, 1) - numberAt(into, 1) * numberAt(out, 0),
-        numberAt(into, 0) * numberAt(out, 0) + numberAt(into, 1) * numberAt(out, 1),
-      ) / RAD_PER_DEG;
-    const isCorner = Math.abs(turn) > CANNON_LOOK.turnDeg && Math.hypot(...into) > 0 && Math.hypot(...out) > 0;
-    const outerSide = itemAt(OUTER_SIDES, Number(turn > 0));
-    return [
-      {
-        edge: metres(itemAt(row, itemAt(outerSide, 0))),
-        toe: metres(itemAt(row, itemAt(outerSide, 1))),
-      },
-    ]
-      .filter(() => isCorner)
-      .map((outer) => {
-        const reach = Math.hypot(outer.edge[0] - here[0], outer.edge[1] - here[1]);
-        const away = [(outer.edge[0] - here[0]) / reach, (outer.edge[1] - here[1]) / reach];
-        const [east, north] = [
-          outer.toe[0] + CANNON_LOOK.offM * numberAt(away, 0),
-          outer.toe[1] + CANNON_LOOK.offM * numberAt(away, 1),
-        ];
-        return {
-          lon: lon0 + east / metresPerLon,
-          lat: lat0 + north / METRES_PER_DEGREE,
-          heading: Math.atan2(-numberAt(away, 0), -numberAt(away, 1)) / RAD_PER_DEG,
-          turn: Math.abs(turn),
-        };
-      });
-  });
-};
 
 /**
  * The places of a cannon's footprint: its foot and the places round it at a reach.
@@ -955,106 +884,47 @@ const footprintOf = ({ lon, lat }, reach) => [
 ];
 
 /**
- * Whether the mapped forest marks a pixel within a reach of a place: any pixel the box of the reach round it touches.
- * @param {readonly LandscapeCell[]} cells - the loaded cells
- * @param {{lon: number, lat: number}} place - the place
- * @param {number} reach - the reach, m
- * @returns {boolean} true where a forest pixel lies so near
- */
-const isNearForest = (cells, { lon, lat }, reach) => {
-  const box = reachBox([lon, lat], reach);
-  const [west, east] = [box.west, box.east].map((value) => Math.floor(value * ARCSEC_PER_DEGREE));
-  const [south, north] = [box.south, box.north].map((value) => Math.floor(value * ARCSEC_PER_DEGREE));
-  const pixels = [];
-  for (let column = Number(west); column <= Number(east); column += 1) {
-    for (let row = Number(south); row <= Number(north); row += 1) {
-      pixels.push(maskPixel(cells, "forest", column, row));
-    }
-  }
-  return pixels.includes(1);
-};
-
-/**
- * The corners kept apart: in their order, each at least the cannon spacing from every corner kept before it.
- * @param {readonly Corner[]} corners - the corners, in order
- * @returns {Corner[]} the corners kept
- */
-const keptApart = (corners) => {
-  /** @type {Corner[]} */
-  const kept = [];
-  for (const corner of corners) {
-    const isApart = kept.every((other) => metresApart(corner, other) >= CANNON_LOOK.apartM);
-    if (isApart) {
-      kept.push(corner);
-    } else if (!isApart) {
-      // A cannon stands too near already.
-    } else {
-      throw unreachable(isApart);
-    }
-  }
-  return kept;
-};
-
-/**
- * The ski scene's snow cannons, placed before its bushes and rocks: at the corners of the slopes' drawn belts (cornersOf), the sharpest first, each only where its footprint meets no clearing, so no piece of earthwork, lift lane or lake, and no station's protected box, where no piste marker stands within its reach, no signpost within the merge distance and no forest within its reach and the widest crown, and at least the cannon spacing from every cannon before it; a corner where anything stands holds none, and no cannon moves to make room.
- * @param {object} args - the scene's earthwork and landscape and what else stands there
- * @param {readonly import("./drape.mjs").Grading[]} args.pieces - the earthwork as drawn
- * @param {readonly LandscapeCell[]} args.cells - the loaded cells
- * @param {Clearings} args.clearings - where nothing stands
- * @param {Taken} args.taken - the stations' protected boxes and the signposts' and piste markers' feet
+ * The ski scene's snow cannons, placed before its bushes and rocks: of the places along the slopes' left edges where the markers' stepping stands them (cannonSitesOf), those whose footprint meets no lift lane, lake or station's protected box and with no signpost within the merge distance; a place where anything stands holds none, and no cannon moves to make room.
+ * @param {object} args - where the cannons would stand and what else stands there
+ * @param {readonly Cannon[]} args.sites - the places along the slopes' left edges
+ * @param {ReadonlyArray<Lane>} args.lanes - every lift's lane
+ * @param {readonly import("./protocol.mjs").SkiLake[]} args.lakes - the lakes
+ * @param {Taken} args.taken - the stations' protected boxes and the signposts' feet
  * @param {number} args.merge - the planner's merge distance, m
  * @returns {Cannon[]} the cannons
  */
-export const cannonsOf = ({ pieces, cells, clearings, taken, merge }) => {
-  /** @type {Clearings} */
-  const boxes = new Map();
+export const cannonsOf = ({ sites, lanes, lakes, taken, merge }) => {
+  const clearings = clearingsOf([], lanes, lakes);
   for (const box of taken.boxes) {
-    fileUnder(boxes, box, box);
+    fileUnder(clearings, box, box);
   }
   const signs = placesNear(
     taken.signs.map(([lon, lat]) => ({ lon, lat })),
     merge,
   );
-  const poles = placesNear(
-    taken.poles.map(([lon, lat]) => ({ lon, lat })),
-    CANNON_LOOK.reachM,
+  return sites.filter(
+    (site) =>
+      footprintOf(site, CANNON_LOOK.reachM).every(([lon, lat]) => !isCleared(clearings, lon, lat)) &&
+      signs(site).length === 0,
   );
-  return keptApart(
-    pieces
-      .filter((piece) => piece.kind === "slope")
-      .flatMap((piece) => cornersOf(piece.rows))
-      .toSorted((first, second) => second.turn - first.turn)
-      .filter(
-        (corner) =>
-          footprintOf(corner, CANNON_LOOK.reachM).every(
-            ([lon, lat]) => !isCleared(clearings, lon, lat) && !isCleared(boxes, lon, lat),
-          ) &&
-          signs(corner).length === 0 &&
-          poles(corner).length === 0 &&
-          !isNearForest(cells, corner, CANNON_LOOK.reachM + CROWN_HALF_M),
-      ),
-  ).map(({ lon, lat, heading }) => ({ lon, lat, heading }));
 };
 
 /**
- * The ski scene's snow cannons near a point: each standing on the drawn terrain within the trees' distance of the point, facing its bearing.
- * @param {readonly Cannon[]} cannons - the cannons
- * @param {Ground} ground - the point, the drawn terrain's height, NaN beyond the loaded terrain, and where nothing stands
- * @returns {Placed} the cannons
+ * The places along one slope's left edge whose cannon stands on no other slope's belt: every place of its footprint lies off every belt but its own slope's, so no cannon stands on a piste that runs close beside that edge without meeting it.
+ * @param {readonly Cannon[]} sites - the places along the slope's left edge
+ * @param {{own: Clearings, belts: Clearings}} on - the slope's own belt and every slope's belt
+ * @returns {Cannon[]} the places off the other slopes' belts
  */
-export const cannonsNear = (cannons, ground) =>
-  placedOf(
-    standing(cannons, ground).map(({ lon, lat, heading, ground: height }) => ({
-      at: [lon, lat, height],
-      scale: [1, 1, 1],
-      // A yaw turns anticlockwise, a bearing clockwise from north, which the mesh faces unturned.
-      yaw: -heading,
-    })),
+export const offOtherBelts = (sites, { own, belts }) =>
+  sites.filter((site) =>
+    footprintOf(site, CANNON_LOOK.reachM).every(
+      ([lon, lat]) => !isCleared(belts, lon, lat) || isCleared(own, lon, lat),
+    ),
   );
 
 // --- the rocks and bushes -----------------------------------------------------------------------------------------
 
-// CHOICE drawing: on the open ground beside the forest, never on water, a rock and a bush each stand on a share of the mask's pixels that follows the grade of the fall line there, judged this far either way, m: a bush's share falls linearly from its level ground share to none at its gone grade, and a rock's rises linearly from its level ground share to its steep share at its steep grade and holds beyond, so bushes stand the more the flatter and rocks the more the steeper; bushes stand only below this height, m. Each stands at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a third to a whole tree's height high, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
+// CHOICE drawing: on the open ground beside the forest, never on water, a rock and a bush each stand on a share of the mask's pixels that follows the grade of the fall line there, judged this far either way, m: a bush's share falls linearly from its level ground share to none at its gone grade, and a rock's rises linearly from its level ground share to its steep share at its steep grade and holds beyond, so bushes stand the more the flatter and rocks the more the steeper; bushes stand only below this height, m. Each stands at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a bush's to a full tree's height high, spread uniformly from the lowest bush to the tallest tree, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
 export const OPEN_LOOK = Object.freeze({
   gradeStepM: 10,
   bushFlat: 0.12,
@@ -1063,7 +933,6 @@ export const OPEN_LOOK = Object.freeze({
   rockSteep: 0.16,
   rockSteepGrade: 1.2,
   bushBelowM: 2300,
-  rockLow: 0.33,
   bushHeight: 0.25,
   sinkShare: 0.2,
 });
@@ -1079,6 +948,8 @@ const OPEN_SHARES = Object.freeze({
 });
 const OPEN_DRAW = TREE_LOOK.perPixel * SHARES_PER_TREE;
 const BUSH_DRAW = OPEN_DRAW + Object.keys(OPEN_SHARES).length;
+// The height of the lowest rock, m: the lowest bush, a quarter of the lowest tree.
+const ROCK_LOW_M = TREE_LOOK.lowM * OPEN_LOOK.bushHeight;
 // Whether a rock stands depends on the bushes within the merge distance of it, and whether those stand on the bushes within the merge distance of them.
 const ORDER_REACH = 2;
 
@@ -1134,7 +1005,7 @@ const pixelOpenThings = (cell, column, row) =>
       const share = (/** @type {number} */ k) => shareOf(column, row, draw + k);
       const tree = TREE_LOOK.lowM + share(OPEN_SHARES.tree) * (TREE_LOOK.highM - TREE_LOOK.lowM);
       const sizes = {
-        rock: tree * (OPEN_LOOK.rockLow + share(OPEN_SHARES.size) * (1 - OPEN_LOOK.rockLow)),
+        rock: ROCK_LOW_M + share(OPEN_SHARES.size) * (TREE_LOOK.highM - ROCK_LOW_M),
         bush: tree * OPEN_LOOK.bushHeight,
       };
       return {

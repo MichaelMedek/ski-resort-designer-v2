@@ -160,6 +160,7 @@ interface HarnessApp {
   drawing: number;
   building: readonly unknown[];
   selectedId: string | null;
+  proposal: number;
   selectedNodes: Set<string>;
   mode: string | null;
   state: PlannerState;
@@ -198,6 +199,8 @@ interface HarnessGlobals {
   harnessLongTasks: LongTask[];
   harnessDialogs: LongTask[];
   harnessProgress: { loading: ProgressValue[]; work: ProgressValue[] };
-  // Installed only by a test that holds the planner's naming back: sends the held naming requests on.
-  harnessReleaseNaming: () => void;
+  // Installed only by a test that holds planner requests back (holdablePlanner): holds every request of one method, or
+  // every request for null, until the release sends the held ones on in their order.
+  harnessHold: (only: string | null) => void;
+  harnessRelease: () => void;
 }

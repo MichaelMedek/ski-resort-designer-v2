@@ -1,4 +1,4 @@
-// Building never waits: lifts placed, types changed and proposals accepted as fast as they are clicked each stand in at once, and the planner builds them one after another in the background (needs the cached DEM file).
+// Building never waits: lifts placed, types changed and proposals accepted as fast as they are clicked each stand in at once, and the planner builds them one after another in the background (needs the cached DEM file). Each test holds the planner's requests in the page until its clicks are done, so the builds stand queued together whatever the planner's speed.
 import { FIXTURE_HF, HAS_DEM } from "./routes.mjs";
 import {
   GRUENTEN,
@@ -9,9 +9,12 @@ import {
   doneCount,
   enterMode,
   expectHealthy,
+  holdPlanner,
+  holdablePlanner,
   lasso,
   openApp,
   project,
+  releaseHeld,
   searchAndLoad,
   waitSettled,
 } from "./helpers.mjs";
@@ -79,6 +82,7 @@ const liftsAfter = async (page, before) => (await appState(page)).lifts.filter((
 test("two lifts placed back to back are both built with their pylons, the second placed while the first is still being built", async ({
   page,
 }) => {
+  await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const { top, bottom } = await runEnds(page);
@@ -86,10 +90,12 @@ test("two lifts placed back to back are both built with their pylons, the second
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.gondola }).click());
   await watchBuilding(page);
   const done = await doneCount(page);
+  await holdPlanner(page);
   // Four clicks without any wait: no click is lost and none waits for the lift before it.
   for (const point of [top, bottom, top, bottom]) {
     await clickAt(page, point);
   }
+  await releaseHeld(page, done + 3);
   await waitSettled(page, done + 3, ACTION_MS);
   await expect(page.locator(".refusal")).toHaveCount(0);
   const added = await liftsAfter(page, before);
@@ -104,6 +110,7 @@ test("two lifts placed back to back are both built with their pylons, the second
 test("a lift's type change stands in at once, and a lift placed right after it is built too, both with their pylons", async ({
   page,
 }) => {
+  await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const { top, bottom } = await runEnds(page);
@@ -117,12 +124,14 @@ test("a lift's type change stands in at once, and a lift placed right after it i
   await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
   await watchBuilding(page);
   const done = await doneCount(page);
+  await holdPlanner(page);
   // The type change, closing the lift's panel, the gondola tool and a new lift's two stations, without any wait.
   await page.getByRole("button", { name: LIFT_NAME.chairlift }).click();
   await page.getByRole("button", { name: "✖️ Close" }).click();
   await page.getByRole("button", { name: LIFT_NAME.gondola }).click();
   await clickAt(page, top);
   await clickAt(page, bottom);
+  await releaseHeld(page, done + 4);
   await waitSettled(page, done + 4, ACTION_MS);
   await expect(page.locator(".refusal")).toHaveCount(0);
   const state = await appState(page);
@@ -143,6 +152,7 @@ test("a lift's type change stands in at once, and a lift placed right after it i
 test("three Extend proposals accepted as fast as clicks go are all accepted, each while the one before is still being built", async ({
   page,
 }) => {
+  await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   // The open terrain around the Zugspitze offers extensions.
   await searchAndLoad(page, ZUGSPITZE);
@@ -151,15 +161,17 @@ test("three Extend proposals accepted as fast as clicks go are all accepted, eac
   const proposed = await appState(page);
   await watchBuilding(page);
   const done = await doneCount(page);
+  await holdPlanner(page);
   for (let accepted = 0; accepted < 3; accepted += 1) {
     await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
   }
+  await releaseHeld(page, done + 2);
   await waitSettled(page, done + 2, ACTION_MS);
   await expect(page.locator(".refusal")).toHaveCount(0);
   const after = await appState(page);
   // Each accept is one undo step, so three steps prove three accepts.
   expect(after.undo_depth).toBe(proposed.undo_depth + 3);
   expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
-  expect(await mostBuilding(page)).toBeGreaterThanOrEqual(2);
+  expect(await mostBuilding(page)).toBe(3);
   await expectHealthy(page, errors);
 });

@@ -12,7 +12,7 @@ import re
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, assert_never, cast
+from typing import TYPE_CHECKING, NoReturn, assert_never, cast
 
 import numpy as np
 import pytest
@@ -71,13 +71,14 @@ from skicore.constants import (
     STEEP_LONG_M,
     TRAM_DWELL_S,
     WIDTH_BAND,
+    WINDOW_MARGIN_DEG,
 )
 from skicore.derive import skied_as_mapped
 from skicore.errors import ContractError
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.graph import EdgeKind, build_graph
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
-from skicore.kinds import RUN_CLASS_ORDER, SHUTTLES, LiftType, RefusalReason, RunClass
+from skicore.kinds import RUN_CLASS_ORDER, SHUTTLES, LiftOrigin, LiftType, RefusalReason, RunClass
 from skicore.lifts import measure_lines
 from skicore.loading import landed_on_lines
 from skicore.model import Slope, frozen_map
@@ -1927,6 +1928,53 @@ def test_a_real_run_that_climbs_is_built_when_sketched_along_its_own_line(
     (run,) = [f for f in features if f["properties"]["id"] == run_id]
     out = call(session=session, method="route_slope", args={"sketch": run["geometry"]["coordinates"]}, buf=None)
     assert "state" in out, out.value
+
+
+ISCHGL = "af-pin26"
+# A chairlift on open ground in the Fimbatal, south-west of every Ischgl station, so it widens the extent of the lifts.
+FIMBATAL_LIFT = ([10.262, 46.905], [10.252, 46.895])
+
+
+def _no_layout(**_: object) -> NoReturn:
+    pytest.fail("the edit laid out pylons of its own")
+
+
+def _layouts_of(*, session: Session, method: str, args: dict[str, object]) -> tuple[J, list[str], list[str]]:
+    """An edit's reply, the lifts whose geometry it changed, and the type and origin of each layout it made."""
+    kept = {k: x.geo for k, x in session.der().lifts.items()}
+    known = set(session.cache.lifts)
+    out = call(session=session, method=method, args=args, buf=None)
+    changed = [k for k, geo in kept.items() if session.der().lifts[k].geo is not geo]
+    return out, changed, sorted(kind for kind, _key in set(session.cache.lifts) - known)
+
+
+def test_a_lift_placed_or_retyped_beside_ischgl_lays_out_only_its_own_pylons(
+    rules_text: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression (owner): placing one lift took longer than the pylon layouts of all of Ischgl's lifts at its load.
+
+    The edit's own check laid the lift out once more, and every lift crossing another was laid out anew whenever a
+    lift widened the design, its crossing measured in a frame of every lift. An edit now lays out only the lift it
+    changes, once between its nodes and once over the graded ground, and every other lift keeps its very geometry.
+    """
+    area = area_json(area_id=ISCHGL)
+    w, s, e, n = cast("list[float]", json_obj(value=area, where="area")["bbox"])
+    m = WINDOW_MARGIN_DEG
+    win = read_window(path=cache_path(), bounds=Bounds(west=w - m, south=s - m, east=e + m, north=n + m))
+    session = loaded_session(rules_text=rules_text, areas=[cast("dict[str, Json]", area)], win=win)
+    monkeypatch.setattr("skicore.edits.build", _no_layout)
+    a, b = FIMBATAL_LIFT
+    out, changed, made = _layouts_of(
+        session=session, method="place_lift", args={"a": a, "b": b, "type": LiftType.CHAIRLIFT.value}
+    )
+    assert not changed
+    assert made == [f"{LiftType.CHAIRLIFT.value}:{LiftOrigin.PLACED.value}"] * 2
+    lift_id = out["lift_id"].text
+    _, changed, made = _layouts_of(
+        session=session, method="change_lift_type", args={"lift_id": lift_id, "type": LiftType.GONDOLA.value}
+    )
+    assert changed == [lift_id]
+    assert made == [f"{LiftType.GONDOLA.value}:{LiftOrigin.PLACED.value}"] * 2
 
 
 def _between_nodes(*, slope: Slope) -> F64:

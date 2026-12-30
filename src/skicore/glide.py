@@ -8,7 +8,6 @@ head carried in from arriving runs (at rest at a lift top), and glides when its 
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import assert_never
 
 import numpy as np
 from numpy.typing import NDArray
@@ -24,7 +23,7 @@ from skicore.constants import (
     GRAVITY_M_S2,
     KMH_PER_M_S,
 )
-from skicore.geo import F64
+from skicore.geo import F64, memoized
 from skicore.graph import EdgeKind, SkiGraph
 from skicore.junctions import slope_arc
 from skicore.model import Model, Slope
@@ -162,14 +161,7 @@ def memo_glide(*, m: LineMeasure, line: bytes, entry_head: float, joins: Joins, 
     """
     key = (line, np.stack((joins.at, joins.heads)).tobytes(), entry_head)
     memo.used.add(key)
-    known = key in memo.table
-    if known:
-        return memo.table[key]
-    elif not known:
-        memo.table[key] = glide(m=m, entry_head=entry_head, joins=joins)
-        return memo.table[key]
-    else:
-        assert_never(known)
+    return memoized(table=memo.table, key=key, make=lambda: glide(m=m, entry_head=entry_head, joins=joins))
 
 
 def prune_glides(*, memo: GlideMemo) -> None:

@@ -4,6 +4,7 @@
 import heapq
 import json
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never
 
 import numpy as np
@@ -44,7 +45,8 @@ from skicore.kinds import LiftType, RefusalReason, RunClass, Stage
 from skicore.lifts import LiftGeometry
 from skicore.polyline import points_at
 from skicore.progress import Recorder
-from skicore.rules import Rules
+from skicore.rules import HubRules, Rules
+from skicore.signposts import Choice, Ground
 from skicore.stations import lifts_frame, plans_overlap, station_plan
 
 if TYPE_CHECKING:
@@ -632,12 +634,20 @@ def test_a_cable_clears_the_top_of_another_lifts_station_it_crosses(hochzeiger: 
     assert np.all(cable[inside & beyond] >= top + LIFT_PARAMS[geo.lift_type].clearance - 0.01)
 
 
-def test_no_sign_of_ischgl_stands_on_any_slopes_belt(ischgl: Session) -> None:
+def _every_fork_matters(*, choice: Choice, ground: Ground, hubs: HubRules) -> bool:
+    """Every fork's choice taken to matter, so every fork's sign stands and its placement is judged."""
+    del choice, ground, hubs
+    return True
+
+
+def test_no_sign_of_ischgl_stands_on_any_slopes_belt(ischgl: Session, monkeypatch: pytest.MonkeyPatch) -> None:
     """Owner rule: a signpost stands in its fork at the pistes' edges and never on a run.
 
     Regression (Ischgl, Greitspitz): judged only against the junction's own runs, 7 of 122 signs stood 1 to 19 m inside
-    another slope's belt, 17.5 m inside run 70 and 19 m inside the Salaaser Kopf run.
+    another slope's belt, 17.5 m inside run 70 and 19 m inside the Salaaser Kopf run. Every fork's sign is judged, each
+    fork's choice taken to matter.
     """
+    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
     signs = _junction_signs(s=ischgl)
     m, d = ischgl.model, ischgl.der()
     frame = frame_for(lonlat=d.graph.lonlat)
@@ -742,6 +752,7 @@ def test_a_fork_whose_slope_ends_before_its_runs_part_gets_its_sign_where_they_p
     generated run names they were once found by change with the design's naming.
     """
     monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
+    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
     nodes, signs = _signs(s=ischgl), _junction_signs(s=ischgl)
     frame = frame_for(lonlat=ischgl.der().graph.lonlat)
     ways = {node: _slope_ways(nodes=nodes, node=node, frame=frame) for node in sorted(_forks(s=ischgl))}
@@ -794,20 +805,23 @@ def _feet(*, s: Session, signs: J) -> F64:
 
 
 @pytest.mark.parametrize("resort", ["hochzeiger", "ischgl"])
-def test_every_fork_has_a_sign_that_stands_on_no_slope_and_in_no_station_plan(
+def test_every_fork_whose_choice_matters_has_a_sign_that_stands_on_no_slope_and_in_no_station_plan(
     resort: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Owner rule (Ischgl): every fork has its sign, never on a run; signs that stand too close still merge.
+    """Owner rule (Ischgl): every fork whose choice matters has its sign, never on a run; signs too close still merge.
 
     Regression: 9 of 152 Ischgl forks and 2 of 48 Hochzeiger forks got no sign, where the branches never part (Alp
-    Bella and run 76, the two Samnaun Dorf to Ravaisch runs) or the snow between them is always another slope's.
+    Bella and run 76, the two Samnaun Dorf to Ravaisch runs) or the snow between them is always another slope's. Each
+    fork's choice is taken to matter here, so every fork's sign is judged.
     """
     s = request.getfixturevalue(resort)
+    assert set(_junction_signs(s=s).keys()) < _forks(s=s), "only forks whose choice matters keep a sign"
+    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
     merged = _junction_signs(s=s)
     monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
     every = _junction_signs(s=s)
     forks = _forks(s=s)
-    assert set(every.keys()) == forks, "every fork has its sign"
+    assert set(every.keys()) == forks, "every fork whose choice matters has its sign"
     assert set(merged.keys()) <= forks
     feet, kept = _feet(s=s, signs=every), _feet(s=s, signs=merged)
     # The foot is sent to the protocol's decimals of a degree, about a centimetre.
@@ -825,6 +839,106 @@ def test_every_fork_has_a_sign_that_stands_on_no_slope_and_in_no_station_plan(
     named = set(merged.keys())
     gone = np.asarray([n not in named for n in sorted(every.keys())])
     assert all(float(np.min(np.hypot(*(kept - foot).T))) <= widest for foot in feet[gone])
+
+
+IDALP = "Idalp - Mittelstation Silvrettabahn A1"
+
+
+def _forks_left_by(*, s: Session, runs: set[str]) -> list[str]:
+    """Every fork that slopes of all these names leave, by node id."""
+    nodes, names = _signs(s=s), {sid: info.name for sid, info in s.der().slopes.items()}
+    leaving = {
+        n: {names[w["id"].text] for w in nodes[n]["ways"].items if w["kind"].text == "slope"} for n in _forks(s=s)
+    }
+    return sorted(n for n, left in leaving.items() if runs <= left)
+
+
+def test_a_sign_stands_at_every_fork_whose_choice_matters_and_at_no_other(ischgl: Session) -> None:
+    """Owner rule (Ischgl): a sign stands where a wrong turn misses a lift or the two ways differ in difficulty.
+
+    Kept: the Nachtweidebahn fork, where 2b leaves the run to the Silvrettabahn mid station; the forks of 7 and 7a and
+    of Brand Run and 1a, as the Velilleckbahn and Fimbabahn I valley stations stand beyond the merge distance; the fork
+    of the two Ischgl valley runs, where a wrong turn misses the Silvrettabahn I; and the fork where a red and a black
+    1a part, a choice of difficulty. Removed: the Rauher Kopf stub, a few metres to the Gratbahn and back onto the
+    Idalp, and the forks at the Fimbabahn II and Silvrettabahn II tops, pistes of one groomed area that all reach each
+    other.
+    """
+    signs = set(_junction_signs(s=ischgl).keys())
+    kept = [
+        {"2b", IDALP},
+        {"7", "7a"},
+        {"Brand Run", "1a"},
+        {"Mittelstation Silvrettabahn A1 - Ischgl", "Idalpe, Mittelstation Silvrettabahn A1 - Ischgl"},
+    ]
+    for runs in kept:
+        forks = _forks_left_by(s=ischgl, runs=runs)
+        assert len(forks) == 1, runs
+        assert forks[0] in signs, runs
+    stub = _forks_left_by(s=ischgl, runs={"Rauher Kopf Run", "6"})
+    assert stub, "the Rauher Kopf stub leaves a fork"
+    assert not set(stub) & signs
+    tops = {x.name: x.top for x in ischgl.model.lifts.values()}
+    tangle = {tops["Fimbabahn II"], tops["Silvrettabahn II"]}
+    assert tangle <= _forks(s=ischgl)
+    assert not tangle & signs
+    nodes, d = _signs(s=ischgl), ischgl.der()
+    choice = [
+        n
+        for n in _forks(s=ischgl)
+        if {
+            (d.slopes[w["id"].text].name, d.slopes[w["id"].text].run_class)
+            for w in nodes[n]["ways"].items
+            if w["kind"].text == "slope"
+        }
+        >= {("1a", RunClass.RED), ("1a", RunClass.BLACK)}
+    ]
+    assert choice, "a red and a black 1a part"
+    assert set(choice) <= signs
+
+
+def test_a_lift_whose_station_stands_within_the_merge_distance_of_the_fork_makes_no_sign(
+    ischgl: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner rule (Ischgl): a wrong turn that misses a lift counts unless its boarding station stands at the fork.
+
+    At the fork of the Rumsla-Egg Run and run 40 only the Piz Val Grondabahn makes the choice matter, its valley
+    station farther from the fork than the learned merge distance and nearer than the link distance: the fork keeps
+    its sign. With the merge distance widened past that station, the same station stands at the fork and the sign
+    goes; the two ways run on beyond the link distance either way.
+    """
+    fork = _forks_left_by(s=ischgl, runs={"Rumsla-Egg Run", "40"})
+    assert len(fork) == 1
+    g = ischgl.der().graph
+    frame = frame_for(lonlat=g.lonlat)
+    lift = next(x for x in ischgl.der().lifts.values() if x.name == "Piz Val Grondabahn")
+    at = frame.xy_of(lonlat=g.lonlat[[g.index(node_id=fork[0])]])[0]
+    away = float(np.hypot(*(station_plan(geo=lift.geo, top=False, frame=frame).mean(axis=0) - at)))
+    hubs = ischgl.rules.hubs
+    assert hubs.merge_m < away < hubs.link_m
+    assert fork[0] in _junction_signs(s=ischgl)
+    widened = replace(hubs, merge_m=(away + hubs.link_m) / 2.0)
+    monkeypatch.setattr(ischgl, "rules", replace(ischgl.rules, hubs=widened))
+    assert fork[0] not in _junction_signs(s=ischgl)
+
+
+def test_every_sign_faces_the_skiers_arriving_down_a_run_into_its_fork(ischgl: Session) -> None:
+    """Owner rule (Ischgl, Rauher Kopf): each sign faces the skiers arriving from above, never read looking back.
+
+    Wherever runs arrive at a sign's fork, its reader looks within a quarter turn of the direction one of them arrives
+    in over its last metres, so a skier coming down reads its boards.
+    """
+    nodes, signs = _signs(s=ischgl), _junction_signs(s=ischgl)
+    frame = frame_for(lonlat=ischgl.der().graph.lonlat)
+    ways = [w for n in sorted(nodes.keys()) for w in nodes[n]["ways"].items if w["kind"].text == "slope"]
+    ends = [(w["to"].text, np.diff(frame.xy_of(lonlat=w["coords"].floats[-2:, :2]), axis=0)[0]) for w in ways]
+    judged = 0
+    for n in sorted(signs.keys()):
+        heading = math.radians(signs[n]["heading"].num)
+        face = np.asarray([math.sin(heading), math.cos(heading)])
+        runs = [d for to, d in ends if to == n]
+        assert not runs or max(float(face @ d) for d in runs) > 0.0, n
+        judged += bool(runs)
+    assert judged > len(signs) // 2, "most signs stand where runs arrive"
 
 
 def _edge(*, s: Session, sid: str, at: F64, sense: float) -> F64:

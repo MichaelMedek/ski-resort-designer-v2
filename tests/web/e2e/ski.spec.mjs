@@ -10,6 +10,7 @@ import {
   doneCount,
   enterMode,
   expectHealthy,
+  holdablePlanner,
   lasso,
   loadRow,
   localRow,
@@ -1521,68 +1522,17 @@ test("a guest paused at its start stands on the snow as drawn once deeper terrai
   await expectHealthy(page, errors);
 });
 
-/**
- * Hold the planner's naming requests back in the page until the test sends them on, so a state with placeholders stays shown.
- */
-function holdNaming() {
-  const harness =
-    /** @type {typeof globalThis & HarnessGlobals} */
-    (globalThis);
-  /** @type {(() => void)[]} */
-  const held = [];
-  harness.harnessReleaseNaming = () => {
-    for (const send of held.splice(0)) {
-      send();
-    }
-  };
-  /**
-   * A worker that holds back every message asking for names.
-   */
-  class HoldingWorker extends Worker {
-    /**
-     * Post a message to the worker, or hold it back when it asks for names.
-     * @override
-     * @param {unknown} message - the message
-     * @param {Transferable[] | StructuredSerializeOptions} [transfer] - what it transfers
-     */
-    postMessage(message, transfer) {
-      const isNaming =
-        typeof message === "object" && message !== null && "method" in message && message.method === "name_objects";
-      if (isNaming) {
-        held.push(() => {
-          this.pass(message, transfer);
-        });
-      } else if (!isNaming) {
-        this.pass(message, transfer);
-      } else {
-        throw new Error("unreachable: a message asks for names or not");
-      }
-    }
-
-    /**
-     * Post a message on as the worker itself does.
-     * @param {unknown} message - the message
-     * @param {Transferable[] | StructuredSerializeOptions} [transfer] - what it transfers
-     */
-    pass(message, transfer) {
-      if (Array.isArray(transfer)) {
-        super.postMessage(message, { transfer });
-      } else if (!Array.isArray(transfer)) {
-        super.postMessage(message, transfer);
-      } else {
-        throw new Error("unreachable: a message transfers a list or takes options");
-      }
-    }
-  }
-  globalThis.Worker = HoldingWorker;
-}
-
 // Regression: the background naming after an accept arrived as a state of the same version, so the simulator kept its signs and panel on the placeholder names.
 test("a guest riding a lift accepted moments ago reads the names the planner gives it after the accept, without starting again", async ({
   page,
 }) => {
-  await page.addInitScript(holdNaming);
+  await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  // The planner's naming waits in the page until the test sends it on, so a state with placeholders stays shown.
+  await page.evaluate(() => {
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessHold("name_objects");
+  });
   await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
@@ -1604,7 +1554,7 @@ test("a guest riding a lift accepted moments ago reads the names the planner giv
   const started = await doneCount(page);
   await page.evaluate(() => {
     /** @type {typeof globalThis & HarnessGlobals} */
-    (globalThis).harnessReleaseNaming();
+    (globalThis).harnessRelease();
   });
   await waitNamed(page, 1);
   const named = liftOf(await appState(page), lift.id);

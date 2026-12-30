@@ -7,7 +7,9 @@ import {
   MOST_BOARDINGS,
   QUARTER_TURN_DEG,
   alightingOf,
+  beltOf,
   boardAt,
+  cannonSitesOf,
   carrierAt,
   carrierPlacesNear,
   clearSight,
@@ -51,9 +53,11 @@ import {
   turn,
   twoWay,
   wheelHeadingAt,
+  KMH_PER_M_S,
 } from "./ski.mjs";
 import {
   BULL_WHEEL_MESH,
+  CANNON_MESH,
   COLUMN_MESH,
   HANGER_BOX_BELOW_M,
   HOOD,
@@ -109,6 +113,7 @@ import {
   ribbonWidth,
 } from "./state.mjs";
 import { COLOUR_HEX, LIFT_EMOJI, lookup } from "./planner.mjs";
+import { TREE_LOOK, cannonsOf, clearingsOf, offOtherBelts } from "./landscape.mjs";
 import { EMPTY, MAP_LAYER_IDS, geojsonSource } from "./map.mjs";
 import { defined, itemAt, memo, present, unreachable } from "./strict.mjs";
 import { deviceGib, skiTerrainZoom } from "./pool.mjs";
@@ -244,8 +249,6 @@ const CAMERA = Object.freeze({
 const CHASE = Object.freeze({ backM: 6, upM: 2.2 });
 // A frame after a pause in the browser advances the simulation by at most this much real time, so the skier never jumps.
 const MAX_FRAME_MS = 100;
-// Kilometres per hour in one metre per second.
-const KMH_PER_M_S = 3.6;
 // A junction's signpost shows once the guest is this near it, m.
 const SIGN_NEAR_M = 300;
 // CHOICE controls: a guest starting or alighting in a station steps out along its heading by this much at a time, at most this many times, m, to the first point clear of every station.
@@ -2693,6 +2696,23 @@ function jalonsNear(map, { poles, at, eye }) {
 }
 
 /**
+ * The snow cannons near the guest, within the trees' distance of it, each standing on the snow as drawn and facing across its piste; one where no terrain is drawn yet stands only once it is, never at a height of its own.
+ * @param {MapLibreMap} map - the map
+ * @param {{cannons: ReadonlyArray<import("./landscape.mjs").Cannon>, at: LonLatZ}} around - every cannon and the guest on the snow
+ * @returns {Placed[]} the cannons near the guest
+ */
+function cannonsNear(map, { cannons, at }) {
+  return cannons
+    .filter(({ lon, lat }) => distanceBetween(at, [lon, lat, at[2]]) <= TREE_LOOK.nearM)
+    .map(({ lon, lat, heading }) => ({
+      foot: /** @type {LonLatZ} */ ([lon, lat, terrainAt(map, [lon, lat])]),
+      heading,
+    }))
+    .filter(({ foot }) => foot[2] > -Infinity)
+    .map(({ foot, heading }) => standingAt(foot, heading));
+}
+
+/**
  * A layer of thin round parts, the jalons, each a path facing the camera at its own width on the screen and its colours along it.
  * @param {string} id - the layer id
  * @param {Thin[]} parts - the parts
@@ -2925,6 +2945,9 @@ export const createSkier = (
     stick: { x: 0, y: 0 },
     /** @type {Pole[]} */
     poles: [],
+    // The snow cannons that stand along the slopes' left edges, placed once per entry.
+    /** @type {import("./landscape.mjs").Cannon[]} */
+    cannons: [],
     /** @type {Station[]} */
     stations: [],
     /** @type {import("./ski.mjs").Room[]} */
@@ -3530,6 +3553,12 @@ export const createSkier = (
           parameters: ON_SNOW_PARAMETERS,
         }),
         thinLayer("ski-poles", jalonsNear(map, { poles: sim.poles, at, eye })),
+        partLayer({
+          id: "ski-cannons",
+          mesh: CANNON_MESH,
+          placed: cannonsNear(map, { cannons: sim.cannons, at }),
+          casts: false,
+        }),
         partLayer({
           id: "ski-plate-poles",
           mesh: PLATE_POLE_MESH,
@@ -4217,18 +4246,32 @@ export const createSkier = (
         itemAt(MAP_LAYER_IDS, 0),
       );
     }
-    // The forests and lakes lie on the loose snow, under the pistes' feathered edges; no tree and no snow cannon stands in a lift's lane, no cannon in a station's protected box or by a signpost or piste marker, and the rocks and bushes keep the planner's merge distance from what was placed before them.
+    // The forests and lakes lie on the loose snow, under the pistes' feathered edges; no tree and no snow cannon stands in a lift's lane, no cannon in a lake, a station's protected box, by a signpost or on another slope's belt, and the rocks and bushes keep the planner's merge distance from what was placed before them.
     const signs = present(sim.signs, "the ski signs");
     const lifts = skiLifts();
-    landscape.enter(SCENE_SOURCE.edges, {
-      lanes: lifts.map((lift) => laneOf(lift)),
+    const lanes = lifts.map((lift) => laneOf(lift));
+    const { slopes } = present(sim.state, "the skied state");
+    const belts = clearingsOf(
+      [],
+      slopes.flatMap((slope) => beltOf(slope)),
+      [],
+    );
+    sim.cannons = cannonsOf({
+      sites: slopes.flatMap((slope) =>
+        offOtherBelts(cannonSitesOf(slope, lookup(signs.markers, slope.id, "slope markers")), {
+          own: clearingsOf([], beltOf(slope), []),
+          belts,
+        }),
+      ),
+      lanes,
+      lakes: signs.lakes,
       taken: {
         boxes: lifts.flatMap((lift) => stationsOf(lift)).map((station) => stationBox(station)),
         signs: Object.values(signs.signs).map(({ at }) => /** @type {const} */ ([at[0], at[1]])),
-        poles: sim.poles.map(({ from }) => /** @type {const} */ ([from[0], from[1]])),
       },
       merge: signs.board_m,
     });
+    landscape.enter(SCENE_SOURCE.edges, { lanes, cannons: sim.cannons, merge: signs.board_m });
     map.setSky(SKY);
   }
 

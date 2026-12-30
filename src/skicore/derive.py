@@ -4,19 +4,20 @@
 It derives classes, lift geometry, graph, core flags, capacities, widths, names and stats.
 """
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import pairwise
-from typing import TypeVar, assert_never
+from typing import assert_never
 
 import numpy as np
 
 from skicore.capacity import CapacityRange, capacity_range, carrier_spacing, carriers, held_carriers, lift_capacity
 from skicore.classify import classify
 from skicore.cores import CoreGroup, core_groups
+from skicore.crossings import crossing_covers, laying_order, lift_crossings
 from skicore.earthwork import SideCut, needs_unrealistic, side_cut
 from skicore.errors import ContractError
-from skicore.geo import F64, frame_for
+from skicore.geo import F64, frame_for, memoized
 from skicore.glide import (
     GlideMemo,
     Joins,
@@ -29,7 +30,15 @@ from skicore.glide import (
     prune_glides,
     slope_passes,
 )
-from skicore.grading import SlopeGrading, StoodLifts, graded_design, graded_triangles
+from skicore.grading import (
+    GradedMemo,
+    SlopeGrading,
+    StoodLifts,
+    graded_design,
+    graded_triangles,
+    new_graded_memo,
+    prune_graded,
+)
 from skicore.graph import Core, SkiGraph, build_graph, core
 from skicore.kinds import Outcome, Reach, RunClass, Stage
 from skicore.lifts import (
@@ -39,6 +48,7 @@ from skicore.lifts import (
     LiftLine,
     build,
     build_over,
+    graded_plan,
     graded_under,
     layout_warnings,
     range_notes,
@@ -54,21 +64,6 @@ from skicore.terrain import DemWindow
 from skicore.tunnels import Tunnel, find_tunnels, passed, through_tunnels
 from skicore.width import run_widths
 
-K = TypeVar("K")
-V = TypeVar("V")
-
-
-def memoized(*, table: dict[K, V], key: K, make: Callable[[], V]) -> V:
-    """The table's value at the key, made and kept on its first use."""
-    known = key in table
-    if known:
-        return table[key]
-    elif not known:
-        table[key] = make()
-        return table[key]
-    else:
-        assert_never(known)
-
 
 @dataclass
 class DeriveCache:
@@ -78,6 +73,8 @@ class DeriveCache:
     lifts: dict[tuple[str, bytes], LiftGeometry]
     glides: GlideMemo
     tunnels: dict[bytes, tuple[Tunnel, ...]]  # by a real run's imported line
+    mapped: dict[bytes, bool]  # whether a slope is skied as mapped, by its plan line, sources and chain vertices
+    graded: GradedMemo  # every slope's and platform's graded rows
     # The lift keys the derivation before the last one used, kept through one more pruning, so an undo, which derives
     # that design again, reuses its layouts instead of laying every lift out anew.
     previous_lifts: set[tuple[str, bytes]]
@@ -85,7 +82,15 @@ class DeriveCache:
 
 def new_cache() -> DeriveCache:
     """An empty cache, one per session."""
-    return DeriveCache(measures={}, lifts={}, glides=new_glide_memo(), tunnels={}, previous_lifts=set())
+    return DeriveCache(
+        measures={},
+        lifts={},
+        glides=new_glide_memo(),
+        tunnels={},
+        mapped={},
+        graded=new_graded_memo(),
+        previous_lifts=set(),
+    )
 
 
 def in_core(*, reach: Reach | None) -> bool | None:
@@ -259,7 +264,8 @@ def _lift_key(*, lift: Lift, model: Model) -> tuple[str, bytes]:
 
 
 def _line_lift_key(*, lift: Lift, ends: F64, beneath: Beneath) -> tuple[str, bytes]:
-    key = ends.tobytes() + beneath.covers.tobytes() + b"|" + beneath.graded.tobytes()
+    passes = beneath.passes.ropes.tobytes() + b"|" + beneath.passes.lanes.tobytes()
+    key = b"|".join((ends.tobytes() + beneath.covers.tobytes(), beneath.graded.tobytes(), passes))
     return lift.lift_type.value + ":" + lift.origin.value, key
 
 
@@ -301,10 +307,14 @@ def _prune(*, cache: DeriveCache, model: Model, lift_keys: set[tuple[str, bytes]
     keep_t = {s.line.tobytes() for x in model.slopes.values() for s in x.sources}
     for k in [k for k in cache.tunnels if k not in keep_t]:
         del cache.tunnels[k]
+    keep_s = {_mapped_key(slope=s) for s in model.slopes.values()}
+    for k in [k for k in cache.mapped if k not in keep_s]:
+        del cache.mapped[k]
     for k2 in [k for k in cache.lifts if k not in keep_l]:
         del cache.lifts[k2]
     cache.previous_lifts = used
     prune_glides(memo=cache.glides)
+    prune_graded(memo=cache.graded)
 
 
 @dataclass(frozen=True, eq=False)
@@ -327,11 +337,12 @@ class _Builds:
 
 
 def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: SlopeGrading, builds: _Builds) -> _Stood:
-    """Every lift built from its stations moved clear of the others, its cable clearing their tops.
+    """Every lift built from its stations moved clear of the others, its cable clearing their tops and lower ropes.
 
     Owner rule: beyond its stations' boxes every cable clears the final shown surface, the terrain raised to every
     slope's and station platform's graded fill; the stations, their boxes and the platforms never depend on a
-    layout, so the earthwork is graded once they stand, and every lift is laid out over it.
+    layout, so the earthwork is graded once they stand, and every lift is laid out over it. Where two lines cross,
+    the one whose rope runs higher there carries its carriers over the other's rope and carriers by its clearance.
 
     Args:
         model: The design model.
@@ -355,29 +366,66 @@ def _stood(*, model: Model, base: dict[str, LiftGeometry], slopes: SlopeGrading,
         }
         levels = station_levels(geos=stepped, merge=builds.rules.hubs.merge_m)
         covers = station_covers(geos=stepped, levels=levels)
-        graded = graded_triangles(
-            rows=graded_design(
-                model=model,
-                lifts=StoodLifts(geos=stepped, levels=levels),
-                slopes=slopes,
-                window=builds.window,
-                rules=builds.rules,
-            ).rows()
+        graded = graded_plan(
+            graded=graded_triangles(
+                rows=graded_design(
+                    model=model,
+                    lifts=StoodLifts(geos=stepped, levels=levels),
+                    slopes=slopes,
+                    on=(builds.window, builds.rules),
+                    memo=builds.cache.graded,
+                ).rows()
+            )
         )
-        geos = {
-            k: _rebuilt(
-                lift=model.lifts[k],
-                geo=g,
-                line=np.vstack([g.bottom[:2], g.top[:2]]),
-                beneath=Beneath(covers=covers[k], graded=graded_under(a=g.bottom[:2], b=g.top[:2], graded=graded)),
-                builds=builds,
+        beneath = {
+            k: Beneath(
+                covers=covers[k],
+                graded=graded_under(a=g.bottom[:2], b=g.top[:2], plan=graded),
+                passes=NOTHING_BENEATH.passes,
             )
             for k, g in stepped.items()
         }
-        return _Stood(geos=geos, levels=levels, keys=builds.keys)
+        own = {
+            k: _rebuilt(
+                lift=model.lifts[k], geo=g, line=np.vstack([g.bottom[:2], g.top[:2]]), beneath=beneath[k], builds=builds
+            )
+            for k, g in stepped.items()
+        }
+        return _Stood(
+            geos=_over_crossings(model=model, own=own, beneath=beneath, builds=builds), levels=levels, keys=builds.keys
+        )
     else:
         msg = "unreachable: the design has lifts or none"
         raise ValueError(msg)
+
+
+def _over_crossings(
+    *, model: Model, own: dict[str, LiftGeometry], beneath: Mapping[str, Beneath], builds: _Builds
+) -> dict[str, LiftGeometry]:
+    """Every lift that passes over another laid out again over the ropes it crosses above, after the lifts below it.
+
+    Owner rule: of two lift lines that cross, the one whose rope runs higher there on its own layout carries its
+    carriers over the other's rope and carriers by its clearance; the lift below is laid out first, so the one above
+    clears its final rope. A lift that passes over none keeps its own layout.
+
+    Args:
+        model: The design model.
+        own: Every lift laid out over the other stations and the earthwork alone.
+        beneath: What each lift's cable clears besides the terrain, the ropes it crosses above aside.
+        builds: The terrain, the rules and the derivation cache the lifts are rebuilt with.
+    """
+    crossings = lift_crossings(geos=own)
+    geos = dict(own)
+    for k in laying_order(crossings=crossings):
+        g = geos[k]
+        geos[k] = _rebuilt(
+            lift=model.lifts[k],
+            geo=g,
+            line=np.vstack([g.bottom[:2], g.top[:2]]),
+            beneath=replace(beneath[k], passes=crossing_covers(lift_id=k, crossings=crossings, geos=geos)),
+            builds=builds,
+        )
+    return geos
 
 
 def _rebuilt(*, lift: Lift, geo: LiftGeometry, line: F64, beneath: Beneath, builds: _Builds) -> LiftGeometry:
@@ -390,6 +438,7 @@ def _rebuilt(*, lift: Lift, geo: LiftGeometry, line: F64, beneath: Beneath, buil
         not np.array_equal(line, np.vstack([geo.bottom[:2], geo.top[:2]]))
         or beneath.covers.size > 0
         or beneath.graded.size > 0
+        or beneath.passes.lanes.size > 0
     )
     if not moved:
         return geo
@@ -478,23 +527,22 @@ def _geometries(
     return geos
 
 
-def needs_push(*, slope: Slope, m: LineMeasure, rules: Rules, skied: "Skied") -> float | None:
+def needs_push(*, m: LineMeasure, rules: Rules, skied: "Skied") -> float | None:
     """The push a skier needs on a slope not on its mapped line, where it exceeds the height noise; None otherwise.
 
     Generated lines are admitted only where a skier glides, so the warning marks a sketched or edited slope; a real
     slope on its mapped line is skied as mapped and never carries it, a real slope whose line an edit changed can.
 
     Args:
-        slope: The slope.
-        m: Its line measure.
+        m: The slope's line measure.
         rules: The planner rules.
-        skied: The heads a skier carries into the slope and past its joins, and the glides kept across derivations.
+        skied: How a skier comes down the slope, and the glides kept across derivations.
 
     Returns:
         The push, m of head, or None.
     """
     g = memo_glide(m=m, line=profile_key(m=m), entry_head=skied.entry_head, joins=skied.joins, memo=skied.memo)
-    return _warned_push(slope=slope, push=g.push, rules=rules)
+    return _warned_push(mapped=skied.mapped, push=g.push, rules=rules)
 
 
 def skied_as_mapped(*, slope: Slope, rules: Rules) -> bool:
@@ -504,9 +552,27 @@ def skied_as_mapped(*, slope: Slope, rules: Rules) -> bool:
     )
 
 
-def _warned_push(*, slope: Slope, push: float, rules: Rules) -> float | None:
+def _mapped_key(*, slope: Slope) -> bytes:
+    """A slope's plan line and sources with its chain vertices: all its run along its mapped line is judged by."""
+    chain = np.asarray(slope.breaks, dtype=np.int64).tobytes()
+    return _line_key(coords=slope.coords, sources=slope.sources) + b"|" + chain
+
+
+def _mapped_slope(*, slope: Slope, rules: Rules, cache: DeriveCache) -> bool:
+    """Whether a slope is skied as mapped, judged once per line and memoised, as its push and earthwork both read it.
+
+    Args:
+        slope: The slope.
+        rules: The planner rules.
+        cache: The session's derivation cache.
+    """
+    return memoized(
+        table=cache.mapped, key=_mapped_key(slope=slope), make=lambda: skied_as_mapped(slope=slope, rules=rules)
+    )
+
+
+def _warned_push(*, mapped: bool, push: float, rules: Rules) -> float | None:
     """A push the slope warns of: beyond the height noise, on a slope not skied as mapped; None otherwise."""
-    mapped = skied_as_mapped(slope=slope, rules=rules)
     if mapped:
         return None
     elif not mapped:
@@ -527,6 +593,7 @@ class Skied:
 
     entry_head: float  # m
     joins: Joins
+    mapped: bool  # whether the slope is skied as mapped, so it warns of no push or earthwork
     memo: GlideMemo
 
 
@@ -543,7 +610,7 @@ def slope_segments(
         m: Its line measure.
         run_class: Its class.
         rules: The planner rules.
-        skied: The heads a skier carries into the slope and past its joins, and the glides kept across derivations.
+        skied: How a skier comes down it, and the glides kept across derivations.
 
     Returns:
         Its segments, top first.
@@ -556,21 +623,21 @@ def slope_segments(
             SegmentInfo(
                 m=sub,
                 terrain_class=classify(steep300=sub.steep300, rules=rules),
-                push=_warned_push(slope=slope, push=float(g.pushed[b] - g.pushed[a]), rules=rules),
-                earthwork=heavy_earthwork(slope=slope, m=sub, run_class=run_class, rules=rules),
+                push=_warned_push(mapped=skied.mapped, push=float(g.pushed[b] - g.pushed[a]), rules=rules),
+                earthwork=heavy_earthwork(mapped=skied.mapped, m=sub, run_class=run_class, rules=rules),
             )
         )
     return tuple(out)
 
 
-def heavy_earthwork(*, slope: Slope, m: LineMeasure, run_class: RunClass, rules: Rules) -> SideCut | None:
+def heavy_earthwork(*, mapped: bool, m: LineMeasure, run_class: RunClass, rules: Rules) -> SideCut | None:
     """The side cut of a slope off its mapped line that needs unrealistic earthwork anywhere; else None.
 
     Unrealistic earthwork is rare on real runs, so the warning marks slopes built across a sidehill; a real slope on its
     mapped line is built as mapped and never carries it.
 
     Args:
-        slope: The slope.
+        mapped: Whether the slope is skied as mapped.
         m: Its line measure.
         run_class: Its class.
         rules: The planner rules.
@@ -578,7 +645,6 @@ def heavy_earthwork(*, slope: Slope, m: LineMeasure, run_class: RunClass, rules:
     Returns:
         Its deepest vertical side cut and the length that needs it, or None.
     """
-    mapped = skied_as_mapped(slope=slope, rules=rules)
     if mapped:
         return None
     elif not mapped:
@@ -630,16 +696,19 @@ def _lift_info(*, lift: Lift, stood: _Stood, net: _Network, rules: Rules, name: 
     )
 
 
-def _skied(*, model: Model, graph: SkiGraph, measures: Mapping[str, LineMeasure], memo: GlideMemo) -> dict[str, Skied]:
+def _skied(
+    *, model: Model, graph: SkiGraph, measures: Mapping[str, LineMeasure], rules: Rules, cache: DeriveCache
+) -> dict[str, Skied]:
     """Per slope the head a skier carries into its start and the heads that join it at the nodes it passes."""
     slopes = list(model.slopes.values())
-    entries = entry_heads(model=model, graph=graph, measures=measures, memo=memo)
+    entries = entry_heads(model=model, graph=graph, measures=measures, memo=cache.glides)
     passes = slope_passes(graph=graph, slopes=slopes, measures=measures)
     return {
         s.id: Skied(
             entry_head=node_head(heads=entries, node=s.nodes[0]),
             joins=joins_of(passes=passes[s.id], heads=entries),
-            memo=memo,
+            mapped=_mapped_slope(slope=s, rules=rules, cache=cache),
+            memo=cache.glides,
         )
         for s in slopes
     }
@@ -677,10 +746,11 @@ def derive(*, model: Model, window: DemWindow, rules: Rules, cache: DeriveCache,
     graph = build_graph(model=model, window=window, rules=rules)
     the_core = core(graph=graph, model=model)
     progress.advance(stage=Stage.NETWORK, done=1, total=1)
-    skied = _skied(model=model, graph=graph, measures=measures, memo=cache.glides)
-    pushes = {s.id: needs_push(slope=s, m=measures[s.id], rules=rules, skied=skied[s.id]) for s in slopes}
+    skied = _skied(model=model, graph=graph, measures=measures, rules=rules, cache=cache)
+    pushes = {s.id: needs_push(m=measures[s.id], rules=rules, skied=skied[s.id]) for s in slopes}
     earthworks = {
-        s.id: heavy_earthwork(slope=s, m=measures[s.id], run_class=classes[s.id], rules=rules) for s in slopes
+        s.id: heavy_earthwork(mapped=skied[s.id].mapped, m=measures[s.id], run_class=classes[s.id], rules=rules)
+        for s in slopes
     }
     segments = {
         s.id: slope_segments(

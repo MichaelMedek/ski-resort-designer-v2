@@ -40,8 +40,6 @@ import {
 } from "./drape.mjs";
 import {
   basinRange,
-  cannonsNear,
-  cannonsOf,
   cellsOver,
   cellsUnder,
   clearingsOf,
@@ -95,11 +93,9 @@ const GRADE_POINT_LENGTH = 3;
 const GRADE_ROW_POINTS = 4;
 const GRADE_LEAST_ROWS = 4;
 const GRADE_KINDS = Object.freeze(["track", "slope", "portal_platform", "bottom_platform", "top_platform", "notch"]);
-// A place of the lay request, a point of a lane's line, a corner of a station's box or a signpost's or piste marker's foot, is lon and lat, and a lane's line holds its two stations at least.
+// A point of a lane's line in the lay request is lon and lat, and a lane's line holds its two stations at least.
 const LONLAT_LENGTH = 2;
 const LANE_LEAST_POINTS = 2;
-// A station's protected box is a polygon of three corners at least.
-const POLYGON_LEAST_POINTS = 3;
 
 /**
  * The DEM file at its pinned revision and the file header, each set once, the rectangles of the planner's current mosaic, none while it holds no terrain, and the planner's earthwork the ski scene's tiles are graded with, null outside the scene, and its lakes, whose basins they sink under first, none outside it, and the zoom of its deepest tiles; the dataset folder at its pinned revision, set once, the landscape cells the ski scene shows, where nothing stands on them, the snow cannons that stand on them and the planner's merge distance its rocks and bushes keep from what was placed before them, none outside it, and the number of the scene's entries and exits so far, so a download the scene left before it ended is never shown.
@@ -525,19 +521,13 @@ const enterLandscape = async () => {
 };
 
 /**
- * Lay out the ski scene's landscape on its ground: where nothing stands, the planner's earthwork, every lift's lane and every lake's water; the snow cannons at the slopes' corners where nothing else stands; and the sheets of the lakes' water.
- * @param {Layout} layout - every lift's lane, what else stands where a snow cannon would, and the planner's merge distance
+ * Lay out the ski scene's landscape on its ground: where nothing stands, the planner's earthwork, every lift's lane and every lake's water; the snow cannons that stand, which its rocks and bushes keep clear of; and the sheets of the lakes' water.
+ * @param {Layout} layout - every lift's lane, the snow cannons that stand and the planner's merge distance
  * @returns {OpResult} the sheets of the lakes' water, their arrays transferred
  */
-const layLandscape = ({ lanes, taken, merge }) => {
+const layLandscape = ({ lanes, cannons, merge }) => {
   session.clearings = clearingsOf(earthwork(), lanes, session.lakes);
-  session.cannons = cannonsOf({
-    pieces: earthwork(),
-    cells: session.cells,
-    clearings: session.clearings,
-    taken,
-    merge,
-  });
+  session.cannons = [...cannons];
   session.merge = merge;
   const sheets = lakeSheets(session.lakes);
   return {
@@ -547,9 +537,9 @@ const layLandscape = ({ lanes, taken, merge }) => {
 };
 
 /**
- * The ski scene's trees, snow cannons, rocks and bushes near a point: the trees on the forest the landscape it holds marks, the cannons that stand and then the bushes and the rocks on the open ground beside it, each on the drawn terrain, sunk under the lakes as its deepest tiles draw it, which off every clearing is the final graded ground.
+ * The ski scene's trees, rocks and bushes near a point: the trees on the forest the landscape it holds marks and then the bushes and the rocks on the open ground beside it, clear of the snow cannons, each on the drawn terrain, sunk under the lakes as its deepest tiles draw it, which off every clearing is the final graded ground.
  * @param {{lon: number, lat: number}} at - the point
- * @returns {OpResult} the trees, cannons, rocks and bushes
+ * @returns {OpResult} the trees, rocks and bushes
  */
 const treesNear = ({ lon, lat }) => {
   /** @type {import("./landscape.mjs").Ground} */
@@ -558,15 +548,14 @@ const treesNear = ({ lon, lat }) => {
     heightAt: sunkGround(session.basins, basinRimAt(session.zoom), elevation),
     clearings: session.clearings,
   };
-  const trees = forestTrees({ cells: session.cells, ...ground });
-  const cannons = cannonsNear(session.cannons, ground);
+  const trees = forestTrees({ cells: session.cells, ...ground, cannons: session.cannons });
   const { rocks, bushes } = openGround({
     cells: session.cells,
     ...ground,
     cannons: session.cannons,
     merge: session.merge,
   });
-  return placedAnswer({ trees, cannons, rocks, bushes }, [trees, cannons, rocks, bushes]);
+  return placedAnswer({ trees, rocks, bushes }, [trees, rocks, bushes]);
 };
 
 /**
@@ -857,51 +846,39 @@ const laneArg = (value) => {
 };
 
 /**
- * The places of the lay request, a polygon's corners or the feet of signposts or piste markers: lon and lat each.
- * @param {unknown} value - the places
- * @param {string} what - what they are, named in the error
- * @returns {[number, number][]} the places
+ * One snow cannon that stands: its foot, lon and lat, and the bearing it faces, each a finite number.
+ * @param {unknown} value - the cannon
+ * @returns {import("./landscape.mjs").Cannon} the cannon
  */
-const placesArg = (value, what) => {
+const cannonArg = (value) => {
+  const { lon, lat, heading } = /** @type {{lon?: unknown, lat?: unknown, heading?: unknown}} */ (argsObject(value));
+  const isWhole = [lon, lat, heading].every((v) => typeof v === "number" && Number.isFinite(v));
+  if (isWhole) {
+    return { lon: Number(lon), lat: Number(lat), heading: Number(heading) };
+  } else if (!isWhole) {
+    throw new TypeError("a snow cannon is not {lon, lat, heading} of finite numbers");
+  } else {
+    throw unreachable(isWhole);
+  }
+};
+
+/**
+ * The snow cannons that stand, each one cannon.
+ * @param {unknown} value - the cannons
+ * @returns {import("./landscape.mjs").Cannon[]} the cannons
+ */
+const cannonsArg = (value) => {
   if (!Array.isArray(value)) {
-    throw new TypeError(`${what} are no array`);
+    throw new TypeError("terrain lay arguments hold no snow cannons array");
   } else if (Array.isArray(value)) {
-    return value.map((place) => lonLatArg(place, `a place of ${what}`));
+    return value.map((cannon) => cannonArg(cannon));
   } else {
-    throw new Error(`unreachable: ${what} are an array or not`);
+    throw new Error("unreachable: the snow cannons are an array or not");
   }
 };
 
 /**
- * What else stands where a snow cannon would: every station's protected box, of at least three corners, and the feet of every signpost and piste marker.
- * @param {unknown} value - what stands
- * @returns {import("./landscape.mjs").Taken} what stands
- */
-const takenArg = (value) => {
-  const taken = argsObject(value);
-  if (!("boxes" in taken) || !Array.isArray(taken.boxes) || !("signs" in taken) || !("poles" in taken)) {
-    throw new TypeError("what stands where a snow cannon would is not {boxes, signs, poles}");
-  } else if (Array.isArray(taken.boxes)) {
-    const boxes = taken.boxes.map((box) => placesArg(box, "a station's protected box"));
-    const isWhole = boxes.every((box) => box.length >= POLYGON_LEAST_POINTS);
-    if (isWhole) {
-      return {
-        boxes,
-        signs: placesArg(taken.signs, "the signposts"),
-        poles: placesArg(taken.poles, "the piste markers"),
-      };
-    } else if (!isWhole) {
-      throw new TypeError("a station's protected box has fewer than three corners");
-    } else {
-      throw unreachable(isWhole);
-    }
-  } else {
-    throw new Error("unreachable: what stands is {boxes, signs, poles} or not");
-  }
-};
-
-/**
- * The arguments of the lay request: every lift's lane, where no tree stands, what else stands where a snow cannon would, and the planner's merge distance, a positive number.
+ * The arguments of the lay request: every lift's lane, where no tree stands, the snow cannons that stand, and the planner's merge distance, a positive number.
  * @param {unknown} args - the arguments
  * @returns {import("./landscape.mjs").Layout} the layout
  */
@@ -909,8 +886,8 @@ const layoutArgs = (args) => {
   const object = argsObject(args);
   if (!("lanes" in object) || !Array.isArray(object.lanes)) {
     throw new TypeError("terrain lay arguments hold no lanes array");
-  } else if (!("taken" in object)) {
-    throw new TypeError("terrain lay arguments hold nothing that stands where a snow cannon would");
+  } else if (!("cannons" in object)) {
+    throw new TypeError("terrain lay arguments hold no snow cannons");
   } else if (
     !("merge" in object) ||
     typeof object.merge !== "number" ||
@@ -921,11 +898,11 @@ const layoutArgs = (args) => {
   } else if (Array.isArray(object.lanes) && typeof object.merge === "number") {
     return {
       lanes: object.lanes.map((lane) => laneArg(lane)),
-      taken: takenArg(object.taken),
+      cannons: cannonsArg(object.cannons),
       merge: object.merge,
     };
   } else {
-    throw new Error("unreachable: the lay arguments are {lanes, taken, merge} or not");
+    throw new Error("unreachable: the lay arguments are {lanes, cannons, merge} or not");
   }
 };
 

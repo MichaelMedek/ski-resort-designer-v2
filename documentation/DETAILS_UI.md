@@ -177,6 +177,7 @@ Choose a type and click both stations in any order; a straight line runs from th
 The lower station becomes the bottom, and slopes' snapping applies.
 A lift shorter than its type's minimum length is refused with the reason; every other lift gets its pylons.
 The planner places the **pylons** in the layout of least total pylon height with no span longer than the type's longest, and hangs the **cable** as a catenary that keeps its type's clearance above the ground.
+Where two lift lines cross, the lift whose rope runs higher there carries its chairs, cabins or hangers over the other's rope and carriers by its type's clearance, with none of its pylons in the other's lane; where its tallest pylons cannot reach that, it passes as high over the other as they allow.
 A gondola, chairlift or surface lift starts at its published **capacity**, rounded to a whole step within its type's design range, else at the middle of that range, and its capacity spaces its carriers; an aerial tram shuttles two cabins.
 While a lift is selected, another type button changes its type and rebuilds it, keeping the name; the panel says that it then rides up only.
 
@@ -398,8 +399,8 @@ In the scene the credits fold to an **ⓘ** in the corner, which opens and close
 *Flying over the Seebenalp: the forest of the real landscape, the Seeben chairlift with its chairs and the lifts on the slopes beyond.*
 
 - The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles and name plates, and every lift with its stations, towers, rope and moving carriers, each chairlift, gondola and tram station carrying its lift's name.
-- Every fork where slopes part has a signpost beside the pistes: each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to.
-- Only the scene draws the forests and lakes OpenStreetMap maps on the loaded terrain: trees on the mapped forest, flat lakes along the mapped water, and on open ground sparse rocks, small bushes and, beside the pistes, snow cannons. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
+- A signpost stands beside the pistes, facing the skiers arriving, at every fork whose choice matters: where a wrong turn would miss a lift whose station is not right at the fork, or the two runs differ in difficulty. Each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to.
+- Only the scene draws the forests and lakes OpenStreetMap maps on the loaded terrain: trees on the mapped forest, flat lakes along the mapped water, on open ground sparse rocks and small bushes, and snow cannons in a row along each piste's left edge looking downhill, just beside its piste markers and facing across the piste, left out wherever another piste meets that edge or a lift's lane, a lake, a station or a signpost stands there. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
 - The ground is graded as built, and only drawn: each piste lies level across with cut and fill banks, stations stand on level platforms, every surface lift has a groomed track up its line, and each tunnel portal stands at the back of a level platform.
 - Names the planner gives new lifts and slopes appear as soon as they arrive.
 

@@ -1,10 +1,11 @@
 /*
-deck.gl layers for what hangs above the terrain: lift cables, pylons, proposal cables and the planned route, one wide translucent line floating above the pistes and lifts it traces, and the ski scene's landscape: its trees, snow cannons, rocks and bushes and the flat sheets of its lakes, with its forest floor draped by the map.
+deck.gl layers for what hangs above the terrain: lift cables, pylons, proposal cables and the planned route, one wide translucent line floating above the pistes and lifts it traces, and the ski scene's landscape: its trees, rocks and bushes and the flat sheets of its lakes, with its forest floor draped by the map.
 Positions carry the absolute heights the workers returned; nothing is snapped to the terrain.
 deck's MapLibreOverlay draws them interleaved in MapLibre's own WebGL2 context, so they share the terrain's depth buffer and the terrain hides what lies behind it.
 */
 import { ACCENT, INK, LIFT_COLOUR, shownHeight } from "./map.mjs";
 import { itemAt, present, unreachable } from "./strict.mjs";
+import { cross, dot, plus } from "./meshes.mjs";
 import { ROUTE_FLOAT_M, ROUTE_MIN_PX, ROUTE_WIDTH_M } from "./planner.mjs";
 import {
   CHANNEL_MAX,
@@ -18,7 +19,6 @@ import {
   routeRgba,
 } from "./state.mjs";
 import { TREE_LOOK } from "./landscape.mjs";
-import { CANNON_MESH } from "./meshes.mjs";
 import { MATERIAL } from "./skier.mjs";
 
 /**
@@ -520,11 +520,20 @@ const NO_TREES = Object.freeze({
   matrix: new Float32Array(0),
 });
 
-// CHOICE rendering: a rock of the ski scene, one unit across its foot and one high, a grey boulder of this many facets narrowing to this share of its foot at its flat, paler top; a bush, one unit across and one high, a low dome of two green cones, the upper from this height and this share across.
+// CHOICE rendering: a rock of the ski scene, one unit across its foot and one high, a comic grey boulder of this many corners round its axis, each reaching out to a share of its foot's half width between this least and the whole, stepping round the corners by this stride so its outline is jagged, on rings at these heights at these shares of it, joined by flat triangular facets, and a snow cap fanned from its apex, this far east and north off its axis; seen from its middle at this height every facet faces out, and its foot runs on straight down this many of its heights into the ground, as a tower's plinth does, so no steep ground shows its foot; a bush, one unit across and one high, a low dome of two green cones, the upper from this height and this share across.
 const ROCK = Object.freeze({
-  sides: 6,
-  topShare: 0.55,
-  hex: Object.freeze({ side: "#8b8f94", top: "#a9adb2" }),
+  sides: 7,
+  jagLeast: 0.8,
+  jagStride: 3,
+  rings: Object.freeze([
+    Object.freeze({ z: 0, share: 1 }),
+    Object.freeze({ z: 0.42, share: 0.96 }),
+    Object.freeze({ z: 0.8, share: 0.6 }),
+  ]),
+  apex: Object.freeze({ east: 0.07, north: -0.05 }),
+  middle: 0.4,
+  sinkHeights: 4,
+  hex: Object.freeze({ side: "#8b8f94", top: "#eef2f5" }),
 });
 const BUSH = Object.freeze({
   upperFrom: 0.35,
@@ -533,37 +542,53 @@ const BUSH = Object.freeze({
 });
 
 /**
- * The faces of a frustum round the upright axis from its foot to its flat top: its sloping sides and its top.
- * @param {{sides: number, top: number, hex: {side: string, top: string}}} frustum - its sides, its top's share of its foot and its colours
+ * The faces of a boulder round the upright axis: its plinth from below its foot up to it, its rings of jagged corners joined by flat triangles, and its cap fanned from its apex, each facet facing out from its middle.
+ * @param {typeof ROCK} rock - the boulder
  * @returns {Face[]} the faces
  */
-const frustumFaces = ({ sides, top, hex }) => {
-  const corner = (/** @type {number} */ k, /** @type {number} */ radius, /** @type {number} */ z) => [
-    radius * Math.cos((2 * Math.PI * k) / sides),
-    radius * Math.sin((2 * Math.PI * k) / sides),
-    z,
-  ];
-  // The flanks lean in by the foot's radius less the top's over the one unit of height.
-  const rise = HALF * (1 - top);
-  const flanks = Array.from({ length: sides }, (_unused, k) => {
-    const middle = (2 * Math.PI * (k + HALF)) / sides;
-    return {
-      points: [corner(k, HALF, 0), corner(k + 1, HALF, 0), corner(k + 1, HALF * top, 1), corner(k, HALF * top, 1)],
-      normal: unitOf([Math.cos(middle), Math.sin(middle), rise]),
-      hex: hex.side,
-    };
+const boulderFaces = ({ sides, jagLeast, jagStride, rings, apex, middle, sinkHeights, hex }) => {
+  const corner = (/** @type {number} */ k, /** @type {{z: number, share: number}} */ ring) => {
+    const angle = (2 * Math.PI * k) / sides;
+    const jag = 1 - ((1 - jagLeast) * ((k * jagStride) % sides)) / (sides - 1);
+    const radius = HALF * ring.share * jag;
+    return [radius * Math.cos(angle), radius * Math.sin(angle), ring.z];
+  };
+  /**
+   * A flat facet of three points, wound and facing out from the boulder's middle.
+   * @param {number[][]} points - its corners
+   * @param {string} colour - its colour
+   * @returns {Face} the facet
+   */
+  const facet = (points, colour) => {
+    const [first, second, third] = /** @type {[number[], number[], number[]]} */ (points);
+    const normal = unitOf(cross(plus(second, first, -1), plus(third, first, -1)));
+    const centroid = plus(plus(first, second, 1), third, 1).map((value) => value / points.length);
+    const isOut = dot(normal, plus(centroid, [0, 0, middle], -1)) > 0;
+    if (isOut) {
+      return { points, normal, hex: colour };
+    } else if (!isOut) {
+      return { points: points.toReversed(), normal: normal.map((value) => -value), hex: colour };
+    } else {
+      throw unreachable(isOut);
+    }
+  };
+  const foot = itemAt(rings, 0);
+  const stack = [{ z: -sinkHeights, share: foot.share }, ...rings];
+  const bands = stack.slice(0, -1).flatMap((low, r) => {
+    const high = itemAt(stack, r + 1);
+    return Array.from({ length: sides }, (_unused, k) => [
+      facet([corner(k, low), corner(k + 1, low), corner(k + 1, high)], hex.side),
+      facet([corner(k, low), corner(k + 1, high), corner(k, high)], hex.side),
+    ]).flat();
   });
-  return [
-    ...flanks,
-    {
-      points: Array.from({ length: sides }, (_unused, k) => corner(k, HALF * top, 1)),
-      normal: [0, 0, 1],
-      hex: hex.top,
-    },
-  ];
+  const top = itemAt(stack, -1);
+  const cap = Array.from({ length: sides }, (_unused, k) =>
+    facet([corner(k, top), corner(k + 1, top), [apex.east, apex.north, 1]], hex.top),
+  );
+  return [...bands, ...cap];
 };
 
-const ROCK_MESH = facesMesh(frustumFaces({ sides: ROCK.sides, top: ROCK.topShare, hex: ROCK.hex }));
+const ROCK_MESH = facesMesh(boulderFaces(ROCK));
 const BUSH_MESH = facesMesh([
   ...coneFaces({ from: 0, to: 1, radius: HALF, hex: BUSH.hex.lower }),
   ...coneFaces({
@@ -575,20 +600,18 @@ const BUSH_MESH = facesMesh([
 ]);
 
 /**
- * The deck layers of what the scene stands on the landscape: its trees, snow cannons, rocks and bushes.
- * @param {import("./landscape.mjs").Scatter} scatter - the trees, cannons, rocks and bushes
+ * The deck layers of what the terrain worker stands on the landscape: its trees, rocks and bushes.
+ * @param {import("./landscape.mjs").Scatter} scatter - the trees, rocks and bushes
  * @returns {LayersList} the layers
  */
-const scatterLayers = ({ trees, cannons, rocks, bushes }) => [
+const scatterLayers = ({ trees, rocks, bushes }) => [
   placedLayer("ski-trees", TREE_MESH, trees),
-  placedLayer("ski-cannons", CANNON_MESH, cannons),
   placedLayer("ski-rocks", ROCK_MESH, rocks),
   placedLayer("ski-bushes", BUSH_MESH, bushes),
 ];
 /** @type {import("./landscape.mjs").Scatter} */
 const NO_SCATTER = Object.freeze({
   trees: NO_TREES,
-  cannons: NO_TREES,
   rocks: NO_TREES,
   bushes: NO_TREES,
 });
@@ -653,7 +676,7 @@ const freshEntry = () => ({
 /**
  * The ski scene's landscape, which only the scene draws: on every entry the terrain worker downloads the landscape under the loaded terrain, whose water the planner shapes into lakes, then lays it out on the ground the terrain is graded with, the map lays the forest floor on the snow under a layer the scene names, the conifers stand on the mapped forest near the guest, beyond the planner's earthwork, every lift's lane and every lake, and each lake lies as one flat sheet of water at its level, as deck layers there from the scene's first frame on, empty until the worker has laid the landscape out. Leaving the scene removes all of it and the worker forgets it; every entry builds its layers anew, since deck layers that were drawn and removed cannot be drawn again.
  * @param {Pick<import("./map.mjs").MapView, "showSceneLandscape" | "hideSceneLandscape">} view - the map, which draws the forest floor's tiles from the landscape the worker holds
- * @param {{enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (layout: import("./landscape.mjs").Layout) => Promise<Mesh>, leave: () => Promise<unknown>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>, laid: () => void}} worker - the terrain worker's landscape: its download on entry with the water of its cells, its layout with every lift's lane, what else stands where a snow cannon would and the planner's merge distance, and the sheets of the lakes' water, its exit and the trees, cannons, rocks and bushes near a point; and what is told once an entry's landscape is laid out, its first trees round the guest
+ * @param {{enter: () => Promise<import("./protocol.mjs").WaterCell[]>, lay: (layout: import("./landscape.mjs").Layout) => Promise<Mesh>, leave: () => Promise<unknown>, trees: (lon: number, lat: number) => Promise<import("./landscape.mjs").Scatter>, laid: () => void}} worker - the terrain worker's landscape: its download on entry with the water of its cells, its layout with every lift's lane, the snow cannons that stand and the planner's merge distance, and the sheets of the lakes' water, its exit and the trees, rocks and bushes near a point; and what is told once an entry's landscape is laid out, its first trees round the guest
  */
 export const createSceneLandscape = (view, worker) => {
   /**
@@ -717,7 +740,7 @@ export const createSceneLandscape = (view, worker) => {
     /**
      * Enter the scene on its graded ground: lay the forest floor on the snow and lay the landscape out with every lift's lane, its trees and the sheets of its lakes.
      * @param {string} before - the scene's layer the forest floor lies under
-     * @param {import("./landscape.mjs").Layout} layout - every lift's lane, where no tree stands, what else stands where a snow cannon would, and the planner's merge distance
+     * @param {import("./landscape.mjs").Layout} layout - every lift's lane, where no tree stands, the snow cannons that stand, and the planner's merge distance
      */
     enter(before, layout) {
       scene.entry += 1;

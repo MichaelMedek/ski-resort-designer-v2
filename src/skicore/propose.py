@@ -21,7 +21,7 @@ from skicore import state
 from skicore.classify import classify
 from skicore.commonness import log_low, log_upper, types_by_posterior
 from skicore.constants import COORD_STEP_M, M2_PER_KM2, PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_SHORT_M
-from skicore.derive import DeriveCache, measure_slope, memoized
+from skicore.derive import DeriveCache, measure_slope
 from skicore.earthwork import graded_share
 from skicore.edits import nearest_node, snapped_measure
 from skicore.errors import ContractError
@@ -46,6 +46,7 @@ from skicore.geo import (
     crossing_pairs,
     line_segments,
     line_shares,
+    memoized,
     points_in_polygon,
     polyline_inside_polygon,
     project_onto_segments,

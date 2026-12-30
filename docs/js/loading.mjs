@@ -22,11 +22,23 @@ export const STAGE_LABEL = Object.freeze({
   rounds: "Building systems",
   connect: "Connecting resorts",
   landscape: "Downloading forests and lakes",
-  signs: "Planning signposts, earthwork, lakes and piste markers",
-  pistes: "Laying the pistes, placing trees, rocks and snow cannons",
-  view: "Drawing the lifts and signposts, flying to the guest",
-  tiles: "Grading the terrain and drawing the forest floor",
+  signs: "Planning signposts and earthwork",
+  pistes: "Laying pistes and trees",
+  view: "Drawing lifts, flying in",
+  tiles: "Grading the terrain",
 });
+// Owner rule: a loading step's label has at most this many words, so every step reads at a glance.
+const MOST_STAGE_WORDS = 5;
+const longLabels = Object.entries(STAGE_LABEL).filter(([, label]) => label.split(/\s+/u).length > MOST_STAGE_WORDS);
+if (longLabels.length > 0) {
+  throw new Error(
+    `loading steps of more than ${String(MOST_STAGE_WORDS)} words: ${longLabels.map(([stage]) => stage).join(", ")}`,
+  );
+} else if (longLabels.length === 0) {
+  // Every step reads at a glance.
+} else {
+  throw new Error("unreachable: some loading steps are long or none");
+}
 
 /**
  * A progress stage the planner, the workers and the downloads report.

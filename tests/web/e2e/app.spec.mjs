@@ -415,14 +415,14 @@ const objectIds = (state) =>
 const proposalIds = (state) => state.proposals.map((proposal) => proposal.id);
 
 /**
- * Accept the last proposal first and undo it, then accept the shown one and leave the tool by ✖️ Close: the lasso is over open terrain an extension fills, so it must propose.
+ * Accept the last proposal first and undo it, discard the last by 🗑️ Discard, then accept the shown one and leave the tool by ✖️ Close: the lasso is over open terrain an extension fills, so it must propose several.
  * Regressions (owner): ✅ Accept was disabled on a proposal built on another until that one was accepted, ✖️ Close in a lasso tool's card left its proposals open and did nothing, and discarding proposals asked first.
  * @param {Page} page - the app page
  * @param {PlannerState} state - the state after the lasso
  */
 async function acceptAnyFirstThenClose(page, state) {
   await expect(page.locator(".refusal")).toHaveCount(0);
-  expect(state.proposals.length).toBeGreaterThan(0);
+  expect(state.proposals.length).toBeGreaterThan(1);
   // ◀ on the first proposal shows the last one; the proposals it builds on are accepted with it.
   await act(page, async () => page.getByRole("button", { name: "◀" }).click());
   const last = itemAt(state.proposals, -1);
@@ -441,6 +441,18 @@ async function acceptAnyFirstThenClose(page, state) {
   const undone = await appState(page);
   expect(objectIds(undone)).toEqual(objectIds(state));
   expect(proposalIds(undone)).toEqual(proposalIds(state));
+  // 🗑️ Discard drops the proposal shown, the last, on which none builds, unasked, and changes no object; ◀ on the first shows the last.
+  const shown = await page.evaluate(
+    () => /** @type {typeof globalThis & HarnessGlobals} */ (globalThis).harnessApp.proposal,
+  );
+  for (let step = 0; step < (shown + 1) % state.proposals.length; step += 1) {
+    await act(page, async () => page.getByRole("button", { name: "◀" }).click());
+  }
+  await act(page, async () => page.getByRole("button", { name: "🗑️ Discard", exact: true }).click());
+  const discarded = await appState(page);
+  expect(proposalIds(discarded)).toEqual(proposalIds(state).filter((id) => id !== last.id));
+  expect(objectIds(discarded)).toEqual(objectIds(state));
+  expect(await dialogCount(page)).toBe(0);
   await act(page, async () => page.getByRole("button", { name: "✅ Accept", exact: true }).click());
   expect(objectIds(await appState(page)).length).toBeGreaterThan(objectIds(state).length);
   // ✖️ Close leaves the tool and discards every proposal still open, unasked; no undo brings one back.
@@ -790,7 +802,7 @@ test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift 
   await expectHealthy(page, errors);
 });
 
-test("lasso extension with progress: any proposal is accepted first, undo reverts a whole acceptance, ✖️ Close discards the rest unasked", async ({
+test("lasso extension with progress: any proposal is accepted first, undo reverts a whole acceptance, 🗑️ Discard drops one and ✖️ Close the rest, both unasked", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1203,7 +1215,7 @@ test("the rides-down switch: a chairlift set to ride down rides down until a typ
   await expectHealthy(page, errors);
 });
 
-test("a chairlift's seats are set with Edit from the chair sizes, space its chairs, and a type change to a gondola drops them", async ({
+test("a chairlift's seats and a surface lift's persons per bar are set with Edit from their carrier sizes, space their carriers, and a type change to a gondola drops them", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1230,7 +1242,31 @@ test("a chairlift's seats are set with Edit from the chair sizes, space its chai
     chair.stats.capacity,
   ]);
   await expect(page.locator("#panel-body")).toContainText(`${String(wanted)} persons each, `);
+  // A surface lift's persons per bar, 1 on a J-bar and 2 on a T-bar, are set by the very edit.
+  const drag = itemAt(
+    (await appState(page)).lifts.filter((lift) => lift.type === "surface_lift"),
+    0,
+  );
+  expect(drag.person_sizes).toEqual([1, 2]);
+  // The open panel covers part of the map, so it is closed before the next lift is clicked.
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  await selectLift(page, drag);
+  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
+  const bars = page.getByRole("combobox", { name: "Persons per bar" });
+  await expect(bars).toHaveValue(String(drag.stats.persons));
+  const hung = present(
+    drag.person_sizes.find((size) => size !== drag.stats.persons),
+    "other persons per bar",
+  );
+  await bars.selectOption(String(hung));
+  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
+  const rehung = liftById(await appState(page), drag.id);
+  expect(rehung.stats.persons).toBe(hung);
+  expect(rehung.stats.carrier_spacing).not.toBe(drag.stats.carrier_spacing);
+  await expect(page.locator("#panel-body")).toContainText(`${String(hung)} person`);
   // A gondola carries its type's cabins and has no seats to set.
+  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
+  await selectLift(page, chair);
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.gondola }).click());
   const gondola = liftById(await appState(page), chair.id);
   expect(gondola.person_sizes).toEqual([]);

@@ -215,16 +215,13 @@ def test_extension_progress_is_monotonic_and_ends_at_its_total(
     assert [e[1] for e in rounds] == sorted(e[1] for e in rounds)
 
 
-def test_accepting_a_proposal_first_takes_what_it_builds_on_in_one_undo_step(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
-) -> None:
+def test_accepting_a_proposal_first_takes_what_it_builds_on_in_one_undo_step(rules_text: str, extension: str) -> None:
     """Owner rule, regression: a proposal built on another was refused until that one was accepted.
 
     A proposal built on the extension's first is arranged here, whatever the extension delivers, so accepting it first
-    always takes the first with it.
+    always takes the first with it. Each scenario extends its own design on its own lasso.
     """
-    _, _, lasso, _ = extended
-    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
+    s, lasso = extension_session(rules_text=rules_text, name=extension)
     call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     base = s.proposals[0]
     s.proposals = [*s.proposals, replace(base, id="dependent", depends_on=(base.id,), nodes={}, runs=(), lifts=())]
@@ -238,11 +235,9 @@ def test_accepting_a_proposal_first_takes_what_it_builds_on_in_one_undo_step(
     assert len(s.model.lifts) == before
 
 
-def test_every_accepted_system_is_in_the_core(
-    rules_text: str, extended: tuple[Session, J, list[list[float]], Recorder]
-) -> None:
-    _, _, lasso, _ = extended
-    s = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=load_window(name="hochzeiger"))
+def test_every_accepted_system_is_in_the_core(rules_text: str, extension: str) -> None:
+    """Every lift an accepted extension builds joins the design's core, each scenario on its own design and lasso."""
+    s, lasso = extension_session(rules_text=rules_text, name=extension)
     before = set(s.model.lifts)
     out = call(session=s, method="extend", args={"lasso": lasso}, buf=None)
     call(session=s, method="accept", args={"proposal_ids": [p["id"].text for p in out["state"]["proposals"]]}, buf=None)
