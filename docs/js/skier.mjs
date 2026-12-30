@@ -103,11 +103,11 @@ import {
   CHANNEL_MAX,
   MS_PER_S,
   RAD_PER_DEG,
+  assertHintWords,
   distanceBetween,
   fmtDuration,
   fmtM,
   metresBetween,
-  pxPerMetreZ0,
   ramp,
   rgbOf,
   ribbonWidth,
@@ -118,6 +118,7 @@ import { EMPTY, MAP_LAYER_IDS, geojsonSource } from "./map.mjs";
 import { defined, itemAt, memo, present, unreachable } from "./strict.mjs";
 import { deviceGib, skiTerrainZoom } from "./pool.mjs";
 import { PERCENT } from "./loading.mjs";
+import { requireElement, showHint } from "./crash.mjs";
 import { LngLat } from "../vendor/maplibre-gl/maplibre-gl.mjs";
 
 // The map's own layers the scene hides: all but the nodes, which stay laid out but unseen at no opacity, so a click on another node finds it and starts the skier there again.
@@ -208,7 +209,7 @@ const UNSEEN_PAINT = Object.freeze(/** @type {const} */ (["circle-opacity", "cir
  * @typedef {{view: {zoom: number, bearing: number, pitch: number, padding: import("../vendor/maplibre-gl/maplibre-gl.mjs").PaddingOptions}, center: [number, number], clamped: boolean, sky: import("../vendor/maplibre-gl/maplibre-gl.mjs").SkySpecification, nodes: {property: (typeof UNSEEN_PAINT)[number], value: number | undefined}[], handlers: {isEnabled: () => boolean, enable: () => void, disable: () => void}[]}} Saved
  */
 /**
- * What the guest's controls hold down now; fly, pressed twice, lifts the guest into a flight or ends it.
+ * What the guest's controls hold down now; fly, the space bar pressed twice, lifts the guest into a flight or ends it, as the Fly switch does.
  * @typedef {"left" | "right" | "forward" | "brake" | "fly"} Control
  */
 
@@ -221,10 +222,9 @@ const SPEED = Object.freeze({
   tenfold: 10,
 });
 export const SPEEDS = Object.freeze(Object.values(SPEED));
-// CHOICE controls: a drag turns the view round the guest by this much per pixel, sideways and up and down, and the look joystick held fully out by this much per second, degrees, raising the camera from its usual angle over the guest by at most the first and lowering it by at most the second, degrees, never closer to the snow than this, m; a wheel's pixel scales the camera's distance by e to this power, which stays between these shares of the chase distance.
+// CHOICE controls: a drag turns the view round the guest by this much per pixel, sideways and up and down, degrees, raising the camera from its usual angle over the guest by at most the first and lowering it by at most the second, degrees, never closer to the snow than this, m; a wheel's pixel scales the camera's distance by e to this power, which stays between these shares of the chase distance.
 const LOOK = Object.freeze({
   degPerPx: 0.3,
-  stickDegS: 120,
   raiseDeg: 60,
   lowerDeg: 40,
   snowM: 0.5,
@@ -232,11 +232,11 @@ const LOOK = Object.freeze({
   nearest: 0.5,
   farthest: 8,
 });
-// Every entry starts at the middle of the zooms, the geometric one, as the wheel and a pinch scale the zoom and the slider runs along its logarithm.
-export const MIDDLE_ZOOM = Math.sqrt(LOOK.nearest * LOOK.farthest);
+// Every entry starts at the middle of the zooms, the geometric one, as the wheel and a pinch scale the zoom.
+const MIDDLE_ZOOM = Math.sqrt(LOOK.nearest * LOOK.farthest);
 // CHOICE controls, after creative flight in Minecraft: two presses of fly this close together lift the guest into a flight or end it, ms, and a lift-off carries the guest this high above where it was, m.
 const FLY = Object.freeze({ doubleMs: 300, liftM: 30 });
-// CHOICE the cameras: both hold the horizon this share of the view's height below its top edge, so the sky shows over the ridges, and look down further only as far as holds their subject no more than this share of the half view below the middle; they turn towards the direction of travel at this rate per second and look this far ahead along the way, m; MapLibre lets them pitch up to this angle, so a ride camera may look up the line; the camera flies to the skier and back in this many ms.
+// CHOICE the cameras: both hold the horizon this share of the free view's height below its top edge, so the sky shows over the ridges, and look down further only as far as holds their subject no more than this share of the free half view below its middle, the free view being the part of the view the panels and the on-screen controls leave free; they turn towards the direction of travel at this rate per second and look this far ahead along the way, m; MapLibre lets them pitch up to this angle, so a ride camera may look up the line; the camera flies to the skier and back in this many ms.
 const CAMERA = Object.freeze({
   horizonShare: 0.22,
   lowestShare: 0.6,
@@ -258,10 +258,9 @@ const CLEAR_STEPS = 50;
 const OWN_M = 1;
 // CHOICE rendering: a cabin's glass shows what lies behind it at this opacity out of 255.
 const GLASS_ALPHA = 179;
-// CHOICE rendering: the skier is this tall, m, never shorter on the screen than this, px, leans this far into a turn, degrees, and crouches to this share in a tuck; deck's pitch is a lean, its roll the snow's slope.
+// CHOICE rendering: the skier is this tall, m, at its true size at every zoom like every other model, leans this far into a turn, degrees, and crouches to this share in a tuck; deck's pitch is a lean, its roll the snow's slope.
 const FIGURE = Object.freeze({
   m: 1.8,
-  minPx: 40,
   leanDeg: 12,
   tuckHeight: 0.7,
 });
@@ -618,31 +617,36 @@ const speedKeys = (sim, slider) => (event) => {
 };
 
 /**
- * Show the arrow buttons and the sliders or hide them, as the panel's switch sets them; without them the keys steer and only the lifts to board show.
- * @param {HTMLDivElement} controls - the on-screen controls
- * @param {boolean} shown - whether the arrows and the sliders show
- */
-const showControlsAs = (controls, shown) => {
-  controls.classList.toggle("keys-only", !shown);
-};
-
-/**
  * A simulation speed as the slider's label shows it.
  * @param {number} speed - the speed
  * @returns {string} its label
  */
 const speedLabel = (speed) => `×${String(speed)}`;
 
+// The hover hint of every on-screen button of the guest's controls and of the speed slider, at most ten words each.
+const SKI_HINTS = Object.freeze({
+  left: "Turn left",
+  forward: "Push on; hold to tuck",
+  brake: "Brake to a stop",
+  right: "Turn right",
+  speed: "Simulation speed",
+  lift: "Board this lift",
+  tunnel: "Pass through this tunnel",
+});
+assertHintWords(SKI_HINTS, "ski simulator hints");
+
 /**
- * One on-screen button of the guest's controls.
+ * One on-screen button of the guest's controls, with its hover hint.
  * @param {string} label - its label
  * @param {string} cls - its class
+ * @param {keyof typeof SKI_HINTS} hint - which hint it shows
  * @returns {HTMLButtonElement} the button
  */
-function controlButton(label, cls) {
+function controlButton(label, cls, hint) {
   const element = document.createElement("button");
   element.className = `pill ${cls}`;
   element.textContent = label;
+  showHint(element, SKI_HINTS[hint]);
   return element;
 }
 
@@ -1037,6 +1041,21 @@ function boardClass(offer) {
 }
 
 /**
+ * The hover hint of a numbered button: a lift to board or a tunnel to pass through.
+ * @param {import("./ski.mjs").Offer} offer - the lift or the tunnel
+ * @returns {keyof typeof SKI_HINTS} its hint
+ */
+function offerHint(offer) {
+  if ("tunnel" in offer) {
+    return "tunnel";
+  } else if ("way" in offer) {
+    return "lift";
+  } else {
+    throw unreachable(offer);
+  }
+}
+
+/**
  * Stations grouped by their plan, which one mesh draws, each group keyed by its type.
  * @param {readonly Station[]} stations - the stations
  * @returns {{key: string, plan: import("./protocol.mjs").StationPlan, stations: Station[]}[]} the groups
@@ -1280,15 +1299,26 @@ function onSnow(map, at) {
 }
 
 /**
- * How far a camera's axis looks down: to hold the horizon its share below the top of the view, lifted by as much as the view is lowered below its usual angle, and further only to hold its subject no more than its share of the half view below the middle.
+ * How far a camera's axis looks down: to hold the horizon its share below the top of the free view, lifted by as much as the view is lowered below its usual angle, and further only to hold its subject no more than its share of the free half view below the free view's middle, where the padding puts the axis.
  * @param {MapLibreMap} map - the map
- * @param {{below: number, lowered: number, horizonShare: number, lowestShare: number}} frame - how far below the camera's level its subject lies and how far the view is lowered, radians, and the camera's shares
+ * @param {{below: number, lowered: number, free: number, horizonShare: number, lowestShare: number}} frame - how far below the camera's level its subject lies and how far the view is lowered, radians, the share of the view's height the padding leaves free, and the camera's shares
  * @returns {number} radians
  */
-function lookDown(map, { below, lowered, horizonShare, lowestShare }) {
-  const halfTan = Math.tan((map.getVerticalFieldOfView() / 2) * RAD_PER_DEG);
+function lookDown(map, { below, lowered, free, horizonShare, lowestShare }) {
+  const halfTan = free * Math.tan((map.getVerticalFieldOfView() / 2) * RAD_PER_DEG);
   return Math.max(Math.atan((1 - 2 * horizonShare) * halfTan) - lowered, below - Math.atan(lowestShare * halfTan));
 }
+
+/**
+ * The share of the map's height a padding leaves free.
+ * @param {MapLibreMap} map - the map
+ * @param {Padding} padding - the padding, px
+ * @returns {number} the share
+ */
+const freeShare = (map, { top, bottom }) => {
+  const height = map.getContainer().clientHeight;
+  return (height - top - bottom) / height;
+};
 
 /**
  * A camera at its usual offset from its subject swung round it up or down by the view's tilt, at the same distance.
@@ -1336,6 +1366,7 @@ function speedSlider() {
   showSpeed({ input, shown }, SPEED.normal);
   const slider = document.createElement("label");
   slider.className = "pill ski-speed";
+  showHint(slider, SKI_HINTS.speed);
   slider.append(input, shown);
   return { slider, input, shown };
 }
@@ -1351,42 +1382,6 @@ function showSpeed({ input, shown }, speed) {
 }
 
 /**
- * The zoom at a share along the zoom slider, which runs continuously along the zoom's logarithm from the farthest at its left to the nearest at its right, the middle zoom at its middle.
- * @param {number} share - the share along the slider, 0 to 1
- * @returns {number} the share of the chase distance
- */
-export const zoomAtShare = (share) => LOOK.farthest * (LOOK.nearest / LOOK.farthest) ** share;
-
-/**
- * The share along the zoom slider that shows a zoom, the inverse of zoomAtShare.
- * @param {number} zoom - the share of the chase distance
- * @returns {number} the share along the slider, 0 to 1
- */
-export const shareOfZoom = (zoom) => Math.log(zoom / LOOK.farthest) / Math.log(LOOK.nearest / LOOK.farthest);
-
-/**
- * The zoom slider beside the speed slider in its style, continuous over the zooms, closer to the right, its label a magnifier.
- * @returns {{slider: HTMLLabelElement, input: HTMLInputElement}} the slider and its range
- */
-function zoomSlider() {
-  const input = Object.assign(document.createElement("input"), {
-    type: "range",
-    min: "0",
-    max: "1",
-    step: "any",
-  });
-  input.setAttribute("aria-label", "View zoom");
-  const shown = Object.assign(document.createElement("span"), {
-    className: "ski-zoom-value",
-    textContent: "🔍",
-  });
-  const slider = document.createElement("label");
-  slider.className = "pill ski-zoom";
-  slider.append(input, shown);
-  return { slider, input };
-}
-
-/**
  * A row of the on-screen controls.
  * @param {readonly HTMLElement[]} items - its items, left to right
  * @returns {HTMLDivElement} the row
@@ -1399,9 +1394,9 @@ function controlRow(items) {
 }
 
 /**
- * The on-screen controls on the map, hidden until a start: the lifts to board, the buttons that turn left and right, push on and brake, laid out like a keyboard's arrow keys, forward on top and left, backward and right in a row below it, the speed and zoom sliders, and the look joystick, whose knob turns the view and whose double tap flies.
+ * The on-screen controls on the map, hidden until a start and shown in the scene on every device: the lifts to board, the buttons that turn left and right, push on and brake, laid out like a keyboard's arrow keys, forward on top and left, backward and right in a row below it, and the speed slider.
  * @param {HTMLElement} container - the map's container
- * @returns {{controls: HTMLDivElement, boards: HTMLDivElement, speed: {input: HTMLInputElement, shown: HTMLSpanElement}, zoom: HTMLInputElement, look: {stick: HTMLButtonElement, knob: HTMLSpanElement}, held: [Control, HTMLButtonElement][]}} the controls
+ * @returns {{controls: HTMLDivElement, boards: HTMLDivElement, speed: {input: HTMLInputElement, shown: HTMLSpanElement}, held: [Control, HTMLButtonElement][]}} the controls
  */
 function onScreenControls(container) {
   const controls = document.createElement("div");
@@ -1410,32 +1405,23 @@ function onScreenControls(container) {
   const boards = document.createElement("div");
   boards.id = "ski-boards";
   const speed = speedSlider();
-  const zoom = zoomSlider();
-  const [left, forward, brake, right, stick] = [
-    controlButton("◀", "ski-left"),
-    controlButton("▲", "ski-forward"),
-    controlButton("▼", "ski-brake"),
-    controlButton("▶", "ski-right"),
-    controlButton("", "ski-look"),
+  const [left, forward, brake, right] = [
+    controlButton("◀", "ski-left", "left"),
+    controlButton("▲", "ski-forward", "forward"),
+    controlButton("▼", "ski-brake", "brake"),
+    controlButton("▶", "ski-right", "right"),
   ];
-  stick.setAttribute("aria-label", "Look around, double tap to fly");
-  const knob = Object.assign(document.createElement("span"), { className: "ski-knob" });
-  stick.append(knob);
   /** @type {[Control, HTMLButtonElement][]} */
   const held = [
     ["left", left],
     ["forward", forward],
     ["brake", brake],
     ["right", right],
-    ["fly", stick],
   ];
   const pad = document.createElement("div");
   pad.className = "ski-pad";
   pad.append(controlRow([forward]), controlRow([left, brake, right]));
-  const sliders = document.createElement("div");
-  sliders.className = "ski-sliders";
-  sliders.append(speed.slider, zoom.slider);
-  controls.append(boards, pad, sliders, stick);
+  controls.append(boards, pad, speed.slider);
   // Holding a control never selects its text or opens the browser's menu.
   controls.addEventListener("contextmenu", (event) => {
     event.preventDefault();
@@ -1446,19 +1432,18 @@ function onScreenControls(container) {
     controls,
     boards,
     speed: { input: speed.input, shown: speed.shown },
-    zoom: zoom.input,
-    look: { stick, knob },
     held,
   };
 }
 
 /**
- * Keep on the page the room the on-screen controls take above the map's bottom, which no panel covers, none while they are hidden, as they show, hide or change their size or the map its own.
+ * Keep on the page the room the on-screen controls take above the map's bottom, which no panel covers, none while they are hidden, and how far down the menu reaches, which the ski card stands below on an upright phone, as the controls show, hide or change their size, or the menu or the map its own. Both are set in the next frame, as the panels they resize are observed too: set at once, a panel resized within the observer's own round would end it with its notification undelivered.
  * @param {HTMLElement} controls - the controls
  * @param {HTMLElement} container - the map's container, which holds them
  */
 function keepPanelsClear(controls, container) {
-  const observer = new ResizeObserver(() => {
+  const menu = requireElement(document, "#sidebar", HTMLElement);
+  const keep = () => {
     const isShown = controls.offsetHeight > 0;
     if (isShown) {
       document.documentElement.style.setProperty(
@@ -1470,9 +1455,14 @@ function keepPanelsClear(controls, container) {
     } else {
       throw unreachable(isShown);
     }
+    document.documentElement.style.setProperty("--menu-bottom", `${String(menu.offsetTop + menu.offsetHeight)}px`);
+  };
+  const observer = new ResizeObserver(() => {
+    requestAnimationFrame(keep);
   });
-  observer.observe(controls);
-  observer.observe(container);
+  for (const observed of [controls, container, menu]) {
+    observer.observe(observed);
+  }
 }
 
 /**
@@ -1863,16 +1853,6 @@ function nameAtlas(name, faces) {
 }
 
 /**
- * How much the skier figure grows beyond its real height so it stays at least the figure floor tall on the screen.
- * @param {MapLibreMap} map - the map
- * @returns {number} the scale, 1 or more
- */
-function figureScale(map) {
-  const metresPerPixel = 1 / (pxPerMetreZ0(map.getCenter().lat) * 2 ** map.getZoom());
-  return Math.max(1, (FIGURE.minPx * metresPerPixel) / FIGURE.m);
-}
-
-/**
  * The share of the chase distance a zoom asks for, held between the nearest and the farthest.
  * @param {number} zoom - the share asked for
  * @returns {number} the share
@@ -1896,7 +1876,7 @@ const spreadOf = (pointers) => {
 };
 
 /**
- * Turn the view round the guest sideways and up or down, the one turn the mouse, a finger and the look joystick make, its tilt held between the lowest and the highest.
+ * Turn the view round the guest sideways and up or down, the one turn the mouse and a finger make, its tilt held between the lowest and the highest.
  * @param {{look: number, tilt: number}} view - the view's turn round the guest, degrees
  * @param {{sideways: number, down: number}} by - degrees to the right, and down, which raises the camera
  */
@@ -1906,46 +1886,20 @@ function turnView(view, { sideways: right, down }) {
 }
 
 /**
- * Set the view's zoom, the one zoom the wheel, a pinch and the zoom slider set, held between the nearest and the farthest, and show it on the slider.
+ * Set the view's zoom, the one zoom the wheel, a trackpad and a pinch set, held between the nearest and the farthest.
  * @param {{zoom: number}} view - the view
- * @param {{zoom: number, slider: HTMLInputElement}} to - the share of the chase distance asked for, and the zoom slider
+ * @param {{zoom: number}} to - the share of the chase distance asked for
  */
-function zoomTo(view, { zoom, slider }) {
+function zoomTo(view, { zoom }) {
   view.zoom = zoomWithin(zoom);
-  slider.value = String(shareOfZoom(view.zoom));
-}
-
-/**
- * How far the look joystick's knob is held out towards a pointer on it, at most its reach.
- * @param {HTMLElement} stick - the joystick
- * @param {{x: number, y: number}} pointer - the pointer, px
- * @returns {{x: number, y: number}} sideways and down, shares of the reach, -1 to 1
- */
-function stickOut(stick, { x, y }) {
-  const box = stick.getBoundingClientRect();
-  const reach = box.width / 2;
-  const [across, down] = [(x - box.left - reach) / reach, (y - box.top - reach) / reach];
-  const out = Math.max(Math.hypot(across, down), 1);
-  return { x: across / out, y: down / out };
-}
-
-/**
- * Hold the look joystick's knob out by shares of its reach, which turn the view every frame, and show the knob there.
- * @param {{stick: {x: number, y: number}}} view - the view the joystick turns
- * @param {{knob: HTMLElement, out: {x: number, y: number}}} hold - the knob and how far it is held out, sideways and down, -1 to 1
- */
-function holdStick(view, { knob, out }) {
-  view.stick = out;
-  knob.style.setProperty("--x", String(out.x));
-  knob.style.setProperty("--y", String(out.y));
 }
 
 /**
  * A pointer on the map while the guest is out turns the view round it by its drag, sideways and up and down; two fingers zoom by their spread.
  * @param {{pointers: Map<number, {x: number, y: number}>, pinch: {spread: number, zoom: number} | null, phase: SkiPhase, look: number, tilt: number, zoom: number}} view - the pointers on the map, the pinch, what the guest does and the view
- * @param {{event: PointerEvent, slider: HTMLInputElement}} move - the pointer event and the zoom slider
+ * @param {PointerEvent} event - the pointer event
  */
-function lookByPointer(view, { event, slider }) {
+function lookByPointer(view, event) {
   const last = view.pointers.get(event.pointerId);
   if (last === undefined || view.phase.kind === "idle") {
     // A pointer not pressed on the map, or no guest to look round.
@@ -1958,7 +1912,7 @@ function lookByPointer(view, { event, slider }) {
   } else if (view.pointers.size > 1) {
     view.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
     const pinch = present(view.pinch, "the pinch");
-    zoomTo(view, { zoom: (pinch.zoom * pinch.spread) / spreadOf(view.pointers), slider });
+    zoomTo(view, { zoom: (pinch.zoom * pinch.spread) / spreadOf(view.pointers) });
   } else {
     throw new Error("unreachable: one pointer or more turns the view");
   }
@@ -2407,7 +2361,7 @@ function carrierCasts(map, { where, groups }) {
 }
 
 /**
- * Hold a control; a press of forward not yet held is a skating push, and one of fly a flap, two of which close together fly.
+ * Hold a control, by its key or its on-screen button alike; a press of forward not yet held is a skating push, and one of fly a flap, two of which close together fly.
  * @param {{held: Set<Control>, kicks: number, flaps: number}} controls - the held controls and the presses of forward and of fly since the last frame
  * @param {Control} control - the control
  */
@@ -2460,6 +2414,13 @@ export const flapped = ({ flaps, flapAt }, now) => {
     throw new Error("unreachable: a frame has no, one or several new presses of fly");
   }
 };
+
+/**
+ * Whether a flight can start or end in a phase, the one check of the space bar pressed twice and of the Fly switch: in every phase once the guest has started, on the snow, waiting for or riding a lift, flying or falling, and in none before a start, which has no guest to take off.
+ * @param {SkiPhase} phase - what the guest does
+ * @returns {phase is Exclude<SkiPhase, {kind: "idle"}>} true where a flight can start or end
+ */
+export const canTakeFlight = (phase) => phase.kind !== "idle";
 
 /**
  * Where the held controls steer: to the left (-1), the right (1) or straight on (0) where neither or both are held.
@@ -2562,22 +2523,20 @@ const leftAt = (center, lastAt) => {
 };
 
 /**
- * The standing guest's figure now, at least the figure floor tall on the screen: on its skis running straight or carving as it turns, a left turn mirrored, or braking in a wedge, crouched in a tuck, or on its boots holding its skis upright beside it; the skis on its feet, none while it holds them, and the height of its middle, m.
- * @param {MapLibreMap} map - the map
+ * The standing guest's figure now, at its true size: on its skis running straight or carving as it turns, a left turn mirrored, or braking in a wedge, crouched in a tuck, or on its boots holding its skis upright beside it; the skis on its feet, none while it holds them, and the height of its middle, m.
  * @param {{asked: import("./ski.mjs").Asked, pose: import("./ski.mjs").GuestPose}} guest - what the controls ask of the guest, and how it stands
  * @returns {{mesh: Mesh, skis: Mesh[], scale: [number, number, number], middle: number}} the figure
  */
-function figureOf(map, { asked, pose }) {
+function figureOf({ asked, pose }) {
   const { mesh, mirror } = poseOf(asked.steer);
-  const scale = figureScale(map);
-  const height = scale * crouchOf(asked);
+  const height = crouchOf(asked);
   const shape = {
-    scale: /** @type {[number, number, number]} */ ([mirror * scale, scale, height]),
+    scale: /** @type {[number, number, number]} */ ([mirror, 1, height]),
     middle: (height * FIGURE.m) / 2,
   };
   const isCarrying = pose === "carrying";
   if (isCarrying) {
-    return { mesh: SKIER_CARRY_MESH, skis: [], scale: [scale, scale, scale], middle: (scale * FIGURE.m) / 2 };
+    return { mesh: SKIER_CARRY_MESH, skis: [], scale: TRUE_SIZE, middle: FIGURE.m / 2 };
   } else if (asked.brake) {
     return { mesh: SKIER_WEDGE_MESH, skis: [SKIS_WEDGE_MESH], ...shape };
   } else if (!asked.brake) {
@@ -2931,7 +2890,7 @@ export const createSkier = (
     /** @type {import("./ski.mjs").Offer[]} */
     boardings: [],
     clock: 0,
-    // The camera's heading, eased after the guest's, the view's turn round the guest by mouse, finger or look joystick, sideways and up, degrees, and the share of the chase distance the wheel, a pinch or the zoom slider sets.
+    // The camera's heading, eased after the guest's, the view's turn round the guest by mouse or finger, sideways and up, degrees, and the share of the chase distance the wheel, a trackpad or a pinch sets.
     bearing: 0,
     look: 0,
     tilt: 0,
@@ -2941,8 +2900,6 @@ export const createSkier = (
     pointers: new Map(),
     /** @type {{spread: number, zoom: number} | null} */
     pinch: null,
-    // How far the look joystick's knob is held out, sideways and down, as shares of its reach.
-    stick: { x: 0, y: 0 },
     /** @type {Pole[]} */
     poles: [],
     // The snow cannons that stand along the slopes' left edges, placed once per entry.
@@ -3025,8 +2982,7 @@ export const createSkier = (
     frame: null,
     // Whether the scene still loads behind its loading screen, where the guest and every carrier stand still and the controls steer nothing.
     isLoading: false,
-    // Whether the arrow buttons, the sliders and the look joystick show, as the panel's switch sets them, shown on every entry, and whether the panel is folded in the scene, never on an entry.
-    showsControls: true,
+    // Whether the panel is folded in the scene, never on an entry.
     isFolded: false,
     // The share of the scene's layers the last frame drew, 1 once it drew every one.
     layersShown: 0,
@@ -3370,13 +3326,11 @@ export const createSkier = (
     const chair = seatedOn();
     const upright = shown.filter(() => chair.length === 0);
     const controls = asked();
-    const figure = figureOf(map, { asked: controls, pose: poseIn(sim.phase, sim) });
-    const scale = figureScale(map);
-    const snow = (/** @type {LonLatZ} */ at) => snowAt(map, at);
+    const figure = figureOf({ asked: controls, pose: poseIn(sim.phase, sim) });
     // A guest on its skis leans with the snow under them, one holding its skis stands upright.
     const tilt = upright
       .filter(() => figure.skis.length > 0)
-      .map((p) => gradeAt(p.at, { heading: p.heading, snow }))
+      .map((p) => gradeAt(p.at, { heading: p.heading, snow: (at) => snowAt(map, at) }))
       .reduce((sum, grade) => sum + grade, 0);
     const lean = controls.steer * FIGURE.leanDeg;
     const ownChair = shown
@@ -3391,7 +3345,7 @@ export const createSkier = (
             mesh,
             getPosition: (/** @type {Along} */ p) => p.at,
             getOrientation: (/** @type {Along} */ p) => [lean, -p.heading, tilt],
-            getScale: [scale, scale, scale],
+            getScale: TRUE_SIZE,
             getColor: WHITE,
             material: MATERIAL.plain,
           }),
@@ -3623,7 +3577,7 @@ export const createSkier = (
     const { bodies, glass } = carrierLayers(groups);
     // The corduroy lies over the silhouettes, so its ribs show in a shadow too; the layers near the guest are drawn anew before the shadows, which then wait a frame.
     const near = nearLayers(where);
-    const figure = figureOf(map, { asked: asked(), pose: poseIn(sim.phase, sim) });
+    const figure = figureOf({ asked: asked(), pose: poseIn(sim.phase, sim) });
     const layers = [
       ...landscape.layers(where),
       ...sim.markers,
@@ -3673,7 +3627,8 @@ export const createSkier = (
     } else if (where !== null) {
       const ease = 1 - Math.exp(-CAMERA.turnPerS * realS);
       sim.bearing += ease * turn(sim.bearing, where.heading);
-      map.jumpTo({ ...skiView(where), padding: freePadding() });
+      const padding = freePadding();
+      map.jumpTo({ ...skiView(where, padding), padding });
     } else {
       throw unreachable(where);
     }
@@ -3870,8 +3825,6 @@ export const createSkier = (
       sim.flaps = 0;
       sim.flapAt = flight.flapAt;
       takeFlight(flight.flies);
-      // The look joystick turns the view in real time, as a drag does, even at the paused speed.
-      turnView(sim, { sideways: sim.stick.x * LOOK.stickDegS * realS, down: sim.stick.y * LOOK.stickDegS * realS });
       // A flight moves the guest and its camera in real time, as the look and the zoom do, and stands still while the camera flies.
       const viewS = simulatedS(realS, { now, easeUntil: sim.easeUntil });
       sim.clock += dt;
@@ -3892,12 +3845,12 @@ export const createSkier = (
 
   /**
    * Lift the guest into a flight from where it is, holding its skis at once and rising smoothly to rest the lift height up, or end the flight, where the guest stands again below the camera and falls to the snow; before a start no guest takes off.
-   * @param {boolean} flies - whether two presses of fly came close together
+   * @param {boolean} flies - whether two presses of fly came close together, or the Fly switch was flipped
    */
   function takeFlight(flies) {
     const { phase } = sim;
-    if (!flies || phase.kind === "idle") {
-      // No double press, or no guest to take off.
+    if (!flies || !canTakeFlight(phase)) {
+      // No double press and no flip of the switch, or no flight to start or end now.
     } else if (phase.kind === "flying") {
       sim.skier = { ...sim.skier, velocity: 0 };
       sim.phase = { kind: "falling" };
@@ -3937,7 +3890,8 @@ export const createSkier = (
       screen.boards.dataset["lifts"] = lifts;
       screen.boards.replaceChildren(
         ...labels.map((label, k) => {
-          const button = controlButton(label, boardClass(itemAt(boardings, k)));
+          const offer = itemAt(boardings, k);
+          const button = controlButton(label, boardClass(offer), offerHint(offer));
           button.addEventListener("click", () => {
             board(itemAt(sim.boardings, k));
           });
@@ -4025,36 +3979,13 @@ export const createSkier = (
     for (const [control, button] of screen.held) {
       holdWhileDown(sim, { element: button, control });
     }
-    // The zoom slider sets the one zoom, which the wheel and a pinch set too.
-    screen.zoom.addEventListener("input", () => {
-      zoomTo(sim, { zoom: zoomAtShare(Number(screen.zoom.value)), slider: screen.zoom });
-    });
-    // The look joystick's knob follows the pointer that holds it, and springs back when let go.
-    const { stick, knob } = screen.look;
-    stick.addEventListener("pointerdown", (event) => {
-      stick.setPointerCapture(event.pointerId);
-      holdStick(sim, { knob, out: stickOut(stick, { x: event.clientX, y: event.clientY }) });
-    });
-    stick.addEventListener("pointermove", (event) => {
-      const isHeld = stick.hasPointerCapture(event.pointerId);
-      if (isHeld) {
-        holdStick(sim, { knob, out: stickOut(stick, { x: event.clientX, y: event.clientY }) });
-      } else if (!isHeld) {
-        // A mouse passing over the joystick holds nothing.
-      } else {
-        throw unreachable(isHeld);
-      }
-    });
-    stick.addEventListener("lostpointercapture", () => {
-      holdStick(sim, { knob, out: { x: 0, y: 0 } });
-    });
     const canvas = map.getCanvasContainer();
     canvas.addEventListener("pointerdown", (event) => {
       sim.pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
       sim.pinch = { spread: spreadOf(sim.pointers), zoom: sim.zoom };
     });
     canvas.addEventListener("pointermove", (event) => {
-      lookByPointer(sim, { event, slider: screen.zoom });
+      lookByPointer(sim, event);
     });
     for (const end of ["pointerup", "pointercancel", "pointerleave"]) {
       canvas.addEventListener(end, (event) => {
@@ -4068,7 +3999,7 @@ export const createSkier = (
         const isOut = sim.frame !== null && sim.phase.kind !== "idle";
         if (isOut) {
           event.preventDefault();
-          zoomTo(sim, { zoom: sim.zoom * Math.exp(event.deltaY * LOOK.wheelPerPx), slider: screen.zoom });
+          zoomTo(sim, { zoom: sim.zoom * Math.exp(event.deltaY * LOOK.wheelPerPx) });
         } else if (!isOut) {
           // The map zooms as it always does.
         } else {
@@ -4176,9 +4107,10 @@ export const createSkier = (
     sim.tilt = 0;
     const where = present(guest(), "the guest");
     sim.easeUntil = performance.now() + CAMERA.easeMs;
+    const padding = freePadding();
     map.easeTo({
-      ...skiView(where),
-      padding: freePadding(),
+      ...skiView(where, padding),
+      padding,
       duration: CAMERA.easeMs,
     });
   }
@@ -4221,15 +4153,12 @@ export const createSkier = (
     sim.speed = SPEED.normal;
     showSpeed(screen.speed, sim.speed);
     // Every entry views the guest from the middle of the zooms, whatever zoom the last one was left at.
-    zoomTo(sim, { zoom: MIDDLE_ZOOM, slider: screen.zoom });
+    zoomTo(sim, { zoom: MIDDLE_ZOOM });
     sim.isFolded = false;
     map.setMaxPitch(CAMERA.maxPitch);
     // The camera looks at the skier or its carrier at their own height, which a centre held on the ground would shift.
     map.setCenterClampedToGround(false);
     screen.controls.hidden = false;
-    // Every entry shows the on-screen controls, on every device, whatever the switch was left at.
-    sim.showsControls = true;
-    showControlsAs(screen.controls, sim.showsControls);
     for (const id of HIDDEN_IN_SCENE) {
       map.setLayoutProperty(id, "visibility", "none");
     }
@@ -4323,11 +4252,12 @@ export const createSkier = (
   }
 
   /**
-   * The chase view, the one view of the guest skiing, waiting or riding, which never moves on its own: the camera behind the guest along the camera's bearing turned by the look, swung up or down by the tilt, its distance by the zoom, above the snow under it, holding the horizon high in the view and the guest below its middle; on skis, where a station stands between them, the camera comes nearer the guest along its sight line instead.
+   * The chase view, the one view of the guest skiing, waiting or riding, which never moves on its own: the camera behind the guest along the camera's bearing turned by the look, swung up or down by the tilt, its distance by the zoom, above the snow under it, holding the horizon high in the free view and the guest below its middle; on skis, where a station stands between them, the camera comes nearer the guest along its sight line instead.
    * @param {Along} where - the guest
+   * @param {Padding} padding - the padding of the part of the map the panels and the controls leave free, px
    * @returns {CameraOptions} the camera
    */
-  function skiView(where) {
+  function skiView(where, padding) {
     const { share, up } = orbit({
       flat: CHASE.backM,
       up: CHASE.upM,
@@ -4344,19 +4274,19 @@ export const createSkier = (
     const subject = [where.at[0], where.at[1], where.at[2] + FIGURE.m / 2];
     // Regression: a camera inside a station's room climbed over its roof and looked straight down, and one behind a hall looked at its wall. Waiting and riding, no station moves the camera: it keeps the angle and distance the guest set.
     const hiding = sim.rooms.filter(() => sim.ride === null);
-    return lookingAt(
-      clearSight(hiding, { subject, camera: [lon, lat, z], nearest: CHASE.backM * LOOK.nearest }),
-      subject,
-    );
+    return lookingAt(clearSight(hiding, { subject, camera: [lon, lat, z], nearest: CHASE.backM * LOOK.nearest }), {
+      at: subject,
+      free: freeShare(map, padding),
+    });
   }
 
   /**
-   * The chase camera from a point at its subject: the horizon high in the view and the subject below its middle, its centre on the view's axis the look-ahead distance past the subject.
+   * The chase camera from a point at its subject: the horizon high in the free view and the subject below its middle, its centre on the view's axis the look-ahead distance past the subject.
    * @param {LonLatZ} from - where the camera stands
-   * @param {LonLatZ} at - the subject
+   * @param {{at: LonLatZ, free: number}} subject - the subject, and the share of the view's height the panels and the controls leave free
    * @returns {CameraOptions} the camera
    */
-  function lookingAt(from, at) {
+  function lookingAt(from, { at, free }) {
     sim.eye = from;
     const flat = distanceBetween(from, at);
     const lowered = Math.max(-sim.tilt, 0) * RAD_PER_DEG;
@@ -4364,6 +4294,7 @@ export const createSkier = (
       ...CAMERA,
       below: Math.atan2(from[2] - at[2], flat),
       lowered,
+      free,
     });
     const share = (flat + CAMERA.lookAheadM) / flat;
     return lookFromTo(map, from, [
@@ -4395,24 +4326,21 @@ export const createSkier = (
      */
     isFolded: () => sim.isFolded,
     /**
+     * Whether a flight can start or end now, so the Fly switch acts.
+     * @returns {boolean} true while it can
+     */
+    canFly: () => canTakeFlight(sim.phase),
+    /**
+     * Lift the guest into a flight or end it, as the panel's Fly switch asks: the one toggle a double press of the space bar ends in.
+     */
+    toggleFlight() {
+      takeFlight(true);
+    },
+    /**
      * Fold the panel in the 3D view, or unfold it, and tell the panel.
      */
     fold() {
       sim.isFolded = !sim.isFolded;
-      onChange();
-    },
-    /**
-     * Whether the arrow buttons and the sliders show.
-     * @returns {boolean} true while they show
-     */
-    showsControls: () => sim.showsControls,
-    /**
-     * Show or hide the arrow buttons and the sliders, as the panel's switch sets them; the lifts to board always show.
-     * @param {boolean} shown - whether they show
-     */
-    showControls(shown) {
-      sim.showsControls = shown;
-      showControlsAs(screen.controls, shown);
       onChange();
     },
     /**

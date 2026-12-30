@@ -187,6 +187,8 @@ class RefusalReason(StrEnum):
     DROP_NOT_FOLLOWED = "drop_not_followed"
     TRAM_CAPACITY = "tram_capacity"
     PROPOSAL_CLOSED = "proposal_closed"
+    # An edit queued before it took away the node or object a queued edit names.
+    GONE = "gone"
 
 
 class PlaceKind(StrEnum):

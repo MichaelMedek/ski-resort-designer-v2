@@ -1,5 +1,5 @@
-// 🔗 Node editor: click or tap nodes to select them; drag a node with the mouse, or a selected node with a finger, to move it; a click on a slope beside every node inserts a node there. A drag released outside the map moves nothing and puts the node back.
-import { lngLatOf, nodeAt, slopeAt, viewOf } from "./common.mjs";
+// 🔗 Node editor: click or tap nodes to select them; drag a node with the mouse, or a selected node with a finger, to move it; a click on a slope beside every node inserts a node there. A drag released outside the map moves nothing and puts the node back. Every move and insert builds in the background behind the edits before it, so the next one starts at once.
+import { keepState, lngLatOf, nodeAt, slopeAt, viewOf } from "./common.mjs";
 import { unreachable } from "../strict.mjs";
 
 /**
@@ -78,6 +78,22 @@ const holdNode = (app, event, node) => {
 };
 
 /**
+ * The dragged node follows the mouse or the finger; a node a build in the planner's queue took away meanwhile ends the drag, which moves nothing.
+ * @param {App} app - the app
+ * @param {{node: string, at: LonLat}} drag - the dragged node and where it is
+ */
+const followDrag = (app, { node, at }) => {
+  const isShown = viewOf(app).previewNode(node, at);
+  if (!isShown) {
+    endDrag();
+  } else if (isShown) {
+    // The node follows.
+  } else {
+    throw unreachable(isShown);
+  }
+};
+
+/**
  * A dragged node follows the mouse or the finger once it moved far enough.
  * @param {App} app - the app
  * @param {MapMouseEvent | MapTouchEvent} event - the move
@@ -91,7 +107,7 @@ const follow = (app, event) => {
     drag.moved ||= Math.hypot(event.point.x - drag.start.x, event.point.y - drag.start.y) >= DRAG_PX;
     drag.at = lngLatOf(event);
     if (drag.moved) {
-      viewOf(app).previewNode(drag.node, drag.at);
+      followDrag(app, drag);
     } else if (!drag.moved) {
       // A press that has not moved far enough is still a click, which the click handler takes.
     } else {
@@ -103,21 +119,22 @@ const follow = (app, event) => {
 };
 
 /**
- * Move a node to a point; a refused move changes nothing and names its reason in the panel.
+ * Move a node to a point in the background: from the release the node stands where it was dropped, its slopes run straight on to it and its lifts stand as straight lines between their stations, until the planner has moved it; a refused move changes nothing and names its reason in the panel once its turn comes.
  * @param {App} app - the app
  * @param {string} node - the node
  * @param {LonLat} to - where it goes
  */
 const moveNode = (app, node, to) => {
-  void app.act(async () => {
-    const result = await app.request("move_node", { node_id: node, to }, null);
-    if (result === null) {
-      app.detached = [];
-    } else if (typeof result === "object") {
-      app.detached = result.detached.map((id) => app.nameOf(id));
-    } else {
-      throw new Error("unreachable: a move is refused or applied");
-    }
+  void app.act(() => {
+    app.build({ kind: "move", node, to }, "move_node", { node_id: node, to }, (result) => {
+      if (result === null) {
+        app.detached = [];
+      } else if (typeof result === "object") {
+        app.detached = result.detached.map((id) => app.nameOf(id));
+      } else {
+        throw new Error("unreachable: a move is refused or applied");
+      }
+    });
   });
 };
 
@@ -133,6 +150,7 @@ const release = (app) => {
     const { node, moved, at } = drag;
     endDrag();
     if (moved) {
+      viewOf(app).endPreview();
       moveNode(app, node, at);
     } else if (!moved) {
       // The click handler selects or deselects the node.
@@ -164,7 +182,7 @@ const toggleSelection = (app, node) => {
 };
 
 /**
- * A click or tap beside every node inserts a node on the slope it lands on.
+ * A click or tap beside every node inserts a node on the slope it lands on, in the background: the slope stands as it is until the planner has inserted the node.
  * @param {App} app - the app
  * @param {MapMouseEvent} event - the click
  */
@@ -173,8 +191,8 @@ const clickBesideNodes = (app, event) => {
   if (slope === null) {
     // A click beside every slope inserts nothing.
   } else if (typeof slope === "string") {
-    void app.act(async () => {
-      await app.request("insert_node", { object_id: slope, at: lngLatOf(event) }, null);
+    void app.act(() => {
+      app.build({ kind: "edit" }, "insert_node", { object_id: slope, at: lngLatOf(event) }, keepState);
     });
   } else {
     throw unreachable(slope);
@@ -185,7 +203,6 @@ const clickBesideNodes = (app, event) => {
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const nodesMode = {
-  picks: true,
   /**
    * A left-button press on any node may become a drag.
    * @param {App} app - the app

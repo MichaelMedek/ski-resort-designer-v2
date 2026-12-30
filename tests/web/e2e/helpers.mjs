@@ -245,11 +245,11 @@ export async function releaseHeld(page, count) {
 export const doneCount = async (page) => page.evaluate(() => Number(document.body.dataset["done"]));
 
 /**
- * Wait until the app has completed `count` actions or crashed.
+ * Wait until the app has completed `count` actions or crashed, whatever builds they queued.
  * @param {Page} page - the app page
  * @param {number} count - the number of completed actions to wait for
  */
-async function waitDone(page, count) {
+export async function waitDone(page, count) {
   await page.waitForFunction(
     (wanted) => {
       const crash = document.querySelector("#crash");

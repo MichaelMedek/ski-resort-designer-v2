@@ -285,6 +285,7 @@ export const REFUSALS = Object.freeze({
     "The name is saved; an aerial tram's capacity follows from its length, so it has no capacity to set.",
   drop_not_followed: () => "No slope at this node can follow it to where it was dropped, so it is not connected there.",
   proposal_closed: () => "An accept before this one closed the proposal, as it attached where that accept built.",
+  gone: () => "An edit before this one took away what this one changes, so it changes nothing.",
 });
 
 /**
@@ -617,8 +618,16 @@ export const slopeSegments = (slopes, extra) => ({
 });
 
 /**
- * A build still in the planner's queue, drawn as a proposal from its click until the planner's state with it, or its refusal, arrives: a placed lift's straight line between its two clicked stations, a sketched slope's polyline, a retyped lift's straight line between its stations as its new type, standing in for the lift until it is rebuilt, or the accepted proposals, the shown one with every one it builds on, where the state draws them.
- * @typedef {{kind: "lift", type: LiftType, line: [LonLat, LonLat]} | {kind: "slope", line: LonLat[]} | {kind: "retype", lift: string, type: LiftType, line: [LonLat, LonLat]} | {kind: "accept", ids: readonly string[]}} StandIn
+ * A build still in the planner's queue, drawn from its click until the planner's state with it, or its refusal, arrives: a placed lift's straight line between its two clicked stations, a sketched slope's polyline, a lift retyped to its new type, a node moved to where it was dropped, a slope or lift deleted, the proposals an accept takes, the shown one with every one it builds on, or a discard drops, or an edit whose outcome only the planner knows (of an object's properties, a node merge, deletion, cut or insert, or an undo), which the design shows as it stands until the planner has built it.
+ * @typedef {{kind: "lift", type: LiftType, line: [LonLat, LonLat]} | {kind: "slope", line: LonLat[]} | {kind: "retype", lift: string, type: LiftType} | {kind: "move", node: string, to: LonLat} | {kind: "delete", id: string} | {kind: "accept", ids: readonly string[]} | {kind: "discard", ids: readonly string[]} | {kind: "edit"}} StandIn
+ */
+/**
+ * A node move still in the planner's queue.
+ * @typedef {Extract<StandIn, {kind: "move"}>} Move
+ */
+/**
+ * What the builds still in the planner's queue hold until they are built: the proposals an accept takes or a discard drops, the slopes and lifts their stand-ins draw instead of them, and the slopes and lifts a delete takes away.
+ * @typedef {{proposals: ReadonlySet<string>, rebuilt: ReadonlySet<string>, gone: ReadonlySet<string>}} Held
  */
 
 // The id the stand-in's features carry; no object of the planner has it.
@@ -666,21 +675,41 @@ const standInCable = ({ line, height, heightAt }) => {
 };
 
 /**
- * What a build holds until it is built: the proposals an accept takes and the lift a type change rebuilds, nothing for a placed lift or a sketched slope.
- * @param {StandIn} standIn - the build
- * @returns {{proposals: ReadonlyArray<string>, lifts: ReadonlyArray<string>}} the proposal and lift ids
+ * The slopes and lifts at a node: every slope whose chain holds it and every lift with a station there.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {string} node - the node
+ * @returns {string[]} their ids
  */
-const heldBy = (standIn) => {
+const objectsAt = (state, node) => [
+  ...state.slopes.filter((slope) => slope.chain.some(([id]) => id === node)).map((slope) => slope.id),
+  ...state.lifts.filter((lift) => lift.bottom === node || lift.top === node).map((lift) => lift.id),
+];
+
+/**
+ * What one build holds until it is built: the proposals an accept takes or a discard drops, the lift a type change rebuilds, every slope and lift at a moved node, and the slope or lift a delete takes away; a placed lift, a sketched slope and an edit hold nothing.
+ * @param {StandIn} standIn - the build
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {{proposals: ReadonlyArray<string>, rebuilt: ReadonlyArray<string>, gone: ReadonlyArray<string>}} the proposal, rebuilt and deleted ids
+ */
+const heldBy = (standIn, state) => {
   switch (standIn.kind) {
-    case "accept": {
-      return { proposals: standIn.ids, lifts: [] };
+    case "accept":
+    case "discard": {
+      return { proposals: standIn.ids, rebuilt: [], gone: [] };
     }
     case "retype": {
-      return { proposals: [], lifts: [standIn.lift] };
+      return { proposals: [], rebuilt: [standIn.lift], gone: [] };
+    }
+    case "move": {
+      return { proposals: [], rebuilt: objectsAt(state, standIn.node), gone: [] };
+    }
+    case "delete": {
+      return { proposals: [], rebuilt: [], gone: [standIn.id] };
     }
     case "lift":
-    case "slope": {
-      return { proposals: [], lifts: [] };
+    case "slope":
+    case "edit": {
+      return { proposals: [], rebuilt: [], gone: [] };
     }
     default: {
       throw unreachable(standIn);
@@ -689,25 +718,128 @@ const heldBy = (standIn) => {
 };
 
 /**
- * The lifts a type change in the planner's queue rebuilds: their stand-ins show instead of them until the planner's state with them arrives.
+ * What every build still in the planner's queue holds.
+ * @param {import("./protocol.mjs").State} state - the planner state
  * @param {readonly StandIn[]} building - the builds still in the planner's queue
- * @returns {Set<string>} the lift ids
+ * @returns {Held} the held proposals and objects
  */
-export const retypedLifts = (building) => new Set(building.flatMap((standIn) => heldBy(standIn).lifts));
+const heldAll = (state, building) => {
+  const each = building.map((standIn) => heldBy(standIn, state));
+  return {
+    proposals: new Set(each.flatMap((held) => held.proposals)),
+    rebuilt: new Set(each.flatMap((held) => held.rebuilt)),
+    gone: new Set(each.flatMap((held) => held.gone)),
+  };
+};
 
 /**
- * The proposals still offered: the state's open ones except those an accept in the planner's queue takes, in the state's order; the panel browses them and the index of the current proposal points into them.
+ * The slopes and lifts a delete in the planner's queue takes away, which no selection keeps.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {ReadonlySet<string>} their ids
+ */
+export const deletedObjects = (state, building) => heldAll(state, building).gone;
+
+/**
+ * Whether a build is a node move.
+ * @param {StandIn} standIn - the build
+ * @returns {standIn is Move} true for a move
+ */
+const isMove = (standIn) => standIn.kind === "move";
+
+/**
+ * Where the node moves in the planner's queue take their nodes, the last move of a node winning.
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {Map<string, LonLat>} each moved node's new place
+ */
+const movedNodes = (building) =>
+  new Map(building.filter((standIn) => isMove(standIn)).map((move) => [move.node, move.to]));
+
+/**
+ * A node where the moves in the planner's queue take it: a moved one where it was dropped, every other where it is.
+ * @param {import("./protocol.mjs").PlanNode} node - the node
+ * @param {ReadonlyMap<string, LonLat>} moved - each moved node's new place
+ * @returns {import("./protocol.mjs").PlanNode} the node as shown
+ */
+const placedNode = (node, moved) => {
+  const to = moved.get(node.id);
+  if (to === undefined) {
+    return node;
+  } else if (to !== undefined) {
+    return { ...node, lon: to[0], lat: to[1] };
+  } else {
+    throw new Error("unreachable: a node is moved or not");
+  }
+};
+
+/**
+ * The type a lift has once every type change of it in the planner's queue is built: the last one's, else its own.
+ * @param {import("./protocol.mjs").Lift} lift - the lift
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {LiftType} its type
+ */
+export const queuedType = (lift, building) => {
+  const last = building.findLast((standIn) => standIn.kind === "retype" && standIn.lift === lift.id);
+  if (last === undefined) {
+    return lift.type;
+  } else if (last.kind === "retype") {
+    return last.type;
+  } else {
+    throw new Error(`unreachable: the last type change of ${lift.id} is a ${last.kind}`);
+  }
+};
+
+/**
+ * The lifts that stand while builds wait in the planner's queue: every lift but those a delete takes away, a rebuilt one too, so a node several lifts share keeps its hub and its station dots while they rebuild.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {import("./protocol.mjs").Lift[]} the lifts
+ */
+export const standingLifts = (state, building) => {
+  const { gone } = heldAll(state, building);
+  return state.lifts.filter((lift) => !gone.has(lift.id));
+};
+
+/**
+ * The design as the map shows it while builds wait in the planner's queue: every node a slope or lift that stands still uses, a moved one where it was dropped, and every slope, lift and walk but those a build holds, whose stand-ins draw them instead, and the walks at a moved or departed node, which the planner builds anew.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {import("./protocol.mjs").State} the shown design
+ */
+export const shownDesign = (state, building) => {
+  const held = heldAll(state, building);
+  const moved = movedNodes(building);
+  const slopes = state.slopes.filter((slope) => !held.gone.has(slope.id));
+  const lifts = standingLifts(state, building);
+  const used = new Set(slopes.flatMap((slope) => slope.chain.map(([node]) => node)));
+  for (const lift of lifts) {
+    used.add(lift.bottom);
+    used.add(lift.top);
+  }
+  return {
+    ...state,
+    nodes: state.nodes.filter((node) => used.has(node.id)).map((node) => placedNode(node, moved)),
+    slopes: slopes.filter((slope) => !held.rebuilt.has(slope.id)),
+    lifts: lifts.filter((lift) => !held.rebuilt.has(lift.id)),
+    hub_links: state.hub_links.filter(
+      (link) => !moved.has(link.a) && !moved.has(link.b) && used.has(link.a) && used.has(link.b),
+    ),
+  };
+};
+
+/**
+ * The proposals still offered: the state's open ones except those an accept or a discard in the planner's queue takes, in the state's order; the panel browses them and the index of the current proposal points into them.
  * @param {import("./protocol.mjs").State} state - the planner state
  * @param {readonly StandIn[]} building - the builds still in the planner's queue
  * @returns {import("./protocol.mjs").Proposal[]} the offered proposals
  */
 export const offeredProposals = (state, building) => {
-  const taken = new Set(building.flatMap((standIn) => heldBy(standIn).proposals));
+  const taken = heldAll(state, building).proposals;
   return state.proposals.filter((proposal) => !taken.has(proposal.id));
 };
 
 /**
- * The slope segments and lift lines of one build's stand-in, all drawn as the current proposal's.
+ * The slope segments and lift lines of one new build's stand-in, all drawn as the current proposal's: a placed lift's, a sketched slope's and an accept's; every other build stands in by the objects it holds.
  * @param {StandIn} standIn - the build
  * @param {object} drawn - what it is drawn on
  * @param {import("./protocol.mjs").State} drawn.state - the planner state with the open proposals and every type's station height
@@ -721,8 +853,7 @@ const standInLines = (standIn, { state, colour, heightAt }) => {
       const line = { id: STAND_IN_ID, coords: standIn.line, width: standIn.line.map(() => 0) };
       return { slopes: segmentsOf(line, colour, { current: true }), cables: [] };
     }
-    case "lift":
-    case "retype": {
+    case "lift": {
       const height = lookup(state.station_heights, standIn.type, "lift type");
       return { slopes: [], cables: standInCable({ line: standIn.line, height, heightAt }) };
     }
@@ -733,6 +864,13 @@ const standInLines = (standIn, { state, colour, heightAt }) => {
         cables: taken.flatMap((proposal) => proposal.lifts.map((lift) => ({ cable: lift.cable, k: null }))),
       };
     }
+    case "retype":
+    case "move":
+    case "delete":
+    case "discard":
+    case "edit": {
+      return { slopes: [], cables: [] };
+    }
     default: {
       throw unreachable(standIn);
     }
@@ -740,7 +878,88 @@ const standInLines = (standIn, { state, colour, heightAt }) => {
 };
 
 /**
- * What the proposal layers draw: every offered proposal's slopes and lift lines, then the stand-in of each build still in the planner's queue, in order, as one more current proposal; a slope's stand-in is its sketched polyline on the terrain in the given colour, as its difficulty follows only from the planner, a placed or retyped lift's its straight line at its type's station height over the terrain under it, as the planner draws a proposal's lift, none where the map holds no terrain under it, as the planner then refuses the lift, and an accept's the proposals it takes.
+ * A slope's stretches between consecutive chain nodes, from its top: each one's two nodes and the vertices of its line it runs from and to.
+ * @param {Pick<import("./protocol.mjs").Slope, "chain">} slope - the slope
+ * @returns {{start: string, end: string, first: number, last: number}[]} the stretches
+ */
+export const chainStretches = (slope) =>
+  slope.chain.slice(1).map(([end, last], index) => {
+    const [start, first] = itemAt(slope.chain, index);
+    return { start, end, first, last };
+  });
+
+/**
+ * A node's place where the moves in the planner's queue take it.
+ * @param {ReadonlyMap<string, import("./protocol.mjs").PlanNode>} nodes - every node where the moves take it
+ * @param {string} id - the node, a slope's chain node or a lift's station
+ * @returns {LonLat} [lon, lat]
+ */
+const placeOf = (nodes, id) => {
+  const node = defined(nodes.get(id), `the node ${id}`);
+  return [node.lon, node.lat];
+};
+
+/**
+ * A rebuilt slope's line as its stand-in draws it: every stretch between two chain nodes of which one is moved runs straight between their places, every other keeps its line.
+ * @param {import("./protocol.mjs").Slope} slope - the slope
+ * @param {ReadonlyMap<string, LonLat>} moved - each moved node's new place
+ * @param {ReadonlyMap<string, import("./protocol.mjs").PlanNode>} nodes - every node where the moves take it
+ * @returns {LonLat[]} the line, from its top
+ */
+const rebuiltLine = (slope, moved, nodes) => {
+  const stretches = chainStretches(slope).map(({ start, end, first, last }) => {
+    const isStraight = moved.has(start) || moved.has(end);
+    if (isStraight) {
+      return [placeOf(nodes, start)];
+    } else if (!isStraight) {
+      return slope.coords.slice(first, last).map(([lon, lat]) => /** @type {LonLat} */ ([lon, lat]));
+    } else {
+      throw new Error("unreachable: a stretch has a moved end or not");
+    }
+  });
+  return [...stretches.flat(), placeOf(nodes, itemAt(slope.chain, -1)[0])];
+};
+
+/**
+ * The stand-ins of the slopes and lifts the builds in the planner's queue rebuild, all drawn as the current proposal's: a lift's straight line between its stations, a moved one where it was dropped, at its queued type's station height over the terrain under it, and a slope's line on the terrain, straight from each neighbour of a moved node to the node's new place; one a delete in the queue takes away draws nothing.
+ * @param {object} drawn - what is drawn
+ * @param {import("./protocol.mjs").State} drawn.state - the planner state with every type's station height
+ * @param {readonly StandIn[]} drawn.building - the builds still in the planner's queue
+ * @param {string} drawn.colour - the colour a slope's stand-in is drawn in
+ * @param {(point: LonLat) => number | null} drawn.heightAt - the map's terrain height under a point, null where it holds none
+ * @returns {{slopes: SegmentCollection["features"], cables: ProposalCable[]}} the slope segments and lift lines
+ */
+const rebuiltLines = ({ state, building, colour, heightAt }) => {
+  const held = heldAll(state, building);
+  const moved = movedNodes(building);
+  const nodes = new Map(state.nodes.map((node) => [node.id, placedNode(node, moved)]));
+  /**
+   * Whether a build rebuilds an object no delete takes away.
+   * @param {string} id - the object
+   * @returns {boolean} true for a rebuilt one
+   */
+  const isRebuilt = (id) => held.rebuilt.has(id) && !held.gone.has(id);
+  return {
+    slopes: state.slopes
+      .filter((slope) => isRebuilt(slope.id))
+      .flatMap((slope) => {
+        const coords = rebuiltLine(slope, moved, nodes);
+        return segmentsOf({ id: STAND_IN_ID, coords, width: coords.map(() => 0) }, colour, { current: true });
+      }),
+    cables: state.lifts
+      .filter((lift) => isRebuilt(lift.id))
+      .flatMap((lift) =>
+        standInCable({
+          line: [placeOf(nodes, lift.bottom), placeOf(nodes, lift.top)],
+          height: lookup(state.station_heights, queuedType(lift, building), "lift type"),
+          heightAt,
+        }),
+      ),
+  };
+};
+
+/**
+ * What the proposal layers draw: every offered proposal's slopes and lift lines, then the stand-in of each build still in the planner's queue as one more current proposal. A slope's stand-in is its line on the terrain in the given colour, as its difficulty follows only from the planner: a sketched slope's polyline, or a slope at a moved node with its line straight on to the node's new place. A lift's is its straight line at its type's station height over the terrain under it, as the planner draws a proposal's lift, none where the map holds no terrain under it, as the planner then refuses the lift: a placed lift's between its clicked stations, a retyped one or one at a moved node between its stations where the queue takes them. An accept's is the proposals it takes.
  * @param {object} drawn - what is drawn
  * @param {import("./protocol.mjs").State} drawn.state - the planner state with the open proposals and every type's station height
  * @param {number} drawn.currentProposal - the index of the current proposal among the offered ones
@@ -750,7 +969,10 @@ const standInLines = (standIn, { state, colour, heightAt }) => {
  * @returns {{slopes: SegmentCollection["features"], cables: ProposalCable[]}} the slope segments and lift lines
  */
 export const proposalLines = ({ state, currentProposal, building, colour, heightAt }) => {
-  const standIns = building.map((standIn) => standInLines(standIn, { state, colour, heightAt }));
+  const standIns = [
+    ...building.map((standIn) => standInLines(standIn, { state, colour, heightAt })),
+    rebuiltLines({ state, building, colour, heightAt }),
+  ];
   const offered = offeredProposals(state, building);
   return {
     slopes: [
@@ -765,6 +987,250 @@ export const proposalLines = ({ state, currentProposal, building, colour, height
     ],
   };
 };
+
+// --- controls ---------------------------------------------------------------------------------------------------
+
+/**
+ * A build mode or lasso tool of the menu.
+ * @typedef {"slope" | "lift" | "nodes" | "route" | "ski" | "connect" | "extend"} Mode
+ */
+
+// Owner rule: a control's hover hint, and the reason it names while greyed out, has at most this many words.
+const MOST_HINT_WORDS = 10;
+
+/**
+ * Throw at import where a table of hints or reasons holds one of more than MOST_HINT_WORDS words.
+ * @param {Readonly<Record<string, string>>} table - the hints or reasons, by their control
+ * @param {string} what - what the table holds, for the error
+ */
+export const assertHintWords = (table, what) => {
+  const long = Object.entries(table).filter(([, text]) => text.split(/\s+/u).length > MOST_HINT_WORDS);
+  if (long.length > 0) {
+    throw new Error(`${what} of more than ${String(MOST_HINT_WORDS)} words: ${long.map(([key]) => key).join(", ")}`);
+  } else if (long.length === 0) {
+    // Every one reads at a glance.
+  } else {
+    throw new Error("unreachable: a table holds a long text or not");
+  }
+};
+
+/**
+ * Why a control is greyed out: the one source of every reason a control names while it cannot act.
+ */
+export const REASON = Object.freeze({
+  waiting: "Waiting for the planner",
+  unable: "Not possible right now",
+  noTerrain: "Load a resort first",
+  fewNodes: "Place two nodes first",
+  noObject: "Build a slope or lift first",
+  oneResort: "Load a second resort to connect",
+  nothingToUndo: "Nothing to undo",
+  nothingToSave: "Nothing to save yet",
+  nothingToClear: "Nothing to clear",
+  noName: "Give it a name first",
+  notMergeable: "Select two nodes, not one lift's two stations",
+  noNode: "Select a node first",
+  notNeighbours: "Select two neighbouring nodes",
+  oneOpen: "Only one route or proposal open",
+  noRoute: "No route within this difficulty",
+  inTool: "Leave the tool first",
+});
+assertHintWords(REASON, "reasons");
+
+/**
+ * The first unmet of a control's needs, null where all hold.
+ * @param {readonly (string | null)[]} needs - each need's unmet reason or null
+ * @returns {string | null} the first unmet reason
+ */
+export const firstUnmet = (needs) => {
+  const unmet = needs.filter((reason) => reason !== null);
+  if (unmet.length > 0) {
+    return itemAt(unmet, 0);
+  } else if (unmet.length === 0) {
+    return null;
+  } else {
+    throw new Error("unreachable: a need is unmet or not");
+  }
+};
+
+/**
+ * A control's need: null where it holds, else the reason the control names while greyed for it.
+ * @param {boolean} holds - whether the need holds
+ * @param {string} reason - the reason it names while it does not
+ * @returns {string | null} the unmet reason, null where it holds
+ */
+export const need = (holds, reason) => firstUnmet([reason].filter(() => !holds));
+
+/**
+ * Why a control is greyed out, null while it is offered: exactly while its own action can act, and no action can while another is in flight. The one rule every control of the menu and the panel is enabled by, and the reason it names while greyed until the moment it can act again.
+ * @param {boolean} busy - whether an action is in flight
+ * @param {string | null} unmet - the control's own unmet need, null where it can act now
+ * @returns {string | null} the reason, null while offered
+ */
+export const greyedBecause = (busy, unmet) => firstUnmet([need(!busy, REASON.waiting), unmet]);
+
+/**
+ * Whether a control is offered, by the one rule of greyedBecause, for a control that names no reason of its own.
+ * @param {boolean} busy - whether an action is in flight
+ * @param {boolean} canAct - whether the control's own action can act now
+ * @returns {boolean} true while offered
+ */
+export const isOffered = (busy, canAct) => greyedBecause(busy, need(canAct, REASON.unable)) === null;
+
+/**
+ * A control's hover title: what it does while offered, and why it is greyed while not.
+ * @param {string} hint - what it does
+ * @param {string | null} why - why it is greyed, null while offered
+ * @returns {string} the title
+ */
+export const titleOf = (hint, why) => {
+  if (why === null) {
+    return hint;
+  } else if (typeof why === "string") {
+    return why;
+  } else {
+    throw new Error("unreachable: a control is greyed or not");
+  }
+};
+
+/**
+ * Whether the planner holds terrain to build, edit and plan on.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {boolean} true while it holds terrain
+ */
+const hasTerrain = (state) => state.dem_window !== null;
+
+/**
+ * The need of terrain to build, edit and plan on.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {string | null} the unmet reason, null while it holds terrain
+ */
+const terrainNeed = (state) => need(hasTerrain(state), REASON.noTerrain);
+
+/**
+ * What each tool needs of the design before it can act, as its unmet reason: terrain to build, edit and extend on, two nodes on terrain to plan a route between, a slope or lift to ski, and two resorts to connect.
+ * @type {Readonly<Record<Mode, (state: import("./protocol.mjs").State) => string | null>>}
+ */
+export const TOOL_NEEDS = Object.freeze({
+  slope: terrainNeed,
+  lift: terrainNeed,
+  nodes: terrainNeed,
+  route: (state) => firstUnmet([terrainNeed(state), need(state.nodes.length >= 2, REASON.fewNodes)]),
+  ski: (state) => need(state.slopes.length + state.lifts.length > 0, REASON.noObject),
+  connect: (state) => need(state.resort_ids.length >= 2, REASON.oneResort),
+  extend: terrainNeed,
+});
+
+/**
+ * Whether the design is empty: it holds no resort and no node, so a loaded design file replaces nothing and a save would keep nothing.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {boolean} true while it holds nothing
+ */
+export const isEmptyDesign = (state) => state.resort_ids.length === 0 && state.nodes.length === 0;
+
+/**
+ * Whether the app is at its start: an empty design and no terrain, which 🗑️ Clear would leave as it is.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @returns {boolean} true at the start
+ */
+export const isEmptyApp = (state) => isEmptyDesign(state) && !hasTerrain(state);
+
+/**
+ * Whether every build handed to the planner is built, so a control that reads the built design can act.
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {boolean} true while none is pending
+ */
+export const isBuilt = (building) => building.length === 0;
+
+/**
+ * The need of a control that reads the built design: every build built.
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {string | null} the unmet reason, null while none is pending
+ */
+export const builtNeed = (building) => need(isBuilt(building), REASON.waiting);
+
+/**
+ * What ↩️ Undo needs, as its unmet reason: a step kept to undo, and no build pending.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {string | null} the unmet reason, null while it can undo
+ */
+export const undoNeed = (state, building) =>
+  firstUnmet([need(state.undo_depth > 0, REASON.nothingToUndo), builtNeed(building)]);
+
+/**
+ * Whether ↩️ Undo can act: a step is kept to undo and no build is pending, as an undo is never queued behind one.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @returns {boolean} true while it can undo
+ */
+export const isUndoable = (state, building) => undoNeed(state, building) === null;
+
+/**
+ * The tools that read the built design, a planned route and the ski scene: greyed while a build is pending, so no input ever waits for the planner, and their map input held while an undo pressed inside them is.
+ * @type {ReadonlySet<string>}
+ */
+export const READS_BUILT = new Set(["route", "ski"]);
+
+/**
+ * What entering a tool needs, as its unmet reason: what the design must hold for it, and for a tool that reads the built design no build pending.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @param {string} mode - the tool
+ * @returns {string | null} the unmet reason, null while it can be entered
+ */
+export const toolNeed = (state, building, mode) =>
+  firstUnmet([
+    lookup(TOOL_NEEDS, mode, "mode")(state),
+    need(isBuilt(building) || !READS_BUILT.has(mode), REASON.waiting),
+  ]);
+
+/**
+ * Whether a tool can be entered now: the design holds what it needs, and a tool that reads the built design waits for no build.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {readonly StandIn[]} building - the builds still in the planner's queue
+ * @param {string} mode - the tool
+ * @returns {boolean} true while it can be entered
+ */
+export const canEnterTool = (state, building, mode) => toolNeed(state, building, mode) === null;
+
+/**
+ * Whether some nodes are two neighbours on a slope, joined by one of its segments, which ✂️ Cut cuts.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {ReadonlySet<string>} nodes - the nodes
+ * @returns {boolean} true for two nodes a segment joins
+ */
+export const areNeighbours = (state, nodes) =>
+  nodes.size === 2 &&
+  state.slopes.some((slope) => chainStretches(slope).some(({ start, end }) => nodes.has(start) && nodes.has(end)));
+
+/**
+ * Whether some nodes can become one: at least two, and never a lift's two stations, which 🔗 Merge never joins.
+ * @param {import("./protocol.mjs").State} state - the planner state
+ * @param {ReadonlySet<string>} nodes - the nodes
+ * @returns {boolean} true for nodes a merge may join
+ */
+export const isMergeable = (state, nodes) =>
+  nodes.size >= 2 && state.lifts.every((lift) => !nodes.has(lift.bottom) || !nodes.has(lift.top));
+
+/**
+ * The distinct routes of one difficulty cap: each route is listed under the first criterion it wins, so the criteria that list a route of their own count them.
+ * @param {import("./protocol.mjs").Routes} routes - the planned routes
+ * @param {string} cap - the difficulty cap
+ * @returns {number} how many distinct routes it holds
+ */
+export const routeCount = (routes, cap) =>
+  ROUTE_CRITERIA.filter(([criterion]) => {
+    const route = lookup(lookup(routes, cap, "route cap"), criterion, "route criterion");
+    return route !== null && itemAt(route.criteria, 0) === criterion;
+  }).length;
+
+/**
+ * Whether ◀ ▶ can act: more than one proposal or route is open to browse to.
+ * @param {number} count - how many are open
+ * @returns {boolean} true with another to show
+ */
+export const isBrowsable = (count) => count > 1;
 
 /**
  * A slope's ribbon on the map: one polygon, carrying the slope's id and colour.
@@ -1167,7 +1633,7 @@ export const areasToFetch = (chosen, loadedIds) => [chosen[0]].filter((id) => !l
 
 /**
  * The box of each line of the given lines.
- * @param {readonly (readonly LonLat[])[]} lines - the lines, each of at least one point
+ * @param {readonly (readonly (LonLat | import("./protocol.mjs").LonLatZ)[])[]} lines - the lines, each of at least one point
  * @returns {Box[]} one box per line
  */
 export const lineBoxes = (lines) => lines.map((line) => union(line.map(([lon, lat]) => bboxOf([lon, lat, lon, lat]))));

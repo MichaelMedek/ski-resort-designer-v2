@@ -850,7 +850,8 @@ def test_real_objects_keep_their_published_difficulty_and_capacity(hochzeiger: S
     parts = sorted(len(hochzeiger.model.slopes[x["id"].text].sources) for x in slopes)
     assert lifts
     assert (parts[0], parts[-1]) == (1, 2)  # slopes that join nothing, and the one joined of two pieces
-    assert all(x["class"].text == mapped[part[x["id"].text]].value and x["class_set"] for x in slopes)
+    assert all(x["class"].text == mapped[part[x["id"].text]].value for x in slopes)
+    assert all(hochzeiger.model.slopes[x["id"].text].difficulty == mapped[part[x["id"].text]] for x in slopes)
     for x in lifts:
         held = held_published(lift_type=LiftType(x["type"].text), given=published[x["source_id"].text])
         assert x["stats"]["capacity"].num == held
@@ -962,7 +963,7 @@ def test_an_edit_sets_name_difficulty_and_capacity_and_a_geometry_edit_frees_the
     edited = next(x for x in out["state"]["slopes"] if x["id"].text == slope["id"].text)
     assert edited["name"].text == "Testpiste"
     assert edited["class"].text == other
-    assert edited["class_set"]
+    assert hochzeiger.model.slopes[slope["id"].text].difficulty == RunClass(other)
     lift = next(x for x in st["lifts"] if not x["source_id"].is_null)
     out = call(
         session=hochzeiger,
@@ -1363,6 +1364,68 @@ def test_a_lift_on_one_station_and_a_cut_of_unjoined_nodes_are_refused(hochzeige
         out = call(session=hochzeiger, method=method, args=args, buf=None)
         assert out["refused"]["reason"].text == reason
         assert state(s=hochzeiger).value == before.value
+
+
+def test_an_edit_queued_behind_the_one_that_took_its_node_or_object_away_is_refused_and_changes_nothing(
+    hochzeiger: Session,
+) -> None:
+    """Regression (owner): edits queue as fast as they are clicked, so one may name what an edit before it removed.
+
+    Such an edit is refused as gone, never a crash or a silent change, while an id the design never handed out stays a
+    broken contract. Every slope of the state names its chain nodes at their vertices, from which a node move's
+    stand-in draws its line before the planner has moved it.
+    """
+    s = hochzeiger
+    nodes = {n["id"].text: n for n in state(s=s)["nodes"].items}
+    for slope in state(s=s)["slopes"].items:
+        for node, at in (row.items for row in slope["chain"].items):
+            lon, lat = slope["coords"].items[int(at.num)].items[:2]
+            assert [lon.num, lat.num] == [nodes[node.text]["lon"].num, nodes[node.text]["lat"].num]
+    a, b = two_points(s=s, dy=0.012)
+    lid = call(session=s, method="place_lift", args={"a": a, "b": b, "type": "chairlift"}, buf=None)["lift_id"].text
+    bottom, top = s.model.lifts[lid].bottom, s.model.lifts[lid].top
+    sid = call(session=s, method="route_slope", args={"sketch": [b, a]}, buf=None)["slope_id"].text
+    for gone in (lid, sid):
+        call(session=s, method="delete_object", args={"object_id": gone}, buf=None)
+    assert not {bottom, top} & set(s.model.nodes)
+    before = state(s=s)
+    props = {"name": "Gone", "difficulty": None, "capacity": None, "persons": None, "rides_down": None}
+    asks = (
+        ("change_lift_type", {"lift_id": lid, "type": "gondola"}),
+        ("edit", {"object_id": lid, **props}),
+        ("delete_object", {"object_id": sid}),
+        ("insert_node", {"object_id": sid, "at": a}),
+        ("move_node", {"node_id": top, "to": b}),
+        ("merge_nodes", {"node_ids": [bottom, top]}),
+        ("delete_nodes", {"node_ids": [top]}),
+        ("cut_connection", {"a": bottom, "b": top}),
+    )
+    for method, args in asks:
+        out = call(session=s, method=method, args=args, buf=None)
+        assert out["refused"]["reason"].text == RefusalReason.GONE.value, method
+        assert state(s=s).value == before.value
+    with pytest.raises(ContractError, match="never handed out"):
+        call(session=s, method="delete_object", args={"object_id": f"l{s.model.counters['lift'] + 1}"}, buf=None)
+
+
+def test_an_undo_never_hands_out_an_id_again_so_an_edit_queued_behind_it_is_refused_as_gone(
+    hochzeiger: Session,
+) -> None:
+    """Regression: an undo restored the older id counters, so an edit queued behind it naming the undone lift crashed.
+
+    The next placement then reused the id, and a stale queued edit hit the new lift; no undo lowers the counters.
+    """
+    s = hochzeiger
+    a, b = two_points(s=s, dy=0.012)
+    lid = call(session=s, method="place_lift", args={"a": a, "b": b, "type": "chairlift"}, buf=None)["lift_id"].text
+    call(session=s, method="undo", args={}, buf=None)
+    assert lid not in s.model.lifts
+    before = state(s=s).value
+    out = call(session=s, method="change_lift_type", args={"lift_id": lid, "type": "gondola"}, buf=None)
+    assert out["refused"]["reason"].text == RefusalReason.GONE.value
+    assert state(s=s).value == before
+    again = call(session=s, method="place_lift", args={"a": a, "b": b, "type": "chairlift"}, buf=None)["lift_id"].text
+    assert again != lid
 
 
 def own_slope(*, s: Session) -> tuple[str, str]:

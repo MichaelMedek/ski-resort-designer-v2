@@ -110,13 +110,14 @@ def slope_json(*, sid: str, model: Model, d: Derived) -> dict[str, object]:
         "name": info.name,
         "source_id": s.source_id,
         "class": info.run_class.value,
-        "class_set": s.difficulty is not None,  # published or set by the user; else the terrain's
         "coords": ll(a=s.coords),
         "along": rounded(a=m.s, nd=1),
         "heights": rounded(a=m.z, nd=1),  # as skied: the terrain's, a tunnel's floor inside one
         "grade": rounded(a=m.grade, nd=2),
         "width": rounded(a=info.width, nd=1),
         "sketch": ll(a=s.sketch),
+        # Each chain node with the vertex it stands at, top first, so a node move's stand-in draws the slope's line.
+        "chain": [[n, at] for n, at in zip(s.nodes, s.breaks, strict=True)],
         "stats": {
             "top_z": r(x=m.z.item(0), nd=0),
             "bottom_z": r(x=m.z.item(-1), nd=0),
@@ -254,20 +255,9 @@ def _figures(*, model: Model, d: Derived, slopes: Collection[str], lifts: Collec
         "n_lifts": len(lifts),
         **_z_range(model=model, nodes=nodes),
         "km_by_class": {c.value: r(x=km[c.value], nd=2) for c in RUN_CLASS_ORDER},
-        "total_drop": r(x=sum(d.slopes[sid].m.drop for sid in slopes), nd=0),
         "total_slope_length": r(x=sum(d.slopes[sid].m.length for sid in slopes), nd=0),
         "lifts_by_type": {t.value: by_type[t.value] for t in LiftType},
         "total_lift_length": r(x=sum(d.lifts[lid].geo.length for lid in lifts), nd=0),
-        "total_rise": r(x=sum(d.lifts[lid].geo.rise for lid in lifts), nd=0),
-    }
-
-
-def _flags(*, d: Derived, slopes: Collection[str], lifts: Collection[str]) -> dict[str, int]:
-    """How many of the given objects are disconnected, and how many are dead ends; none while no core exists."""
-    reach = [d.slopes[k].reach for k in slopes] + [d.lifts[k].reach for k in lifts]
-    return {
-        "n_disconnected": sum(1 for x in reach if x == Reach.DISCONNECTED),
-        "n_dead_end": sum(1 for x in reach if x == Reach.DEAD_END),
     }
 
 
@@ -291,7 +281,6 @@ def core_json(*, model: Model, d: Derived, group: CoreGroup, name: str) -> dict[
         "name": name,
         "figures": _figures(model=model, d=d, slopes=group.slopes, lifts=group.lifts),
         "loose": {
-            **_flags(d=d, slopes=group.loose_slopes, lifts=group.loose_lifts),
             **_figures(model=model, d=d, slopes=group.loose_slopes, lifts=group.loose_lifts),
             "disconnected": _loose_list(model=model, d=d, group=group, reach=Reach.DISCONNECTED),
             "dead_ends": _loose_list(model=model, d=d, group=group, reach=Reach.DEAD_END),
@@ -309,10 +298,7 @@ def summary_json(*, model: Model, d: Derived, core_names: tuple[str, ...]) -> di
         raise ContractError(msg)
     elif len(core_names) == len(d.cores):
         return {
-            "whole": {
-                **_figures(model=model, d=d, slopes=list(model.slopes), lifts=list(model.lifts)),
-                **_flags(d=d, slopes=list(model.slopes), lifts=list(model.lifts)),
-            },
+            "whole": _figures(model=model, d=d, slopes=list(model.slopes), lifts=list(model.lifts)),
             "cores": [core_json(model=model, d=d, group=g, name=n) for g, n in zip(d.cores, core_names, strict=True)],
         }
     else:

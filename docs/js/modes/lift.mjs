@@ -6,7 +6,6 @@ import { present } from "../strict.mjs";
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const liftMode = {
-  picks: false,
   /**
    * The first click marks one station, the second places the lift between both.
    * @param {import("../main.mjs").App} app - the app

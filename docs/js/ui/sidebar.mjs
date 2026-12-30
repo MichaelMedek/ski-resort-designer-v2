@@ -1,8 +1,28 @@
 // The sidebar: search, build-mode buttons, Undo, Save, Load and Clear, and the resort summary.
-import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI, lookup } from "../planner.mjs";
-import { findObject, fmtKm, fmtM, kmByColour, liftTypeName, liftsByType, searchIndex } from "../state.mjs";
+import { COLOURS, COLOUR_EMOJI, LIFT_EMOJI, LIFT_TYPES, lookup } from "../planner.mjs";
+import {
+  assertHintWords,
+  builtNeed,
+  findObject,
+  firstUnmet,
+  fmtKm,
+  fmtM,
+  greyedBecause,
+  isEmptyApp,
+  isEmptyDesign,
+  need,
+  REASON,
+  TOOL_NEEDS,
+  titleOf,
+  toolNeed,
+  undoNeed,
+  kmByColour,
+  liftTypeName,
+  liftsByType,
+  searchIndex,
+} from "../state.mjs";
 import { defined, itemAt, present, unreachable } from "../strict.mjs";
-import { requireElement } from "../crash.mjs";
+import { requireElement, showHint } from "../crash.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
@@ -15,7 +35,7 @@ import { requireElement } from "../crash.mjs";
 
 const MATCH_LIMIT = 8;
 const PERCENT = 100;
-// The mark of a loose slope in the summary's list; a loose lift shows its own type's.
+// The mark of slopes in the summary, before its count line and a loose slope in its list; a loose lift shows its own type's.
 const SLOPE_EMOJI = "⛷️";
 
 /**
@@ -106,15 +126,17 @@ const wireSearch = (app, root) => {
    * @param {IndexRow} row - the chosen resort
    */
   function choose(row) {
-    if (app.busy) {
-      // A choice while an action is in flight loads nothing.
-    } else if (!app.busy) {
+    // A match is offered by the search's own rule: a load reads the built design, so it waits for no build either.
+    const isOffered = greyedBecause(app.busy, builtNeed(app.building)) === null;
+    if (!isOffered) {
+      // A choice while an action is in flight or a build is pending loads nothing, as the search is greyed then.
+    } else if (isOffered) {
       shown.matches = [];
       search.value = "";
       showMatches();
       app.actions.loadResort(row);
     } else {
-      throw new Error("unreachable: an action is in flight or not");
+      throw new Error("unreachable: a match is offered or not");
     }
   }
   search.addEventListener("input", () => {
@@ -153,22 +175,147 @@ const wireSearch = (app, root) => {
 };
 
 /**
- * Show a fold triangle as folded or open, the one fold control of the menu and of the ski simulator's card: ▴ folds what it holds to its head, ▾ opens it again.
+ * Show a fold triangle as folded or open, the one fold control of the menu and of the ski simulator's card, whose state alone folds its card to its head by the cards' one fold style: ▴ folds what it holds to its head, ▾ opens it again.
  * @param {HTMLButtonElement} triangle - the triangle
  * @param {{isFolded: boolean, what: string}} fold - whether it is folded, and what it folds, which its title names
  */
 export const showFold = (triangle, { isFolded, what }) => {
   if (isFolded) {
     triangle.textContent = "▾";
-    triangle.title = `Show the ${what}`;
+    showHint(triangle, `Show the ${what}`);
   } else if (!isFolded) {
     triangle.textContent = "▴";
-    triangle.title = `Hide the ${what}`;
+    showHint(triangle, `Hide the ${what}`);
   } else {
     throw unreachable(isFolded);
   }
   triangle.setAttribute("aria-expanded", String(!isFolded));
   triangle.setAttribute("aria-label", triangle.title);
+};
+
+/**
+ * What each menu button of its own id needs before it can act, as its unmet reason: ↩️ Undo a step kept and no build pending; 💾 Save a design that holds anything, 🗑️ Clear an app not at its start and 📂 Load nothing, each once every build is built, as they read the built design.
+ * @type {Readonly<Record<string, (state: State, building: App["building"]) => string | null>>}
+ */
+const BUTTON_NEEDS = Object.freeze({
+  undo: (state, building) => undoNeed(state, building),
+  save: (state, building) => firstUnmet([need(!isEmptyDesign(state), REASON.nothingToSave), builtNeed(building)]),
+  clear: (state, building) => firstUnmet([need(!isEmptyApp(state), REASON.nothingToClear), builtNeed(building)]),
+  load: (_state, building) => builtNeed(building),
+});
+
+/**
+ * What each menu button does, its hover hint, by its tool, lift type or id, an area's and a loose object's of the summary by their kind; the fold's hint is the label its fold state gives it.
+ * @type {Readonly<Record<string, string>>}
+ */
+const MENU_HINTS = Object.freeze({
+  slope: "Draw a slope by clicking its points",
+  surface_lift: "Place a surface lift: click its two stations",
+  chairlift: "Place a chairlift: click its two stations",
+  gondola: "Place a gondola: click its two stations",
+  aerial_tram: "Place an aerial tram: click its two stations",
+  nodes: "Select, drag, merge and cut nodes",
+  route: "Plan routes between two nodes",
+  ski: "Ski the design, starting at a node",
+  connect: "Join resorts by a lasso around them",
+  extend: "Fill a lasso with new lifts and slopes",
+  undo: "Undo the last change",
+  save: "Save the design to a file",
+  load: "Load a design file",
+  clear: "Empty the app to its start",
+  core: "Show this area's summary",
+  object: "Select this object on the map",
+});
+assertHintWords(MENU_HINTS, "menu hints");
+
+/**
+ * Throw at import where a tool but the lift, whose buttons are its types, or a lift type has no hint, so the hints never drift from either table.
+ */
+const assertEveryToolHinted = () => {
+  const unhinted = [...Object.keys(TOOL_NEEDS).filter((mode) => mode !== "lift"), ...LIFT_TYPES].filter(
+    (key) => !Object.hasOwn(MENU_HINTS, key),
+  );
+  if (unhinted.length > 0) {
+    throw new Error(`menu hints lack ${unhinted.join(", ")}`);
+  } else if (unhinted.length === 0) {
+    // Every tool and lift type has its hint.
+  } else {
+    throw new Error("unreachable: a tool or lift type lacks its hint or none does");
+  }
+};
+assertEveryToolHinted();
+
+/**
+ * Offer a button exactly while it can act, by the one rule of every control: greyed out with the reason it cannot act as its title, else its hint.
+ * @param {HTMLButtonElement} button - the button
+ * @param {string} hint - what it does
+ * @param {string | null} why - why it is greyed, null while offered
+ */
+export const showOffer = (button, hint, why) => {
+  button.disabled = why !== null;
+  showHint(button, titleOf(hint, why));
+};
+
+/**
+ * A menu button's hover hint, by its tool, lift type, area, loose object or id, and the fold's by its fold state.
+ * @param {HTMLButtonElement} button - the button
+ * @returns {string} the hint
+ */
+const hintOf = (button) => {
+  if (button.matches("[data-mode]")) {
+    return lookup(MENU_HINTS, dataOf(button, "mode"), "tool");
+  } else if (button.matches("[data-lift]")) {
+    return lookup(MENU_HINTS, dataOf(button, "lift"), "lift type");
+  } else if (button.matches("[data-core]")) {
+    return lookup(MENU_HINTS, "core", "area");
+  } else if (button.matches("[data-object]")) {
+    return lookup(MENU_HINTS, "object", "loose object");
+  } else if (button.id === "fold") {
+    return present(button.getAttribute("aria-label"), "the fold's label");
+  } else if (button.id !== "fold") {
+    return lookup(MENU_HINTS, button.id, "menu button");
+  } else {
+    throw new Error(
+      "unreachable: a menu button is a tool, a lift type, an area, a loose object, the fold or one of its own id",
+    );
+  }
+};
+
+/**
+ * A tool's or lift type's unmet need, none while its tool is active, which its button leaves.
+ * @param {boolean} isActive - whether its tool is active
+ * @param {string | null} unmet - what entering it needs, null where it can be entered
+ * @returns {string | null} the unmet reason
+ */
+const unlessActive = (isActive, unmet) => firstUnmet([unmet].filter(() => !isActive));
+
+/**
+ * What a menu button's own action needs now, as its unmet reason: a tool what entering it needs, none while it is active; a loose object of the summary no tool open, as a click on the map selects only outside every tool; a button of its own id what it needs; every other one, the fold and an area, nothing.
+ * @param {App} app - the app
+ * @param {HTMLButtonElement} button - the button
+ * @returns {string | null} the unmet reason, null while it can act
+ */
+const unmetOf = (app, button) => {
+  const state = present(app.state, "the state");
+  const { building } = app;
+  const hasNeeds = Object.hasOwn(BUTTON_NEEDS, button.id);
+  if (button.matches("[data-mode]")) {
+    const mode = dataOf(button, "mode");
+    return unlessActive(app.mode === mode, toolNeed(state, building, mode));
+  } else if (button.matches("[data-lift]")) {
+    const isActive = app.mode === "lift" && app.liftType === dataOf(button, "lift");
+    return unlessActive(isActive, toolNeed(state, building, "lift"));
+  } else if (button.matches("[data-object]")) {
+    return need(app.mode === null, REASON.inTool);
+  } else if (hasNeeds) {
+    return lookup(BUTTON_NEEDS, button.id, "menu button")(state, building);
+  } else if (!hasNeeds) {
+    return null;
+  } else {
+    throw new Error(
+      "unreachable: a menu button is a tool, a lift type, a loose object, one of its own needs or another",
+    );
+  }
 };
 
 /**
@@ -194,7 +341,7 @@ const wireButtons = (app, root) => {
   const fold = requireElement(root, "#fold", HTMLButtonElement);
   fold.addEventListener("click", () => {
     // Folding only hides the menu so the map is free on a small screen; it changes no state of the design.
-    showFold(fold, { isFolded: root.classList.toggle("folded"), what: "menu" });
+    showFold(fold, { isFolded: fold.getAttribute("aria-expanded") === String(true), what: "menu" });
   });
   requireElement(root, "#save", HTMLButtonElement).addEventListener("click", () => {
     app.actions.save();
@@ -233,35 +380,14 @@ const linesInto = (div) => (text) => {
 };
 
 /**
- * The badge line that counts the disconnected objects and the dead ends, naming only the kinds there are; none while there are neither.
- * @param {{n_disconnected: number, n_dead_end: number}} counts - the counts
- * @returns {HTMLParagraphElement[]} the line, or none
- */
-const badgeLines = (counts) => {
-  const parts = [
-    { count: counts.n_disconnected, label: "disconnected" },
-    { count: counts.n_dead_end, label: "dead ends" },
-  ]
-    .filter(({ count }) => count > 0)
-    .map(({ count, label }) => `${String(count)} ${label}`);
-  if (parts.length === 0) {
-    return [];
-  } else if (parts.length > 0) {
-    const paragraph = summaryLine(`⚠️ ${parts.join(" · ")}`);
-    paragraph.className = "badges";
-    return [paragraph];
-  } else {
-    throw new Error("unreachable: a count is non-zero or none is");
-  }
-};
-
-/**
- * The figures of some objects: their counts, then their elevation, slope and lift lines where there are any.
+ * The figures of some objects: their counts with their lengths, then their elevation, difficulty and lift type lines where there are any.
  * @param {Figures} figures - the figures
  * @param {(text: string) => void} line - appends one line
  */
 function figureLines(figures, line) {
-  line(`${figures.n_slopes} slopes · ${figures.n_lifts} lifts`);
+  line(
+    `${SLOPE_EMOJI} ${figures.n_slopes} slopes (${fmtKm(figures.total_slope_length)}) · ${figures.n_lifts} lifts (${fmtKm(figures.total_lift_length)})`,
+  );
   if (figures.n_slopes + figures.n_lifts > 0) {
     designLines(figures, line);
   } else if (figures.n_slopes + figures.n_lifts <= 0) {
@@ -318,7 +444,7 @@ function corePicker(cores, chosen, picking) {
     option.classList.toggle("active", core.id === chosen.id);
     option.dataset["core"] = core.id;
     option.textContent = coreEntry(core);
-    option.disabled = picking.busy;
+    showOffer(option, lookup(MENU_HINTS, "core", "area"), greyedBecause(picking.busy, null));
     option.addEventListener("click", () => {
       picking.choose(core.id);
     });
@@ -346,7 +472,7 @@ function looseList(title, list, where) {
 }
 
 /**
- * One list of a core's loose objects that holds at least one, collapsed until its title is clicked.
+ * One list of a core's loose objects that holds at least one, collapsed until its warning title with their count and length is clicked.
  * @param {string} title - the list's title
  * @param {import("../protocol.mjs").LooseList} list - the objects and their figures
  * @param {{key: string, picking: Picking}} where - the list's data key, and the summary's interaction state
@@ -368,7 +494,7 @@ function looseDetails(title, list, where) {
     }
   });
   const head = document.createElement("summary");
-  head.textContent = `${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
+  head.textContent = `⚠️ ${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
   const names = document.createElement("ul");
   for (const object of list.objects) {
     const item = document.createElement("li");
@@ -378,7 +504,11 @@ function looseDetails(title, list, where) {
     name.dataset["object"] = object.id;
     name.classList.toggle("active", object.id === picking.selectedId);
     name.textContent = `${looseEmoji(object)} ${object.name}`;
-    name.disabled = !picking.canSelect;
+    showOffer(
+      name,
+      lookup(MENU_HINTS, "object", "loose object"),
+      greyedBecause(picking.busy, need(picking.canSelect, REASON.inTool)),
+    );
     name.addEventListener("click", () => {
       picking.select(object.id);
     });
@@ -400,7 +530,6 @@ function coreLines(core, line, into) {
   figureLines(core.figures, line);
   const { loose } = core;
   div.append(
-    ...badgeLines(loose),
     ...looseList("Disconnected", loose.disconnected, { key: "disconnected", picking }),
     ...looseList("Dead ends", loose.dead_ends, { key: "dead_ends", picking }),
   );
@@ -453,7 +582,7 @@ const keptCore = (state, id) => {
  * @param {Picking} picking - the summary's interaction state
  * @returns {HTMLElement} the summary
  */
-function summary(state, picking) {
+export function summary(state, picking) {
   const totals = state.summary;
   if (totals === null) {
     const prompt = document.createElement("p");
@@ -483,7 +612,6 @@ function summaryOf(totals, picking) {
     coreLines(chosen, line, { div, picking });
   } else if (hasNoCore) {
     figureLines(totals.whole, line);
-    div.append(...badgeLines(totals.whole));
   } else {
     throw new Error("unreachable: a design holds a core or none");
   }
@@ -491,7 +619,7 @@ function summaryOf(totals, picking) {
 }
 
 /**
- * The elevation, slope and lift lines of a summary of a design with objects.
+ * The elevation, difficulty and lift type lines of a summary of a design with objects.
  * @param {Figures} totals - the figures
  * @param {(text: string) => void} line - appends one line
  */
@@ -500,9 +628,7 @@ function designLines(totals, line) {
   line(
     `Elevation ${fmtM(present(totals.z_min, "the lowest node"))} – ${fmtM(present(totals.z_max, "the highest node"))}`,
   );
-  line(`Slopes: ${fmtKm(totals.total_slope_length)}, ${fmtM(totals.total_drop)} drop`);
-  line(COLOURS.map((colour) => `${COLOUR_EMOJI[colour]} ${km[colour].toFixed(1)} km`).join("  "));
-  line(`Lifts: ${fmtKm(totals.total_lift_length)}, ${fmtM(totals.total_rise)} rise`);
+  line(COLOURS.map((colour) => `${COLOUR_EMOJI[colour]} ${km[colour].toFixed(1)} km`).join(" "));
   line(
     liftsByType(totals.lifts_by_type)
       .map(([type, count]) => `${LIFT_EMOJI[type]} ${count} ${liftTypeName(type)}`)
@@ -556,13 +682,14 @@ export const createSidebar = (app) => {
 
   return {
     /**
-     * Disable the input while an action is in flight and mark the active mode, lift type and summary.
+     * Offer each control exactly while it can act, by the one rule of every control, and mark the active mode, lift type and summary.
      * @param {boolean} busy - whether an action is in flight
      */
     render(busy) {
-      search.disabled = busy;
+      // The search loads a resort, which reads the built design, so it waits for no build.
+      search.disabled = greyedBecause(busy, builtNeed(app.building)) !== null;
       for (const anyButton of buttons(root, "button")) {
-        anyButton.disabled = busy;
+        showOffer(anyButton, hintOf(anyButton), greyedBecause(busy, unmetOf(app, anyButton)));
       }
       for (const modeButton of buttons(root, "[data-mode]")) {
         modeButton.classList.toggle("active", app.mode === dataOf(modeButton, "mode"));

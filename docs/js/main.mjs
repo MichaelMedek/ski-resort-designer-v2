@@ -17,12 +17,16 @@ import {
   areasToFetch,
   bboxOf,
   contains,
+  deletedObjects,
+  READS_BUILT,
   findObject,
+  isBuilt,
+  isEmptyDesign,
+  isUndoable,
   lineBoxes,
-  lineOf,
-  nodeById,
   offeredProposals,
   pad,
+  queuedType,
   refusalSentence,
   union,
 } from "./state.mjs";
@@ -40,7 +44,7 @@ import { routeMode } from "./modes/route.mjs";
 import { createSkier } from "./skier.mjs";
 import { createStore } from "./store.mjs";
 import { skiMode } from "./modes/ski.mjs";
-import { slopeAt } from "./modes/common.mjs";
+import { keepState, slopeAt } from "./modes/common.mjs";
 import { slopeMode } from "./modes/slope.mjs";
 
 /**
@@ -69,7 +73,7 @@ import { slopeMode } from "./modes/slope.mjs";
  */
 /**
  * A build mode or lasso tool of the sidebar.
- * @typedef {"slope" | "lift" | "nodes" | "route" | "ski" | "connect" | "extend"} Mode
+ * @typedef {import("./state.mjs").Mode} Mode
  */
 /**
  * A lasso tool, whose proposals the panel shows.
@@ -106,7 +110,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {() => void} clear - empty the app to its start after confirmation
  * @property {() => void} close - close the object panel
  * @property {(id: string) => void} select - select a slope or lift, as a click on it on the map does
- * @property {(id: string) => void} centre - fly the map to a slope or lift so it fills the free part of the screen
+ * @property {(lines: readonly (readonly import("./protocol.mjs").LonLatZ[])[]) => void} centre - fly the map to the lines of a slope, a lift or the shown proposal so they fill the free part of the screen
  * @property {() => void} leaveMode - leave the active tool, which discards its open proposals
  * @property {() => void} startEdit - open the edit of the selected object
  * @property {(args: EditArgs) => void} edit - apply an edit
@@ -131,11 +135,10 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {(app: App, event: MapTouchEvent) => void} [touchstart] - a finger down
  * @property {(app: App, event: MapTouchEvent) => void} [touchmove] - a finger move
  * @property {(app: App, event: MapTouchEvent) => void} [touchend] - a finger up
- * @property {boolean} picks - whether its input picks what the map draws, so it waits until every build still in the planner's queue is drawn
  */
 /**
- * A request that builds in the background: placing a lift, sketching a slope, changing a lift's type or accepting a proposal.
- * @typedef {"place_lift" | "route_slope" | "change_lift_type" | "accept"} BuildMethod
+ * A request that builds in the background, every edit of the design and of its proposals: placing a lift, sketching a slope, changing a lift's type, moving, inserting, merging and deleting nodes, cutting a connection, an edit of an object's properties, deleting an object, accepting or discarding a proposal, discarding every open one as a lasso tool is left, and an undo.
+ * @typedef {"place_lift" | "route_slope" | "change_lift_type" | "move_node" | "insert_node" | "merge_nodes" | "delete_nodes" | "cut_connection" | "edit" | "delete_object" | "accept" | "discard_proposals" | "close_proposals" | "undo"} BuildMethod
  */
 /**
  * The app: what the boot loaded, the last planner state, the interaction state and the actions.
@@ -163,7 +166,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {ReturnType<typeof createSkier> | null} skier - the ski simulator, set at boot
  * @property {Actions} actions - the actions
  * @property {(work: () => Promise<void> | undefined) => Promise<void>} act - run one user action
- * @property {(standIn: import("./state.mjs").StandIn, method: BuildMethod, args: Arguments) => void} build - build in the background behind every request sent before
+ * @property {<M extends BuildMethod>(standIn: import("./state.mjs").StandIn, method: M, args: Arguments, settle: (reply: Replies[M] | null) => void) => void} build - build in the background behind every request sent before, settling its reply, null for a refusal, once it arrives
  * @property {<M extends Method>(method: M, args: Arguments, buf: Float32Array | null) => Promise<Replies[M] | null>} request - one planner request
  * @property {(method: LassoTool, lasso: LonLat[]) => Promise<Replies[LassoTool] | null>} lassoTool - one lasso request with its progress bar
  * @property {(id: string) => string} nameOf - the name of a slope or lift
@@ -373,11 +376,13 @@ const rpc = createRpc({
 // --- state and rendering ----------------------------------------------------------------------------------------
 
 /**
- * Drop every selection a new state, or a new build, no longer holds: the selected object, selected nodes and a proposal past the end of the offered ones.
+ * Drop every selection a new state, or a new build, no longer holds: the selected object, also one a delete in the planner's queue takes away, selected nodes and a proposal past the end of the offered ones.
  * @param {State} state - the new state
  */
 const dropGone = (state) => {
-  const isSelectionGone = app.selectedId !== null && findObject(state, app.selectedId) === null;
+  const isSelectionGone =
+    app.selectedId !== null &&
+    (findObject(state, app.selectedId) === null || deletedObjects(state, app.building).has(app.selectedId));
   if (isSelectionGone) {
     app.selectedId = null;
     app.draft = null;
@@ -499,58 +504,13 @@ const keepingFocus = (panel, replace) => {
 };
 
 /**
- * Whether the design is empty, so a loaded design file replaces nothing.
- * @returns {boolean} true while it holds no resort and no node
- */
-const isDesignEmpty = () => {
-  const state = present(app.state, "the state");
-  return state.resort_ids.length === 0 && state.nodes.length === 0;
-};
-
-/**
- * Open or close the full line of the credits behind their ⓘ.
- * @param {boolean} isOpen - whether it shows
- */
-const openCredits = (isOpen) => {
-  const credits = requireElement(document, "#attribution", HTMLElement);
-  credits.classList.toggle("open", isOpen);
-  requireElement(credits, ".attribution-info", HTMLButtonElement).setAttribute("aria-expanded", String(isOpen));
-};
-
-/**
- * Show the credits as the map has them, the full line, or in the ski scene as an ⓘ that opens it: the map showed the full line before every entry into the scene, which stays one tap away there, as the OpenStreetMap attribution guidelines allow once the user interacts with the map.
- * @param {boolean} isCompact - whether the scene shows
- */
-const compactCredits = (isCompact) => {
-  const credits = requireElement(document, "#attribution", HTMLElement);
-  const wasCompact = credits.classList.contains("compact");
-  credits.classList.toggle("compact", isCompact);
-  if (wasCompact && !isCompact) {
-    openCredits(false);
-  } else if (!wasCompact || isCompact) {
-    // Entering the scene shows the ⓘ closed, and inside it the credits stay as the ⓘ left them.
-  } else {
-    throw new Error("unreachable: the credits leave the scene or not");
-  }
-};
-
-/**
- * The ⓘ of the credits in the ski scene opens and closes their full line.
- */
-const wireCredits = () => {
-  const credits = requireElement(document, "#attribution", HTMLElement);
-  requireElement(credits, ".attribution-info", HTMLButtonElement).addEventListener("click", () => {
-    openCredits(!credits.classList.contains("open"));
-  });
-};
-
-/**
  * Draw the sidebar, the panel, the map and the overlay from the app state.
  */
 const render = () => {
   present(ui.sidebar, "the sidebar").render(app.busy);
   // Until a resort is loaded the map is empty, so the centred card says how to start; it gives way to the progress of the first load.
-  requireElement(document, "#welcome", HTMLElement).hidden = !isDesignEmpty() || app.busy;
+  requireElement(document, "#welcome", HTMLElement).hidden =
+    !isEmptyDesign(present(app.state, "the state")) || app.busy;
   const panel = requireElement(document, "#panel-body", HTMLElement);
   const content = panelContent(app, app.busy);
   keepingFocus(panel, () => {
@@ -558,7 +518,8 @@ const render = () => {
   });
   requireElement(document, "#panel", HTMLElement).hidden =
     content.length === 0 && requireElement(document, "#work", HTMLElement).hidden;
-  compactCredits(present(app.skier, "the skier").isInScene());
+  // The map shows the credits' full line, and the ski scene, which shows no map, none.
+  requireElement(document, "#attribution", HTMLElement).hidden = present(app.skier, "the skier").isInScene();
   const view = {
     selectedId: app.selectedId,
     selectedNodes: app.selectedNodes,
@@ -579,10 +540,10 @@ const render = () => {
 const isIgnored = () => app.busy || isCrashed();
 
 /**
- * Whether map input waits: the map draws a result, or the active mode picks what the map draws while a build in the planner's queue will still change it.
+ * Whether map input waits: the map draws a result, or the active tool reads the built design while a build in the planner's queue will still change it, which only an undo pressed inside it can be, as such a tool is greyed while one is pending. Every other input goes on at once, picking what the map shows, the stand-ins of the queued builds included.
  * @returns {boolean} true while held
  */
-const isHeld = () => app.drawing > 0 || (activeHandlers().picks && app.building.length > 0);
+const isHeld = () => app.drawing > 0 || (app.mode !== null && READS_BUILT.has(app.mode) && !isBuilt(app.building));
 
 /**
  * Whether map input neither runs nor highlights anything now: it is ignored or held.
@@ -646,25 +607,29 @@ async function drawResult() {
 }
 
 /**
- * Build in the background: the stand-in shows at once and the request queues in the planner behind every request sent before, so the next lift, slope, type change or accept starts at once while the planner finishes each in turn; its reply turns the stand-in into the built object, or names its refusal in the right panel.
+ * Build in the background: the stand-in shows at once and the request queues in the planner behind every request sent before, so the next edit (a lift, a slope, a type change, a node move, an edit of an object or its nodes, a delete, an accept or a discard) starts at once while the planner finishes each in turn; its reply turns the stand-in into the built object, or names its refusal in the right panel with the design unchanged.
+ * @template {BuildMethod} M
  * @param {import("./state.mjs").StandIn} standIn - what is built
- * @param {BuildMethod} method - the request that builds it
+ * @param {M} method - the request that builds it
  * @param {Arguments} args - its arguments
+ * @param {(reply: Replies[M] | null) => void} settle - what its reply, null for a refusal, sets beside the state once it arrives
  */
-function build(standIn, method, args) {
+function build(standIn, method, args, settle) {
   app.building = [...app.building, standIn];
   dropGone(present(app.state, "the state"));
-  void builtInBackground(standIn, request(method, args, null));
+  void builtInBackground(standIn, request(method, args, null), settle);
 }
 
 /**
  * Take a build's reply once the planner sends it, then draw the built object in place of its stand-in.
+ * @template R
  * @param {import("./state.mjs").StandIn} standIn - what is built
- * @param {Promise<unknown>} reply - the reply, which the request has taken into the state already
+ * @param {Promise<R | null>} reply - the reply, null for a refusal, which the request has taken into the state already
+ * @param {(reply: R | null) => void} settle - what the reply sets beside the state
  */
-async function builtInBackground(standIn, reply) {
+async function builtInBackground(standIn, reply, settle) {
   try {
-    await reply;
+    settle(await reply);
   } catch (error) {
     crashFor(error);
     return;
@@ -674,7 +639,7 @@ async function builtInBackground(standIn, reply) {
 }
 
 /**
- * Hand the map input held while the map drew, or while a build changed what the active mode picks, to the active mode, in order, until one of them starts an action or must wait again; the rest waits on.
+ * Hand the map input held while the map drew, or while a build changed the design the active mode reads, to the active mode, in order, until one of them starts an action or must wait again; the rest waits on.
  */
 function replayInput() {
   const held = heldInput.splice(0);
@@ -893,15 +858,28 @@ async function keepDesign() {
 // --- actions ----------------------------------------------------------------------------------------------------
 
 /**
- * Enter a mode, or none, with a fresh sketch and no selection. Leaving a lasso tool, by ✖️ Close, its button again or another tool's button, discards every proposal still open, unasked, and no undo brings one back: proposals live only while their tool is open.
- * Regression: ✖️ Close in the Connect card left the proposals open and the card on screen, so it did nothing.
- * @param {Mode | null} mode - the mode
- * @returns {Promise<void>} once the mode is entered
+ * Discard proposals in the background, the one path of 🗑️ Discard and of leaving a lasso tool: they leave the offered ones, the map and the card at once, and the planner drops them in their turn behind every build before.
+ * @template {"discard_proposals" | "close_proposals"} M
+ * @param {readonly string[]} ids - the proposals that leave at once
+ * @param {M} method - the planner request that drops them
+ * @param {Arguments} args - its arguments
+ * @param {(reply: Replies[M] | null) => void} settle - what its reply, null for a refusal, sets beside the state
  */
-const enterMode = async (mode) => {
+const discardInBackground = (ids, method, args, settle) => {
+  app.build({ kind: "discard", ids }, method, args, settle);
+};
+
+/**
+ * Enter a mode, or none, with a fresh sketch and no selection, at once. Leaving a lasso tool, by ✖️ Close, its button again or another tool's button, discards every proposal still open, unasked, and no undo brings one back: proposals live only while their tool is open, and they leave the map and the card at once while the planner drops them in their turn.
+ * Regression: ✖️ Close in the Connect card left the proposals open and the card on screen, so it did nothing.
+ * Regression (owner): leaving Connect or Extend waited for the builds in the planner's queue before the next tool came.
+ * @param {Mode | null} mode - the mode
+ */
+const enterMode = (mode) => {
   const isLeavingLasso = app.mode === "connect" || app.mode === "extend";
   if (isLeavingLasso) {
-    await request("close_proposals", {}, null);
+    const open = offeredProposals(present(app.state, "the state"), app.building).map((proposal) => proposal.id);
+    discardInBackground(open, "close_proposals", {}, keepState);
   } else if (!isLeavingLasso) {
     // No other mode holds proposals.
   } else {
@@ -1094,7 +1072,7 @@ const loadDesign = async (text) => {
     if (result === null) {
       throw new Error("load_project was refused");
     } else if (result !== null) {
-      await enterMode(null);
+      enterMode(null);
       present(ui.sidebar, "the sidebar").forgetCore();
       // A design saved before its names arrived holds placeholders, which are named again now.
       void nameInBackground();
@@ -1147,12 +1125,11 @@ const run = (work) => {
 /**
  * Leave 🏂 Ski before an action outside its own controls, as another tool's button does, so the scene never meets a change of the map's terrain or design.
  * Regression: a search while skiing loaded new terrain under the running scene and crashed on its sources.
- * @returns {Promise<void>} once 🏂 Ski is left
  */
-const leaveSki = async () => {
+const leaveSki = () => {
   const isSkiing = app.mode === "ski";
   if (isSkiing) {
-    await enterMode(null);
+    enterMode(null);
   } else if (!isSkiing) {
     // Outside 🏂 Ski there is nothing to leave.
   } else {
@@ -1161,66 +1138,57 @@ const leaveSki = async () => {
 };
 
 /**
- * Clear the node selection once the planner applied a node request; a refusal keeps it.
- * @param {object | null} reply - the reply, null for a refusal
+ * Edit the selected nodes in the background, the design standing as it is until the planner has built the edit: the edit takes its nodes out of the selection at once, so the next nodes can be selected for the next edit, as a placed lift's clicked stations leave the tool at once, and a refusal names its reason with the design unchanged.
+ * @param {"merge_nodes" | "delete_nodes" | "cut_connection"} method - the node request
+ * @param {Arguments} args - its arguments, which name the selected nodes
  */
-const clearNodesOnSuccess = (reply) => {
-  if (reply !== null) {
+const nodesBuild = (method, args) => {
+  run(() => {
     app.selectedNodes.clear();
-  } else if (reply === null) {
-    // A refusal keeps the selection.
-  } else {
-    throw new Error("unreachable: a node request is applied or refused");
-  }
-};
-
-/**
- * Request with the selected nodes and clear the selection once the planner did it.
- * @param {"merge_nodes" | "delete_nodes"} method - the node request
- */
-const nodesRequest = (method) => {
-  run(async () => {
-    clearNodesOnSuccess(await app.request(method, { node_ids: [...app.selectedNodes] }, null));
+    app.build({ kind: "edit" }, method, args, keepState);
   });
 };
 
 /**
- * Discard the shown proposal, unasked; the right panel names how many proposals built on it went with it.
+ * Discard the shown proposal, unasked, in the background: it and every proposal built on it leave the offered ones at once, and the right panel names how many proposals built on it went with it once the planner has discarded them.
  * @param {string} id - the proposal
  */
 const discardProposal = (id) => {
-  run(async () => {
-    // The new state's dropGone already moved the shown proposal back to the first where it ran past the end.
-    const reply = present(await app.request("discard_proposals", { proposal_ids: [id] }, null), "the discard reply");
-    const hasDependants = reply.dependants > 0;
-    if (hasDependants) {
-      // A proposal that built on a discarded one could no longer be accepted, so it went with it.
-      app.message = byAmount(
-        reply.dependants,
-        "Also discarded 1 proposal built on it.",
-        `Also discarded ${String(reply.dependants)} proposals built on it.`,
-      );
-    } else if (!hasDependants) {
-      // Only the shown proposal went.
-    } else {
-      throw new Error("unreachable: a discard took dependants or none");
-    }
+  run(() => {
+    const dependants = present(app.state, "the state")
+      .proposals.filter((open) => open.depends_on.includes(id))
+      .map((open) => open.id);
+    discardInBackground([id, ...dependants], "discard_proposals", { proposal_ids: [id] }, (reply) => {
+      if (reply === null) {
+        // An accept before it closed the proposal, which its refusal names.
+      } else if (reply.dependants > 0) {
+        // A proposal that built on a discarded one could no longer be accepted, so it went with it.
+        app.message = byAmount(
+          reply.dependants,
+          "Also discarded 1 proposal built on it.",
+          `Also discarded ${String(reply.dependants)} proposals built on it.`,
+        );
+      } else if (reply.dependants === 0) {
+        // Only the shown proposal went.
+      } else {
+        throw new Error("unreachable: a discard took dependants or none");
+      }
+    });
   });
 };
 
 /**
- * The type a lift has once every type change of it in the planner's queue is built: the last one's, else its own.
- * @param {import("./protocol.mjs").Lift} lift - the lift
- * @returns {LiftType} its type
+ * Drop the persons per carrier an open edit of a lift chose: they are the carrier sizes of the type the lift leaves, and its edit offers the new type's once the planner has rebuilt it.
+ * @param {string} id - the lift
  */
-const builtType = (lift) => {
-  const last = app.building.findLast((standIn) => standIn.kind === "retype" && standIn.lift === lift.id);
-  if (last === undefined) {
-    return lift.type;
-  } else if (last.kind === "retype") {
-    return last.type;
+const forgetPersons = (id) => {
+  const { draft } = app;
+  if (draft !== null && draft.id === id) {
+    draft.persons = null;
+  } else if (draft === null || draft.id !== id) {
+    // No open edit of the lift holds persons.
   } else {
-    throw new Error(`unreachable: the last type change of ${lift.id} is a ${last.kind}`);
+    throw new Error("unreachable: the lift's edit is open or not");
   }
 };
 
@@ -1230,20 +1198,9 @@ const builtType = (lift) => {
  * @param {LiftType} type - its new type
  */
 const retype = (lift, type) => {
-  const nodes = nodeById(present(app.state, "the state"));
-  /**
-   * A station's place.
-   * @param {string} id - its node
-   * @returns {LonLat} [lon, lat]
-   */
-  const station = (id) => {
-    const node = defined(nodes.get(id), `the station node ${id}`);
-    return [node.lon, node.lat];
-  };
-  /** @type {[LonLat, LonLat]} */
-  const line = [station(lift.bottom), station(lift.top)];
   run(() => {
-    app.build({ kind: "retype", lift: lift.id, type, line }, "change_lift_type", { lift_id: lift.id, type });
+    forgetPersons(lift.id);
+    app.build({ kind: "retype", lift: lift.id, type }, "change_lift_type", { lift_id: lift.id, type }, keepState);
   });
 };
 
@@ -1253,16 +1210,17 @@ const retype = (lift, type) => {
  */
 const pressLiftButton = (type) => {
   const found = selectedObject();
-  if (found !== null && found.kind === "lift" && builtType(found.obj) !== type) {
+  const { building } = app;
+  if (found !== null && found.kind === "lift" && queuedType(found.obj, building) !== type) {
     retype(found.obj, type);
-  } else if (found === null || found.kind !== "lift" || builtType(found.obj) === type) {
-    run(async () => {
+  } else if (found === null || found.kind !== "lift" || queuedType(found.obj, building) === type) {
+    run(() => {
       const isActive = app.mode === "lift" && app.liftType === type;
       const isInactive = !isActive;
       if (isActive) {
-        await enterMode(null);
+        enterMode(null);
       } else if (isInactive) {
-        await enterMode("lift");
+        enterMode("lift");
         app.liftType = type;
       } else {
         throw new Error("unreachable: a lift type is active or not");
@@ -1319,13 +1277,13 @@ function createActions() {
         throw new Error(`unknown mode ${name}`);
       } else if (isMode(name)) {
         const mode = name;
-        run(async () => {
+        run(() => {
           const isActive = app.mode === mode;
           const isInactive = !isActive;
           if (isActive) {
-            await enterMode(null);
+            enterMode(null);
           } else if (isInactive) {
-            await enterMode(mode);
+            enterMode(mode);
           } else {
             throw new Error("unreachable: a mode is active or not");
           }
@@ -1345,19 +1303,20 @@ function createActions() {
     },
     loadResort: (row) => {
       run(async () => {
-        await leaveSki();
+        leaveSki();
         await onCard(loadCard, LOAD_STAGES, async () => loadAreas(row));
         present(app.view, "the map").flyTo(bboxOf(row[5]));
       });
     },
     loadProject: (file) => {
       // A loaded design replaces the current one and its undo steps, so a design that holds anything is replaced only after confirmation.
-      const isKept = !isDesignEmpty() && !confirm(`Replace the current design with ${file.name}?`);
+      const isKept =
+        !isEmptyDesign(present(app.state, "the state")) && !confirm(`Replace the current design with ${file.name}?`);
       if (isKept) {
         // Declining keeps the current design.
       } else if (!isKept) {
         run(async () => {
-          await leaveSki();
+          leaveSki();
           await loadDesign(await file.text());
         });
       } else {
@@ -1365,14 +1324,22 @@ function createActions() {
       }
     },
     undo: () => {
-      run(async () => {
-        await leaveSki();
-        await app.request("undo", {}, null);
-      });
+      // Undo is offered only while no build is pending, and then undoes at once in the background, the design standing as it is until the planner has undone; a press while it is not offered changes nothing and never queues.
+      const isOffered = isUndoable(present(app.state, "the state"), app.building);
+      if (isOffered) {
+        run(() => {
+          leaveSki();
+          app.build({ kind: "edit" }, "undo", {}, keepState);
+        });
+      } else if (!isOffered) {
+        // Nothing to undo now: a build is pending or no step is kept.
+      } else {
+        throw new Error("unreachable: undo is offered or not");
+      }
     },
     save: () => {
       run(async () => {
-        await leaveSki();
+        leaveSki();
         download(await savedDesign());
       });
     },
@@ -1380,18 +1347,15 @@ function createActions() {
       clearApp();
     },
     select: (id) => {
-      run(async () => {
-        await leaveSki();
+      run(() => {
+        leaveSki();
         selectOne(id);
       });
     },
-    centre: (id) => {
-      run(async () => {
-        await leaveSki();
-        const points = lineOf(present(findObject(present(app.state, "the state"), id), `the object ${id}`));
-        present(app.view, "the map").flyTo(
-          union(points.map(([lon, lat]) => ({ west: lon, south: lat, east: lon, north: lat }))),
-        );
+    centre: (lines) => {
+      run(() => {
+        leaveSki();
+        present(app.view, "the map").flyTo(union(lineBoxes(lines)));
       });
     },
     close: () => {
@@ -1401,8 +1365,8 @@ function createActions() {
       });
     },
     leaveMode: () => {
-      run(async () => {
-        await enterMode(null);
+      run(() => {
+        enterMode(null);
       });
     },
     startEdit: () => {
@@ -1412,33 +1376,32 @@ function createActions() {
       });
     },
     edit: (args) => {
-      run(async () => {
+      // The object stands as it is until the planner has built the edit, and the next action starts at once.
+      run(() => {
         app.draft = null;
-        await app.request("edit", args, null);
+        app.build({ kind: "edit" }, "edit", args, keepState);
       });
     },
     deleteObject: (id) => {
       whenConfirmed(`Delete ${app.nameOf(id)}?`, () => {
-        run(async () => {
-          await app.request("delete_object", { object_id: id }, null);
+        run(() => {
+          app.build({ kind: "delete", id }, "delete_object", { object_id: id }, keepState);
         });
       });
     },
     mergeNodes: () => {
-      nodesRequest("merge_nodes");
+      nodesBuild("merge_nodes", { node_ids: [...app.selectedNodes] });
     },
     deleteNodes: () => {
       const { size } = app.selectedNodes;
       whenConfirmed(byAmount(size, "Delete this node?", `Delete these ${String(size)} nodes?`), () => {
-        nodesRequest("delete_nodes");
+        nodesBuild("delete_nodes", { node_ids: [...app.selectedNodes] });
       });
     },
     cut: () => {
       whenConfirmed("Cut the connection between these two nodes?", () => {
-        run(async () => {
-          const [first, second] = app.selectedNodes;
-          clearNodesOnSuccess(await app.request("cut_connection", { a: first, b: second }, null));
-        });
+        const [first, second] = app.selectedNodes;
+        nodesBuild("cut_connection", { a: first, b: second });
       });
     },
     routeCap: (cap) => {
@@ -1464,7 +1427,7 @@ function createActions() {
           present(app.state, "the state").proposals.find((open) => open.id === id),
           `the proposal ${id}`,
         );
-        app.build({ kind: "accept", ids: [id, ...proposal.depends_on] }, "accept", { proposal_ids: [id] });
+        app.build({ kind: "accept", ids: [id, ...proposal.depends_on] }, "accept", { proposal_ids: [id] }, keepState);
         void nameInBackground();
       });
     },
@@ -1479,7 +1442,6 @@ function createActions() {
  * @type {ModeHandlers}
  */
 const selectMode = {
-  picks: true,
   click: (_app, event) => {
     run(async () => {
       // Cables hang above the draped slopes on screen, so a lift under the mouse wins.
@@ -1517,7 +1479,7 @@ function activeHandlers() {
 }
 
 /**
- * Take one map input: ignored while a request is in flight, held while the map draws or, where it picks what the map draws, while a build is still in the planner's queue, else handed to the active mode.
+ * Take one map input: ignored while a request is in flight, held while the map draws or, where it reads the built design, while a build is still in the planner's queue, else handed to the active mode.
  * @param {MapInput} input - the input
  */
 function receive(input) {
@@ -1710,7 +1672,6 @@ const boot = async () => {
     progress.active = null;
     // The boot ends in its first action, the restore of the kept design: map input is ignored while it runs and held until its result is drawn, so it never picks against features not drawn yet.
     routeMapEvents(view.map);
-    wireCredits();
     await runAction(restoreKept);
   } else {
     throw new Error("unreachable: boot answers with a state or without");

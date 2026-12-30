@@ -43,9 +43,11 @@ def connectivity(*, s: Session) -> tuple[float, float]:
 
     Both are read from the resort summary of the state message, the app's own lists.
     """
-    whole = decoded(text=json.dumps(s.state()), where="state")["summary"]["whole"]
+    summary = decoded(text=json.dumps(s.state()), where="state")["summary"]
+    whole = summary["whole"]
     n = whole["n_slopes"].num + whole["n_lifts"].num
-    gone, dead = whole["n_disconnected"].num, whole["n_dead_end"].num
+    loose = [core["loose"] for core in summary["cores"]]
+    gone, dead = (sum(len(lo[key]["objects"]) for lo in loose) for key in ("disconnected", "dead_ends"))
     return (n - gone) / n, (n - gone - dead) / n
 
 

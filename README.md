@@ -48,8 +48,8 @@ Ski anywhere on the loaded terrain, board any lift near its station, ride it up 
 | Push off, or hold to tuck | **W** or **↑** | **▲** |
 | Brake to a stop | **S** or **↓** | **▼** |
 | Board a lift near its station | **1** to **9** | its button |
-| Look around and zoom | drag and wheel | drag or the look joystick, and pinch |
-| Fly and land | the **space bar** twice | a double tap on the look joystick |
+| Look around and zoom | drag and wheel | drag and pinch |
+| Fly and land | the **space bar** twice, or the **Fly** switch | the **Fly** switch in the 🏂 Ski card |
 | Simulation speed, ×0 pausing | **−** and **+** | the speed slider |
 
 | | |

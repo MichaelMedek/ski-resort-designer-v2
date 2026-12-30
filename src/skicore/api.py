@@ -10,7 +10,7 @@ import json
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TypeVar, assert_never, cast
+from typing import Final, TypeVar, assert_never, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -40,7 +40,7 @@ from skicore.jsonvalue import (
 from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
 from skicore.lakes import water_masks
 from skicore.loading import AreaLoad, import_areas, landed_on_lines, same_object_tol
-from skicore.model import Lift, Model, Slope, empty_model, frozen_map, successor
+from skicore.model import Lift, Model, Slope, empty_model, frozen_map, id_kind, id_number, successor
 from skicore.passes import without_passes
 from skicore.patterns import no_way_back
 from skicore.placeholders import placeholders
@@ -69,6 +69,11 @@ from skicore.terrain import DemWindow, window_from_meta
 
 Response = dict[str, object]
 R = TypeVar("R")
+# The kinds of id each queued edit names.
+_NODES: Final = frozenset({Kind.NODE})
+_SLOPES: Final = frozenset({Kind.SLOPE})
+_LIFTS: Final = frozenset({Kind.LIFT})
+_OBJECTS: Final = frozenset({Kind.SLOPE, Kind.LIFT})
 
 
 @dataclass
@@ -307,6 +312,54 @@ class Session:
     def _refused(*, r: Refusal) -> Response:
         return {"refused": {"reason": r.reason.value, "detail": r.detail}}
 
+    def _on_held(self, *, ids: list[str], kinds: frozenset[Kind], then: "Callable[[], Response]") -> Response:
+        """Carry out an edit on the nodes or objects it names, or refuse it where an edit before it took one away.
+
+        Owner rule: edits queue as fast as they are clicked, so one may name what an edit queued before it removed, as
+        an accept may name a proposal an accept before it closed; an id the design never handed out is a broken
+        contract.
+        """
+        holds = [self._holds(object_id=i, kinds=kinds) for i in ids]  # every id checked, so a broken one raises
+        held = all(holds)
+        if held:
+            return then()
+        elif not held:
+            return self._refused(r=Refusal(reason=RefusalReason.GONE, detail={}))
+        else:
+            assert_never(held)
+
+    def _holds(self, *, object_id: str, kinds: frozenset[Kind]) -> bool:
+        """Whether the design holds a node or object of one of the kinds; False for one it handed out and removed since.
+
+        Raises:
+            ContractError: The id names another kind, or one the design never handed out.
+        """
+        kind = id_kind(object_id=object_id)
+        handed = id_number(object_id=object_id) <= self.model.counters[kind.value]
+        if kind not in kinds:
+            msg = f"{object_id} names a {kind.value}, not a {' or '.join(sorted(k.value for k in kinds))}"
+            raise ContractError(msg)
+        elif object_id in self._of_kind(kind=kind):
+            return True
+        elif handed:
+            return False  # taken away by an edit before this one
+        elif not handed:
+            msg = f"the design never handed out {object_id}"
+            raise ContractError(msg)
+        else:
+            assert_never(handed)
+
+    def _of_kind(self, *, kind: Kind) -> Mapping[str, object]:
+        """The design's nodes, slopes or lifts by id."""
+        if kind == Kind.NODE:
+            return self.model.nodes
+        elif kind == Kind.SLOPE:
+            return self.model.slopes
+        elif kind == Kind.LIFT:
+            return self.model.lifts
+        else:
+            assert_never(kind)
+
     def _commit_model(self, *, res: Done[Model] | Refusal) -> Response:
         """Commit an edit that returns the edited model, or answer its refusal."""
         if res.kind == Outcome.REFUSED:
@@ -446,13 +499,18 @@ class Session:
 
     def change_lift_type(self, *, lift_id: str, lift_type: str) -> Response:
         """Rebuild a lift as another type between the same stations."""
-        res = edits.change_lift_type(
-            model=self.model,
-            lift_id=lift_id,
-            lift_type=LiftType(lift_type),
-            ctx=self._edit_ctx(window=self.win()),
+        return self._on_held(
+            ids=[lift_id],
+            kinds=_LIFTS,
+            then=lambda: self._commit_model(
+                res=edits.change_lift_type(
+                    model=self.model,
+                    lift_id=lift_id,
+                    lift_type=LiftType(lift_type),
+                    ctx=self._edit_ctx(window=self.win()),
+                )
+            ),
         )
-        return self._commit_model(res=res)
 
     def edit(self, *, object_id: str, asked: edits.PropertyEdit) -> Response:
         """Set an object's name, and a slope's difficulty or a lift's capacity, persons and riding down; None keeps it.
@@ -460,6 +518,12 @@ class Session:
         A name comes only once typed, so a stale one never replaces the background naming's; a rename always succeeds,
         also beside a refused capacity or riding down.
         """
+        return self._on_held(
+            ids=[object_id], kinds=_OBJECTS, then=lambda: self._edited(object_id=object_id, asked=asked)
+        )
+
+    def _edited(self, *, object_id: str, asked: edits.PropertyEdit) -> Response:
+        """The edit of a held object's properties, its typed name set also beside a refused capacity or riding down."""
         typed = _typed_name(name=asked.name)
         props = replace(asked, name=typed)
         res = edits.edit(model=self.model, object_id=object_id, props=props)
@@ -516,7 +580,13 @@ class Session:
 
     def delete_object(self, *, object_id: str) -> Response:
         """Delete a slope or a lift."""
-        return self._commit_edit(model=edits.delete_object(model=self.model, object_id=object_id), then=self._ok)
+        return self._on_held(
+            ids=[object_id],
+            kinds=_OBJECTS,
+            then=lambda: self._commit_edit(
+                model=edits.delete_object(model=self.model, object_id=object_id), then=self._ok
+            ),
+        )
 
     def move_node(self, *, node_id: str, to: list[float]) -> Response:
         """Move a node; dropped within the merge distance of another node or of a slope's line, it lands on it.
@@ -524,6 +594,10 @@ class Session:
         A slope end or lift station and the dropped node become one node; a drop beside a slope's line splits it there
         at the dropped node, so skiers reach it, or at its chain node within the merge distance along its line.
         """
+        return self._on_held(ids=[node_id], kinds=_NODES, then=lambda: self._moved(node_id=node_id, to=to))
+
+    def _moved(self, *, node_id: str, to: list[float]) -> Response:
+        """The move of a held node, landed where it was dropped and merged into the node it was dropped on."""
         base, near, target = self._landing(
             model=self.model, at=np.asarray(to, dtype=np.float64), besides=frozenset({node_id})
         )
@@ -600,26 +674,43 @@ class Session:
 
     def merge_nodes(self, *, node_ids: list[str]) -> Response:
         """Merge nodes into one."""
-        res = edits.merge_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
-        return self._commit_model(res=res)
+        return self._on_held(
+            ids=node_ids,
+            kinds=_NODES,
+            then=lambda: self._commit_model(
+                res=edits.merge_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
+            ),
+        )
 
     def delete_nodes(self, *, node_ids: list[str]) -> Response:
         """Delete nodes from their paths."""
-        return self._commit_model(
-            res=edits.delete_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
+        return self._on_held(
+            ids=node_ids,
+            kinds=_NODES,
+            then=lambda: self._commit_model(
+                res=edits.delete_nodes(model=self.model, node_ids=list(node_ids), ctx=self._edit_ctx(window=self.win()))
+            ),
         )
 
     def cut_connection(self, *, a: str, b: str) -> Response:
         """Cut the segment joining two adjacent nodes."""
-        return self._commit_model(
-            res=edits.cut_connection(model=self.model, a=a, b_node=b, ctx=self._edit_ctx(window=self.win()))
+        return self._on_held(
+            ids=[a, b],
+            kinds=_NODES,
+            then=lambda: self._commit_model(
+                res=edits.cut_connection(model=self.model, a=a, b_node=b, ctx=self._edit_ctx(window=self.win()))
+            ),
         )
 
     def insert_node(self, *, object_id: str, at: list[float]) -> Response:
         """Split a slope with a new node at a point; within the merge distance of a chain node it is that node."""
+        return self._on_held(ids=[object_id], kinds=_SLOPES, then=lambda: self._inserted(slope_id=object_id, at=at))
+
+    def _inserted(self, *, slope_id: str, at: list[float]) -> Response:
+        """The node inserted on a held slope, or its chain node within the merge distance, which changes nothing."""
         on = landing.insert_node(
             model=self.model,
-            slope_id=object_id,
+            slope_id=slope_id,
             at=np.asarray(at, dtype=np.float64),
             merge_m=self.rules.hubs.merge_m,
             window=self.win(),
@@ -824,13 +915,13 @@ class Session:
         elif self.undo_stack:
             step = self.undo_stack.pop()
             self.areas = step.areas  # an undone load forgets its areas, so loading them again imports them
-            derived = derive(
-                model=step.model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress
-            )
+            # The id counters are the session's high-water mark, which no undo lowers: an id an undone action handed
+            # out is never handed out again, so an edit queued behind the undo that names it is refused as gone.
+            counters = {k: max(n, self.model.counters[k]) for k, n in step.model.counters.items()}
+            model = replace(step.model, counters=frozen_map(d=counters))
+            derived = derive(model=model, window=self.win(), rules=self.rules, cache=self.cache, progress=self.progress)
             # The proposals open before the action, on the nodes accepted then.
-            self._keep(
-                model=step.model, derived=derived, undoable=False, proposals=step.proposals, accepted=step.accepted
-            )
+            self._keep(model=model, derived=derived, undoable=False, proposals=step.proposals, accepted=step.accepted)
             return self._ok()
         else:
             msg = "unreachable: the undo stack is empty or not"

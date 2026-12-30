@@ -9,15 +9,20 @@ import {
   clickAt,
   closeLassoTool,
   dialogCount,
+  doneCount,
   enterMode,
   expectHealthy,
+  holdPlanner,
+  holdablePlanner,
   lasso,
   lassoBox,
   openApp,
   project,
+  releaseHeld,
   searchAndLoad,
   waitCameraRest,
   waitNamed,
+  waitSettled,
   summaryText,
   viewAndSettle,
   viewport,
@@ -27,6 +32,7 @@ import { DESIGN_KEY } from "../../../docs/js/store.mjs";
 import { expect, test } from "@playwright/test";
 import {
   CLASS_CHOICES,
+  COLOUR_EMOJI,
   LIFT_EMOJI,
   LIFT_NAME,
   ROUTE_FLOAT_M,
@@ -35,7 +41,9 @@ import {
   lookup,
 } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
+import { isBrowsable, routeCount } from "../../../docs/js/state.mjs";
 import { readFileSync, writeFileSync } from "node:fs";
+import { ROUTE_CAPS, shownRoute } from "../../../docs/js/ui/panel.mjs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
@@ -129,7 +137,7 @@ const slopeById = (state, id) => {
 };
 
 /**
- * Select a slope at the middle of its line and set another difficulty through its edit; the slope keeps exactly the chosen one as set, then the panel closes.
+ * Select a slope at the middle of its line and check that its details, under the heading that names its difficulty, repeat it in no row, and set another difficulty through its edit; the slope keeps exactly the chosen one, then the panel closes.
  * @param {Page} page - the app page
  * @param {PlannerSlope} slope - the slope
  */
@@ -137,6 +145,9 @@ async function editDifficulty(page, slope) {
   const [lon, lat] = itemAt(slope.coords, Math.floor(slope.coords.length / 2));
   await act(page, async () => clickAt(page, await project(page, lon, lat)));
   await expect(page.locator("#panel")).toContainText("⛷️ Slope");
+  // Regression (owner): the details repeated the difficulty the heading names in a Difficulty row; they hold none.
+  await expect(page.locator("#panel-body table.stats")).toContainText("Steepest section");
+  await expect(page.locator("#panel-body table.stats")).not.toContainText(/Difficulty|as mapped|from the terrain/u);
   const selected = slopeById(await appState(page), await selectedId(page));
   const choice = CLASS_CHOICES.find(([value]) => value !== selected.class);
   if (choice === undefined) {
@@ -147,7 +158,6 @@ async function editDifficulty(page, slope) {
     await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
     const edited = slopeById(await appState(page), selected.id);
     expect(edited.class).toBe(choice[0]);
-    expect(edited.class_set).toBe(true);
     expect(edited.name).toBe(selected.name);
     await expect(page.locator("#panel")).toContainText(choice[1]);
     await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
@@ -389,12 +399,63 @@ const routeLayer = async (page) =>
   });
 
 /**
- * Browse the routes and switch the difficulty cap.
+ * The route the panel shows, null while its cap holds none.
+ * @param {Page} page - the app page
+ * @returns {Promise<import("../../../docs/js/protocol.mjs").Route | null>} the route
+ */
+const shownRouteOf = async (page) => {
+  const shown = await page.evaluate(() => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    return { routes: harnessApp.routes, routeCap: harnessApp.routeCap, routeCriterion: harnessApp.routeCriterion };
+  });
+  const planned = /** @type {import("../../../docs/js/protocol.mjs").Routes} */ (
+    /** @type {unknown} */ (present(shown.routes, "the planned routes"))
+  );
+  return shownRoute(/** @type {import("../../../docs/js/main.mjs").App} */ (/** @type {unknown} */ (shown)), planned);
+};
+
+/**
+ * Plan the route down a blue slope from a junction, whose blue run differs from the one the harder caps take, and check the browse and cap buttons by the one rule of every control: ▶ offered while the shown cap holds more than one route, a cap's button while the cap holds a route; the enabled 🔵 then shows the other route.
  * @param {Page} page - the app page
  */
 async function browseRoutes(page) {
-  await act(page, async () => page.getByRole("button", { name: "▶" }).click());
+  const state = await appState(page);
+  // The one blue slope whose top is another slope's bottom, a junction from which the harder caps ski on another way.
+  const blue = defined(
+    state.slopes.find(
+      (slope) =>
+        slope.class === "blue" &&
+        state.slopes.some((other) => itemAt(other.chain, -1)[0] === itemAt(slope.chain, 0)[0]),
+    ),
+    "a blue slope starting at another slope's bottom",
+  );
+  for (const [node] of [itemAt(blue.chain, 0), itemAt(blue.chain, -1)]) {
+    const { lon, lat } = defined(
+      state.nodes.find((candidate) => candidate.id === node),
+      `the node ${node}`,
+    );
+    await act(page, async () => clickAt(page, await project(page, lon, lat)));
+  }
+  const { routes, routeCap } = await page.evaluate(() => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    return { routes: harnessApp.routes, routeCap: harnessApp.routeCap };
+  });
+  const planned = /** @type {import("../../../docs/js/protocol.mjs").Routes} */ (
+    /** @type {unknown} */ (present(routes, "the planned routes"))
+  );
+  await expect(page.getByRole("button", { name: "▶" })).toBeEnabled({
+    enabled: isBrowsable(routeCount(planned, routeCap)),
+  });
+  for (const cap of ROUTE_CAPS) {
+    await expect(page.getByRole("button", { name: `max ${lookup(COLOUR_EMOJI, cap, "colour")}` })).toBeEnabled({
+      enabled: routeCount(planned, cap) > 0,
+    });
+  }
+  const before = await shownRouteOf(page);
   await act(page, async () => page.getByRole("button", { name: "max 🔵" }).click());
+  const after = await shownRouteOf(page);
+  expect(after).not.toBeNull();
+  expect(after).not.toEqual(before);
 }
 
 /**
@@ -413,6 +474,56 @@ const objectIds = (state) =>
  * @returns {string[]} the ids
  */
 const proposalIds = (state) => state.proposals.map((proposal) => proposal.id);
+
+/**
+ * The screen box of ground points as the map projects them now.
+ * @param {Page} page - the app page
+ * @param {readonly PlannerCoord[]} points - the points
+ * @returns {Promise<{left: number, top: number, right: number, bottom: number}>} their screen box, px
+ */
+const screenBox = async (page, points) =>
+  page.evaluate((lonLats) => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    const projected = lonLats.map(([lon, lat]) => map.project([lon, lat]));
+    const xs = projected.map((point) => point.x);
+    const ys = projected.map((point) => point.y);
+    return { left: Math.min(...xs), top: Math.min(...ys), right: Math.max(...xs), bottom: Math.max(...ys) };
+  }, points);
+
+/**
+ * Turn the camera down onto a corner of the terrain clear of every line, which leaves the shown proposal off the screen, then press 🎯 Centre in the head of the proposal card, beside its ✖️ Close as on a slope's or lift's card: the camera flies to the proposal, every point of its slopes and lifts on the screen and their middle in the part of the map between the menu and the card.
+ * Regression (owner): a proposal lost among many could not be found again; its 🎯 Centre frames it by the very code that frames a slope or lift.
+ * @param {Page} page - the app page
+ */
+async function expectProposalCentred(page) {
+  const state = await appState(page);
+  const shown = itemAt(
+    state.proposals,
+    await page.evaluate(() => /** @type {typeof globalThis & HarnessGlobals} */ (globalThis).harnessApp.proposal),
+  );
+  const points = [...shown.slopes.flatMap((slope) => slope.coords), ...shown.lifts.flatMap((lift) => lift.cable)];
+  const screen = viewport(page);
+  /**
+   * Whether a screen box lies wholly on the screen.
+   * @param {{left: number, top: number, right: number, bottom: number}} box - the box
+   */
+  const isOnScreen = (box) => box.left >= 0 && box.top >= 0 && box.right <= screen.width && box.bottom <= screen.height;
+  await viewAndSettle(page, { center: [EMPTY_CORNER[0], EMPTY_CORNER[1]], zoom: 17, pitch: 0, bearing: 0 });
+  expect(isOnScreen(await screenBox(page, points))).toBe(false);
+  const head = page.locator("#panel-body .panel-head");
+  await expect(head.getByRole("button")).toHaveText(["🎯 Centre", "✖️ Close"]);
+  await act(page, async () => head.getByRole("button", { name: "🎯 Centre" }).click());
+  await waitCameraRest(page);
+  const framed = await screenBox(page, points);
+  const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
+  const card = present(await page.locator("#panel").boundingBox(), "the card");
+  expect(isOnScreen(framed)).toBe(true);
+  const middle = (framed.left + framed.right) / 2;
+  expect(middle).toBeGreaterThan(menu.x + menu.width);
+  expect(middle).toBeLessThan(card.x);
+}
 
 /**
  * Accept the last proposal first and undo it, discard the last by 🗑️ Discard, then accept the shown one and leave the tool by ✖️ Close: the lasso is over open terrain an extension fills, so it must propose several.
@@ -601,7 +712,7 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   await expectHealthy(page, errors);
 });
 
-test("node editor: a drag re-routes linked slopes or detaches them, and every refused edit changes nothing", async ({
+test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Merge is greyed for a lift's two stations", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -619,7 +730,7 @@ test("node editor: a drag re-routes linked slopes or detaches them, and every re
   });
   const moved = await appState(page);
   expect(moved.version).toBeGreaterThan(state.version);
-  // Merging the two stations of one lift is always refused, and the refusal leaves everything as it was.
+  // A lift's two stations never become one node, so 🔗 Merge is not offered for them, and the design and the selection stay as they were.
   const lift = itemAt(moved.lifts, 0);
   const nodes = new Map(moved.nodes.map((node) => [node.id, node]));
   for (const id of [lift.bottom, lift.top]) {
@@ -628,8 +739,8 @@ test("node editor: a drag re-routes linked slopes or detaches them, and every re
   }
   const selected = await stableSnapshot(page);
   expect(selected.selectedNodes.toSorted(byCodeUnits)).toEqual([lift.bottom, lift.top].toSorted(byCodeUnits));
-  await act(page, async () => page.getByRole("button", { name: "🔗 Merge" }).click());
-  await expect(page.locator(".refusal")).toHaveText("A lift's two stations cannot become one node.");
+  await expect(page.getByRole("button", { name: "🔗 Merge" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "🗑️ Delete node(s)" })).toBeEnabled();
   expect(await stableSnapshot(page)).toEqual(selected);
   await expectHealthy(page, errors);
 });
@@ -802,7 +913,7 @@ test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift 
   await expectHealthy(page, errors);
 });
 
-test("lasso extension with progress: any proposal is accepted first, undo reverts a whole acceptance, 🗑️ Discard drops one and ✖️ Close the rest, both unasked", async ({
+test("lasso extension with progress: 🎯 Centre frames the shown proposal, any proposal is accepted first, undo reverts a whole acceptance, 🗑️ Discard drops one and ✖️ Close the rest, both unasked", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -810,6 +921,7 @@ test("lasso extension with progress: any proposal is accepted first, undo revert
   await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
+  await expectProposalCentred(page);
   await acceptAnyFirstThenClose(page, await appState(page));
   await expectHealthy(page, errors);
 });
@@ -822,6 +934,8 @@ test("another tool's button discards the open proposals unasked, and a refused c
   await searchAndLoad(page, ZUGSPITZE);
   await enterMode(page, "🪄 Extend");
   await lasso(page);
+  // A second resort offers 🤝 Connect, which one resort alone greys out; loading it leaves the open proposals open.
+  await searchAndLoad(page, "Ehrwald");
   const extended = await appState(page);
   expect(extended.proposals.length).toBeGreaterThan(0);
   // 🤝 Connect leaves 🪄 Extend, whose proposals live only while it is open. A lasso inside the loaded terrain but clear of every node of the resorts holds no resort to connect.
@@ -845,8 +959,8 @@ test("a session reads one pinned revision of each dataset, downloads the same te
   await searchAndLoad(page, GRUENTEN);
   const ranges = [...hf.ranges];
   expect(ranges.length).toBeGreaterThan(0);
-  // Undoing the load forgets its areas, so loading them again requests the very same window.
-  await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
+  // A first load into the empty design is no undo step, so ↩️ Undo is greyed, and loading the resort again requests nothing new.
+  await expect(page.getByRole("button", { name: "↩️ Undo" })).toBeDisabled();
   await searchAndLoad(page, GRUENTEN);
   expect((await appState(page)).lifts.length).toBeGreaterThan(0);
   expect(hf.ranges).toEqual(ranges);
@@ -1640,6 +1754,7 @@ const completions = async (page) =>
 test("an action completes once the map draws its geometry, input waits until then, and stalled base-map tiles never hold it up", async ({
   page,
 }) => {
+  await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   // From here on every base-map tile hangs until the end of the test, and a pan asks for new ones.
@@ -1672,15 +1787,29 @@ test("an action completes once the map draws its geometry, input waits until the
   );
   expect(target).toEqual(expect.any(String));
   await watchCompletions(page, String(target));
-  // A delete removes the slope under the camera, and the undo draws it again; each counts as done only once the map shows it.
-  await act(page, async () => page.getByRole("button", { name: "🗑️ Delete" }).click());
-  await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
+  // A delete takes the slope under the camera off the map at once, and the undo hands itself to the planner's queue as every edit does; each counts as done once the map shows what it handed over, its request held until then so the planner's answer never races the completion, and the undo draws the slope again once the planner has undone.
+  for (const name of ["🗑️ Delete", "↩️ Undo"]) {
+    const done = await doneCount(page);
+    await holdPlanner(page);
+    await page.getByRole("button", { name }).click();
+    await releaseHeld(page, done);
+    await waitSettled(page, done, ACTION_MS);
+  }
   const record = await completions(page);
   expect(record.fenceBreaks).toBe(0);
   expect(record.completions).toEqual([
     { busy: false, drawing: 0, loaded: true, stale: 0, target: false },
-    { busy: false, drawing: 0, loaded: true, stale: 0, target: true },
+    { busy: false, drawing: 0, loaded: true, stale: 0, target: false },
   ]);
+  const redrawn = await page.evaluate(
+    (id) =>
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view.map
+        .queryRenderedFeatures({ layers: ["slopes"] })
+        .some((feature) => String(feature.properties["id"]) === id),
+    String(target),
+  );
+  expect(redrawn).toBe(true);
   // The base-map tiles are still stalled now that the actions completed; they stay so until the page closes.
   expect(stalled.length).toBeGreaterThan(0);
   await expectHealthy(page, errors);

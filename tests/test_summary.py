@@ -70,7 +70,7 @@ def test_an_area_outside_the_search_index_is_a_broken_contract(rules_text: str) 
 
 
 SPLIT_LON = 9.35
-FIGURE_SUMS = ("n_slopes", "n_lifts", "total_slope_length", "total_lift_length", "total_drop", "total_rise")
+FIGURE_SUMS = ("n_slopes", "n_lifts", "total_slope_length", "total_lift_length")
 
 
 def test_the_summary_splits_two_resorts_into_their_named_cores_that_add_up_to_the_whole(rules_text: str) -> None:
@@ -86,7 +86,6 @@ def test_the_summary_splits_two_resorts_into_their_named_cores_that_add_up_to_th
     for key in FIGURE_SUMS:
         total = sum(float(str(f[key])) + float(str(lo[key])) for f, lo in zip(figures, loose, strict=True))
         assert total == pytest.approx(float(str(whole[key])), abs=len(cores) * 2), key
-    assert sum(int(str(lo["n_disconnected"])) for lo in loose) == whole["n_disconnected"]
     listed = [
         str(json_obj(value=o, where="o")["id"])
         for lo in loose
@@ -167,8 +166,6 @@ def test_ischgls_end_runs_are_dead_ends_not_disconnected(rules_text: str) -> Non
     assert {str(x["name"]) for x in slopes if x["reach"] == "dead_end"} == ISCHGL_DEAD_ENDS
     assert not [x["name"] for x in [*slopes, *lifts] if x["reach"] == "disconnected"]
     summary = json_obj(value=state["summary"], where="summary")
-    whole = json_obj(value=summary["whole"], where="whole")
-    assert (whole["n_disconnected"], whole["n_dead_end"]) == (0, len(ISCHGL_DEAD_ENDS))
     loose = [
         json_obj(value=json_obj(value=c, where="c")["loose"], where="loose")
         for c in json_arr(value=summary["cores"], where="cores")
@@ -261,7 +258,7 @@ def _assert_combined(*, s: Session, apart: list[J], joined: J, slope_id: str) ->
     whole = _state(s=s)["summary"]["whole"]
     assert _totals(core=joined) == pytest.approx({key: whole[key].num for key in FIGURE_SUMS}, abs=2)
     m = s.der().slopes[slope_id].m
-    new = {"n_slopes": 1.0, "n_lifts": 1.0, "total_slope_length": m.length, "total_drop": m.drop}
+    new = {"n_slopes": 1.0, "n_lifts": 1.0, "total_slope_length": m.length}
     combined = {key: sum(_totals(core=c)[key] for c in apart) + v for key, v in new.items()}
     assert {key: _totals(core=joined)[key] for key in new} == pytest.approx(combined, abs=len(apart) + 1)
     shown = joined["figures"]["lifts_by_type"]

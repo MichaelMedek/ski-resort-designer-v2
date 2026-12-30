@@ -1,7 +1,16 @@
-// Building never waits: the completing click hands its stand-in to a background build at once, the proposal layers draw every build in the queue, and the planner's reply replaces each.
-import { STAND_IN_ID, offeredProposals, proposalLines } from "../../../docs/js/state.mjs";
+// Building never waits: the completing click, the release of a dragged node and every other edit hand their stand-in to a background build at once, the proposal layers draw every build in the queue, the map shows what the builds hold as they leave it, and the planner's reply replaces each.
+import {
+  STAND_IN_ID,
+  deletedObjects,
+  offeredProposals,
+  proposalLines,
+  queuedType,
+  shownDesign,
+  standingLifts,
+} from "../../../docs/js/state.mjs";
 import assert from "node:assert/strict";
 import { itemAt } from "../../../docs/js/strict.mjs";
+import { keepState } from "../../../docs/js/modes/common.mjs";
 import { liftMode } from "../../../docs/js/modes/lift.mjs";
 import { slopeMode } from "../../../docs/js/modes/slope.mjs";
 import { test } from "node:test";
@@ -71,8 +80,18 @@ await test("the second station's click builds the lift in the background from it
   click(app, clickAt(TOP));
   click(app, clickAt(BOTTOM));
   assert.deepEqual(builds, [
-    [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }, "place_lift", { a: TOP, b: BOTTOM, type: "gondola" }],
-    [{ kind: "lift", type: "gondola", line: [TOP, BOTTOM] }, "place_lift", { a: TOP, b: BOTTOM, type: "gondola" }],
+    [
+      { kind: "lift", type: "gondola", line: [TOP, BOTTOM] },
+      "place_lift",
+      { a: TOP, b: BOTTOM, type: "gondola" },
+      keepState,
+    ],
+    [
+      { kind: "lift", type: "gondola", line: [TOP, BOTTOM] },
+      "place_lift",
+      { a: TOP, b: BOTTOM, type: "gondola" },
+      keepState,
+    ],
   ]);
   // No action waits on the planner: each completes as soon as its stand-in is handed over.
   assert.deepEqual(waited, [false, false, false]);
@@ -83,7 +102,9 @@ await test("the double-click that finishes a sketch builds the slope in the back
   const dblclick = slopeMode.dblclick;
   assert.ok(dblclick !== undefined);
   dblclick(app, clickAt(BOTTOM));
-  assert.deepEqual(builds, [[{ kind: "slope", line: [TOP, BOTTOM] }, "route_slope", { sketch: [TOP, BOTTOM] }]]);
+  assert.deepEqual(builds, [
+    [{ kind: "slope", line: [TOP, BOTTOM] }, "route_slope", { sketch: [TOP, BOTTOM] }, keepState],
+  ]);
   assert.deepEqual(app.sketch, []);
   assert.deepEqual(waited, [false]);
 });
@@ -118,6 +139,10 @@ const proposed = () =>
           ],
         },
       ],
+      nodes: [],
+      slopes: [],
+      lifts: [],
+      hub_links: [],
       station_heights: { gondola: STATION_M },
     })
   );
@@ -220,4 +245,185 @@ await test("an accept in the planner's queue takes its proposals out of the offe
     [0, null, null],
   );
   assert.ok(slopes.every((segment) => segment.properties.current === true));
+});
+
+// A slope of three chain nodes, its middle one also a lift's bottom station, and a walk from that station.
+/** @type {LonLat} */
+const MIDDLE = [10.305, 46.905];
+/** @type {LonLat} */
+const LIFT_TOP = [10.32, 46.9];
+/** @type {LonLat} */
+const DROPPED = [10.306, 46.903];
+
+/**
+ * A node of the test design at a point.
+ * @param {string} id - its id
+ * @param {LonLat} point - [lon, lat]
+ * @returns {{id: string, lon: number, lat: number, z: number}} the node
+ */
+const designNode = (id, [lon, lat]) => ({ id, lon, lat, z: HEIGHT_M });
+
+/**
+ * A design whose slope s1 runs from n1 through n2 to n3 with a vertex between each pair, and whose gondola l1 rides from n2 to n4, with a walk from n2 to n3.
+ * @returns {import("../../../docs/js/protocol.mjs").State} the state
+ */
+const design = () =>
+  /** @type {import("../../../docs/js/protocol.mjs").State} */ (
+    /** @type {unknown} */ ({
+      ...proposed(),
+      nodes: [designNode("n1", TOP), designNode("n2", MIDDLE), designNode("n3", BOTTOM), designNode("n4", LIFT_TOP)],
+      slopes: [
+        {
+          id: "s1",
+          class: "red",
+          coords: [
+            [...TOP, 0],
+            [10.302, 46.902, 0],
+            [...MIDDLE, 0],
+            [10.308, 46.908, 0],
+            [...BOTTOM, 0],
+          ],
+          width: [30, 30, 30, 30, 30],
+          chain: [
+            ["n1", 0],
+            ["n2", 2],
+            ["n3", 4],
+          ],
+        },
+      ],
+      lifts: [{ id: "l1", type: "gondola", bottom: "n2", top: "n4", cable: [], pylons: [] }],
+      hub_links: [{ a: "n2", b: "n3", a_lonlat: MIDDLE, b_lonlat: BOTTOM, both_ways: true }],
+    })
+  );
+
+await test("a moved node stands where it was dropped, and its slopes and lifts stand in for themselves until the planner has moved it", () => {
+  const state = design();
+  const building = [{ kind: /** @type {const} */ ("move"), node: "n2", to: DROPPED }];
+  const shown = shownDesign(state, building);
+  // The node shows where it was dropped; the slope and the lift at it, and the walk from it, leave the design as drawn.
+  assert.deepEqual(
+    shown.nodes.map((node) => [node.id, node.lon, node.lat]),
+    [
+      ["n1", ...TOP],
+      ["n2", ...DROPPED],
+      ["n3", ...BOTTOM],
+      ["n4", ...LIFT_TOP],
+    ],
+  );
+  assert.deepEqual([shown.slopes, shown.lifts, shown.hub_links], [[], [], []]);
+  const { slopes, cables } = proposalLines({
+    state,
+    currentProposal: 0,
+    building,
+    colour: INK_HEX,
+    heightAt: mountain,
+  });
+  // The offered proposal, then the slope's stand-in: straight from each neighbour of the moved node to its new place.
+  const standIn = slopes.filter((segment) => segment.properties.id === STAND_IN_ID);
+  assert.deepEqual(
+    standIn.map((segment) => segment.geometry.coordinates),
+    [
+      [TOP, DROPPED],
+      [DROPPED, BOTTOM],
+    ],
+  );
+  assert.ok(standIn.every((segment) => segment.properties.current === true));
+  // The lift's stand-in runs from the dropped station to its top at its station height over the terrain under it.
+  const lift = itemAt(cables, -1);
+  assert.equal(lift.k, null);
+  assert.deepEqual(itemAt(lift.cable, 0), [...DROPPED, mountain(DROPPED) + STATION_M]);
+  assert.deepEqual(itemAt(lift.cable, -1), [...LIFT_TOP, mountain(LIFT_TOP) + STATION_M]);
+});
+
+await test("a node moved twice stands where its last move takes it, and a slope stretch with no moved end keeps its line", () => {
+  const state = design();
+  const building = [
+    { kind: /** @type {const} */ ("move"), node: "n3", to: MIDDLE },
+    { kind: /** @type {const} */ ("move"), node: "n3", to: DROPPED },
+  ];
+  assert.deepEqual(
+    shownDesign(state, building).nodes.map((node) => [node.lon, node.lat]),
+    [TOP, MIDDLE, DROPPED, LIFT_TOP],
+  );
+  // The lift has no station at the moved node, so it shows as it is.
+  assert.deepEqual(
+    shownDesign(state, building).lifts.map((lift) => lift.id),
+    ["l1"],
+  );
+  const { slopes } = proposalLines({ state, currentProposal: 0, building, colour: INK_HEX, heightAt: mountain });
+  assert.deepEqual(
+    slopes.filter((segment) => segment.properties.id === STAND_IN_ID).map((segment) => segment.geometry.coordinates),
+    [
+      [TOP, [10.302, 46.902]],
+      [[10.302, 46.902], MIDDLE],
+      [MIDDLE, DROPPED],
+    ],
+  );
+});
+
+await test("a lift retyped and moved stands in once, at its queued type's station height between its stations where the queue takes them", () => {
+  const state = { ...design(), station_heights: { gondola: STATION_M, chairlift: 2 * STATION_M } };
+  const lift = itemAt(state.lifts, 0);
+  const building = [
+    { kind: /** @type {const} */ ("retype"), lift: "l1", type: /** @type {const} */ ("chairlift") },
+    { kind: /** @type {const} */ ("move"), node: "n2", to: DROPPED },
+  ];
+  assert.equal(queuedType(lift, building), "chairlift");
+  const { cables } = proposalLines({ state, currentProposal: 0, building, colour: INK_HEX, heightAt: mountain });
+  const standIns = cables.filter((cable) => cable.k === null);
+  assert.equal(standIns.length, 1);
+  assert.deepEqual(itemAt(itemAt(standIns, 0).cable, 0), [...DROPPED, mountain(DROPPED) + 2 * STATION_M]);
+});
+
+await test("a delete in the queue takes its object off the map at once, draws nothing for it, and no selection keeps it", () => {
+  const state = design();
+  const building = [
+    { kind: /** @type {const} */ ("move"), node: "n2", to: DROPPED },
+    { kind: /** @type {const} */ ("delete"), id: "l1" },
+  ];
+  assert.deepEqual([...deletedObjects(state, building)], ["l1"]);
+  assert.deepEqual(shownDesign(state, building).lifts, []);
+  // The lift's top station, which nothing else uses, leaves with it; the slope's nodes stay.
+  assert.deepEqual(
+    shownDesign(state, building).nodes.map((node) => node.id),
+    ["n1", "n2", "n3"],
+  );
+  // A lift the queue only rebuilds still stands, so a hub keeps its station dots while it rebuilds.
+  assert.deepEqual(
+    standingLifts(state, [{ kind: /** @type {const} */ ("move"), node: "n2", to: DROPPED }]).map((lift) => lift.id),
+    ["l1"],
+  );
+  assert.deepEqual(standingLifts(state, building), []);
+  // The moved slope still stands in, the deleted lift does not.
+  const { cables } = proposalLines({ state, currentProposal: 0, building, colour: INK_HEX, heightAt: mountain });
+  assert.deepEqual(
+    cables.map((cable) => cable.k),
+    [0],
+  );
+});
+
+await test("a discard in the queue takes its proposals out of the offered ones at once and draws nothing for them, as an edit does", () => {
+  const open = itemAt(proposed().proposals, 0);
+  const state = {
+    ...design(),
+    proposals: [
+      { ...open, id: "p1", depends_on: [] },
+      { ...open, id: "p2", depends_on: ["p1"] },
+      { ...open, id: "p3", depends_on: [] },
+    ],
+  };
+  const building = [
+    { kind: /** @type {const} */ ("discard"), ids: ["p1", "p2"] },
+    { kind: /** @type {const} */ ("edit") },
+  ];
+  assert.deepEqual(
+    offeredProposals(state, building).map((proposal) => proposal.id),
+    ["p3"],
+  );
+  const { cables } = proposalLines({ state, currentProposal: 0, building, colour: INK_HEX, heightAt: mountain });
+  assert.deepEqual(
+    cables.map((cable) => cable.k),
+    [0],
+  );
+  assert.deepEqual(shownDesign(state, building).slopes, state.slopes);
 });

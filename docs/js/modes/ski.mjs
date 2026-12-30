@@ -29,7 +29,6 @@ const startAt = (app, node) => {
  * @type {import("../main.mjs").ModeHandlers}
  */
 export const skiMode = {
-  picks: true,
   /**
    * A click or a tap on a node starts the skier there.
    * @param {import("../main.mjs").App} app - the app

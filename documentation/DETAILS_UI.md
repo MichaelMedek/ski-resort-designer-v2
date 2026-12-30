@@ -33,10 +33,12 @@ The progress bar follows real progress and only moves forward; a failed download
 |---|---|
 | **Menu (left)** | Search, tools, Undo, resort data and resort summary; ▴ beside the title folds it to the title, ▾ opens it again |
 | **Map (centre)** | The 3D terrain with slopes, lifts, nodes and proposals |
-| **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen |
+| **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen, and in the 3D view of 🏂 Ski at the top under the menu |
 
 While the design is empty, a welcome card names the first steps.
 Drag pans the map, right-drag rotates and tilts it, the wheel zooms, and a click selects an object.
+A button is greyed out exactly while it cannot act, such as ↩️ Undo with nothing to undo or 🤝 Connect with one resort loaded, and comes back the moment it can.
+Hovering a button with a mouse shows in a few words what it does, and while it is greyed out why, such as "Nothing to undo" or "Waiting for the planner"; a touch screen never pops these hints up.
 
 | Element | Appearance | Meaning |
 |---|---|---|
@@ -74,8 +76,8 @@ Type a resort name into 🔍 and choose a match with a click, or press **Enter**
 The menu's **📊 Resort summary** shows one connected resort at a time, a network in which you ride a lift up and ski back to it, so two loaded resorts are two entries until slopes and lifts join them.
 
 - **Resort picker:** the pill at the top names the shown resort, the largest until you choose another; click it for every connected resort, largest first, each with its unconnected share. A resort joining several loaded ones is named after all of them ("Serfaus Fiss Ladis + See").
-- **Figures:** counts of slopes and lifts, the elevation range, slope length and drop with the km per difficulty, and lift length and rise with the count per type.
-- **Unconnected:** the slopes and lifts nearest this resort outside every connected resort, as **Disconnected** (no resort reaches them) and **Dead ends** (reached, but leading back into none), each collapsed until you click its title; a name selects its object.
+- **Figures:** the counts of slopes and lifts with their lengths, the elevation range, the km per difficulty and the count per lift type.
+- **Unconnected:** the slopes and lifts nearest this resort outside every connected resort, one ⚠️ line for each kind there is, **Disconnected** (no resort reaches them) and **Dead ends** (reached, but leading back into none), each with their counts and lengths; a click on the line opens the list of their names, and a name selects its object.
 
 While the design holds no lift circuit, the summary shows the whole design without a picker.
 
@@ -93,7 +95,10 @@ While the design holds no lift circuit, the summary shows the whole design witho
 
 The tool's card, with its **✖️ Close**, names the next click in bold.
 From the double-click the new slope stands at once along its sketch, until the planner has built it or the right panel names why it is refused; building never waits on a loading screen.
-You can place, retype and accept as fast as you click: each stands in at once while the planner builds them one after another, and an accept of a proposal an earlier accept closed is refused.
+You can place, retype, drag nodes, edit, delete, accept and discard as fast as you click, and no edit waits for another: each stands in at once while the planner builds them one after another, a dragged node where you dropped it with its slopes running straight to it and its lifts as straight lines, a deleted object gone, and an edit whose outcome only the planner knows, such as a new name or a merge, with the design as it stands until it is built.
+An edit the planner refuses names its reason in the right panel once its turn comes and leaves the design unchanged, and one whose node, object or proposal an earlier edit took away is refused.
+Leaving 🤝 Connect or 🪄 Extend takes their open proposals off the map at once, and ↩️ Undo is offered once every edit you queued is built, then undoes the last change at once.
+The search, 📂 Load, 💾 Save, 🗑️ Clear, the route planner and 🏂 Ski read the built design, so they are greyed out until every edit you queued is built.
 The sketch is a **guide, not a rail**: the planner routes a realistic descending run near your points that holds a skiable grade and avoids heavy cross-slope and earthwork.
 
 ![Finished slope](images/slope-finished.jpg)
@@ -118,7 +123,6 @@ The sketch is a **guide, not a rail**: the planner routes a realistic descending
 | **Length** / **Drop** | Horizontal distance and vertical descent |
 | **Average gradient** | Drop ÷ length |
 | **Steepest section** | Steepest stretch of the length the piste classification measures over, which sets the difficulty |
-| **Difficulty** | As mapped or edited, or from the terrain |
 | **Cross-slope** | Typical sideways tilt the piste is graded against |
 | **Width** | Computed width |
 | **Tunnel** | Shown when a ski tunnel is part of the run: its length in metres through the rock |
@@ -144,10 +148,10 @@ A mapped run that would climb over a ridge higher than a gliding skier carries r
   - the name;
   - a slope's difficulty, which, like a mapped one, holds through a node drag while the slope stays within that difficulty's steepness limit or gets no steeper;
   - a gondola's, chairlift's or surface lift's **capacity** in persons per hour, in whole capacity steps within its type's design range, lower for surface lifts; another number is refused with its reason, and a set or published capacity holds until a station moves or the type changes. An aerial tram's capacity follows from its length, line speed and cabin wait, so it has none to set;
-  - a chairlift's **Seats per chair**, one of the chair sizes chairlifts are built with, or a surface lift's **Persons per bar**, one on a J-bar or two on a T-bar, holding until the type changes;
+  - a chairlift's **Seats per chair**, one of the chair sizes chairlifts are built with, or a surface lift's **Persons per bar**, one on a J-bar or two on a T-bar, holding until the type changes; while a type change of the lift waits for the planner the choice is greyed out, and a pressed type button drops the choice of an open edit, as it offers the old type's sizes;
   - **Rides down**, a switch on every lift type, holding until the type changes: a lift you place rides up only, and a loaded real lift, or one 🤝 Connect or 🪄 Extend builds, rides down only where no blue or red way leads from its top back to its bottom.
 
-  A value you set stays set; an untouched field stays worked out by the planner, and the panel shows which is which. A slope is always skied downhill only.
+  A value you set stays set; an untouched field stays worked out by the planner. A slope is always skied downhill only.
 - **🗑️ Delete** removes the object after you confirm.
 - **🎯 Centre** flies the map to the object so it fills the free part of the screen.
 - **✖️ Close** returns to the map.
@@ -212,10 +216,12 @@ The actions are those of slopes.
 Click **🔗 Node editor** to show every node; click or tap a node to select or deselect it.
 
 - **Move:** drag a node with the left mouse button, or a selected node with one finger. Every lift ending there is rebuilt and every slope through it re-routed at its difficulty, a harder one only where its own no longer reaches; a slope that can no longer descend to the new place stays as it was and detaches. A drop near another node or slope snaps there.
-- **🔗 Merge:** select several nodes to collapse them to their median position; refused where a slope cannot descend there, the nodes lie too far apart, or it would make a loop or join a lift's two stations.
+- **🔗 Merge:** select several nodes to collapse them to their median position; refused where a slope cannot descend there, the nodes lie too far apart, or it would make a loop, and greyed out for a lift's two stations, which never become one.
 - **🗑️ Delete node(s):** after you confirm, an interior node of a slope fuses its two parts and an end node trims that end; lift stations, shared junctions and single-segment paths are deleted with their lift or slope instead.
 - **✂️ Cut:** select two neighbouring nodes to remove the segment between them, after you confirm.
 - **Add a node:** with no node selected, click a slope to add a node there.
+
+Merge, Delete node(s) and Cut take their nodes out of the selection at once, so you select the next nodes while the planner works.
 
 ### 🤝 Connecting resorts
 
@@ -279,6 +285,7 @@ Proposals appear **dashed**, those opening the most new terrain for their lift l
 A proposed lift is a straight line between its stations; its pylons are laid out when you accept it.
 The panel shows one proposal at a time, browsed with **◀ ▶**; if nothing fits, it says **No valid extension in this area**, and a lasso too large to plan, or with a point where the terrain holds no height, is refused.
 
+- **🎯 Centre** flies the map to the shown proposal so all its slopes and lifts fill the free part of the screen, exactly as it does for a slope or lift, so a proposal lost among many is found again.
 - **✅ Accept** turns the shown proposal, with the proposals it builds on, into normal slopes and lifts; any proposal can be accepted first.
 - **🗑️ Discard** drops the shown proposal and those built on it, without asking.
 - **✖️ Close**, the tool's button again or another tool's button leaves the tool and discards every proposal still open, without asking; no undo brings them back.
@@ -343,18 +350,17 @@ Leaving the mode, by **✖️ Close**, its button again, another tool or any oth
 | Turn left or right | **A** and **D**, or **←** and **→** | **◀** and **▶** |
 | Push off with one press, or hold to tuck | **W** or **↑** | **▲** |
 | Brake to a stop in a wedge | **S** or **↓** | **▼** |
-| Look around the guest | Drag the map with the mouse, or hold the look joystick out | Drag the map with a finger, or hold the look joystick out |
-| Zoom the view in and out | The wheel or a trackpad scroll, or the zoom slider | Pinch with two fingers, or the zoom slider |
-| Fly over the map, and land again | The **space bar** twice | A double tap on the look joystick |
+| Look around the guest | Drag the map with the mouse | Drag the map with a finger |
+| Zoom the view in and out | The wheel or a trackpad scroll | Pinch with two fingers |
+| Fly over the map, and land again | The **space bar** twice, or the **Fly** switch | The **Fly** switch |
 | Board a lift or pass through a tunnel | Its number key **1** to **9** | Its button |
 | Simulation speed one stop down or up | **−** and **+** (or **=**, + unshifted), or the speed slider | The speed slider |
 
-The keys steer the guest at all times in the 3D view, even with the on-screen controls hidden or while the speed slider or a switch has the focus.
-The on-screen arrows sit at the left like a keyboard's arrow keys, **▲** above **◀**, **▼** and **▶**; the speed slider and, below it, the zoom slider stand beside the round look joystick at the right, and on an upright phone the sliders take their own row above them.
+The keys steer the guest at all times in the 3D view, even while the speed slider or the Fly switch has the focus.
+The on-screen controls always show, on every device: the arrows sit at the left like a keyboard's arrow keys, **▲** above **◀**, **▼** and **▶**, and the speed slider stands at the right.
 No panel covers them, and on a touch screen the page never zooms or scrolls: a pinch zooms only the view.
 
-- **Look joystick:** hold its knob out to turn the view that way, faster the farther out; it springs back when you let go.
-- **Zoom slider:** every entry starts at the middle zoom; the wheel, a pinch and the slider set the one zoom the slider shows, nearer to the right.
+- **Zoom:** every entry starts at the middle zoom, and the wheel, a trackpad and a pinch zoom the same way in every orientation of the screen, the guest always at its true size.
 - **Speed slider:** every entry starts at **×1**, real time; the slider has evenly spaced stops and its label shows the one set, and the slowest, **×0**, pauses the guest and every lift while you still look around and fly.
 
 ### The panel
@@ -362,10 +368,12 @@ No panel covers them, and on a touch screen the page never zooms or scrolls: a p
 The 🏂 Ski card names what the guest does now, with its speed and elevation: the slope it skis or **Off-piste**, the lift it rides and its direction, **Flying over the map** or **Falling to the snow**.
 In the 3D view it adds:
 
-- **On-screen controls**, a switch that shows or hides the arrows, the sliders and the look joystick, never the lift buttons; every entry starts with it on, on every device, and switched off you ski by the keys alone;
-- **▴** beside ✖️ Close, which folds the card to its head as the menu's **▴** folds the menu, and **▾**, which opens it again; every entry starts unfolded.
+- **Fly**, a switch at its bottom that is on while the guest flies: flipped, it lifts the guest into a flight or ends it, as the space bar pressed twice does, which flips it too;
+- **▴** beside ✖️ Close, which folds the card to its head, as narrow as the head, just as the menu's **▴** folds the menu, the Fly switch with it, and **▾**, which opens it again; every entry starts unfolded.
 
-In the scene the credits fold to an **ⓘ** in the corner, which opens and closes their full line.
+On an upright phone the card stands at the top under the menu, and the view frames the guest in the room the menu, the card and the controls leave free, so neither panel ever covers the guest or the controls.
+
+The map shows the credits; the scene, which shows no map, shows none.
 
 ### Skiing and flying
 
@@ -374,7 +382,7 @@ In the scene the credits fold to an **ⓘ** in the corner, which opens and close
 - One forward press is a skating push that brings a slower guest straight to a surface lift's line speed and leaves a faster one as it is, enough for level ground and out of a hollow; held, forward tucks for speed downhill, up to the tucked top speed of a typical slope of its difficulty, lower on blue than on red or black.
 - Backward brakes to a stop in a wedge, even on the steepest slope.
 - Looking around and zooming never turn the guest and work while riding too; the camera follows behind and keeps the angle and distance you set.
-- **Flying:** the space bar pressed twice, or a double tap on the look joystick, lifts the guest into a flight, rising smoothly to a little above where it was with the camera following, from the snow or from a lift, its skis held upright beside it. Left and right turn it, forward and backward fly it along its heading, climbing as you look up and diving as you look down, never below the ground, at every simulation speed. The same double press or tap ends the flight: the guest falls to the snow as fast as a real fall and skis on from where it lands.
+- **Flying:** the space bar pressed twice, or the **Fly** switch at the bottom of the 🏂 Ski card, lifts the guest into a flight, rising smoothly to a little above where it was with the camera following, from the snow or from a lift, its skis held upright beside it. Left and right turn it, forward and backward fly it along its heading, climbing as you look up and diving as you look down, never below the ground, at every simulation speed. A single press never flies, and the same double press or the switch ends the flight: the guest falls to the snow as fast as a real fall and skis on from where it lands, the switch off again.
 
 ### Riding lifts
 

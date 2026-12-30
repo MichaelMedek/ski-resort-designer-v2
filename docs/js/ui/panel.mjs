@@ -4,33 +4,45 @@ import {
   CHANNEL_MAX,
   colourOf,
   extremaOf,
+  areNeighbours,
   findObject,
   fmtDuration,
   fmtKm,
   fmtM,
   fmtPct,
+  assertHintWords,
+  greyedBecause,
+  isBrowsable,
+  isMergeable,
+  isOffered,
+  need,
+  REASON,
   liftDirection,
   liftTypeName,
   liftWarningSentence,
+  lineOf,
   nodeById,
   noteSentence,
   objectWarnings,
   offeredProposals,
+  queuedType,
   segmentRows,
   slopeWarnings,
   routeBestFor,
   routeLines,
+  routeCount,
   routeRgba,
 } from "../state.mjs";
 import { defined, itemAt, present, unreachable } from "../strict.mjs";
 import { liftProfile, slopeProfile } from "./profile.mjs";
-import { showFold } from "./sidebar.mjs";
+import { showFold, showOffer } from "./sidebar.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
  * @typedef {import("../main.mjs").EditDraft} EditDraft
  * @typedef {import("../protocol.mjs").Slope} Slope
  * @typedef {import("../protocol.mjs").Lift} Lift
+ * @typedef {import("../protocol.mjs").LonLatZ} LonLatZ
  * @typedef {import("../protocol.mjs").Route} Route
  * @typedef {import("../planner.mjs").RunClass} RunClass
  */
@@ -142,13 +154,40 @@ const h = (tag, attrs, ...children) => {
 };
 
 /**
- * A pill button.
- * @param {string} label - its label
+ * What each panel button does, its hover hint, by its label.
+ * @type {Readonly<Record<string, string>>}
+ */
+const PANEL_HINTS = Object.freeze({
+  "🎯 Centre": "Frame this on the map",
+  "✖️ Close": "Close this card",
+  "✔️ Apply": "Apply the edited properties",
+  "✏️ Edit": "Edit this object's properties",
+  "🗑️ Delete": "Delete this object",
+  "🔗 Merge": "Merge the selected nodes into one",
+  "🗑️ Delete node(s)": "Delete the selected nodes",
+  "✂️ Cut": "Cut the slope between the two nodes",
+  "◀": "Show the previous one",
+  "▶": "Show the next one",
+  "✅ Accept": "Build this proposal",
+  "🗑️ Discard": "Discard this proposal",
+  ...Object.fromEntries(
+    ROUTE_CAPS.map((cap) => [`max ${COLOUR_EMOJI[colourOf(cap)]}`, "Show routes up to this difficulty"]),
+  ),
+});
+assertHintWords(PANEL_HINTS, "panel hints");
+
+/**
+ * A pill button, offered by the one rule of every control: its hint as its title, or while greyed the reason.
+ * @param {string} label - its label, which names its hint
  * @param {() => void} onclick - its action
- * @param {boolean} disabled - whether it is disabled
+ * @param {string | null} why - why it is greyed now, null while offered
  * @returns {HTMLButtonElement} the button
  */
-const button = (label, onclick, disabled) => h("button", { class: "pill", onclick, disabled }, label);
+const button = (label, onclick, why) => {
+  const pill = h("button", { class: "pill", onclick }, label);
+  showOffer(pill, lookup(PANEL_HINTS, label, "panel button"), why);
+  return pill;
+};
 
 /**
  * The label of a lift type.
@@ -220,31 +259,41 @@ const hint = (text) =>
   h("p", { class: "hint" }, ...text.split("**").map((part, position) => emphasised(part, position)));
 
 /**
+ * The 🎯 Centre of a card, which flies the map to the lines of what the card shows, a slope's or lift's line or every slope and lift of the shown proposal, so they fill the free part of the screen.
+ * @param {App} app - the app
+ * @param {readonly (readonly LonLatZ[])[]} lines - the lines it frames
+ * @returns {HTMLButtonElement} the button
+ */
+const centreButton = (app, lines) =>
+  button(
+    "🎯 Centre",
+    () => {
+      app.actions.centre(lines);
+    },
+    greyedBecause(app.busy, null),
+  );
+
+/**
  * The head of the object panel.
  * @param {string} title - the title
  * @param {HTMLElement} badge - the kind badge
  * @param {App} app - the app
+ * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @returns {HTMLDivElement} the head
  */
-const header = (title, badge, app) =>
+const header = (title, badge, app, found) =>
   h(
     "div",
     { class: "panel-head" },
     h("h2", {}, title),
     badge,
-    button(
-      "🎯 Centre",
-      () => {
-        app.actions.centre(present(app.selectedId, "the selected object"));
-      },
-      false,
-    ),
+    centreButton(app, [lineOf(found)]),
     button(
       "✖️ Close",
       () => {
         app.actions.close();
       },
-      false,
+      greyedBecause(app.busy, null),
     ),
   );
 
@@ -266,7 +315,7 @@ const headWith = (title, app, own) =>
       () => {
         app.actions.leaveMode();
       },
-      false,
+      greyedBecause(app.busy, null),
     ),
   );
 
@@ -394,17 +443,27 @@ const PERSONS_WORDING = Object.freeze({
 });
 
 /**
- * The labelled persons choice of a lift's edit, its type's carrier sizes the state names: a chairlift's seats per chair or a surface lift's persons per hanger; a gondola and an aerial tram carry their type's persons and have none.
+ * Whether the persons choice of a lift's edit can act: no type change of the lift waits in the planner's queue, as the choice offers its current type's carrier sizes, which the planner would set on the new type.
+ * Regression: a chairlift's seats edited while its change to a gondola waited in the queue reached the gondola and crashed the app.
+ * @param {App} app - the app
+ * @param {Lift} lift - the lift
+ * @returns {boolean} true while the choice is the type's the lift will have
+ */
+export const isPersonsOffered = (app, lift) => queuedType(lift, app.building) === lift.type;
+
+/**
+ * The labelled persons choice of a lift's edit, its type's carrier sizes the state names: a chairlift's seats per chair or a surface lift's persons per hanger, greyed out while it is not offered; a gondola and an aerial tram carry their type's persons and have none.
  * @param {Lift} lift - the lift
  * @param {EditDraft} draft - the open edit
+ * @param {boolean} offered - whether the choice is offered now
  * @returns {HTMLLabelElement[]} the choice, or none
  */
-const personsFields = (lift, draft) => {
+const personsFields = (lift, draft, offered) => {
   const sizes = lift.person_sizes;
   const isSized = sizes.length > 0;
   if (isSized) {
     const { label, size: named } = lookup(PERSONS_WORDING, lift.type, "lift type with carrier sizes");
-    const select = h("select", { class: "edit-persons", "aria-label": label });
+    const select = h("select", { class: "edit-persons", "aria-label": label, disabled: !offered });
     const chosen = shown(draft.persons, lift.stats.persons);
     for (const size of sizes) {
       const option = h("option", { value: String(size) }, named(size));
@@ -423,13 +482,13 @@ const personsFields = (lift, draft) => {
 };
 
 /**
- * A switch, the app's one kind of on and off control, in a form whose Apply sets it as in one that takes it at once: a checkbox drawn as a sliding switch, its label after it.
+ * A switch, the app's one kind of on and off control, in a form whose Apply sets it as in one that takes it at once: a checkbox drawn as a sliding switch, its label after it, greyed out while it is not offered.
  * @param {string} label - its label, which names it
- * @param {{cls: string, isOn: boolean, flip: (isOn: boolean) => void}} what - its class, whether it is on, and what flipping it does
+ * @param {{cls: string, isOn: boolean, offered: boolean, flip: (isOn: boolean) => void}} what - its class, whether it is on, whether it is offered now, and what flipping it does
  * @returns {HTMLLabelElement} the labelled switch
  */
-const switchControl = (label, { cls, isOn, flip }) => {
-  const box = h("input", { type: "checkbox", role: "switch", class: cls });
+const switchControl = (label, { cls, isOn, offered, flip }) => {
+  const box = h("input", { type: "checkbox", role: "switch", class: cls, disabled: !offered });
   box.checked = isOn;
   box.addEventListener("change", () => {
     flip(box.checked);
@@ -438,15 +497,17 @@ const switchControl = (label, { cls, isOn, flip }) => {
 };
 
 /**
- * The rides-down switch of a lift's edit, offered for every lift of every type.
+ * The rides-down switch of a lift's edit, offered by the one rule of every control for every lift of every type: it only sets the open edit, which its Apply carries out.
  * @param {Lift} lift - the lift
  * @param {EditDraft} draft - the open edit
+ * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLLabelElement} the switch
  */
-const ridesDownSwitch = (lift, draft) =>
+const ridesDownSwitch = (lift, draft, busy) =>
   switchControl("Rides down", {
     cls: "edit-rides-down",
     isOn: shown(draft.ridesDown, lift.rides_down),
+    offered: isOffered(busy, true),
     flip: (isOn) => {
       draft.ridesDown = isOn;
     },
@@ -486,15 +547,21 @@ const isApplicable = (found, draft) => shown(draft.name, found.obj.name).trim() 
 
 /**
  * The value fields of an edit, each labelled: a slope's difficulty choice, or a lift's capacity field, its persons per carrier and its rides-down switch.
+ * @param {App} app - the app
  * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @param {EditDraft} draft - the open edit
+ * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLLabelElement[]} the labelled fields
  */
-const editFields = (found, draft) => {
+const editFields = (app, found, draft, busy) => {
   if (found.kind === "slope") {
     return [h("label", {}, "Difficulty", difficultyChoice(found.obj, draft))];
   } else if (found.kind === "lift") {
-    return [...capacityFields(found.obj, draft), ...personsFields(found.obj, draft), ridesDownSwitch(found.obj, draft)];
+    return [
+      ...capacityFields(found.obj, draft),
+      ...personsFields(found.obj, draft, isOffered(busy, isPersonsOffered(app, found.obj))),
+      ridesDownSwitch(found.obj, draft, busy),
+    ];
   } else {
     throw new Error("unreachable: an object is a slope or a lift");
   }
@@ -552,7 +619,7 @@ const editBlock = (app, found, draft, busy) => {
     value: shown(draft.name, found.obj.name),
     "aria-label": "Name",
   });
-  const fields = editFields(found, draft);
+  const fields = editFields(app, found, draft, busy);
   const save = () => {
     app.actions.edit({
       object_id: draft.id,
@@ -562,10 +629,15 @@ const editBlock = (app, found, draft, busy) => {
       rides_down: draft.ridesDown,
     });
   };
-  const apply = button("✔️ Apply", save, busy || !isApplicable(found, draft));
+  /**
+   * Why ✔️ Apply is greyed now, null while the draft can be applied.
+   * @returns {string | null} the reason
+   */
+  const applyWhy = () => greyedBecause(busy, need(isApplicable(found, draft), REASON.noName));
+  const apply = button("✔️ Apply", save, applyWhy());
   name.addEventListener("input", () => {
     draft.name = name.value;
-    apply.disabled = busy || !isApplicable(found, draft);
+    showOffer(apply, lookup(PANEL_HINTS, "✔️ Apply", "panel button"), applyWhy());
   });
   onEnter(name, apply);
   for (const field of fields) {
@@ -608,11 +680,11 @@ const nameOrEdit = (app, found, busy) => {
 /**
  * The Edit and Delete buttons of an object.
  * @param {App} app - the app
- * @param {Slope | Lift} obj - the object
+ * @param {{kind: "slope", obj: Slope} | {kind: "lift", obj: Lift}} found - the object and its kind
  * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLDivElement} the buttons
  */
-const actions = (app, obj, busy) =>
+const actions = (app, found, busy) =>
   h(
     "div",
     { class: "row" },
@@ -621,31 +693,16 @@ const actions = (app, obj, busy) =>
       () => {
         app.actions.startEdit();
       },
-      busy,
+      greyedBecause(busy, null),
     ),
     button(
       "🗑️ Delete",
       () => {
-        app.actions.deleteObject(obj.id);
+        app.actions.deleteObject(found.obj.id);
       },
-      busy,
+      greyedBecause(busy, null),
     ),
   );
-
-/**
- * Where a slope's difficulty comes from.
- * @param {Slope} slope - the slope
- */
-const difficultyBasis = (slope) => {
-  const isOther = !slope.class_set;
-  if (slope.class_set) {
-    return "as mapped or edited";
-  } else if (isOther) {
-    return "from the terrain";
-  } else {
-    throw new Error("unreachable: a difficulty is set or not");
-  }
-};
 
 /**
  * A number of persons in words.
@@ -727,16 +784,17 @@ const slopeView = (app, slope, busy) => {
   const width = extremaOf(slope.width);
   const widths = `${Math.round(width.min)}–${Math.round(width.max)} m`;
   const badge = h("span", { class: `badge ${colour}` }, colourLabel(colour));
+  /** @type {{kind: "slope", obj: Slope}} */
+  const found = { kind: "slope", obj: slope };
   return [
-    header("⛷️ Slope", badge, app),
-    nameOrEdit(app, { kind: "slope", obj: slope }, busy),
+    header("⛷️ Slope", badge, app, found),
+    nameOrEdit(app, found, busy),
     table([
       ["Top / bottom elevation", `${fmtM(stats.top_z)} / ${fmtM(stats.bottom_z)}`],
       ["Length", fmtM(stats.length)],
       ["Drop", fmtM(stats.drop)],
       ["Average gradient", fmtPct(stats.mean_grade)],
       ["Steepest section", `${fmtPct(stats.steep300)} over 300 m`],
-      ["Difficulty", difficultyBasis(slope)],
       ["Cross-slope", fmtPct(stats.cross_slope)],
       ["Width", widths],
       ...tunnelRows(stats.tunnel),
@@ -744,7 +802,7 @@ const slopeView = (app, slope, busy) => {
     slopeProfile(slope),
     warningsBlock(slopeWarnings(slope), "warnings", "⚠️"),
     segmentDetails(slope),
-    actions(app, slope, busy),
+    actions(app, found, busy),
   ];
 };
 
@@ -767,9 +825,11 @@ const liftView = (app, lift, busy) => {
   const { stats } = lift;
   const badge = h("span", { class: "badge lift" }, liftLabel(lift.type));
   const warnings = [...liftWarnings(lift), ...objectWarnings(lift)];
+  /** @type {{kind: "lift", obj: Lift}} */
+  const found = { kind: "lift", obj: lift };
   return [
-    header(`${lookup(LIFT_EMOJI, lift.type, "lift type")} Lift`, badge, app),
-    nameOrEdit(app, { kind: "lift", obj: lift }, busy),
+    header(`${lookup(LIFT_EMOJI, lift.type, "lift type")} Lift`, badge, app, found),
+    nameOrEdit(app, found, busy),
     table([
       ["Bottom / top elevation", `${fmtM(stationZ(nodes, lift.bottom))} / ${fmtM(stationZ(nodes, lift.top))}`],
       ["Horizontal / inclined length", `${fmtM(stats.length)} / ${fmtM(stats.inclined_length)}`],
@@ -788,7 +848,7 @@ const liftView = (app, lift, busy) => {
     hint(
       `To change its **type**, press a **lift type button** (${Object.values(LIFT_EMOJI).join(" ")}) in the menu while it is selected.`,
     ),
-    actions(app, lift, busy),
+    actions(app, found, busy),
   ];
 };
 
@@ -849,21 +909,24 @@ const nodesView = (app, busy) => {
         () => {
           app.actions.mergeNodes();
         },
-        busy || count < 2,
+        greyedBecause(busy, need(isMergeable(present(app.state, "the state"), app.selectedNodes), REASON.notMergeable)),
       ),
       button(
         "🗑️ Delete node(s)",
         () => {
           app.actions.deleteNodes();
         },
-        busy || count < 1,
+        greyedBecause(busy, need(count >= 1, REASON.noNode)),
       ),
       button(
         "✂️ Cut",
         () => {
           app.actions.cut();
         },
-        busy || count !== 2,
+        greyedBecause(
+          busy,
+          need(areNeighbours(present(app.state, "the state"), app.selectedNodes), REASON.notNeighbours),
+        ),
       ),
     ),
   ];
@@ -884,13 +947,13 @@ const nodesView = (app, busy) => {
 };
 
 /**
- * A ◀ label ▶ row that browses the route criteria or the proposals.
+ * A ◀ label ▶ row that browses the routes or the proposals, offered while more than one is open.
  * @param {string} label - what is shown
  * @param {(step: number) => void} browse - shows the previous (-1) or next (1)
- * @param {boolean} busy - whether an action is in flight
+ * @param {{busy: boolean, count: number}} open - whether an action is in flight, and how many routes or proposals are open
  * @returns {HTMLDivElement} the row
  */
-const browseRow = (label, browse, busy) =>
+const browseRow = (label, browse, { busy, count }) =>
   h(
     "div",
     { class: "row browse" },
@@ -899,7 +962,7 @@ const browseRow = (label, browse, busy) =>
       () => {
         browse(-1);
       },
-      busy,
+      greyedBecause(busy, need(isBrowsable(count), REASON.oneOpen)),
     ),
     h("span", {}, label),
     button(
@@ -907,17 +970,18 @@ const browseRow = (label, browse, busy) =>
       () => {
         browse(1);
       },
-      busy,
+      greyedBecause(busy, need(isBrowsable(count), REASON.oneOpen)),
     ),
   );
 
 /**
- * The difficulty-cap buttons of the route planner.
+ * The difficulty-cap buttons of the route planner, each offered while its cap holds a route.
  * @param {App} app - the app
+ * @param {NonNullable<App["routes"]>} routes - the planned routes
  * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLDivElement} the buttons
  */
-const capButtons = (app, busy) =>
+const capButtons = (app, routes, busy) =>
   h(
     "div",
     { class: "row" },
@@ -928,7 +992,7 @@ const capButtons = (app, busy) =>
         () => {
           app.actions.routeCap(cap);
         },
-        busy,
+        greyedBecause(busy, need(routeCount(routes, cap) > 0, REASON.noRoute)),
       );
       if (cap === app.routeCap) {
         capButton.classList.add("active");
@@ -964,7 +1028,10 @@ const routeSwatch = (route) => {
 const plannedRoute = (app, routes, busy, out) => {
   const [, label] = itemAt(ROUTE_CRITERIA, app.routeCriterion);
   const route = shownRoute(app, routes);
-  out.push(capButtons(app, busy), browseRow(label, app.actions.routeBrowse, busy));
+  out.push(
+    capButtons(app, routes, busy),
+    browseRow(label, app.actions.routeBrowse, { busy, count: routeCount(routes, app.routeCap) }),
+  );
   if (route === null) {
     out.push(h("p", { class: "info" }, "No route up to this difficulty."));
     return out;
@@ -1076,38 +1143,39 @@ const foldButton = (skier) => {
   const onclick = () => {
     skier.fold();
   };
-  const triangle = h("button", { class: "pill ski-fold", onclick });
+  const triangle = h("button", { class: "pill card-fold ski-fold", onclick });
   showFold(triangle, { isFolded: skier.isFolded(), what: "panel" });
   return triangle;
 };
 
 /**
- * The switch of the 3D view that shows or hides the arrow buttons and the sliders.
+ * The Fly switch at the bottom of the ski simulator's card in the 3D view, on while the guest flies and offered by the one rule of every control, while a flight can start or end: flipped, it lifts the guest into a flight or ends it, as a double press of the space bar does.
  * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
+ * @param {boolean} busy - whether an action is in flight
  * @returns {HTMLLabelElement} the switch
  */
-const controlsSwitch = (skier) =>
-  switchControl("On-screen controls", {
-    cls: "ski-controls-switch",
-    isOn: skier.showsControls(),
-    flip: (isOn) => {
-      skier.showControls(isOn);
+const flySwitch = (skier, busy) =>
+  switchControl("Fly", {
+    cls: "ski-fly",
+    isOn: skier.phase().kind === "flying",
+    offered: isOffered(busy, skier.canFly()),
+    flip: () => {
+      skier.toggleFlight();
     },
   });
 
 /**
- * The ski simulator: what the skier does now, and its speed and elevation; in the 3D view also the switch of the on-screen controls, and a triangle that folds the card to its head.
+ * The ski simulator: what the skier does now, and its speed and elevation; in the 3D view also a triangle that folds the card to its head, as the menu's does, and the Fly switch at its bottom, which folds away with it.
  * @param {App} app - the app
+ * @param {boolean} busy - whether an action is in flight
  * @returns {Element[]} its content
  */
-const skiView = (app) => {
+const skiView = (app, busy) => {
   const skier = present(app.skier, "the skier");
   const isInView = skier.isInView();
   const status = [...skierStatus(skier), skier.readout()];
-  if (isInView && skier.isFolded()) {
-    return [headWith(SKI_TITLE, app, [foldButton(skier)])];
-  } else if (isInView) {
-    return [headWith(SKI_TITLE, app, [foldButton(skier)]), ...status, controlsSwitch(skier)];
+  if (isInView) {
+    return [headWith(SKI_TITLE, app, [foldButton(skier)]), ...status, flySwitch(skier, busy)];
   } else if (!isInView) {
     return [modeHeader(SKI_TITLE, app), ...status];
   } else {
@@ -1182,34 +1250,38 @@ const proposalButtons = (app, proposal, busy) =>
       () => {
         app.actions.accept(proposal.id);
       },
-      busy,
+      greyedBecause(busy, null),
     ),
     button(
       "🗑️ Discard",
       () => {
         app.actions.discard(proposal.id);
       },
-      busy,
+      greyedBecause(busy, null),
     ),
   );
 
 /**
- * The shown proposal with its browse buttons, lines, warnings and accept and discard buttons.
+ * The shown proposal under its tool's head with the 🎯 Centre that frames all its slopes and lifts, then its browse buttons, lines, warnings and accept and discard buttons.
  * @param {App} app - the app
+ * @param {string} title - the tool's title
  * @param {readonly import("../protocol.mjs").Proposal[]} proposals - the open proposals, at least one
  * @param {boolean} busy - whether an action is in flight
- * @param {Element[]} out - the content so far, which this extends
  * @returns {Element[]} its content
  */
-const proposalContent = (app, proposals, busy, out) => {
+const proposalContent = (app, title, proposals, busy) => {
   const proposal = itemAt(proposals, app.proposal);
-  out.push(
-    browseRow(`Proposal ${app.proposal + 1} of ${proposals.length}`, app.actions.proposalBrowse, busy),
+  const lines = [...proposal.slopes.map((slope) => slope.coords), ...proposal.lifts.map((lift) => lift.cable)];
+  return [
+    headWith(title, app, [centreButton(app, lines)]),
+    browseRow(`Proposal ${app.proposal + 1} of ${proposals.length}`, app.actions.proposalBrowse, {
+      busy,
+      count: proposals.length,
+    }),
     h("ul", { class: "steps" }, ...proposalItems(proposal)),
     warningsBlock(ridingDown(proposal), "warnings", "⚠️"),
     proposalButtons(app, proposal, busy),
-  );
-  return out;
+  ];
 };
 
 /**
@@ -1221,11 +1293,11 @@ const proposalContent = (app, proposals, busy, out) => {
  * @returns {Element[]} its content
  */
 const lassoContent = (app, [title, prompt], proposals, busy) => {
-  /**
-   * @type {Element[]}
-   */
-  const out = [modeHeader(title, app)];
   if (proposals.length === 0) {
+    /**
+     * @type {Element[]}
+     */
+    const out = [modeHeader(title, app)];
     if (!busy) {
       out.push(hint(prompt));
     } else if (busy) {
@@ -1235,7 +1307,7 @@ const lassoContent = (app, [title, prompt], proposals, busy) => {
     }
     return out;
   } else if (proposals.length > 0) {
-    return proposalContent(app, proposals, busy, out);
+    return proposalContent(app, title, proposals, busy);
   } else {
     throw new Error("unreachable: a lasso tool has open proposals or none");
   }
@@ -1311,7 +1383,7 @@ const drawingContent = (app) => {
 const modeContent = (app, busy) => {
   switch (app.mode) {
     case "ski": {
-      return skiView(app);
+      return skiView(app, busy);
     }
     case "nodes": {
       return nodesView(app, busy);

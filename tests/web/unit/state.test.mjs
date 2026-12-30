@@ -157,6 +157,7 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     too_steep: { steep: 47.3, cap: 43.5 },
     drop_not_followed: {},
     proposal_closed: {},
+    gone: {},
   };
   // Every reason of the planner's enum, and no other, has a sentence and a case here.
   const reasons = pythonEnum("RefusalReason").toSorted(byCodeUnits);

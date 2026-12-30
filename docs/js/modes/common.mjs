@@ -74,6 +74,13 @@ export const followFrom = (held) => (app, event) => {
 export const followPointer = followFrom((app) => app.sketch);
 
 /**
+ * A build's reply that sets nothing beside the state: the state it carries, or its refusal's sentence, is all it sets.
+ */
+export const keepState = () => {
+  // The state or the refusal's sentence is taken already.
+};
+
+/**
  * Build a lift or slope from its completing click: one action that draws its stand-in as a proposal at once and queues its request in the planner, so the next lift or slope can be placed at once while the planner builds this one in the background.
  * @param {App} app - the app
  * @param {import("../state.mjs").StandIn} standIn - the clicked line
@@ -82,7 +89,7 @@ export const followPointer = followFrom((app) => app.sketch);
  */
 export const buildFromClick = (app, standIn, method, args) => {
   void app.act(() => {
-    app.build(standIn, method, args);
+    app.build(standIn, method, args, keepState);
   });
 };
 

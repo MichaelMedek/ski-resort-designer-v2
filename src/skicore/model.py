@@ -20,6 +20,7 @@ SLOPE_MIN_NODES: Final = 2  # a slope runs between at least two chain nodes
 # The id of each counted kind: its prefix and its number, a node id "n<number>" and so on.
 ID_PREFIX: Final[Mapping[Kind, str]] = MappingProxyType({Kind.NODE: "n", Kind.SLOPE: "s", Kind.LIFT: "l"})
 assert len(set(ID_PREFIX.values())) == len(ID_PREFIX)  # one prefix names one kind, so an id tells its kind
+_PREFIX_KIND: Final[Mapping[str, Kind]] = MappingProxyType({prefix: kind for kind, prefix in ID_PREFIX.items()})
 
 
 @dataclass(frozen=True)
@@ -272,6 +273,12 @@ def id_number(*, object_id: str) -> int:
         return int(number)
     else:
         assert_never(valid)
+
+
+def id_kind(*, object_id: str) -> Kind:
+    """The kind an object id names, by its prefix: "l10" is a lift; id_number refuses one with no prefix and number."""
+    id_number(object_id=object_id)
+    return _PREFIX_KIND[object_id[:1]]
 
 
 def stretch_of(*, coords: F64, base: F64) -> bool:

@@ -61,13 +61,15 @@ async function shownCounts(page) {
   const text = await summaryText(page);
   return {
     own: {
-      slopes: countIn(text, /^(?<n>\d+) slopes · \d+ lifts$/mu),
-      lifts: countIn(text, /^\d+ slopes · (?<n>\d+) lifts$/mu),
+      slopes: countIn(text, /^⛷️ (?<n>\d+) slopes \([\d.]+ km\) · \d+ lifts \([\d.]+ km\)$/mu),
+      lifts: countIn(text, /^⛷️ \d+ slopes \([\d.]+ km\) · (?<n>\d+) lifts \([\d.]+ km\)$/mu),
     },
     loose: {
-      slopes: countIn(text, /^Disconnected: (?<n>\d+) slopes/mu) + countIn(text, /^Dead ends: (?<n>\d+) slopes/mu),
+      slopes:
+        countIn(text, /^⚠️ Disconnected: (?<n>\d+) slopes/mu) + countIn(text, /^⚠️ Dead ends: (?<n>\d+) slopes/mu),
       lifts:
-        countIn(text, /^Disconnected: .* · (?<n>\d+) lifts/mu) + countIn(text, /^Dead ends: .* · (?<n>\d+) lifts/mu),
+        countIn(text, /^⚠️ Disconnected: .* · (?<n>\d+) lifts/mu) +
+        countIn(text, /^⚠️ Dead ends: .* · (?<n>\d+) lifts/mu),
     },
     text,
   };
@@ -119,7 +121,7 @@ test("the summary shows each connected resort the picker chooses, and their figu
   for (const core of summary.cores) {
     await pickCore(page, core.id);
     await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${core.name}`);
-    // The disconnected objects and the dead ends are two lists, each shown only while it holds an object and collapsed until its title is clicked.
+    // The disconnected objects and the dead ends are two lists, each shown only while it holds an object, as one ⚠️ line that is its title, collapsed until clicked.
     const lists = [core.loose.disconnected, core.loose.dead_ends].filter((list) => list.objects.length > 0);
     await expect(page.locator("details[data-loose]")).toHaveCount(lists.length);
     await expect(page.locator("details[data-loose][open]")).toHaveCount(0);
@@ -174,9 +176,10 @@ test("a chosen resort an undo removes is forgotten, so loading it again shows th
   await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
   const left = loadedSummary(await appState(page)).cores.map((core) => core.id);
   expect(left).toEqual(first);
+  // Loading it again brings the same resorts, largest first, under fresh ids, as no undone id is handed out again; the forgotten choice gives way to the largest.
   await searchAndLoad(page, GRUENTEN);
-  const again = loadedSummary(await appState(page)).cores.map((core) => core.id);
-  expect(again).toEqual(both.map((core) => core.id));
+  const again = loadedSummary(await appState(page)).cores.map((core) => core.name);
+  expect(again).toEqual(both.map((core) => core.name));
   await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${largest.name}`);
   await expectHealthy(page, errors);
 });

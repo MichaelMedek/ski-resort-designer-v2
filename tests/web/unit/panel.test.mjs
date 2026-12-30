@@ -1,7 +1,7 @@
-// The slope panel's segment details: one row per segment between consecutive chain nodes, collapsed until clicked.
+// The slope panel's segment details: one row per segment between consecutive chain nodes, collapsed until clicked; and a lift edit's persons choice, offered while it is the type's the lift will have.
 import assert from "node:assert/strict";
 import { itemAt } from "../../../docs/js/strict.mjs";
-import { segmentDetails } from "../../../docs/js/ui/panel.mjs";
+import { isPersonsOffered, segmentDetails } from "../../../docs/js/ui/panel.mjs";
 import { segmentRows } from "../../../docs/js/state.mjs";
 import { test } from "node:test";
 
@@ -101,4 +101,28 @@ await test("the segment details start collapsed, one list item per segment", () 
   const children = /** @type {FakeElement[]} */ (details.children);
   assert.equal(itemAt(itemAt(children, 0).children, 0), "📋 Segment details (2)");
   assert.equal(itemAt(children, 1).children.length, 2);
+});
+
+/**
+ * The app with the builds still in the planner's queue.
+ * @param {readonly import("../../../docs/js/state.mjs").StandIn[]} building - the builds
+ * @returns {import("../../../docs/js/main.mjs").App} the app
+ */
+const appWith = (building) =>
+  /** @type {import("../../../docs/js/main.mjs").App} */ (/** @type {unknown} */ ({ building }));
+
+await test("a lift edit's persons choice waits while a type change of it is queued, as it offers its current type's sizes", () => {
+  // Regression: a chairlift's seats edited while its change to a gondola waited in the queue reached the gondola and crashed the app.
+  const lift = /** @type {import("../../../docs/js/protocol.mjs").Lift} */ (
+    /** @type {unknown} */ ({ id: "l1", type: "chairlift" })
+  );
+  assert.equal(isPersonsOffered(appWith([{ kind: "retype", lift: "l1", type: "gondola" }]), lift), false);
+  assert.equal(isPersonsOffered(appWith([{ kind: "retype", lift: "l2", type: "gondola" }]), lift), true);
+  // Changed and changed back, the lift keeps the type whose sizes the choice offers.
+  const back = [
+    { kind: /** @type {const} */ ("retype"), lift: "l1", type: /** @type {const} */ ("gondola") },
+    { kind: /** @type {const} */ ("retype"), lift: "l1", type: /** @type {const} */ ("chairlift") },
+  ];
+  assert.equal(isPersonsOffered(appWith(back), lift), true);
+  assert.equal(isPersonsOffered(appWith([]), lift), true);
 });

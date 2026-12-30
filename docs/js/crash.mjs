@@ -65,15 +65,38 @@ export const crash = (what, message) => {
   }
 };
 
+// CHOICE architecture: a hover hint shows only where the primary pointer hovers, as a mouse does; a touch screen cannot hover, so it never pops one up.
+const HOVERING_POINTER = "(hover: hover) and (pointer: fine)";
+
+/**
+ * Show a control's hover hint where a pointer hovers, and none on a touch screen.
+ * @param {HTMLElement} element - the control
+ * @param {string} text - its hint
+ */
+export const showHint = (element, text) => {
+  const hovers = matchMedia(HOVERING_POINTER).matches;
+  if (hovers) {
+    element.title = text;
+  } else if (!hovers) {
+    element.removeAttribute("title");
+  } else {
+    throw new Error("unreachable: the pointer hovers or not");
+  }
+};
+
 /**
  * Wire the Reload and Start empty buttons and turn every uncaught error and rejection into the crash screen.
  * @param {() => void} clearApp - empty the app to its start once the user confirms, as 🗑️ Clear does
  */
 export const installCrashHandlers = (clearApp) => {
-  requireElement(document, "#crash [data-crash-reload]", HTMLButtonElement).addEventListener("click", () => {
+  const reload = requireElement(document, "#crash [data-crash-reload]", HTMLButtonElement);
+  const empty = requireElement(document, "#crash [data-crash-empty]", HTMLButtonElement);
+  showHint(reload, "Reload the app with the kept design");
+  showHint(empty, "Clear the kept design and start empty");
+  reload.addEventListener("click", () => {
     location.reload();
   });
-  requireElement(document, "#crash [data-crash-empty]", HTMLButtonElement).addEventListener("click", () => {
+  empty.addEventListener("click", () => {
     clearApp();
   });
   addEventListener("error", (event) => {

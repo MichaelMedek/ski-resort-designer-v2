@@ -12,7 +12,9 @@ import {
   ribbonWidth,
   slopeRibbon,
   proposalLines,
+  shownDesign,
   slopeSegments,
+  standingLifts,
   stationDotFeatures,
 } from "./state.mjs";
 import { COLOUR_HEX } from "./planner.mjs";
@@ -36,7 +38,7 @@ import { pisteEdges } from "./ski.mjs";
  * @property {string | null} selectedId - the selected slope or lift
  * @property {ReadonlySet<string>} selectedNodes - the selected nodes
  * @property {number} currentProposal - the index of the current proposal
- * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, each drawn as a current proposal until the planner answers it
+ * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, each drawn as a current proposal until the planner answers it, a moved node where it was dropped, and a slope it rebuilds or deletes not as it is
  */
 /**
  * The map and its drawing operations, as createMap resolves them.
@@ -54,6 +56,26 @@ export const INK = "#15251d";
  */
 export const shownHeight = (map) => (point) => map.queryTerrainElevation({ lng: point[0], lat: point[1] });
 const rect = (/** @type {string} */ id) => present(document.querySelector(id), id).getBoundingClientRect();
+
+/**
+ * The tallest stretch of the map's height that none of some boxes over it covers, as the padding above and below it.
+ * @param {number} height - the map's height, px
+ * @param {readonly {top: number, bottom: number}[]} boxes - the boxes, px from the map's top
+ * @returns {{top: number, bottom: number}} the padding, px
+ */
+export const freeStretch = (height, boxes) => {
+  const sorted = boxes.toSorted((a, b) => a.top - b.top);
+  // Each stretch runs from the lowest bottom of the boxes above it down to the top of the next box, or the map's bottom.
+  const stretches = [...sorted, { top: height }].map((next, k) => ({
+    top: Math.max(0, ...sorted.slice(0, k).map((above) => above.bottom)),
+    bottom: next.top,
+  }));
+  const tallest = itemAt(
+    stretches.toSorted((a, b) => b.bottom - b.top - (a.bottom - a.top)),
+    0,
+  );
+  return { top: tallest.top, bottom: height - tallest.bottom };
+};
 // The tile path of a raster source; a plain string, since the braces are MapLibre's placeholders.
 const TILE_XYZ = "/{z}/{x}/{y}";
 // The version of a terrain tile URL of the ski scene's graded terrain starts with this letter, the planner's own terrain with v.
@@ -563,6 +585,11 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     nodes: EMPTY,
     /** @type {import("./protocol.mjs").State | null} */
     state: null,
+    // The design as the map shows it while builds wait in the planner's queue, and the same with every standing lift, which marks the hubs and their station dots, null before the first state.
+    /** @type {import("./protocol.mjs").State | null} */
+    shown: null,
+    /** @type {import("./protocol.mjs").State | null} */
+    stationed: null,
     /** @type {string | null} */
     selectedId: null,
     /** @type {ReadonlySet<string>} */
@@ -570,8 +597,9 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     currentProposal: 0,
     /** @type {readonly import("./state.mjs").StandIn[]} */
     building: [],
-    // A dragged node shows its preview position until the next render puts it back where the state has it.
-    isPreviewed: false,
+    // The dragged node and where the drag holds it, kept through every redraw of the nodes until the drag ends, null while none is dragged.
+    /** @type {{id: string, at: LonLat} | null} */
+    preview: null,
     sketch: "",
     /** @type {Map<string, import("./eurodem.mjs").TerrainEdge>} */
     edges: new Map(),
@@ -657,18 +685,38 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
     }
   };
   /**
-   * Draw the nodes of the drawn state at the positions it has, with the selected ones marked.
-   * @param {import("./protocol.mjs").State} state - the planner state
+   * Keep the dragged node where the drag holds it in the drawn nodes; a node the design no longer holds is left to the drag's next move, which ends it.
+   */
+  const holdPreview = () => {
+    const { preview } = drawn;
+    if (preview === null) {
+      // No node is dragged.
+    } else if (typeof preview === "object") {
+      const feature = drawn.nodes.features.find((node) => node.properties.id === preview.id);
+      if (feature === undefined) {
+        // A build in the planner's queue took the dragged node away.
+      } else if (typeof feature === "object") {
+        feature.geometry.coordinates = preview.at;
+      } else {
+        throw unreachable(feature);
+      }
+    } else {
+      throw unreachable(preview);
+    }
+  };
+  /**
+   * Draw the nodes of the shown design at the positions it has, the dragged one where the drag holds it, with the selected ones marked and the hubs of every standing lift.
+   * @param {import("./protocol.mjs").State} design - the shown design with every standing lift
    * @param {ReadonlySet<string>} selectedNodes - the selected nodes
    */
-  const drawNodes = (state, selectedNodes) => {
-    drawn.nodes = nodeFeatures(state);
+  const drawNodes = (design, selectedNodes) => {
+    drawn.nodes = nodeFeatures(design);
     for (const feature of drawn.nodes.features) {
       feature.properties.selected = selectedNodes.has(feature.properties.id);
     }
+    holdPreview();
     update("nodes", drawn.nodes);
-    update("station-dots", stationDotFeatures(state, HUB_NODE_RADIUS_PX));
-    drawn.isPreviewed = false;
+    update("station-dots", stationDotFeatures(design, HUB_NODE_RADIUS_PX));
   };
   /**
    * Draw the clickable edges of the loaded terrain.
@@ -827,18 +875,21 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
   };
 
   /**
-   * The padding of the part of the map the menu and the tool card leave free: a hidden card measures zero and pads nothing; a menu across most of the width is the phone layout, with the menu over the top and the card over the bottom.
+   * The padding of the part of the map the menu, the tool card and the ski simulator's arrows leave free: a hidden card or control measures zero and pads nothing. A menu across most of the width is the phone layout, where the menu lies over the top, the card under it or over the bottom and the arrows across the bottom, and the tallest stretch between them is free; beside it, the menu pads the left and the card the right, and the arrows leave the bottom's middle free.
    * @returns {{top: number, bottom: number, left: number, right: number}} the padding, px
    */
   const freePadding = () => {
-    const [menu, card] = [rect("#sidebar"), rect("#panel")];
+    const [menu, card, arrows] = [rect("#sidebar"), rect("#panel"), rect("#ski-controls .ski-pad")];
     const [shown, across] = [Math.sign(card.width), 2 * menu.width > container.clientWidth];
     const padding = { top: 0, bottom: 0, left: 0, right: 0 };
     if (across) {
-      Object.assign(padding, {
-        top: menu.bottom,
-        bottom: shown * (container.clientHeight - card.top),
-      });
+      Object.assign(
+        padding,
+        freeStretch(
+          container.clientHeight,
+          [menu, card, arrows].filter((box) => box.height > 0),
+        ),
+      );
     } else if (!across) {
       Object.assign(padding, {
         left: menu.right,
@@ -956,35 +1007,46 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       await rendered;
     },
     /**
-     * Draw the state's slopes, walks, nodes and proposals; a source whose inputs are unchanged keeps its data.
+     * Draw the state's slopes, walks, nodes and proposals as the builds in the planner's queue show them; a source whose inputs are unchanged keeps its data.
      * @param {import("./protocol.mjs").State} state - the planner state
      * @param {MapSelection} selection - what is highlighted
      */
     render(state, { selectedId, selectedNodes, currentProposal, building }) {
       const isNewState = state !== drawn.state;
+      const isNewDesign = isNewState || building !== drawn.building;
       const isNewNodeSelection = [...selectedNodes].join("\n") !== [...drawn.selectedNodes].join("\n");
+      if (isNewDesign) {
+        drawn.shown = shownDesign(state, building);
+        drawn.stationed = { ...drawn.shown, lifts: standingLifts(state, building) };
+      } else if (!isNewDesign) {
+        // The same state and queue show the same design.
+      } else {
+        throw new Error("unreachable: the shown design changed or not");
+      }
+      const shown = present(drawn.shown, "the shown design");
+      const stationed = present(drawn.stationed, "the shown design with its standing lifts");
       // Each source with whether its inputs changed and how it is drawn; only the changed ones are drawn again.
       const sources = [
         {
-          isStale: isNewState,
+          isStale: isNewDesign,
           draw: () => {
-            updateSlopes(state.slopes);
-            update("hub-links", hubLinkFeatures(state));
+            updateSlopes(shown.slopes);
+            update("hub-links", hubLinkFeatures(shown));
           },
         },
         {
-          isStale: isNewState || isNewNodeSelection || drawn.isPreviewed,
+          isStale: isNewDesign || isNewNodeSelection,
           draw: () => {
-            drawNodes(state, selectedNodes);
+            drawNodes(stationed, selectedNodes);
           },
         },
         {
-          isStale: isNewState || selectedId !== drawn.selectedId,
+          isStale: isNewDesign || selectedId !== drawn.selectedId,
           draw: () => {
             update(
               "selection",
               slopeSegments(
-                state.slopes.filter((slope) => slope.id === selectedId),
+                shown.slopes.filter((slope) => slope.id === selectedId),
                 {},
               ),
             );
@@ -1015,31 +1077,38 @@ export const createMap = async ({ container, terrainTile, drape, landscapeTile }
       drawn.building = building;
     },
     /**
-     * A dragged node follows the mouse until the worker answers the move.
+     * A dragged node follows the mouse until its release, and stays where the drag holds it when a build in the planner's queue redraws the nodes meanwhile; a node the map no longer shows, as such a build took it away, previews nothing.
      * @param {string} id - the node id
      * @param {LonLat} lngLat - the mouse position
+     * @returns {boolean} whether the map shows the node
      */
     previewNode(id, lngLat) {
-      const feature = defined(
-        drawn.nodes.features.find((node) => node.properties.id === id),
-        `the map shows no node ${id}`,
-      );
-      feature.geometry.coordinates = lngLat;
-      drawn.isPreviewed = true;
-      update("nodes", drawn.nodes);
+      const feature = drawn.nodes.features.find((node) => node.properties.id === id);
+      if (feature === undefined) {
+        drawn.preview = null;
+        return false;
+      } else if (typeof feature === "object") {
+        drawn.preview = { id, at: lngLat };
+        feature.geometry.coordinates = lngLat;
+        update("nodes", drawn.nodes);
+        return true;
+      } else {
+        throw unreachable(feature);
+      }
     },
     /**
-     * A drag that ends without a move puts its node back where the drawn state has it.
+     * A drag that ends puts its node back where the shown design has it, which a move's stand-in then takes to where it was dropped.
      */
     endPreview() {
-      if (!drawn.isPreviewed) {
+      if (drawn.preview === null) {
         // No node is previewed, so none is put back.
-      } else if (drawn.state === null) {
+      } else if (drawn.stationed === null) {
         throw new Error("a node was previewed before any state was drawn");
-      } else if (typeof drawn.state === "object") {
-        drawNodes(drawn.state, drawn.selectedNodes);
+      } else if (typeof drawn.stationed === "object") {
+        drawn.preview = null;
+        drawNodes(drawn.stationed, drawn.selectedNodes);
       } else {
-        throw unreachable(drawn.state);
+        throw unreachable(drawn.stationed);
       }
     },
     /**

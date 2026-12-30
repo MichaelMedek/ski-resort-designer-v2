@@ -14,9 +14,9 @@ import {
   liftLine,
   nodeById,
   proposalLines,
-  retypedLifts,
   rgbOf,
   routeRgba,
+  shownDesign,
 } from "./state.mjs";
 import { TREE_LOOK } from "./landscape.mjs";
 import { MATERIAL } from "./skier.mjs";
@@ -39,7 +39,7 @@ import { MATERIAL } from "./skier.mjs";
  * @property {string | null} selectedId - the selected slope or lift
  * @property {number} currentProposal - the index of the current proposal
  * @property {Route | null} route - the planned route, null while none is shown
- * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, each drawn as a current proposal until the planner answers it, a retyped lift instead of the lift
+ * @property {readonly import("./state.mjs").StandIn[]} building - the builds still in the planner's queue, each drawn as a current proposal until the planner answers it, a lift it rebuilds instead of the lift and one it deletes not at all
  */
 /**
  * The overlay's drawing and picking operations, as createOverlay returns them.
@@ -168,11 +168,11 @@ export const createOverlay = (map, getCursor) => {
     if (isNewState || building !== drawn.building) {
       drawn.state = state;
       drawn.building = building;
-      // A lift being rebuilt as another type shows only as its stand-in until the planner has rebuilt it.
-      const retyped = retypedLifts(building);
-      const lifts = state.lifts.filter((lift) => !retyped.has(lift.id));
+      // A lift a build in the planner's queue rebuilds, as another type or at a moved station, shows only as its stand-in until the planner has rebuilt it, and one it deletes no more.
+      const design = shownDesign(state, building);
+      const { lifts } = design;
       drawn.pylons = lifts.flatMap((l) => l.pylons);
-      const nodes = nodeById(state);
+      const nodes = nodeById(design);
       drawn.lines = lifts.map((lift) => ({
         lift,
         path: liftLine(lift, nodes),

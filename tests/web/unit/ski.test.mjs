@@ -46,20 +46,19 @@ import {
 } from "../../../docs/js/ski.mjs";
 import {
   KEY_CONTROL,
-  MIDDLE_ZOOM,
   SPEEDS,
   SPEED_KEY_STEP,
   boardLength,
+  canTakeFlight,
   countdownLine,
   flapped,
   isSunlit,
   poseIn,
-  shareOfZoom,
   signBoards,
   snowNormal,
   steppedSpeed,
-  zoomAtShare,
 } from "../../../docs/js/skier.mjs";
+import { freeStretch } from "../../../docs/js/map.mjs";
 import {
   HALL_M,
   HOOD,
@@ -2065,13 +2064,32 @@ await test("two presses of the fly control close together lift the view into a f
   assert.deepEqual(flapped({ flaps: 0, flapAt: 1000 }, 1100), { flies: false, flapAt: 1000 });
 });
 
-await test("the zoom slider runs continuously from the farthest zoom to the nearest, its middle the middle zoom every entry starts at", () => {
-  assert.ok(Math.abs(zoomAtShare(0.5) - MIDDLE_ZOOM) < 1e-12);
-  assert.ok(zoomAtShare(0) > MIDDLE_ZOOM && MIDDLE_ZOOM > zoomAtShare(1));
-  assert.ok(Math.abs(MIDDLE_ZOOM ** 2 - zoomAtShare(0) * zoomAtShare(1)) < 1e-12);
-  for (const share of [0, 0.25, 0.5, 0.8, 1]) {
-    assert.ok(Math.abs(shareOfZoom(zoomAtShare(share)) - share) < 1e-12);
+await test("the space bar pressed twice and the Fly switch start or end a flight in every phase once the guest has started, and in none before", () => {
+  assert.equal(canTakeFlight({ kind: "idle" }), false);
+  for (const phase of /** @type {const} */ ([{ kind: "skiing", way: null }, { kind: "flying" }, { kind: "falling" }])) {
+    assert.equal(canTakeFlight(phase), true);
   }
+});
+
+await test("an upright phone frames the view in the tallest stretch the menu, a card under it or at the bottom and the arrows leave free", () => {
+  // Regression: the card stacked under the menu padded the bottom from its top, so the view's middle lay behind the card and the guest behind the arrows.
+  assert.deepEqual(
+    freeStretch(800, [
+      { top: 12, bottom: 72 },
+      { top: 80, bottom: 230 },
+      { top: 630, bottom: 788 },
+    ]),
+    { top: 230, bottom: 170 },
+  );
+  assert.deepEqual(
+    freeStretch(800, [
+      { top: 500, bottom: 764 },
+      { top: 12, bottom: 300 },
+    ]),
+    { top: 300, bottom: 300 },
+  );
+  assert.deepEqual(freeStretch(800, [{ top: 12, bottom: 72 }]), { top: 72, bottom: 0 });
+  assert.deepEqual(freeStretch(800, []), { top: 0, bottom: 0 });
 });
 
 await test("a flying guest holds its skis upright beside it as it does in a gondola, and a falling or skiing one stands on its skis", () => {

@@ -217,9 +217,6 @@ const holdKey = async (page, key) => {
 const SPEED_LABELS = SPEEDS.map((speed) => `×${String(speed)}`);
 const THUMB_PX = 16;
 
-// The panel's switch of the on-screen controls, on at every entry on every device.
-const CONTROLS_SWITCH = "On-screen controls";
-
 /**
  * Set the speed slider to a speed by a mouse click on its stop, and wait until its label shows it.
  * @param {Page} page - the app page
@@ -1342,21 +1339,18 @@ test("every entry into the ski simulator runs at real time, whatever speed the l
   await expectHealthy(page, errors);
 });
 
-test("every entry starts with the arrows and sliders shown, the switch hides them and never the lifts to board, and − and + step the speed one stop, the slider hidden or not", async ({
+test("every entry shows the arrows and the speed slider with no switch to hide them, and − and + step the speed one stop", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  const bottom = await startAtLiftBottom(page);
-  // Regression (owner): a laptop started without the on-screen controls; every entry shows them on every device.
-  const toggle = page.getByRole("switch", { name: CONTROLS_SWITCH });
-  await expect(toggle).toBeChecked();
+  await startAtLiftBottom(page);
+  // Regression (owner): a switch hid the on-screen controls; they always show, on every device.
   await expect(page.locator(".ski-pad")).toBeVisible();
-  // The switch hides the arrows and the sliders; the lifts to board always show.
-  await toggle.click();
-  await expect(page.locator(".ski-pad")).toBeHidden();
-  await expect(page.locator(".ski-speed")).toBeHidden();
-  await expect(page.locator("#ski-boards button", { hasText: bottom.name }).first()).toBeVisible();
+  await expect(page.locator(".ski-speed")).toBeVisible();
+  const switches = page.locator("#panel").getByRole("switch");
+  await expect(switches).toHaveCount(1);
+  await expect(switches).toHaveAccessibleName("Fly");
   // − and + step the speed one stop, held at the pause and at the fastest.
   const label = page.locator(".ski-speed-value");
   for (const [key, shown] of /** @type {const} */ ([
@@ -1376,38 +1370,57 @@ test("every entry starts with the arrows and sliders shown, the switch hides the
     await expect(label).toHaveText(stop);
   }
   expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
-  // The next entry shows them again, whatever the switch was left at.
-  await enterMode(page, "🏂 Ski");
-  await waitCameraRest(page);
-  await startAtLiftBottom(page);
-  await expect(page.getByRole("switch", { name: CONTROLS_SWITCH })).toBeChecked();
-  await expect(page.locator(".ski-pad")).toBeVisible();
   await expectHealthy(page, errors);
 });
 
-test("a triangle folds the ski card to its head in the 3D view only, never on the node-pick preview, and the credits fold to an ⓘ in the scene only", async ({
+/**
+ * How wide a card's head is, and how wide its own content: its title's text, its buttons and the gaps between them. The two match where the card is as narrow as its head, and the head is wider where the card stretches beyond it.
+ * @param {Page} page - the app page
+ * @param {string} selector - the card's head
+ * @returns {Promise<{head: number, content: number}>} the widths, px
+ */
+const headWidths = async (page, selector) =>
+  page.evaluate((head) => {
+    const row = document.querySelector(head);
+    if (!(row instanceof HTMLElement) || !(row.firstElementChild instanceof HTMLElement)) {
+      throw new TypeError("the card's head with its title is on the page");
+    } else if (row instanceof HTMLElement && row.firstElementChild instanceof HTMLElement) {
+      const buttons = [...row.children].slice(1);
+      const text = document.createRange();
+      text.selectNodeContents(row.firstElementChild);
+      const gap = Number(getComputedStyle(row).columnGap.replace("px", ""));
+      return {
+        head: row.getBoundingClientRect().width,
+        content:
+          text.getBoundingClientRect().width +
+          buttons.reduce((sum, button) => sum + button.getBoundingClientRect().width + gap, 0),
+      };
+    } else {
+      throw new Error("unreachable: the card's head with its title is on the page or not");
+    }
+  }, selector);
+
+// A folded card is as wide as its head's content within this, px.
+const HEAD_FIT_PX = 1;
+
+test("a triangle folds the ski card to its head in the 3D view only, never on the node-pick preview, as narrow as its head as the folded menu is, and the scene shows no credits while the map shows their full line", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  const [credits, info, fold] = [
-    page.locator("#credits"),
-    page.locator(".attribution-info"),
+  const [credits, fold, status] = [
+    page.locator("#attribution"),
     page.locator(".ski-fold"),
+    page.locator("#panel-body .info").first(),
   ];
   await expect(credits).toBeVisible();
-  await expect(info).toBeHidden();
+  await expect(credits).toContainText("OpenStreetMap contributors");
   await enterMode(page, "🏂 Ski");
   await expect(page.locator("#panel-body")).toContainText("Click a node");
   await expect(fold).toHaveCount(0);
   await enterMode(page, "🏂 Ski");
   await startAtLiftBottom(page);
-  // In the scene the credits are one ⓘ, which opens and closes their full line.
-  await expect(credits).toBeHidden();
-  await info.click();
-  await expect(credits).toBeVisible();
-  await expect(credits).toContainText("OpenStreetMap contributors");
-  await info.click();
+  // Regression (owner): the scene showed an ⓘ of the credits; it shows no map, so it shows none.
   await expect(credits).toBeHidden();
   // The triangle folds the card to its head and unfolds it again.
   const open = present(await page.locator("#panel").boundingBox(), "the open card");
@@ -1415,17 +1428,23 @@ test("a triangle folds the ski card to its head in the 3D view only, never on th
   await fold.click();
   await expect(fold).toHaveText("▾");
   await expect(fold).toHaveAttribute("aria-expanded", "false");
-  await expect(page.locator("#panel-body")).not.toContainText(CONTROLS_SWITCH);
+  await expect(status).toBeHidden();
   const folded = present(await page.locator("#panel").boundingBox(), "the folded card");
   expect(folded.width).toBeLessThan(open.width);
   expect(folded.height).toBeLessThan(open.height);
+  const card = await headWidths(page, "#panel-body .panel-head");
+  expect(Math.abs(card.head - card.content)).toBeLessThan(HEAD_FIT_PX);
   await fold.click();
-  await expect(page.locator("#panel-body")).toContainText(CONTROLS_SWITCH);
+  await expect(status).toBeVisible();
+  // The menu folds by the same triangle to the same fit.
+  await page.locator("#fold").click();
+  const menu = await headWidths(page, "#sidebar .sidebar-head");
+  expect(Math.abs(menu.head - menu.content)).toBeLessThan(HEAD_FIT_PX);
+  await page.locator("#fold").click();
   // Folded on leaving, the next entry starts unfolded, and the map shows the full credits again.
   await fold.click();
   await enterMode(page, "🏂 Ski");
   await expect(credits).toBeVisible();
-  await expect(info).toBeHidden();
   await waitCameraRest(page);
   await startAtLiftBottom(page);
   await expect(fold).toHaveText("▴");
@@ -1911,13 +1930,16 @@ for (const grade of ["blue", "red", "black"]) {
   });
 }
 
-// A phone held upright, its screen in CSS pixels, which shows the page at the scale its viewport sets.
+// A phone held upright and held sideways, its screen in CSS pixels, which shows the page at the scale its viewport sets.
 const PHONE = Object.freeze({ viewport: { width: 412, height: 839 }, isMobile: true, hasTouch: true });
-// A finger holds a control this long, past a long press, ms; two taps of a double tap come this far apart, ms; holding the look joystick this far out turns the view by more than this, degrees.
+const PHONE_SIDEWAYS = Object.freeze({ viewport: { width: 915, height: 340 }, isMobile: true, hasTouch: true });
+// A finger holds a control this long, past a long press, ms, and lets go for this long before the next check, ms; holding an arrow turns the skier by more than this, degrees.
 const LONG_PRESS_MS = 1500;
 const TAP_GAP_MS = 100;
-const STICK_OUT_PX = 40;
-const STICK_TURN_DEG = 20;
+const HELD_TURN_DEG = 20;
+// Two entries start the camera this near the same distance from the guest, m, and a wheel turned this far zooms the view out to its farthest, px.
+const SAME_ZOOM_M = 0.5;
+const WHEEL_OUT_PX = 3000;
 // A flight starts this far above the guest, m, at least, and a second of forward flies it at least this far, m.
 const LIFTED_M = 25;
 const FLOWN_M = 15;
@@ -1951,33 +1973,24 @@ const middleOf = async (page, selector) => {
   return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
 };
 
+// The two fingers of a pinch stand this far either side of its middle in turn, px: spreading apart zooms in, closing zooms out.
+const SPREADING = Object.freeze([40, 60, 90, 120, 160]);
+const CLOSING = Object.freeze(SPREADING.toReversed());
+
 /**
- * Two fingers spreading apart around a point, as a pinch zooming in does.
+ * Two fingers spreading apart or closing around a point, as a pinch does.
  * @param {Cdp} cdp - the page's DevTools session
- * @param {{x: number, y: number}} at - the pinch's middle, px
+ * @param {{at: {x: number, y: number}, spreads: readonly number[]}} fingers - the pinch's middle, px, and how far either finger stands from it in turn, px
  */
-const pinchOut = async (cdp, { x, y }) => {
-  const fingers = (/** @type {number} */ spread) => [
+const pinch = async (cdp, { at: { x, y }, spreads }) => {
+  const pair = (/** @type {number} */ spread) => [
     { x: x - spread, y, id: 1 },
     { x: x + spread, y, id: 2 },
   ];
-  await touch(cdp, { type: "touchStart", touchPoints: fingers(40) });
-  for (const spread of [60, 90, 120, 160]) {
-    await touch(cdp, { type: "touchMove", touchPoints: fingers(spread) });
+  await touch(cdp, { type: "touchStart", touchPoints: pair(itemAt(spreads, 0)) });
+  for (const spread of spreads.slice(1)) {
+    await touch(cdp, { type: "touchMove", touchPoints: pair(spread) });
   }
-  await touch(cdp, { type: "touchEnd", touchPoints: [] });
-};
-
-/**
- * Tap a point twice in quick succession with one finger.
- * @param {Page} page - the app page
- * @param {{cdp: Cdp, at: {x: number, y: number}}} tap - the page's DevTools session and the point, px
- */
-const doubleTap = async (page, { cdp, at }) => {
-  await touch(cdp, { type: "touchStart", touchPoints: [{ ...at, id: 1 }] });
-  await touch(cdp, { type: "touchEnd", touchPoints: [] });
-  await pause(page, TAP_GAP_MS);
-  await touch(cdp, { type: "touchStart", touchPoints: [{ ...at, id: 1 }] });
   await touch(cdp, { type: "touchEnd", touchPoints: [] });
 };
 
@@ -2003,11 +2016,67 @@ const pageShown = async (page) =>
   });
 
 /**
- * The zoom slider's share now, 0 at the farthest and 1 at the nearest zoom.
+ * How far the camera stands from the guest now.
  * @param {Page} page - the app page
- * @returns {Promise<number>} the share
+ * @returns {Promise<number>} m
  */
-const zoomShare = async (page) => Number(await page.locator(".ski-zoom input").inputValue());
+const eyeGap = async (page) => {
+  const { eye, guest } = await page.evaluate(() =>
+    /** @type {typeof globalThis & HarnessGlobals} */
+    (globalThis).harnessApp.skier.riding(),
+  );
+  const [from, to] = [present(eye, "the camera's point"), present(guest, "the guest").at];
+  return Math.hypot(distanceBetween(from, to), from[2] - to[2]);
+};
+
+/**
+ * How the simulator scales the standing guest's figure now, across, along and up, without the mirror of a turn to the left.
+ * @param {Page} page - the app page
+ * @returns {Promise<number[]>} the sizes, 1 at the true size
+ */
+const figureSize = async (page) =>
+  page.evaluate(() => {
+    const { map } =
+      /** @type {typeof globalThis & HarnessGlobals} */
+      (globalThis).harnessApp.view;
+    const { _controls: controls } =
+      /** @type {{_controls: {_props?: {layers: {id: string, props: {getScale: number[]}}[]}}[]}} */
+      (/** @type {unknown} */ (map));
+    const figure = controls
+      .map((control) => control._props)
+      .filter((props) => props !== undefined)
+      .flatMap((props) => props.layers)
+      .find((layer) => layer.id === "ski-skier");
+    if (figure === undefined) {
+      throw new Error("the simulator draws the guest's figure");
+    } else if (typeof figure === "object") {
+      return figure.props.getScale.map((size) => Math.abs(size));
+    } else {
+      throw new Error("unreachable: the simulator draws the guest's figure or not");
+    }
+  });
+
+/**
+ * Where the guest stands on the screen now, and the middle of the part of the view the camera frames it in.
+ * @param {Page} page - the app page
+ * @returns {Promise<{guest: {x: number, y: number}, middle: {x: number, y: number}}>} the points, px
+ */
+const guestInView = async (page) =>
+  page.evaluate(() => {
+    const { harnessApp } = /** @type {typeof globalThis & HarnessGlobals} */ (globalThis);
+    const { map } = harnessApp.view;
+    const [lng, lat] = harnessApp.skier.skier().at;
+    const feet = map.project({ lng, lat });
+    const padding = /** @type {{top: number, bottom: number, left: number, right: number}} */ (map.getPadding());
+    const box = map.getContainer().getBoundingClientRect();
+    return {
+      guest: { x: feet.x, y: feet.y },
+      middle: {
+        x: (padding.left + box.width - padding.right) / 2,
+        y: (padding.top + box.height - padding.bottom) / 2,
+      },
+    };
+  });
 
 /**
  * What the guest does now.
@@ -2117,10 +2186,75 @@ const startOnPhone = async (page) => {
  */
 const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height;
 
+/**
+ * Expect the guest's feet and the middle of the part of the view the camera frames it in to lie on the screen clear of every panel and every on-screen control.
+ * @param {Page} page - the app page
+ */
+const expectGuestClear = async (page) => {
+  const { guest, middle } = await guestInView(page);
+  const screen = present(page.viewportSize(), "the screen");
+  for (const point of [guest, middle]) {
+    expect(point.x).toBeGreaterThan(0);
+    expect(point.x).toBeLessThan(screen.width);
+    expect(point.y).toBeGreaterThan(0);
+    expect(point.y).toBeLessThan(screen.height);
+    for (const cover of ["#panel", "#sidebar", ".ski-pad", ".ski-speed"]) {
+      const box = present(await page.locator(cover).boundingBox(), cover);
+      expect(overlaps(box, { ...point, width: 1, height: 1 }), `${cover} covers the guest or its view's middle`).toBe(
+        false,
+      );
+    }
+  }
+};
+
+/**
+ * Record whether every menu the page is asked to open is refused, from now on.
+ * @param {Page} page - the app page
+ */
+const recordMenus = async (page) => {
+  await page.evaluate(() => {
+    /** @type {boolean[]} */
+    const menus = [];
+    Object.assign(globalThis, { harnessMenus: menus });
+    addEventListener("contextmenu", (event) => {
+      menus.push(event.defaultPrevented);
+    });
+  });
+};
+
+/**
+ * Hold a finger on a control past a long press, the touch screen's own gesture that selects the text under the finger and opens the browser's menu where a page lets it.
+ * @param {Page} page - the app page
+ * @param {{cdp: Cdp, selector: string}} hold - the page's DevTools session and the control
+ */
+const longPress = async (page, { cdp, selector }) => {
+  await cdp.send("Input.synthesizeTapGesture", {
+    ...(await middleOf(page, selector)),
+    duration: LONG_PRESS_MS,
+    tapCount: 1,
+    gestureSourceType: "touch",
+  });
+  await pause(page, TAP_GAP_MS);
+};
+
+/**
+ * Expect a long press to have selected no text and every menu it asked for to have been refused.
+ * @param {Page} page - the app page
+ */
+const expectNothingSelected = async (page) => {
+  const held = await page.evaluate(() => ({
+    selected: String(getSelection()),
+    menus: /** @type {typeof globalThis & {harnessMenus: boolean[]}} */ (globalThis).harnessMenus,
+  }));
+  expect(held.selected).toBe("");
+  expect(held.menus.length).toBeGreaterThan(0);
+  expect(held.menus.every(Boolean)).toBe(true);
+};
+
 test.describe("on a phone held upright", () => {
   test.use(PHONE);
 
-  test("every control fits the screen clear of the panels, the zoom slider starts at the middle, and a finger holding an arrow turns the skier without selecting text or opening a menu", async ({
+  test("every control fits the screen clear of the panels, the ski card stands under the menu clear of the guest and its view's middle, open or folded as narrow as its head, and a finger holding an arrow turns the skier without selecting text or opening a menu", async ({
     page,
   }) => {
     const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -2129,110 +2263,142 @@ test.describe("on a phone held upright", () => {
     await expect(page.locator(".ski-pad")).toBeVisible();
     // Regression: the credits and the controls reached past an upright phone's screen, which shrank the page to show them.
     expect(await pageShown(page)).toEqual({ scale: 1, wider: 0, taller: 0 });
-    // Regression: the card sat over the controls; it stands above them, and the open menu and the card share the room left.
+    // Regression: the card sat over the controls; no panel covers them, and the open menu and the card share the room left.
     for (const panel of ["#panel", "#sidebar"]) {
       const panelBox = present(await page.locator(panel).boundingBox(), panel);
-      for (const control of [".ski-pad", ".ski-sliders", ".ski-look", "#ski-boards"]) {
+      for (const control of [".ski-pad", ".ski-speed", "#ski-boards"]) {
         const box = present(await page.locator(control).boundingBox(), control);
         expect(overlaps(panelBox, box), `${panel} covers ${control}`).toBe(false);
       }
     }
-    expect(
-      overlaps(
-        present(await page.locator("#panel").boundingBox(), "the card"),
+    // Regression (owner): the card, even folded, hid the guest below the view's middle; it stands at the top under the menu, open or folded, with the menu open or folded.
+    const card = page.locator("#panel");
+    const open = present(await card.boundingBox(), "the open card");
+    for (const triangle of [".ski-fold", "#fold", ".ski-fold", "#fold"]) {
+      const [menuBox, cardBox] = [
         present(await page.locator("#sidebar").boundingBox(), "the menu"),
-      ),
-    ).toBe(false);
-    expect(await zoomShare(page)).toBeCloseTo(0.5, 6);
+        present(await card.boundingBox(), "the card"),
+      ];
+      expect(cardBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height);
+      await expectGuestClear(page);
+      await page.locator(triangle).tap();
+    }
+    // Regression (owner): folded, the card filled the width of an upright phone; it is as narrow as its head, as the folded menu is.
+    await page.locator(".ski-fold").tap();
+    const widths = await headWidths(page, "#panel-body .panel-head");
+    expect(Math.abs(widths.head - widths.content)).toBeLessThan(HEAD_FIT_PX);
+    expect(present(await card.boundingBox(), "the folded card").width).toBeLessThan(open.width);
+    await expectGuestClear(page);
     // Regression: holding an arrow selected its glyph and opened the browser's copy and search menu.
-    await page.evaluate(() => {
-      /** @type {boolean[]} */
-      const menus = [];
-      Object.assign(globalThis, { harnessMenus: menus });
-      addEventListener("contextmenu", (event) => {
-        menus.push(event.defaultPrevented);
-      });
-    });
+    await recordMenus(page);
     const before = await skierNow(page);
     const cdp = await page.context().newCDPSession(page);
-    // The touch screen's own long press, which selects the text under the finger and opens the browser's menu where a page lets it.
-    await cdp.send("Input.synthesizeTapGesture", {
-      ...(await middleOf(page, ".ski-left")),
-      duration: LONG_PRESS_MS,
-      tapCount: 1,
-      gestureSourceType: "touch",
-    });
-    await pause(page, TAP_GAP_MS);
-    expect((await skierNow(page)).heading).toBeLessThan(before.heading - STICK_TURN_DEG);
-    const held = await page.evaluate(() => ({
-      selected: String(getSelection()),
-      menus: /** @type {typeof globalThis & {harnessMenus: boolean[]}} */ (globalThis).harnessMenus,
-    }));
-    expect(held.selected).toBe("");
-    expect(held.menus.length).toBeGreaterThan(0);
-    expect(held.menus.every(Boolean)).toBe(true);
+    await longPress(page, { cdp, selector: ".ski-left" });
+    expect((await skierNow(page)).heading).toBeLessThan(before.heading - HELD_TURN_DEG);
+    await expectNothingSelected(page);
     await expectHealthy(page, errors);
   });
 
-  test("two fingers spreading apart zoom the view in towards the skier and move the zoom slider, never the page, and every entry starts at the middle zoom", async ({
+  test("two fingers spreading apart zoom the view in towards the skier, never the page, and every entry starts at the middle zoom", async ({
     page,
   }) => {
     const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
     await searchAndLoad(page, GRUENTEN);
     await startOnPhone(page);
-    const before = itemAt(await cameraView(page), 2);
+    const entered = await eyeGap(page);
     const cdp = await page.context().newCDPSession(page);
-    // The fingers land on the open view between the folded menu above and the card over the controls below.
-    await page.locator("#fold").tap();
-    await expect(page.locator("#search")).toBeHidden();
-    const [menu, card] = [
-      present(await page.locator("#sidebar").boundingBox(), "the menu"),
+    // The fingers land on the open view between the card under the menu and the arrows below.
+    const [card, arrows] = [
       present(await page.locator("#panel").boundingBox(), "the card"),
+      present(await page.locator(".ski-pad").boundingBox(), "the arrows"),
     ];
-    await pinchOut(cdp, { x: card.x + card.width / 2, y: (menu.y + menu.height + card.y) / 2 });
+    const screen = present(page.viewportSize(), "the screen");
+    await pinch(cdp, { at: { x: screen.width / 2, y: (card.y + card.height + arrows.y) / 2 }, spreads: SPREADING });
     await pause(page, HOLD_MS);
-    expect(itemAt(await cameraView(page), 2)).toBeGreaterThan(before);
-    expect(await zoomShare(page)).toBeGreaterThan(0.5);
+    expect(await eyeGap(page)).toBeLessThan(entered);
     // Regression: a pinch zoomed the whole page instead of the view, on the map and on a panel alike.
-    await pinchOut(cdp, await middleOf(page, "#panel"));
+    await pinch(cdp, { at: await middleOf(page, "#panel"), spreads: SPREADING });
     await pause(page, HOLD_MS);
     expect(await pageShown(page)).toEqual({ scale: 1, wider: 0, taller: 0 });
-    await page.locator("#fold").tap();
     await enterMode(page, "🏂 Ski");
     await startOnPhone(page);
-    expect(await zoomShare(page)).toBeCloseTo(0.5, 6);
+    expect(Math.abs((await eyeGap(page)) - entered)).toBeLessThan(SAME_ZOOM_M);
     await expectHealthy(page, errors);
   });
 
-  test("the look joystick turns the view round the skier without turning it, a double tap on it lifts the guest into a flight, and another lets it fall back to the snow", async ({
+  test("the Fly switch at the bottom of the ski card lifts the guest into a flight and lets it fall back to the snow, shows whether it flies, is flipped by a double press of the space bar even while it has the focus, and folds away with the card", async ({
     page,
   }) => {
     const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
     await searchAndLoad(page, GRUENTEN);
     await startOnPhone(page);
-    await page.keyboard.down("KeyS");
-    await pause(page, HOLD_MS);
-    const before = await skierNow(page);
-    const view = await cameraView(page);
-    const cdp = await page.context().newCDPSession(page);
-    const stick = await middleOf(page, ".ski-look");
-    await touch(cdp, { type: "touchStart", touchPoints: [{ ...stick, id: 1 }] });
-    await touch(cdp, { type: "touchMove", touchPoints: [{ x: stick.x + STICK_OUT_PX, y: stick.y, id: 1 }] });
-    await pause(page, HOLD_MS);
-    await touch(cdp, { type: "touchEnd", touchPoints: [] });
-    await page.keyboard.up("KeyS");
-    expect(Math.abs(turn(itemAt(view, 3), itemAt(await cameraView(page), 3)))).toBeGreaterThan(STICK_TURN_DEG);
-    expect((await skierNow(page)).heading).toBe(before.heading);
-    await doubleTap(page, { cdp, at: stick });
+    // Regression (owner): a fly button over the view flew the guest; the Fly switch in the card does, by the double press's own toggle.
+    const fly = page.getByRole("switch", { name: "Fly" });
+    await expect(fly).not.toBeChecked();
+    await fly.tap();
     await expect.poll(async () => phaseNow(page)).toBe("flying");
+    await expect(fly).toBeChecked();
     await expect(page.locator("#panel-body")).toContainText("Flying");
-    await doubleTap(page, { cdp, at: stick });
+    // The switch keeps the focus, and a double press of the space bar still ends the flight, once, and turns it off.
+    await page.keyboard.press("Space");
+    await page.keyboard.press("Space");
     await expect.poll(async () => phaseNow(page)).toBe("skiing");
+    await pause(page, HOLD_MS);
+    expect(await phaseNow(page)).toBe("skiing");
+    await expect(fly).not.toBeChecked();
+    await fly.tap();
+    await expect.poll(async () => phaseNow(page)).toBe("flying");
+    await fly.tap();
+    await expect.poll(async () => phaseNow(page)).toBe("skiing");
+    await expect(fly).not.toBeChecked();
+    // Folded, the card shows no switch over the view.
+    await page.locator(".ski-fold").tap();
+    await expect(fly).toBeHidden();
     await expectHealthy(page, errors);
   });
 });
 
-test("a double press of the space bar lifts the guest into a flight, holding its skis as in a gondola in its usual view, the keys fly it over the snow, and another drops it to the snow at the speed of a fall", async ({
+test.describe("on a phone held sideways", () => {
+  test.use(PHONE_SIDEWAYS);
+
+  test("zooming out moves the camera away from the guest, which keeps its true size at every zoom, as upright, clear of every panel and control", async ({
+    page,
+  }) => {
+    const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+    await searchAndLoad(page, GRUENTEN);
+    await startOnPhone(page);
+    expect(await figureSize(page)).toEqual([1, 1, 1]);
+    await expectGuestClear(page);
+    // Regression (owner): held sideways, zooming out made the guest bigger, as it was drawn at least a fixed number of pixels tall on a screen less tall.
+    const entered = await eyeGap(page);
+    const cdp = await page.context().newCDPSession(page);
+    // The fingers land on the open view below the menu and the card and above the speed slider.
+    const [menu, card, speed] = [
+      present(await page.locator("#sidebar").boundingBox(), "the menu"),
+      present(await page.locator("#panel").boundingBox(), "the card"),
+      present(await page.locator(".ski-speed").boundingBox(), "the speed slider"),
+    ];
+    const screen = present(page.viewportSize(), "the screen");
+    const free = {
+      x: screen.width / 2,
+      y: (Math.max(menu.y + menu.height, card.y + card.height) + speed.y) / 2,
+    };
+    await pinch(cdp, { at: free, spreads: CLOSING });
+    await pause(page, HOLD_MS);
+    const closed = await eyeGap(page);
+    expect(closed).toBeGreaterThan(entered);
+    expect(await figureSize(page)).toEqual([1, 1, 1]);
+    await page.mouse.move(free.x, free.y);
+    await page.mouse.wheel(0, WHEEL_OUT_PX);
+    await pause(page, HOLD_MS);
+    expect(await eyeGap(page)).toBeGreaterThan(closed);
+    expect(await figureSize(page)).toEqual([1, 1, 1]);
+    await expectGuestClear(page);
+    await expectHealthy(page, errors);
+  });
+});
+
+test("a double press of the space bar lifts the guest into a flight, holding its skis as in a gondola in its usual view, and turns the Fly switch on, the keys fly it over the snow, and another drops it to the snow at the speed of a fall and turns the switch off", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -2258,6 +2424,9 @@ test("a double press of the space bar lifts the guest into a flight, holding its
   expect(Math.max(...gaps)).toBeLessThan(EYE_NEAR_M);
   expect(await cameraClearance(page)).toBeGreaterThan(CAMERA_RISEN_M);
   await expect(page.locator("#panel-body")).toContainText("Flying");
+  const fly = page.getByRole("switch", { name: "Fly" });
+  await expect(fly).toBeChecked();
+  await expect(fly).toBeEnabled();
   // Regression: a flight hid the guest; it stays in its third-person view, its skis held upright beside it.
   expect(await drawnOf(page, "ski-skier")).toBe(1);
   expect(await drawnOf(page, "ski-skis")).toBe(0);
@@ -2272,6 +2441,9 @@ test("a double press of the space bar lifts the guest into a flight, holding its
   await page.keyboard.press("Space");
   await page.keyboard.press("Space");
   await expect.poll(async () => phaseNow(page)).toBe("falling");
+  // Falling, a flight can start again, so the switch stays offered.
+  await expect(fly).not.toBeChecked();
+  await expect(fly).toBeEnabled();
   expect(await drawnOf(page, "ski-skier")).toBe(1);
   await expect.poll(async () => phaseNow(page)).toBe("skiing");
   await expect.poll(async () => drawnOf(page, "ski-skis")).toBe(1);

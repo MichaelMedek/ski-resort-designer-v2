@@ -15,7 +15,6 @@ const MIN_LASSO = 3;
  * @returns {ModeHandlers} its handlers
  */
 const lassoMode = (method) => ({
-  picks: false,
   click: sketchClick,
   dblclick: (app, event) => {
     // One action either way: a lasso still too small to close keeps the new vertex on screen and counts as done.

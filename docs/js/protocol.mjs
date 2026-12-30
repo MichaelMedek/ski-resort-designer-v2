@@ -59,13 +59,13 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string} name - display name
  * @property {string | null} source_id - alpinfans id of a real slope
  * @property {import("./planner.mjs").RunClass} class - difficulty
- * @property {boolean} class_set - whether the difficulty is published or set
  * @property {LonLatZ[]} coords - the line
  * @property {number[]} along - distance of each vertex
  * @property {number[]} heights - the height of each vertex as skied: the terrain's, a tunnel's floor inside one
  * @property {number[]} grade - grade of each segment
  * @property {number[]} width - width at each vertex
  * @property {LonLatZ[]} sketch - the sketch polyline
+ * @property {[string, number][]} chain - each chain node, top first, with the index of the vertex of its line it stands at
  * @property {SlopeStats} stats - statistics
  * @property {Reach | null} reach - how it stands to the core areas, null while no core exists
  * @property {number | null} push - metres of head a skier pushes on a slope that is not real, null where it glides
@@ -187,21 +187,13 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number | null} z_min - lowest node, null without objects
  * @property {number | null} z_max - highest node, null without objects
  * @property {Readonly<Record<string, number>>} km_by_class - slope km per run class
- * @property {number} total_drop - summed drop
  * @property {number} total_slope_length - summed slope length
  * @property {Readonly<Record<string, number>>} lifts_by_type - number of lifts per type
  * @property {number} total_lift_length - summed lift length
- * @property {number} total_rise - summed rise
  */
 /**
  * How an object stands to the core areas: inside one, a dead end a skier reaches from one but cannot leave back into one, or disconnected, which no way from a core reaches.
  * @typedef {"core" | "dead_end" | "disconnected"} Reach
- */
-/**
- * How many of some objects are disconnected, and how many are dead ends.
- * @typedef {object} Flags
- * @property {number} n_disconnected - objects no way from a core reaches
- * @property {number} n_dead_end - objects reached from a core with no way back into one
  */
 /**
  * A loose object of a core area: disconnected or a dead end, and no nearer to another core.
@@ -221,12 +213,12 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {string} id - its id, kept while its lowest lift stays in it
  * @property {string} name - its unique name
  * @property {Figures} figures - the figures of its own objects
- * @property {Figures & Flags & {disconnected: LooseList, dead_ends: LooseList}} loose - the figures of its loose objects, and its disconnected objects and dead ends
+ * @property {Figures & {disconnected: LooseList, dead_ends: LooseList}} loose - the figures of its loose objects, and its disconnected objects and dead ends
  */
 /**
  * The resort summary: the whole design, and every core area, the largest by lift length first.
  * @typedef {object} Summary
- * @property {Figures & Flags} whole - the figures of the whole design
+ * @property {Figures} whole - the figures of the whole design
  * @property {CoreSummary[]} cores - the core areas, none while the design holds no lift circuit
  */
 /**

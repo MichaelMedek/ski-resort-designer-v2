@@ -32,9 +32,9 @@ interface PlannerSlope {
   id: string;
   name: string;
   class: string;
-  class_set: boolean;
   coords: PlannerCoord[];
   width: number[];
+  chain: [string, number][];
   stats: { length: number; tunnel: number | null };
   earthwork: { height: number; length: number } | null;
 }
@@ -165,6 +165,8 @@ interface HarnessApp {
   mode: string | null;
   state: PlannerState;
   routes: PlannerRoutes | null;
+  routeCap: string;
+  routeCriterion: number;
   view: { map: import("maplibre-gl").Map; hit: (point: ScreenPoint, layers: string[]) => unknown[] };
   skier: {
     phase: () => { kind: "idle" | "skiing" | "riding" | "flying" | "falling" };
