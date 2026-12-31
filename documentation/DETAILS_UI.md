@@ -322,7 +322,7 @@ While the tool is open, ↩️ Undo brings back the proposals open before the st
 | **Shortest slope** | Gold | the least distance, never riding a lift down where it could ski, then the gentlest descent |
 
 "Max red" uses only blue and red slopes; a route skis every slope downhill only and rides a lift down only where it rides down.
-A metre walked weighs more than a metre skied, uphill more than downhill.
+A metre walked weighs more than a metre skied, uphill and downhill alike.
 The panel lists the route leg by leg: lifts by type and name, a ride down as **(down)**, and slopes by name and colour; walks are never listed. When no route exists, the panel says why.
 
 ## 🏂 Skiing
@@ -350,6 +350,7 @@ Leaving the mode, by **✖️ Close**, its button again, another tool or any oth
 | Look around the guest | Drag the map with the mouse | Drag the map with a finger |
 | Zoom the view in and out | The wheel or a trackpad scroll | Pinch with two fingers |
 | Fly over the map, and land again | The **space bar** twice, or the **Fly** switch | The **Fly** switch |
+| Climb straight up while flying | Hold the **space bar** | — |
 | Board a lift or pass through a tunnel | Its number key **1** to **9** | Its button |
 | Simulation speed one stop down or up | **−** and **+** (or **=**, + unshifted), or the speed slider | The speed slider |
 
@@ -374,12 +375,13 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 ### Skiing and flying
 
-- The guest keeps its heading and never turns on its own; left and right turn it on the spot when standing and in a wider carve the faster it runs.
+- The guest keeps its heading and never turns on its own; left and right turn it on the spot when standing and in a wider carve the faster it runs, a press as far at every simulation speed as at real time.
 - It speeds up downhill and slows uphill, where it stops rather than climbs.
-- One forward press is a skating push that brings a slower guest straight to a surface lift's line speed and leaves a faster one as it is, enough for level ground and out of a hollow; held, forward tucks for speed downhill, faster on red or black than on blue.
+- While it skis, the panel writes its run in the run's colour and, on the stretch above a junction with a signpost, shows that sign as a little sign: how far it stands, and on each side its run and up to three of the boards under it; past the junction or off the pistes it shows none.
+- One forward press is a skating push that brings a slower guest straight to a brisk skating speed and leaves a faster one as it is, enough for level ground and out of a hollow; held, forward tucks for speed downhill, faster on red or black than on blue.
 - Backward brakes to a stop in a wedge, even on the steepest slope.
 - Looking around and zooming never turn the guest and work while riding too; the camera follows behind and keeps the angle and distance you set.
-- **Flying:** the guest rises a little above where it was, from the snow or from a lift, its skis held upright beside it. Left and right turn it, forward and backward fly it along its heading, climbing as you look up and diving as you look down, never below the ground. A single press never flies; when the flight ends the guest falls to the snow as fast as a real fall and skis on from where it lands.
+- **Flying:** the guest rises a little above where it was, from the snow or from a lift, its skis held beside it, and leans forward, head down, the way it flies. Left and right turn it, forward and backward fly it along its heading, climbing as you look up and diving as you look down, never below the ground, and holding the space bar climbs it straight up, on a keyboard only. A single press never flies; when the flight ends the guest falls to the snow as fast as a real fall and skis on from where it lands.
 
 ### Riding lifts
 
@@ -403,8 +405,8 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 *Flying over the Seebenalp: the forest of the real landscape, the Seeben chairlift with its chairs and the lifts on the slopes beyond.*
 
-- The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles, and every lift with its stations, towers, rope and moving carriers, its stations carrying its name.
-- A signpost stands beside the pistes at every fork whose choice matters, where a wrong turn would miss a lift or the two runs differ in difficulty: each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to.
+- The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles, every fourth carrying its run's name, and every lift with its stations, towers, rope and moving carriers, its stations carrying its name.
+- A signpost stands at every fork, right where its two runs split at their edges and read looking halfway between them, and none where another piste or a station fills the split: each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to, a lift both runs lead to only under the run with the shorter way.
 - Only the scene draws the forests and lakes OpenStreetMap maps: trees on the mapped forest, flat lakes on the mapped water, sparse rocks and small bushes on open ground, and snow cannons beside the pistes. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
 - The ground is graded as built: each piste lies level across with cut and fill banks, stations and tunnel portals stand on level platforms, and every surface lift has a groomed track up its line.
 - Names the planner gives new lifts and slopes appear as soon as they arrive.

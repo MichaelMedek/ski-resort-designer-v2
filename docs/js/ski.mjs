@@ -88,11 +88,11 @@ const LIP_ROWS = Object.freeze([
   { out: LIP.crestM, rise: 1, u: 0 },
   { out: LIP.crestM + LIP.featherM, rise: 1, u: 1 },
 ]);
-// CHOICE rendering: jalons stand every this many metres along each side of a slope, this tall, and every this many of them carries a plate at this height, its face this far uphill of its pole's axis so the pole stands behind it, m.
+// CHOICE rendering: jalons stand every this many metres along each side of a slope, this tall, and every this many of them carries a plate at this height, by the owner's design three plain jalons between two plates so a run's edges show well, its face this far uphill of its pole's axis so the pole stands behind it, m.
 const POLES = Object.freeze({
-  stepM: 50,
+  stepM: 25,
   m: 2,
-  plateEvery: 2,
+  plateEvery: 4,
   plateM: 1.4,
   faceM: 0.12,
 });
@@ -1965,8 +1965,8 @@ export const runAt = (ways, at) => {
 // CHOICE controls, after how skiers and ski games turn: standing or slow, a skier steps round at this rate, degrees per second; faster, it carves, its turn rate the grip of its edges, this lateral acceleration, over its speed, m/s², so a fast skier turns wide; a skidded stop brakes it at this deceleration, more than gravity pulls on the steepest piste, m/s²; the snow's grade is read this far ahead and behind, m, and a step of the simulation lasts at most this long, s.
 const SKIING = Object.freeze({
   stepDegS: 90,
-  gripMS2: 8,
-  brakeMS2: 8,
+  gripMS2: 16,
+  brakeMS2: 16,
   gradeM: 1,
   stepS: 0.05,
 });
@@ -2045,14 +2045,14 @@ const glideOnce = ({ at, velocity }, { asked, dt, glide, snow, turned, rise }) =
 };
 
 /**
- * One short step of a skiing guest over the snow: the controls turn its heading at the rate its speed allows, and it glides along that heading; it never turns on its own, never moves across its heading and stops rather than climbs. Where the snow ahead or behind is not drawn, so its grade is unknown, the guest stops where it is.
+ * One short step of a skiing guest over the snow: the controls turn its heading at the rate its speed allows over the step's real seconds, and it glides along that heading over its simulated ones; it never turns on its own, never moves across its heading and stops rather than climbs. Where the snow ahead or behind is not drawn, so its grade is unknown, the guest stops where it is.
  * @param {Skiing} skiing - the guest now
- * @param {{asked: Asked, dt: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} step - the controls, the simulated seconds, the planner's glide constants and the snow's height as drawn, -Infinity where none is
+ * @param {{asked: Asked, dt: number, steerS: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} step - the controls, the simulated seconds, the real seconds they steer over, the planner's glide constants and the snow's height as drawn, -Infinity where none is
  * @returns {Skiing} the guest after the step
  */
-const skiOnce = ({ at, heading, velocity }, { asked, dt, glide, snow }) => {
+const skiOnce = ({ at, heading, velocity }, { asked, dt, steerS, glide, snow }) => {
   const rate = Math.min(SKIING.stepDegS, SKIING.gripMS2 / Math.max(velocity, Number.EPSILON) / RAD_PER_DEG);
-  const turned = heading + asked.steer * rate * dt;
+  const turned = heading + asked.steer * rate * steerS;
   const toward = (/** @type {number} */ metres) =>
     snow(sideways({ at, heading: turned - QUARTER_TURN_DEG }, metres, 0));
   const [ahead, behind] = [toward(SKIING.gradeM), toward(-SKIING.gradeM)];
@@ -2078,21 +2078,23 @@ const skiOnce = ({ at, heading, velocity }, { asked, dt, glide, snow }) => {
 };
 
 /**
- * A skiing guest after some simulated time, in steps short enough that a fast skier follows the snow; a new press of forward first gives one skating push that brings a guest slower than the planner's push speed, a surface lift's line speed, straight to it and does nothing to a faster one, so one press pushes it along level ground and out of a hollow but never speeds it up as gravity does. Where no simulated time passes, paused or while the camera flies to the guest, it stays as it is and a press pushes nothing.
+ * A skiing guest after some simulated time, in steps short enough that a fast skier follows the snow; a new press of forward first gives one skating push that brings a guest slower than the planner's push speed straight to it and does nothing to a faster one, so one press pushes it along level ground and out of a hollow but never speeds it up as gravity does. The controls steer over the real seconds, shared out over the steps as the simulated ones are, so a press turns the guest as far at every simulation speed as at real time, as a flight's do. Where no simulated time passes, paused or while the camera flies to the guest, it stays as it is and a press pushes and turns nothing.
  * @param {Skiing} skiing - the guest now
- * @param {{asked: Asked, dt: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} step - the controls, the simulated seconds, the planner's glide constants and the snow's height as drawn, -Infinity where none is
+ * @param {{asked: Asked, dt: number, steerS: number, glide: import("./protocol.mjs").SkiGlide, snow: (at: LonLatZ) => number}} step - the controls, the simulated seconds, the real seconds they steer over, the planner's glide constants and the snow's height as drawn, -Infinity where none is
  * @returns {Skiing} the guest after the time
  */
-export const skiOn = (skiing, { asked, dt, glide, snow }) => {
+export const skiOn = (skiing, { asked, dt, steerS, glide, snow }) => {
   const passes = dt > 0;
   if (passes) {
     // Any number of new presses is one push, none is no push.
     const kicked = Math.min(asked.kicks, 1) * glide.push;
+    // Regression: the controls steered over the simulated seconds, so at ten times real time one press turned the guest ten times as far and overshot.
+    const steerShare = steerS / dt;
     return inSteps(
       { ...skiing, velocity: Math.max(skiing.velocity, kicked) },
       {
         dt,
-        once: (now, step) => skiOnce(now, { asked, dt: step, glide, snow }),
+        once: (now, step) => skiOnce(now, { asked, dt: step, steerS: step * steerShare, glide, snow }),
       },
     );
   } else if (!passes) {
@@ -2158,7 +2160,7 @@ export const fallOn = (falling, { dt, glide, snow }) =>
 // The km/h of one m/s.
 export const KMH_PER_M_S = 3.6;
 // Owner design: a flight moves at this speed while forward or backward is held, km/h, and turns at the standing skier's rate.
-const FLY_KMH = 120;
+const FLY_KMH = 200;
 export const FLY_M_S = FLY_KMH / KMH_PER_M_S;
 
 /**
@@ -2188,19 +2190,19 @@ export const twoWay = ({ less, more }) => {
 };
 
 /**
- * One short step of a flight: its lift-off carries it on straight up, slowed by gravity and the upright air's drag as a fall is sped up by them, to rest, and the controls turn its heading at the standing skier's rate and fly it forward or back along it at the flight speed, climbing at the climb; it never sinks below the snow drawn under it and stops where no snow is drawn there.
+ * One short step of a flight: its lift-off carries it on straight up, slowed by gravity and the upright air's drag as a fall is sped up by them, to rest, and the controls turn its heading at the standing skier's rate and fly it forward or back along it at the flight speed, climbing at the climb, and straight up at the flight speed while it rises; it never sinks below the snow drawn under it and stops where no snow is drawn there.
  * @param {Skiing} flying - where the flight is, its heading and the speed straight up its lift-off still carries it at, none once at rest
- * @param {{asked: Asked, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} step - the controls, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
+ * @param {{asked: Asked, rises: boolean, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} step - the controls, whether the space bar is held, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
  * @returns {Skiing} the flight after the step
  */
-const flyOnce = ({ at, heading, velocity }, { asked, glide, dt, climb, snow }) => {
+const flyOnce = ({ at, heading, velocity }, { asked, rises, glide, dt, climb, snow }) => {
   const turned = heading + asked.steer * SKIING.stepDegS * dt;
   const ahead = twoWay({ less: asked.brake, more: asked.forward }) * FLY_M_S * dt;
   const lift = vertically(velocity, { glide, dt, up: 1 });
   const next = sideways(
     { at, heading: turned - QUARTER_TURN_DEG },
     ahead * Math.cos(climb * RAD_PER_DEG),
-    ahead * Math.sin(climb * RAD_PER_DEG) + lift.along,
+    ahead * Math.sin(climb * RAD_PER_DEG) + lift.along + Number(rises) * FLY_M_S * dt,
   );
   const ground = snow(next);
   const isOverSnow = ground > -Infinity;
@@ -2218,15 +2220,15 @@ const flyOnce = ({ at, heading, velocity }, { asked, glide, dt, climb, snow }) =
 };
 
 /**
- * A flight after some seconds, its lift-off carrying it up to rest and the controls turning it and flying it forward or back at the climb, only above the snow as drawn.
+ * A flight after some seconds, its lift-off carrying it up to rest and the controls turning it and flying it forward or back at the climb, and straight up while the space bar is held, a keyboard's control alone, only above the snow as drawn.
  * @param {Skiing} flying - where the flight is, its heading and the speed straight up its lift-off still carries it at, none once at rest
- * @param {{asked: Asked, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} time - the controls, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
+ * @param {{asked: Asked, rises: boolean, glide: import("./protocol.mjs").SkiGlide, dt: number, climb: number, snow: (at: LonLatZ) => number}} time - the controls, whether the space bar is held, the planner's glide constants, the seconds, the climb, degrees, negative diving, and the snow's height as drawn, -Infinity where none is
  * @returns {Skiing} the flight after the time
  */
-export const flyOn = (flying, { asked, glide, dt, climb, snow }) =>
+export const flyOn = (flying, { asked, rises, glide, dt, climb, snow }) =>
   inSteps(flying, {
     dt,
-    once: (now, step) => flyOnce(now, { asked, glide, dt: step, climb, snow }),
+    once: (now, step) => flyOnce(now, { asked, rises, glide, dt: step, climb, snow }),
   });
 
 /**

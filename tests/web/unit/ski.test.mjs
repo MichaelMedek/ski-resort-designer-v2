@@ -16,6 +16,7 @@ import {
   cumulative,
   drawnLine,
   FLY_M_S,
+  KMH_PER_M_S,
   fallOn,
   flyOn,
   guestPose,
@@ -53,6 +54,8 @@ import {
   canTakeFlight,
   countdownLine,
   flapped,
+  guestTilt,
+  signAhead,
   isSunlit,
   poseIn,
   pylonHeadOf,
@@ -69,6 +72,7 @@ import {
   LATTICE_DROP_M,
   PAD_M,
   LIFT_LOOK,
+  SIGN_ROWS,
   SIGNPOST_M,
   SKIER_CARRY_MESH,
   TOW_BARS,
@@ -249,6 +253,23 @@ await test("snow cannons stand by the markers' stepping: one every cannon step o
   assert.deepEqual(cannonSitesOf(slope, { left: [], right: [[0, 1e6]] }), []);
 });
 
+// Owner design: three plain poles stand between two plates, a pole every 25 m, so a run's edges show well.
+await test("every fourth pole of an edge carries its run's plate, three plain poles between two plates", () => {
+  const poles = polesOf(
+    { coords: LONG_NORTHWARDS, along: cumulative(LONG_NORTHWARDS), width: [30, 30], class: "red", name: "Test Run" },
+    WHOLE_EDGES,
+  ).filter((pole) => pole.edge === "left");
+  const north = poles.map((pole) => metresBetween(itemAt(LONG_NORTHWARDS, 0), pole.from)[1]);
+  assert.ok(
+    north.every((m, k) => Math.abs(m - 25 * k) < 0.01),
+    "a pole every 25 m",
+  );
+  assert.deepEqual(
+    poles.map((pole) => pole.hasPlate),
+    poles.map((_pole, k) => k % 4 === 0),
+  );
+});
+
 await test("piste poles stand in pairs, one at each edge of the slope's width, in the slope's colour", () => {
   const slope = {
     coords: NORTHWARDS,
@@ -294,7 +315,7 @@ const NORTH_DEG = 1 / (MILLIDEGREE_M * 1000);
 const fallingNorth = (deg) => (at) => 2000 - (at[1] - 47) * MILLIDEGREE_M * 1000 * Math.tan(deg * RAD_PER_DEG);
 
 /**
- * A guest skiing from the test point on some snow for some time with some controls held and no new press of forward.
+ * A guest skiing from the test point on some snow for some time at real time with some controls held and no new press of forward.
  * @param {{heading: number, velocity: number}} start - its heading, degrees, and speed, m/s
  * @param {{steer: number, forward: boolean, brake: boolean, dt: number, deg: number}} run - the controls, the simulated seconds and the snow's fall northwards, degrees
  * @returns {import("../../../docs/js/ski.mjs").Skiing} the guest after the time
@@ -305,6 +326,7 @@ const skied = ({ heading, velocity }, { steer, forward, brake, dt, deg }) =>
     {
       asked: { steer, forward, brake, kicks: 0 },
       dt,
+      steerS: dt,
       glide: GLIDE,
       snow: fallingNorth(deg),
     },
@@ -321,6 +343,50 @@ await test("left and right only turn the skier's heading: standing it turns on t
   const [east, north] = [(step.at[0] - 10) * Math.cos(47 * RAD_PER_DEG), step.at[1] - 47];
   assert.ok(Math.abs(Math.atan2(east, north) / RAD_PER_DEG - step.heading) < 1e-6);
   assert.ok(step.heading < 0);
+});
+
+// Regression: the controls steered over the simulated seconds, so at ten times real time one press turned the skier ten times as far and overshot.
+await test("one press turns the skier as far at every simulation speed as at real time, standing and carving alike", () => {
+  // Half a second of real time held right, at each of the simulation speeds, standing on snow too gentle to glide on and carving down a slope at the top speed where gravity balances friction and drag, so its speed, and with it the rate its edges grip at, holds.
+  const realS = 0.5;
+  const [sin, cos] = [Math.sin(20 * RAD_PER_DEG), Math.cos(20 * RAD_PER_DEG)];
+  const top = Math.sqrt((2 * GLIDE.gravity * (sin - GLIDE.friction * cos)) / GLIDE.drag);
+  for (const { velocity, deg } of [
+    { velocity: 0, deg: 2 },
+    { velocity: top, deg: 20 },
+  ]) {
+    const turns = [1, 2, 5, 10].map(
+      (speed) =>
+        skiOn(
+          { at: [10, 47, 2000], heading: 0, velocity },
+          {
+            asked: { steer: 1, forward: false, brake: false, kicks: 0 },
+            dt: realS * speed,
+            steerS: realS,
+            glide: GLIDE,
+            snow: fallingNorth(deg),
+          },
+        ).heading,
+    );
+    const atRealTime = itemAt(turns, 0);
+    assert.ok(atRealTime > 0);
+    // Carving, the grade the turn leads off the fall line slows the skier a little over the longer simulated time, and its turn differs by that alone.
+    for (const heading of turns) {
+      assert.ok(Math.abs(heading - atRealTime) < 0.05 * atRealTime, `${String(heading)} against ${String(atRealTime)}`);
+    }
+  }
+  // Standing, the turn is exactly the standing rate over the real seconds.
+  const standing = skiOn(
+    { at: [10, 47, 2000], heading: 0, velocity: 0 },
+    {
+      asked: { steer: 1, forward: false, brake: false, kicks: 0 },
+      dt: 10 * realS,
+      steerS: realS,
+      glide: GLIDE,
+      snow: fallingNorth(2),
+    },
+  );
+  assert.ok(Math.abs(standing.heading - 45) < 1e-9);
 });
 
 await test("the skier never turns on its own: with no control it keeps its heading downhill, across the slope and uphill", () => {
@@ -362,6 +428,7 @@ await test("a tuck runs to the top speed where gravity balances friction and dra
     const relaxed = skiOn(tucked, {
       asked: { steer: 0, forward: false, brake: false, kicks: 0 },
       dt: 240,
+      steerS: 240,
       glide: GLIDE,
       snow: fallingNorth(deg),
     });
@@ -376,6 +443,7 @@ await test("the brake stops the skier on the steepest piste and holds it there",
   const held = skiOn(stopped, {
     asked: { steer: 0, forward: false, brake: true, kicks: 0 },
     dt: 5,
+    steerS: 5,
     glide: GLIDE,
     snow: fallingNorth(35),
   });
@@ -391,11 +459,12 @@ await test("a press of forward pushes a slower skier straight to the planner's p
       {
         asked: { steer: 0, forward: true, brake: false, kicks },
         dt: 0.001,
+        steerS: 0.001,
         glide: GLIDE,
         snow: fallingNorth(0),
       },
     );
-  // One press from rest gives the push speed, a surface lift's line speed, less only what the snow takes over the step.
+  // One press from rest gives the planner's push speed, less only what the snow takes over the step.
   const once = kick(0, 1);
   assert.ok(Math.abs(once.velocity - GLIDE.push) < 0.01);
   assert.ok(once.at[1] > 47);
@@ -413,6 +482,7 @@ await test("where no simulated time passes, paused, the skier stays exactly as i
   const paused = skiOn(skier, {
     asked: { steer: 1, forward: true, brake: true, kicks: 3 },
     dt: 0,
+    steerS: 1,
     glide: GLIDE,
     snow: fallingNorth(20),
   });
@@ -431,6 +501,7 @@ const skiedHalfDrawn = (drawnNorth) =>
     {
       asked: { steer: 0, forward: false, brake: false, kicks: 0 },
       dt: 0.5,
+      steerS: 0.5,
       glide: GLIDE,
       snow: (at) => {
         // The map refuses a point that is not a number, as MapLibre's LngLat does.
@@ -463,6 +534,7 @@ await test("a skier never moves where no snow is drawn, waiting where it stands 
     {
       asked: { steer: 0, forward: false, brake: false, kicks: 0 },
       dt: 1,
+      steerS: 1,
       glide: GLIDE,
       snow: (at) => {
         // The map refuses a point that is not a number, as MapLibre's LngLat does.
@@ -1572,6 +1644,59 @@ const namedLift = (name, type) =>
 const namedRun = (name, runClass) =>
   /** @type {import("../../../docs/js/protocol.mjs").Slope} */ (/** @type {unknown} */ ({ name, class: runClass }));
 
+/**
+ * A sign of the Velill and Talabfahrt fork some metres north of the test point.
+ * @param {number} north - how far north, m, negative south
+ * @returns {import("../../../docs/js/protocol.mjs").SkiSign} the sign
+ */
+const velillSignAt = (north) => ({
+  at: [10, 47 + north * NORTH_DEG, 2000],
+  heading: 0,
+  left: { lifts: ["a", "b", "c", "d"], runs: ["x"] },
+  right: { lifts: [], runs: ["s"] },
+});
+
+/**
+ * The Velillabfahrt's run stretch into a node.
+ * @param {string} to - the node it leads into
+ * @returns {import("../../../docs/js/protocol.mjs").SkiWay} the stretch
+ */
+const velillInto = (to) => ({ kind: "slope", id: "x", to, coords: [], width: [] });
+
+await test("while skiing the panel shows the sign of the junction its run stretch leads into, at most three boards under each run, and none once passed, off the pistes or out of reach", () => {
+  const objects = {
+    slopes: new Map([
+      ["s", namedRun("Talabfahrt", "red")],
+      ["x", namedRun("Velillabfahrt", "blue")],
+    ]),
+    lifts: new Map(["a", "b", "c", "d"].map((id) => [id, namedLift(id.toUpperCase(), "chairlift")])),
+  };
+  // The junction 120 m north and one 320 m north carry signs; the guest stands at the test point.
+  const junctions = [
+    { key: "near", sign: velillSignAt(120) },
+    { key: "far", sign: velillSignAt(320) },
+  ];
+  const at = /** @type {import("../../../docs/js/protocol.mjs").LonLatZ} */ ([10, 47, 2000]);
+  const [ahead] = signAhead(objects, { junctions, way: velillInto("near"), at });
+  assert.ok(ahead !== undefined && Math.abs(ahead.metres - 120) < 0.01);
+  assert.deepEqual(
+    ahead.sides.map((side) => side.map(({ text, colour }) => [text, colour])),
+    [
+      [
+        ["VELILLABFAHRT", COLOUR_HEX.blue],
+        ["💺 A", "#f2c500"],
+        ["💺 B", "#f2c500"],
+        ["💺 C", "#f2c500"],
+      ],
+      [["TALABFAHRT", COLOUR_HEX.red]],
+    ],
+  );
+  // Past the junction its stretch leads into another node, off the pistes it skis none, and a sign beyond the signs' near distance shows none.
+  assert.deepEqual(signAhead(objects, { junctions, way: velillInto("below"), at }), []);
+  assert.deepEqual(signAhead(objects, { junctions, way: null, at }), []);
+  assert.deepEqual(signAhead(objects, { junctions, way: velillInto("far"), at }), []);
+});
+
 await test("each side of a sign is topped by the board of the run it branches onto in its colour, then lists its lifts with their icons, or its other runs, both sides from the same top row down", () => {
   const objects = {
     slopes: new Map([
@@ -1604,6 +1729,20 @@ await test("each side of a sign is topped by the board of the run it branches on
     ],
   );
   const mesh = signpostMesh(boards, SIGNPOST_M.length);
+  // Each board's back shows its own colour alone: every corner facing back that reads the boards' rows, not the post's,
+  // reads the middle of a board's row at its left end, where no name enters.
+  const rows = boards.length + SIGN_ROWS.edge;
+  const normals = [...mesh.normals.value];
+  const uvs = [...mesh.texCoords.value];
+  const backs = Array.from({ length: normals.length / 3 }, (_unused, k) => k).filter(
+    (k) => itemAt(normals, 3 * k + 1) === 1 && itemAt(uvs, 2 * k + 1) * rows < boards.length,
+  );
+  assert.equal(backs.length, 3 * 3 * boards.length, "three triangles of the back of each board");
+  for (const k of backs) {
+    const row = itemAt(uvs, 2 * k + 1) * rows - 0.5;
+    assert.equal(itemAt(uvs, 2 * k), 0);
+    assert.ok(Math.abs(row - Math.round(row)) < 1e-6);
+  }
   const z = [...mesh.positions.value].filter((_value, k) => k % 3 === 2);
   assert.ok(Math.max(...z) <= SIGNPOST_M.raise + SIGNPOST_M.post + SIGNPOST_M.cap);
   // The post reaches into the snow, so it never floats on a slope.
@@ -2092,7 +2231,7 @@ await test("a guest set down in the air falls straight to the snow under it, as 
 const flown = ({ steer, forward, brake, dt, climb }) =>
   flyOn(
     { at: [10, 47, 2100], heading: 0, velocity: 0 },
-    { asked: { steer, forward, brake, kicks: 0 }, glide: GLIDE, dt, climb, snow: fallingNorth(0) },
+    { asked: { steer, forward, brake, kicks: 0 }, rises: false, glide: GLIDE, dt, climb, snow: fallingNorth(0) },
   );
 
 await test("a flight flies forward or back along its heading at the flight speed, climbing as the view looks up, turns only its heading, hovers with neither held and never sinks below the snow", () => {
@@ -2119,6 +2258,7 @@ await test("a flight flies forward or back along its heading at the flight speed
     { at: [10, 47, 2100], heading: 0, velocity: 0 },
     {
       asked: { steer: 0, forward: true, brake: false, kicks: 0 },
+      rises: false,
       glide: GLIDE,
       dt: 1,
       climb: 0,
@@ -2126,6 +2266,27 @@ await test("a flight flies forward or back along its heading at the flight speed
     },
   );
   assert.deepEqual(edge.at, [10, 47, 2100]);
+});
+
+await test("holding the space bar climbs a flight straight up at the flight speed, and a flying guest leans forward, head down", () => {
+  const rising = flyOn(
+    { at: [10, 47, 2100], heading: 0, velocity: 0 },
+    {
+      asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+      rises: true,
+      glide: GLIDE,
+      dt: 2,
+      climb: 0,
+      snow: fallingNorth(0),
+    },
+  );
+  assert.ok(Math.abs(rising.at[2] - 2100 - 2 * FLY_M_S) < 1e-6);
+  assert.deepEqual(rising.at.slice(0, 2), [10, 47]);
+  // The owner's flight speed, 200 km/h.
+  assert.ok(Math.abs(FLY_M_S * KMH_PER_M_S - 200) < 1e-9);
+  assert.equal(guestTilt({ kind: "flying" }, 0), -45);
+  assert.equal(guestTilt({ kind: "skiing", way: null }, 12), 12);
+  assert.equal(guestTilt({ kind: "falling" }, -7), -7);
 });
 
 await test("two presses of the fly control close together lift the view into a flight or end it, one alone or two far apart do not", () => {
@@ -2181,6 +2342,7 @@ await test("a guest lifting off into a flight holds its skis at once and rises s
     frames.push(
       flyOn(itemAt(frames, -1), {
         asked: { steer: 0, forward: false, brake: false, kicks: 0 },
+        rises: false,
         glide: GLIDE,
         dt: 1 / 60,
         climb: 0,

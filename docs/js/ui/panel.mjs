@@ -1065,16 +1065,16 @@ const routeView = (app, busy) => {
 const RIDE_WAY = Object.freeze({ lift: "up", lift_down: "down" });
 
 /**
- * What a skiing guest is on: its run, or off the pistes.
+ * What a skiing guest is on: its run, its name in the run's colour, or off the pistes.
  * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
  * @param {import("../protocol.mjs").SkiWay | null} way - the run, null off the pistes
- * @returns {string} the line
+ * @returns {HTMLElement} the line
  */
 const skiingLine = (skier, way) => {
   if (way === null) {
-    return "⛷️ Off-piste";
+    return h("p", { class: "info" }, "⛷️ Off-piste");
   } else if (typeof way === "object") {
-    return `⛷️ Skiing ${skier.wayName(way)}`;
+    return h("p", { class: "info" }, "⛷️ Skiing ", skier.runName(way));
   } else {
     throw unreachable(way);
   }
@@ -1092,7 +1092,7 @@ const skierStatus = (skier) => {
       return [hint("Click a **node** to start skiing there.")];
     }
     case "skiing": {
-      return [h("p", { class: "info" }, skiingLine(skier, phase.way))];
+      return [skiingLine(skier, phase.way), skier.signAhead()];
     }
     case "riding": {
       return [

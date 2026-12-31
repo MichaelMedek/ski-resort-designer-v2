@@ -26,7 +26,7 @@ import {
 import { expect, test } from "@playwright/test";
 import { itemAt, present } from "../../../docs/js/strict.mjs";
 import { LIFT_NAME } from "../../../docs/js/planner.mjs";
-import { boardAt, carrierAt, carrierPlaces, countdownOf, pointAt, turn } from "../../../docs/js/ski.mjs";
+import { KMH_PER_M_S, boardAt, carrierAt, carrierPlaces, countdownOf, pointAt, turn } from "../../../docs/js/ski.mjs";
 import { distanceBetween, metresBetween } from "../../../docs/js/state.mjs";
 import { HALL_M, TRAM_WAIT_BEHIND_M, hallRoofAt } from "../../../docs/js/meshes.mjs";
 import { SPEEDS, countdownLine } from "../../../docs/js/skier.mjs";
@@ -42,8 +42,8 @@ const SKIING_MS = 4000;
 const LEFT_NEAR_M = 1;
 // A key is held this long, ms.
 const HOLD_MS = 1000;
-// One press of forward pushes a slower skier straight to a surface lift's line speed, the planner's push speed, m/s, read this near it, and the view is read this soon after a press, ms.
-const PUSH_M_S = 3;
+// One press of forward pushes a slower skier straight to the planner's push speed, the owner's 20 km/h in m/s, read this near it, and the view is read this soon after a press, ms.
+const PUSH_M_S = 20 / KMH_PER_M_S;
 const PUSH_NEAR_M_S = 0.5;
 const PUSH_READ_MS = 100;
 // A frame of the simulator never takes longer, ms, and the frames are timed over this long, ms.
@@ -488,7 +488,7 @@ test("left and right only turn the skier, forward pushes it on, backward brakes 
   expect(left.heading).toBeLessThan(right.heading);
   expect(left.at).toEqual(start.at);
   await page.keyboard.up("KeyS");
-  // One press from rest pushes the skier straight to a surface lift's line speed.
+  // One press from rest pushes the skier straight to the planner's push speed.
   await page.keyboard.press("KeyW");
   await pause(page, PUSH_READ_MS);
   const pushed = await skierNow(page);
@@ -1760,8 +1760,7 @@ test("in the simulator every slope lies level across its belt on graded terrain,
   await expectHealthy(page, errors);
 });
 
-// The skier pushes off and tucks at this simulation speed, is read and steered this often, ms, while forward is held this long, ms; it steers at the slope's line this far ahead, m, and keeps its heading within this many degrees of it, holding a turn key at most this long, ms; km/h in one m/s.
-const TUCK_SPEED = "×5";
+// The skier pushes off and tucks at real time, as every entry into the mode starts, which a turn key steers as at every speed; it is read and steered this often, ms, while forward is held this long, ms; it steers at the slope's line this far ahead, m, and keeps its heading within this many degrees of it, holding a turn key at most this long, ms.
 const TUCK_POLL_MS = 100;
 const TUCK_HOLD_MS = 20_000;
 const TUCK_AHEAD_M = 60;
@@ -1773,7 +1772,6 @@ const PUSH_STROKES = 60;
 const PUSH_DROP_M = 3;
 // A slope tucked down is at least this long, m.
 const TUCK_LENGTH_M = 1000;
-const KMH_PER_M_S = 3.6;
 // A tuck runs faster than the mean speed of skiers on alpine slopes, km/h.
 const CRUISE_KMH = 44.5;
 // The keys that turn the skier left and right.
@@ -1905,7 +1903,6 @@ for (const grade of ["blue", "red", "black"]) {
       /** @type {typeof globalThis & HarnessGlobals} */
       (globalThis).harnessApp.view.map.areTilesLoaded(),
     );
-    await speedTo(page, TUCK_SPEED);
     await pushOff(page, slope.coords);
     await page.keyboard.down("KeyW");
     /** @type {{at: [number, number, number], heading: number, velocity: number}[]} */

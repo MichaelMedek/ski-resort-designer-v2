@@ -304,7 +304,7 @@ export const READ_ONLY_METHODS = new Set(["save", "design_summary", "route_plan"
  * @property {number[]} width - the piste width at each point of its line, 0 on a ride
  */
 /**
- * One side of a junction's sign: the nearest distinct lifts its runs lead to without riding a lift, nearest first, and its runs, left to right.
+ * One side of a junction's sign: the nearest distinct lifts its innermost run leads to without riding a lift, nearest first, but those the other side lists by a shorter way, and its runs, left to right.
  * @typedef {{lifts: string[], runs: string[]}} SkiSide
  */
 /**

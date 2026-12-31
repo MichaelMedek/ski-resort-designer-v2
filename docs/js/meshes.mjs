@@ -2196,8 +2196,8 @@ export const BULL_WHEEL_MESH = meshOf({
     rod([0, 0, -BULL_M.halfZ * 2], [0, 0, BULL_M.halfZ * 2], { r: BULL_M.hub, colour: COLOUR.hub }),
   ],
 });
-// CHOICE rendering: a ski tunnel's portal, drawn comic style as an arch in the rock: a rounded boulder this far across either side, this tall and this deep into the hill, a dark opening this far across either side whose round arch springs at this height, framed by a ring of stones of this radius, and its curves of this many sides, m; its opening faces along its heading, out of the tunnel.
-const PORTAL_M = Object.freeze({ rockHalf: 7, rockTall: 9, rockDeep: 6, half: 3, spring: 2, stone: 0.6, sides: 12 });
+// CHOICE rendering: a ski tunnel's portal, drawn comic style as an arch in the rock: a rounded boulder this far across either side, this tall and this deep into the hill, by the owner's design deep enough that the portal comes out of the mountain even where the ground behind it is flat, a dark opening this far across either side whose round arch springs at this height, framed by a ring of stones of this radius, and its curves of this many sides, m; its opening faces along its heading, out of the tunnel.
+const PORTAL_M = Object.freeze({ rockHalf: 7, rockTall: 9, rockDeep: 20, half: 3, spring: 2, stone: 0.6, sides: 12 });
 const PORTAL_COLOUR = Object.freeze({ rock: "#8a8176", hole: "#111417", stone: "#bdb5a8" });
 
 /**
@@ -2636,7 +2636,9 @@ export const signpostMesh = (places, length) => {
       (itemAt(p, 0) - Math.min(near, far)) / length,
       v0 + (1 - (itemAt(p, 1) - (z - halfZ)) / (2 * halfZ)) / rows,
     ];
-    const backUv = () => [0, v0];
+    // Regression: the back read its row's top edge, a blend of two boards' colours; it reads its own row's middle at
+    // the row's left end, its square end or its point, where no name enters, so it shows its board's colour alone.
+    const backUv = () => [0, v0 + HALF / rows];
     const front = outline.map(([x, pz]) => [x, -thick / 2, pz]);
     const back = outline.map(([x, pz]) => [x, thick / 2, pz]);
     return [

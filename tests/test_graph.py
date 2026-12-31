@@ -2235,17 +2235,13 @@ def test_every_walk_of_a_random_design_keeps_the_walk_rule(
     assert_walk_rule(graph=graph, model=real, rules=rules, window=FLAT)
 
 
-def test_a_walk_weighs_twice_its_length_downhill_and_five_times_uphill_against_skiing(rules: Rules) -> None:
-    """Owner rule: the route planner weighs a metre walked downhill as two skied, and one walked uphill as five.
+def test_a_walk_weighs_five_times_its_length_downhill_and_uphill_against_skiing(rules: Rules) -> None:
+    """Owner rule: the route planner weighs a metre walked, downhill or uphill, as five skied.
 
-    From a lift top to a slope node 150 m away and 10 m lower, the straight walk weighs 300 m; the 60 m walk to a level
-    slope start and the 162 m slope from there weigh 282 m, so the route skis, where unweighted it would walk 150 m.
+    From a lift top to a slope node 150 m away and 10 m lower, the straight walk weighs 750 m; the 60 m walk to a level
+    slope start and the 162 m slope from there weigh 462 m, so the route skis, where unweighted it would walk 150 m.
     """
-    assert walk_cost(length=np.asarray([100.0, 100.0, 100.0]), drop=np.asarray([5.0, 0.0, -5.0])).tolist() == [
-        2.0 * 100.0,
-        2.0 * 100.0,
-        5.0 * 100.0,
-    ]
+    assert walk_cost(length=np.asarray([100.0, 100.0])).tolist() == [5.0 * 100.0, 5.0 * 100.0]
     m, ids = net(
         nodes={
             "bot": (0.0, -1500.0, 500.0),

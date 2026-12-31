@@ -39,7 +39,7 @@ Every other join is by blue and red slopes skiers cross both ways.
 
 ## 🏂 The ski simulator
 
-Click **🏂 Ski** and a node, and the map turns into a snow scene of your design: groomed pistes with edge poles and signposts at every fork whose choice matters, every lift with its stations, towers and moving chairs, cabins and T-bars, and the forests, rocks and lakes of the real landscape.
+Click **🏂 Ski** and a node, and the map turns into a snow scene of your design: groomed pistes with edge poles and signposts at the forks, every lift with its stations, towers and moving chairs, cabins and T-bars, and the forests, rocks and lakes of the real landscape.
 Ski anywhere on the loaded terrain, board any lift near its station, ride it up or down, and fly over the map to look at your resort from above.
 
 | Control | Keyboard | Touch screen |

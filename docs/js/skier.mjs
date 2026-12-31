@@ -176,6 +176,10 @@ const UNSEEN_PAINT = Object.freeze(/** @type {const} */ (["circle-opacity", "cir
  * @typedef {{key: string, sign: import("./protocol.mjs").SkiSign}} Junction
  */
 /**
+ * The signpost ahead of a skiing guest as the panel shows it: how far it stands, m, and its left and its right side's boards, top down.
+ * @typedef {{metres: number, sides: Board[][]}} SignAhead
+ */
+/**
  * A station's name written on its walls: its key, where it stands and faces, its mesh and the atlas its faces show.
  * @typedef {{key: string, at: LonLatZ, heading: number, mesh: import("./meshes.mjs").TexturedMesh, atlas: HTMLCanvasElement}} StationName
  */
@@ -237,8 +241,8 @@ const LOOK = Object.freeze({
 });
 // Every entry starts at the middle of the zooms, the geometric one, as the wheel and a pinch scale the zoom.
 const MIDDLE_ZOOM = Math.sqrt(LOOK.nearest * LOOK.farthest);
-// CHOICE controls, after creative flight in Minecraft: two presses of fly this close together lift the guest into a flight or end it, ms, and a lift-off carries the guest this high above where it was, m.
-const FLY = Object.freeze({ doubleMs: 300, liftM: 30 });
+// CHOICE controls, after creative flight in Minecraft: two presses of fly this close together lift the guest into a flight or end it, ms, a lift-off carries the guest this high above where it was, m, and by the owner's design a flying guest leans this far forward, head down, so it shows the way it flies, degrees.
+const FLY = Object.freeze({ doubleMs: 300, liftM: 30, leanDeg: 45 });
 // CHOICE the cameras: both hold the horizon this share of the free view's height below its top edge, so the sky shows over the ridges, and look down further only as far as holds their subject no more than this share of the free half view below its middle, the free view being the part of the view the panels and the on-screen controls leave free; they turn towards the direction of travel at this rate per second and look this far ahead along the way, m; MapLibre lets them pitch up to this angle, so a ride camera may look up the line; the camera flies to the skier and back in this many ms.
 const CAMERA = Object.freeze({
   horizonShare: 0.22,
@@ -254,6 +258,14 @@ const CHASE = Object.freeze({ backM: 6, upM: 2.2 });
 const MAX_FRAME_MS = 100;
 // A junction's signpost shows once the guest is this near it, m.
 const SIGN_NEAR_M = 300;
+// CHOICE rendering: the panel's sign ahead shows its left and its right side, each its run's board and at most this many of the boards under it, so it never crowds.
+const SIGN_AHEAD_SIDES = Object.freeze(
+  /** @type {const} */ ([
+    { side: -1, way: "left" },
+    { side: 1, way: "right" },
+  ]),
+);
+const SIGN_AHEAD_BOARDS = 3;
 // CHOICE controls: a guest starting or alighting in a station steps out along its heading by this much at a time, at most this many times, m, to the first point clear of every station.
 const CLEAR_STEP_M = 2;
 const CLEAR_STEPS = 50;
@@ -269,9 +281,9 @@ const FIGURE = Object.freeze({
 });
 // CHOICE rendering: the skis ride this far above the snow under them, so it never hides them, m.
 const SKIS = Object.freeze({ clearM: 0.08 });
-// CHOICE rendering: a run plate is a disc this wide, m; at most this many within this distance show their face at this resolution, px: a white rim of this share round the run's colour and the run's name in white capitals in one or two lines this far apart, filling at most this share of the width and this share of the inner radius.
+// CHOICE rendering: a run plate is a disc this wide, by the owner's design wide enough that a run's name reads from afar, m; at most this many within this distance show their face at this resolution, px: a white rim of this share round the run's colour and the run's name in white capitals in one or two lines this far apart, filling at most this share of the width and this share of the inner radius.
 const PLATE = Object.freeze({
-  m: 0.5,
+  m: 0.75,
   nearM: 150,
   slots: 16,
   columns: 4,
@@ -1704,21 +1716,26 @@ function wayName(objects, way) {
 }
 
 /**
+ * A run's difficulty colour, its sign board's and its name's in the panel.
+ * @param {{slopes: Map<string, Slope>}} objects - the skied state's slopes by id
+ * @param {string} id - the run's slope id
+ * @returns {string} the colour, hex
+ */
+const runColour = (objects, id) => lookup(COLOUR_HEX, known(objects.slopes, id).class, "run class");
+
+/**
  * A run's board on a junction's sign: in the run's difficulty colour with its name in white capitals.
  * @param {{slopes: Map<string, Slope>}} objects - the skied state's slopes by id
  * @param {{side: -1 | 1, row: number, id: string}} place - the side it points to, its row there and the run's slope id
  * @returns {Board} the board
  */
-const runBoard = (objects, { side, row, id }) => {
-  const run = known(objects.slopes, id);
-  return {
-    side,
-    row,
-    colour: lookup(COLOUR_HEX, run.class, "run class"),
-    text: run.name.toUpperCase(),
-    ink: WHITE_HEX,
-  };
-};
+const runBoard = (objects, { side, row, id }) => ({
+  side,
+  row,
+  colour: runColour(objects, id),
+  text: known(objects.slopes, id).name.toUpperCase(),
+  ink: WHITE_HEX,
+});
 
 /**
  * The run a side of a sign branches onto: the slope of the segment that leaves the junction on that side next to the post, the side's innermost run; the planner lists each side's runs left to right, so it is the left side's last and the right side's first.
@@ -1737,7 +1754,7 @@ const branchRun = (side, runs) => {
 };
 
 /**
- * The boards of one side of a junction's sign under its run's board, from its second row down: a yellow board with black letters for each lift the planner names, with its type's toolbar icon, or, where the side leads to no lift, a board for each of its other runs.
+ * The boards of one side of a junction's sign under its run's board, from its second row down: a yellow board with black letters for each lift the planner names, with its type's toolbar icon, or, where the planner names no lift for the side, a board for each of its other runs.
  * @param {{slopes: Map<string, Slope>, lifts: Map<string, Lift>}} objects - the skied state's slopes and lifts by id
  * @param {{side: -1 | 1, of: import("./protocol.mjs").SkiSide, onto: string}} side - left or right, what the planner lists for it, and the run its top board names
  * @returns {Board[]} the boards
@@ -1764,7 +1781,7 @@ function boardsBelow(objects, { side, of, onto }) {
 }
 
 /**
- * One side's boards of a junction's sign, top down from the side's first row: the board of the run it branches onto, and under it the lifts it leads to, or its other runs where it leads to none.
+ * One side's boards of a junction's sign, top down from the side's first row: the board of the run it branches onto, and under it the lifts the planner names for it, or its other runs where it names none.
  * @param {{slopes: Map<string, Slope>, lifts: Map<string, Lift>}} objects - the skied state's slopes and lifts by id
  * @param {{side: -1 | 1, of: import("./protocol.mjs").SkiSide}} side - left or right, and what the planner lists for it
  * @returns {Board[]} the side's boards
@@ -1784,6 +1801,113 @@ export const signBoards = (objects, sign) => [
   ...sideBoards(objects, { side: -1, of: sign.left }),
   ...sideBoards(objects, { side: 1, of: sign.right }),
 ];
+
+/**
+ * The run stretch a guest skis, none while it rides, flies, falls or has not started, and none off the pistes.
+ * @param {SkiPhase} phase - what the guest does
+ * @returns {SkiWay | null} the stretch
+ */
+const skiedWay = (phase) => {
+  switch (phase.kind) {
+    case "skiing": {
+      return phase.way;
+    }
+    case "riding":
+    case "flying":
+    case "falling":
+    case "idle": {
+      return null;
+    }
+    default: {
+      throw unreachable(phase);
+    }
+  }
+};
+
+/**
+ * The sign of the junction the run stretch a skiing guest is on leads into, as its sign shows it, within the signs' near distance: how far it stands, and each side's boards, its run's board and at most SIGN_AHEAD_BOARDS of the boards under it. Only from the stretch above the junction, so never once the guest has passed it, and never off the pistes.
+ * @param {{slopes: Map<string, Slope>, lifts: Map<string, Lift>}} objects - the skied state's slopes and lifts by id
+ * @param {{junctions: ReadonlyArray<Junction>, way: SkiWay | null, at: LonLatZ}} guest - the junctions' signs, the stretch it skis, none off the pistes, and where it is
+ * @returns {SignAhead[]} the sign, none where its stretch leads into none, it is out of reach or the guest is off the pistes
+ */
+export const signAhead = (objects, { junctions, way, at }) => {
+  if (way === null) {
+    return [];
+  } else if (typeof way === "object") {
+    return junctions
+      .filter(({ key }) => key === way.to)
+      .map(({ sign }) => ({ sign, metres: distanceBetween(at, sign.at) }))
+      .filter(({ metres }) => metres <= SIGN_NEAR_M)
+      .map(({ sign, metres }) => {
+        const boards = signBoards(objects, sign);
+        return {
+          metres,
+          sides: SIGN_AHEAD_SIDES.map(({ side }) =>
+            boards.filter((board) => board.side === side).slice(0, 1 + SIGN_AHEAD_BOARDS),
+          ),
+        };
+      });
+  } else {
+    throw unreachable(way);
+  }
+};
+
+/**
+ * Show the sign ahead in its live line as a little signpost: its distance, then its two sides side by side, each board in its own colour and ink pointing away from the post; nothing where no sign stands ahead. The line is drawn anew only when what it shows changes.
+ * @param {HTMLElement} element - the live line
+ * @param {SignAhead[]} ahead - the sign ahead, none where none stands ahead
+ */
+function showSignAhead(element, ahead) {
+  const shown = ahead.map((sign) => ({ metres: fmtM(sign.metres), sides: sign.sides }));
+  const key = JSON.stringify(shown);
+  const isShown = element.dataset["key"] === key;
+  if (isShown) {
+    // The line already shows it.
+  } else if (!isShown) {
+    element.dataset["key"] = key;
+    const div = (/** @type {string} */ className, /** @type {(string | Node)[]} */ ...parts) => {
+      const box = document.createElement("div");
+      box.className = className;
+      box.append(...parts);
+      return box;
+    };
+    const board = (/** @type {Board} */ { colour, ink, text }, /** @type {string} */ way) => {
+      const box = div(`sign-ahead-board ${way}`, text);
+      box.style.background = colour;
+      box.style.color = ink;
+      return box;
+    };
+    element.replaceChildren(
+      ...shown.flatMap((sign) => [
+        div("sign-ahead-distance", `🪧 In ${sign.metres}`),
+        div(
+          "sign-ahead",
+          ...SIGN_AHEAD_SIDES.map(({ way }, k) => {
+            const side = div(`sign-ahead-side ${way}`, ...itemAt(sign.sides, k).map((one) => board(one, way)));
+            // The post between the sides in the signpost's own grey.
+            side.style.borderColor = SIGNPOST.postHex;
+            return side;
+          }),
+        ),
+      ]),
+    );
+  } else {
+    throw unreachable(isShown);
+  }
+}
+
+/**
+ * A run's name in its difficulty colour, as the panel writes it.
+ * @param {string} text - the name
+ * @param {string} colour - the colour, hex
+ * @returns {HTMLSpanElement} the name
+ */
+const colouredText = (text, colour) => {
+  const span = document.createElement("span");
+  span.textContent = text;
+  span.style.color = colour;
+  return span;
+};
 
 // How many pixels of a board's row its square end and its point take, which its name never enters.
 const BOARD_MARGIN = Object.freeze({
@@ -2457,6 +2581,14 @@ export const flapped = ({ flaps, flapAt }, now) => {
 };
 
 /**
+ * How far the guest's figure tilts about its feet along its heading, positive tipping its head back: a flying guest leans forward, head down, so it shows the way it flies; every other one by the snow's grade under its skis.
+ * @param {SkiPhase} phase - what the guest does
+ * @param {number} grade - the snow's grade along its heading under its skis, degrees, none for a guest holding its skis
+ * @returns {number} degrees
+ */
+export const guestTilt = (phase, grade) => grade - Number(phase.kind === "flying") * FLY.leanDeg;
+
+/**
  * Whether a flight can start or end in a phase, the one check of the space bar pressed twice and of the Fly switch: in every phase once the guest has started, on the snow, waiting for or riding a lift, flying or falling, and in none before a start, which has no guest to take off.
  * @param {SkiPhase} phase - what the guest does
  * @returns {phase is Exclude<SkiPhase, {kind: "idle"}>} true where a flight can start or end
@@ -3038,8 +3170,12 @@ export const createSkier = (
     freeMaxPitch: map.getMaxPitch(),
   };
   const screen = onScreenControls(map.getContainer());
-  // The live lines of the guest's speed and elevation, and of its ride's countdown, which the panel shows while it rides.
-  const [readout, countdown] = [liveLine("ski-readout"), liveLine("ski-countdown")];
+  // The live lines of the guest's speed and elevation, of its ride's countdown, which the panel shows while it rides, and of the sign ahead, which it shows while it skis.
+  const [readout, countdown, signAheadLine] = [
+    liveLine("ski-readout"),
+    liveLine("ski-countdown"),
+    liveLine("ski-sign-ahead"),
+  ];
   // The textures the scene draws its corduroy and its snow lips with, and its one sun and the sky's light, which every mesh takes while the simulator runs.
   /** @type {{corduroy: HTMLCanvasElement, lip: HTMLCanvasElement, sunlight: import("./layers.mjs").Effects}} */
   const textures = {
@@ -3368,11 +3504,14 @@ export const createSkier = (
     const upright = shown.filter(() => chair.length === 0);
     const controls = asked();
     const figure = figureOf({ asked: controls, pose: poseIn(sim.phase, sim) });
-    // A guest on its skis leans with the snow under them, one holding its skis stands upright.
-    const tilt = upright
-      .filter(() => figure.skis.length > 0)
-      .map((p) => gradeAt(p.at, { heading: p.heading, snow: (at) => snowAt(map, at) }))
-      .reduce((sum, grade) => sum + grade, 0);
+    // A guest on its skis leans with the snow under them, one holding its skis stands upright, and a flying one leans forward.
+    const tilt = guestTilt(
+      sim.phase,
+      upright
+        .filter(() => figure.skis.length > 0)
+        .map((p) => gradeAt(p.at, { heading: p.heading, snow: (at) => snowAt(map, at) }))
+        .reduce((sum, grade) => sum + grade, 0),
+    );
     const lean = controls.steer * FIGURE.leanDeg;
     const ownChair = shown
       .filter(() => chair.length > 0)
@@ -3607,6 +3746,10 @@ export const createSkier = (
     showReadout(where, movedS);
     // The countdown runs on the simulated clock, so it holds while no simulated time passes.
     countdown.textContent = countdownLine(sim.ride, sim.clock);
+    showSignAhead(
+      signAheadLine,
+      signAhead(sim, { junctions: sim.junctions, way: skiedWay(sim.phase), at: sim.skier.at }),
+    );
     if (where === null) {
       // Without a guest the camera keeps the guest's last place.
     } else if (where !== null) {
@@ -3764,8 +3907,8 @@ export const createSkier = (
   }
 
   /**
-   * One step of the guest: skiing over the snow as the controls ask, telling the panel when it comes onto another run or off the pistes, riding until its carrier is there, where it skis on at rest, falling until it lands on the snow, where it skis on at rest, or flying as the held controls fly it, in real time.
-   * @param {{dt: number, viewS: number}} time - the simulated seconds, and the real ones a flight takes, as the view's look and zoom do, none while the camera flies
+   * One step of the guest: skiing over the snow as the controls ask, steered in real time, telling the panel when it comes onto another run or off the pistes, riding until its carrier is there, where it skis on at rest, falling until it lands on the snow, where it skis on at rest, or flying as the held controls fly it, in real time.
+   * @param {{dt: number, viewS: number}} time - the simulated seconds, and the real ones the controls steer over and a flight takes, as the view's look and zoom do, none while the camera flies
    */
   function step({ dt, viewS }) {
     const { phase } = sim;
@@ -3774,6 +3917,7 @@ export const createSkier = (
         // Looking down dives, looking up climbs.
         sim.skier = flyOn(sim.skier, {
           asked: heldAsked(sim),
+          rises: sim.held.has("fly"),
           glide: present(sim.signs, "the ski signs").glide,
           dt: viewS,
           climb: -sim.tilt,
@@ -3791,6 +3935,7 @@ export const createSkier = (
         sim.skier = skiOn(sim.skier, {
           asked: asked(),
           dt,
+          steerS: viewS,
           glide: signs.glide,
           snow: (at) => terrainAt(map, at),
         });
@@ -4395,6 +4540,11 @@ export const createSkier = (
      */
     countdown: () => countdown,
     /**
+     * The live line of the nearest signpost ahead of the skiing guest, which the simulator updates every frame.
+     * @returns {HTMLParagraphElement} the line
+     */
+    signAhead: () => signAheadLine,
+    /**
      * The guest now, as the panel and the tests read it: where it is, its heading and its speed.
      * @returns {import("./ski.mjs").Skiing} the guest on its skis
      */
@@ -4436,6 +4586,12 @@ export const createSkier = (
      */
     water: async () => landscape.water(),
     wayName: (/** @type {SkiWay} */ way) => wayName(sim, way),
+    /**
+     * A run's name in its difficulty colour, as the panel writes it.
+     * @param {SkiWay} way - the run
+     * @returns {HTMLSpanElement} the name
+     */
+    runName: (/** @type {SkiWay} */ way) => colouredText(wayName(sim, way), runColour(sim, way.id)),
     liftType: (/** @type {SkiWay} */ way) => known(sim.lifts, way.id).type,
     /**
      * Start at a node of the state the signs were computed for; the simulator hangs every lift's carriers on the planner's densely sampled rope.

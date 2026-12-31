@@ -17,7 +17,7 @@ from numpy.typing import NDArray
 from scipy.sparse import csr_array
 from scipy.sparse.csgraph import connected_components, dijkstra
 
-from skicore.constants import COORD_STEP_M, WALK_DOWN_COST, WALK_UP_COST
+from skicore.constants import COORD_STEP_M, WALK_COST
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, Arr
 from skicore.graph import EDGE_CODE, EdgeKind, SkiGraph, adjacency
@@ -75,23 +75,20 @@ class _Costs:
     drop: NDArray[np.int64]
 
 
-def walk_cost(*, length: F64, drop: F64) -> F64:
-    """The metres skied a walk weighs: each metre walked downhill as WALK_DOWN_COST of them, uphill as WALK_UP_COST.
+def walk_cost(*, length: F64) -> F64:
+    """The metres skied a walk weighs, each metre walked, downhill or uphill, as WALK_COST of them.
 
     Args:
         length: Each walk's length, m.
-        drop: How far each walk descends from its start to its end, m; a level walk counts as downhill.
     """
-    return np.asarray(length * np.where(drop >= 0, WALK_DOWN_COST, WALK_UP_COST), dtype=np.float64)
+    return np.asarray(length * WALK_COST, dtype=np.float64)
 
 
 def _costs(*, graph: SkiGraph) -> _Costs:
     """The whole-number costs of every edge of a graph, a walk's distance weighed by its walk cost."""
     flags: NDArray[np.bool_] = np.asarray([_FLAGS[k] for k in EDGE_CODE], dtype=np.bool_)[graph.edge_code]
     is_slope, ride, down, walk = flags[:, 0], flags[:, 1], flags[:, 2], flags[:, 3]
-    travel = np.select(
-        [is_slope, walk], [graph.edge_length, walk_cost(length=graph.edge_length, drop=graph.edge_drop)], default=0.0
-    )
+    travel = np.select([is_slope, walk], [graph.edge_length, walk_cost(length=graph.edge_length)], default=0.0)
     return _Costs(
         rides=ride.astype(np.int64),
         down=down.astype(np.int64),

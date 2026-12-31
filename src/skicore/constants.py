@@ -502,10 +502,9 @@ SPHERE_RADIUS_M: Final = METRES_PER_DEG * 180.0 / math.pi
 ISLAND_SHARE: Final = 0.10
 
 # --- route planning -------------------------------------------------------------------------------------------------
-# Owner rule: the route planner weighs a metre walked downhill as this many metres skied, and a metre walked uphill as
-# the other, so a route walks only where skiing round is longer by that factor.
-WALK_DOWN_COST: Final = 2.0
-WALK_UP_COST: Final = 5.0
+# Owner rule: the route planner and the signs weigh a metre walked, downhill or uphill, as this many metres skied, so
+# a way walks only where skiing round is longer by that factor.
+WALK_COST: Final = 5.0
 
 # --- project files ------------------------------------------------------------------------------------------------
 PROJECT_FORMAT: Final = "ski-resort-designer-v2"
@@ -534,6 +533,8 @@ GLIDE_CRUISE_KMH: Final = 44.5
 # on a typical red or black one, km/h; the tuck's drag is fitted to them.
 TUCK_TOP_BLUE_KMH: Final = 80.0
 TUCK_TOP_RED_BLACK_KMH: Final = 120.0
+# owner rule: one skating push brings a slower guest straight to this speed and does nothing to a faster one, km/h.
+PUSH_KMH: Final = 20.0
 
 
 # --- names: the place layer and the placeholders ----------------------------------------------------------------
@@ -637,18 +638,16 @@ assert set(NAME_TYPE_NOUNS) == {Kind.LIFT, Kind.SLOPE}
 
 # Owner rule: a junction's sign lists at most this many lifts on each of its two sides.
 SIGN_LIFTS: Final = 5
-# ENG, owner design: a sign stands at a fork whose usefulness, its commitment times its length, each running from 0 to
-# 1, reaches this share, the middle of both.
-SIGN_KEEP: Final = 0.5
+# CHOICE architecture, rendering: a sign stands at its split where its foot lies within this far of both its runs'
+# belts, m; a free place farther from either lies beyond another piste or a station, where a skier no longer chooses
+# between its runs. The nearest free place at a split lies within about a metre of both.
+SIGN_SPLIT_M: Final = 2.0
 # CHOICE architecture, rendering: a slope's edges, where its piste markers stand, are judged against every other
 # slope's belt this often, m, and this many places at a time; no planning step reads them.
 MARKER_STEP_M: Final = 1.0
 MARKER_CHUNK: Final = 256
 # CHOICE architecture: an edge is judged this far before each vertex too, on the segment that ends there, m.
 MARKER_BEND_M: Final = 1e-3
-# CHOICE architecture, rendering: a sign's foot is sought along two parting runs this often, m; no planning step reads
-# it.
+# CHOICE architecture, rendering: a sign's foot is sought on rings round its junction this far apart, and this far
+# apart on each ring, m; no planning step reads it.
 SIGN_STEP_M: Final = 0.5
-# CHOICE architecture: the places in a sign's fork are judged against every slope's belt this many at a time, nearest
-# first, so the search measures only the belts round the first places that may be free.
-SIGN_CHUNK: Final = 64

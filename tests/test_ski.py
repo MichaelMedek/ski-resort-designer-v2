@@ -4,7 +4,7 @@
 import heapq
 import json
 import math
-from dataclasses import replace
+import operator
 from typing import TYPE_CHECKING, assert_never
 
 import numpy as np
@@ -27,15 +27,19 @@ from skicore.constants import (
     LINE_SPEED_M_S,
     METRES_PER_DEG,
     PERCENT,
+    PUSH_KMH,
     ROPE_ALONG_DECIMALS,
     ROPE_LONLAT_DECIMALS,
     ROPE_STEP_M,
     ROPE_Z_DECIMALS,
     SIGN_LIFTS,
+    SIGN_SPLIT_M,
+    SIGN_STEP_M,
     STATION_PLAN,
     TRAM_DWELL_S,
     TUCK_TOP_BLUE_KMH,
     TUCK_TOP_RED_BLACK_KMH,
+    WALK_COST,
 )
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.glide import DRAG_PER_M
@@ -45,8 +49,7 @@ from skicore.kinds import LiftType, RefusalReason, RunClass, Stage
 from skicore.lifts import LiftGeometry
 from skicore.polyline import points_at
 from skicore.progress import Recorder
-from skicore.rules import HubRules, Rules
-from skicore.signposts import Choice, Ground
+from skicore.rules import Rules
 from skicore.stations import lifts_frame, plans_overlap, station_plan
 
 if TYPE_CHECKING:
@@ -122,19 +125,31 @@ def _relax(*, dist: dict[int, float], heap: list[tuple[float, int]], node: int, 
         assert_never(shorter)
 
 
+def _ground_edges(*, s: Session) -> dict[int, list[tuple[int, float]]]:
+    """The slope and walk edges out of every node with their cost, m.
+
+    A walk weighs as the route planner weighs it: a metre walked, downhill or uphill, as WALK_COST metres skied.
+    """
+    g = s.der().graph
+    walk = np.asarray([k == EdgeKind.WALK for k in g.edge_kind], dtype=np.bool_)
+    slope = np.asarray([k == EdgeKind.SLOPE for k in g.edge_kind], dtype=np.bool_)
+    cost = g.edge_length * np.where(walk, WALK_COST, 1.0)
+    out: dict[int, list[tuple[int, float]]] = {}
+    for e in np.flatnonzero(walk | slope).tolist():
+        out.setdefault(g.edge_u.item(e), []).append((g.edge_v.item(e), cost.item(e)))
+    return out
+
+
 def _lift_distances(*, s: Session) -> dict[tuple[str, str], dict[str, float]]:
-    """Per node and slope leaving it, the least slope and walk length to each lift it reaches.
+    """Per node and slope leaving it, the least slope and walk cost to each lift it reaches.
 
     A plain Dijkstra over the same graph, independent of the planner's search, that never passes the node again.
     """
     g = s.der().graph
-    ground = [e for e in range(g.edge_u.size) if g.edge_kind[e] in {EdgeKind.SLOPE, EdgeKind.WALK}]
-    out_edges: dict[int, list[tuple[int, float]]] = {}
-    for e in ground:
-        out_edges.setdefault(g.edge_u.item(e), []).append((g.edge_v.item(e), g.edge_length.item(e)))
+    out_edges = _ground_edges(s=s)
     boards = [(g.edge_u.item(e), g.edge_entity[e]) for e in range(g.edge_u.size) if g.edge_kind[e] in BOARDING]
     ways: dict[tuple[str, str], dict[str, float]] = {}
-    for e in (e for e in ground if g.edge_kind[e] == EdgeKind.SLOPE):
+    for e in (e for e in range(g.edge_u.size) if g.edge_kind[e] == EdgeKind.SLOPE):
         junction = g.edge_u.item(e)
         dist = {g.edge_v.item(e): g.edge_length.item(e)}
         heap = [(g.edge_length.item(e), g.edge_v.item(e))]
@@ -152,25 +167,40 @@ def _lift_distances(*, s: Session) -> dict[tuple[str, str], dict[str, float]]:
     return ways
 
 
-def test_a_sign_side_lists_its_nearest_distinct_lifts_in_increasing_slope_distance(hochzeiger: Session) -> None:
-    """Up to SIGN_LIFTS distinct lifts per side, each at its least distance along the run its top board names.
+def test_a_sign_side_lists_its_nearest_lifts_but_those_the_other_side_lists_nearer(hochzeiger: Session) -> None:
+    """Of the SIGN_LIFTS distinct lifts nearest along the run a side's top board names, each at its least distance.
 
-    That is the side's innermost run, the left side's last and the right side's first. Checked against an independent
-    Dijkstra over the same slope and walk edges, never a lift edge and never back through the junction.
+    That is the side's innermost run, the left side's last and the right side's first. Owner rule: a lift both sides
+    list shows only on the side whose way to it is shorter. Checked against an independent Dijkstra over the same slope
+    and walk edges, never a lift edge and never back through the junction.
     """
     signs = _junction_signs(s=hochzeiger)
     truth = _lift_distances(s=hochzeiger)
-    counts = []
+    counts, dropped = [], 0
     for node in sorted(signs.keys()):
-        for side, onto in ((signs[node]["left"], -1), (signs[node]["right"], 0)):
-            reach = truth[node, side["runs"].items[onto].text]
-            lifts = [x.text for x in side["lifts"].items]
-            listed = [reach[x] for x in lifts]
+        reach = {
+            side: dict(
+                sorted(truth[node, signs[node][side]["runs"].items[onto].text].items(), key=operator.itemgetter(1))
+            )
+            for side, onto in (("left", -1), ("right", 0))
+        }
+        first = {side: dict(list(lifts.items())[:SIGN_LIFTS]) for side, lifts in reach.items()}
+        for side, other in (("left", "right"), ("right", "left")):
+            own, theirs = first[side], first[other]
+            lifts = [x.text for x in signs[node][side]["lifts"].items]
+            listed = [own[x] for x in lifts]
+            best = sorted(d for x, d in own.items() if x not in theirs or d <= theirs[x])
             assert len(lifts) == len(set(lifts)) <= SIGN_LIFTS
             assert listed == sorted(listed)
-            assert listed == pytest.approx(sorted(reach.values())[:SIGN_LIFTS])
+            assert listed == pytest.approx(best)
             counts.append(len(lifts))
-    assert SIGN_LIFTS in counts, "some side reaches the full count of lifts"
+            dropped += len(own) - len(best)
+        # Every lift either side lists still shows on the sign.
+        assert set(first["left"]) | set(first["right"]) == {
+            x.text for s in ("left", "right") for x in signs[node][s]["lifts"].items
+        }
+    assert SIGN_LIFTS in counts, "some side shows the full count of lifts"
+    assert dropped, "some lift both sides list shows on one side only"
 
 
 @pytest.fixture(scope="module")
@@ -179,14 +209,20 @@ def ischgl(rules_text: str) -> Session:
     return session_for(rules_text=rules_text, areas=load.areas, win=load.window)
 
 
-def test_the_pardatschgrat_sign_lists_under_each_run_the_lifts_that_run_leads_to(ischgl: Session) -> None:
+def test_the_pardatschgrat_sign_lists_under_each_run_the_lifts_that_run_leads_to(
+    ischgl: Session, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Regression (owner, Ischgl): where runs 5a and 4 part at the Pardatschgrat top, run 4 led to the Velillbahn.
 
     Run 4 leads to the Velilleckbahn; the Velillbahn and the Idalp's practice lifts were reached by the side's outer
     runs 6, 7 and the Vesulferner run, and the gondolas' rides down by walking back into the junction's own station.
     The Silvrettabahn I rides up only, as its valley runs lead from its top back to its bottom, so its top boards no
-    guest and its valley station lies beyond the five nearest lifts.
+    guest and its valley station lies beyond the five nearest lifts. Owner rule: the four lifts both runs lead to among
+    their first five show only under run 4, their shorter way, so run 5a lists the Pardatschgratbahn alone; a walk on
+    the way to the Silvrettabahn II weighs five times its length, so the Fimbabahn II comes first.
     """
+    # The Pardatschgratbahn's top station fills the fork's split, so the boards are read wherever its sign would stand.
+    monkeypatch.setattr("skicore.ski.SIGN_SPLIT_M", math.inf)
     signs = _junction_signs(s=ischgl)
     m = ischgl.model
     runs = {
@@ -197,8 +233,8 @@ def test_the_pardatschgrat_sign_lists_under_each_run_the_lifts_that_run_leads_to
     assert node == next(x.top for x in m.lifts.values() if x.name == "Pardatschgratbahn")
     listed = {side: [m.lifts[x.text].name for x in signs[node][side]["lifts"].items] for side in ("left", "right")}
     assert listed == {
-        "left": ["Pardoramabahn", "Silvrettabahn II", "Fimbabahn II", "Fimbabahn I", "Pardatschgratbahn"],
-        "right": ["Velilleckbahn", "Pardoramabahn", "Silvrettabahn II", "Fimbabahn II", "Fimbabahn I"],
+        "left": ["Pardatschgratbahn"],
+        "right": ["Velilleckbahn", "Pardoramabahn", "Fimbabahn II", "Silvrettabahn II", "Fimbabahn I"],
     }
 
 
@@ -218,72 +254,93 @@ def _downstream(*, s: Session, node: str, sid: str) -> tuple[F64, F64]:
     return xy, np.interp(at, cum, s.der().slopes[sid].width)
 
 
-def _turn(*, a: F64, b: F64) -> float:
-    """The turn from direction a to direction b, radians."""
-    return abs(math.atan2(a[0] * b[1] - a[1] * b[0], a[0] * b[0] + a[1] * b[1]))
+def _leaving(*, s: Session, node: str, sid: str) -> F64:
+    """The way a slope leaves a node, towards its point one piste width along, a unit [x, y] in the graph's frame."""
+    xy, width = _downstream(s=s, node=node, sid=sid)
+    along = np.concatenate(([0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))))
+    step = xy[int(np.searchsorted(along, min(width.item(0), along.item(-1))))] - xy[0]
+    return np.asarray(step / np.hypot(*step))
 
 
-def _carried_on(*, s: Session, node: str, sid: str) -> F64:
-    """A run's line from a node on, carried on from each slope's end along the straightest slope leading on, m.
-
-    An independent reference of how a sign's branch runs on beyond a short slope: it stops where no slope leads on or
-    a node comes round again.
-    """
-    g = s.der().graph
-    xy, _width = _downstream(s=s, node=node, sid=sid)
-    seen, end = {node}, s.model.slopes[sid].nodes[-1]
-    while end not in seen:
-        seen.add(end)
-        u = g.node_ids.index(end)
-        on = [
-            g.edge_entity[e] for e in range(g.edge_u.size) if g.edge_kind[e] == EdgeKind.SLOPE and g.edge_u.item(e) == u
-        ]
-        lines = [(k, _downstream(s=s, node=end, sid=k)[0]) for k in on]
-        lines = [(k, x) for k, x in lines if x.shape[0] > 1]
-        heading = xy[-1] - xy[-2]
-        best = min(lines, key=lambda kx: _turn(a=heading, b=kx[1][1] - kx[1][0]), default=None)
-        if best is None:
-            return xy
-        elif isinstance(best, tuple):
-            xy = np.vstack((xy, best[1]))
-            end = s.model.slopes[best[0]].nodes[-1]
-        else:
-            assert_never(best)
-    return xy
+def _in_plans(*, s: Session, points: F64) -> NDArray[np.bool_]:
+    """Whether each point lies inside some station's plan, in the graph's frame."""
+    d = s.der()
+    frame = frame_for(lonlat=d.graph.lonlat)
+    inside = np.zeros(len(points), dtype=np.bool_)
+    for info in d.lifts.values():
+        for top in (False, True):
+            corners = station_plan(geo=info.geo, top=top, frame=frame)
+            rel, axes = points - corners[0], (corners[1] - corners[0], corners[2] - corners[0])
+            share = [np.einsum("pc,c->p", rel, a) / float(a @ a) for a in axes]
+            inside |= (share[0] > 0) & (share[0] < 1) & (share[1] > 0) & (share[1] < 1)
+    return inside
 
 
-def test_a_sign_stands_in_its_fork_off_every_piste_its_left_runs_to_the_left_and_its_right_runs_to_the_right(
-    hochzeiger: Session,
+def _fork_angle(*, s: Session, node: str, sign: J) -> tuple[F64, float]:
+    """The bisector of the ways a sign's two top runs leave its node in, a unit [x, y], and half the angle between."""
+    ways = [_leaving(s=s, node=node, sid=sign[side]["runs"].items[k].text) for side, k in (("left", -1), ("right", 0))]
+    bisector = (ways[0] + ways[1]) / np.hypot(*(ways[0] + ways[1]))
+    return bisector, math.acos(float(np.clip(ways[0] @ ways[1], -1.0, 1.0))) / 2.0
+
+
+def _off_its_runs(*, s: Session, node: str, sign: J, foot: F64) -> float:
+    """How far a sign's foot lies outside the belt of the farther of the two runs its top boards name, m."""
+    lines = [
+        _downstream(s=s, node=node, sid=sign[side]["runs"].items[k].text) for side, k in (("left", -1), ("right", 0))
+    ]
+    return max(-_depths(points=foot[None], xy=xy, width=width).item(0) for xy, width in lines)
+
+
+def _ring_places(*, centre: F64, radius: float, towards: F64, within: float) -> F64:
+    """The places SIGN_STEP_M apart on a circle round a point within an angle of a direction, (n, 2), m."""
+    count = math.ceil(2.0 * math.pi * radius / SIGN_STEP_M)
+    offsets = (np.arange(count) - count // 2) * (2.0 * math.pi / count)
+    angles = math.atan2(towards[0], towards[1]) + offsets[np.abs(offsets) <= within]
+    return np.asarray(centre + radius * np.column_stack((np.sin(angles), np.cos(angles))))
+
+
+def test_every_sign_stands_nearest_its_junction_in_its_fork_its_reader_looking_along_the_bisector_of_its_runs(
+    hochzeiger: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A skier reading the sign stands just before the split, the post never in the middle of a piste it names.
+    """Owner rule: a sign stands at the free place nearest its junction within the angle between its two runs.
 
-    The post stands about at the pistes' edges, never nearer a run's centre line than a quarter of its width, and
-    between its innermost left run on the left and its innermost right run on the right, as each run runs on.
+    The ways the two runs its top boards name leave in, each towards its point one piste width along, bound the angle,
+    and their bisector is the way its reader looks; the foot lies within the angle a whole number of SIGN_STEP_M from
+    the junction, every place SIGN_STEP_M apart on each nearer circle within the angle lies on a slope's belt or in a
+    station's plan, and the foot lies within SIGN_SPLIT_M of both runs' belts, at their split. Every fork's sign is
+    judged, none merged into another. Regression: a sign stood beside a station 55 m from its fork and faced the
+    skiers who arrive there, and others stood beyond another piste, far from the split.
     """
+    monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
     signs = _junction_signs(s=hochzeiger)
-    frame = frame_for(lonlat=hochzeiger.der().graph.lonlat)
-    for node in sorted(signs.keys()):
-        sign = signs[node]
-        foot = frame.xy_of(lonlat=sign["at"].floats[None, :2])[0]
-        runs = [[x.text for x in sign[side]["runs"].items] for side in ("left", "right")]
-        for sid in runs[0] + runs[1]:
-            xy, width = _downstream(s=hochzeiger, node=node, sid=sid)
-            assert float(np.min(np.hypot(*(xy - foot).T) - width / 4.0)) > 0.0, (node, sid)
-        # The post lies to the right of the left run's direction (a negative cross product) and left of the right's
-        # wherever it stands beside that run as the run carries on beyond a short slope; a run parting so sharply that
-        # the post stands behind its start is judged by the other. Regression: every sign past a short slope went
-        # unjudged, so each sign is now judged by at least one of its two innermost runs.
-        judged = 0
-        for sid, sense in ((runs[0][-1], -1.0), (runs[1][0], 1.0)):
-            xy = _carried_on(s=hochzeiger, node=node, sid=sid)
-            start, step = xy[:-1], np.diff(xy, axis=0)
-            share = np.einsum("sc,sc->s", foot - start, step) / np.maximum(np.einsum("sc,sc->s", step, step), 1e-9)
-            k = int(np.argmin(np.hypot(*(start + np.clip(share, 0.0, 1.0)[:, None] * step - foot).T)))
-            beside = [k for k in [k] if 0.0 < share[k] < 1.0]
-            crosses = [float(step[k][0] * (foot - start[k])[1] - step[k][1] * (foot - start[k])[0]) for k in beside]
-            assert all(cross * sense > 0.0 for cross in crosses), (node, sid)
-            judged += len(crosses)
-        assert judged > 0, node
+    g = hochzeiger.der().graph
+    frame = frame_for(lonlat=g.lonlat)
+    # The foot and the heading are sent to the protocol's decimals, which hold a place in the fork to this, m.
+    tolerance = 0.1
+    assert signs.keys(), "Hochzeiger has signs"
+    for n in sorted(signs.keys()):
+        sign = signs[n]
+        bisector, within = _fork_angle(s=hochzeiger, node=n, sign=sign)
+        heading = math.radians(sign["heading"].num)
+        look = np.asarray([math.sin(heading), math.cos(heading)])
+        assert float(look @ bisector) > math.cos(math.radians(1.0)), n
+        junction = frame.xy_of(lonlat=g.lonlat[[g.index(node_id=n)]])[0]
+        out = frame.xy_of(lonlat=sign["at"].floats[None, :2])[0] - junction
+        radius = float(np.hypot(*out))
+        rings = round(radius / SIGN_STEP_M)
+        assert rings >= 1, n
+        assert abs(radius - rings * SIGN_STEP_M) < tolerance, n
+        assert math.acos(float(np.clip(out @ bisector / radius, -1.0, 1.0))) <= within + tolerance / radius, n
+        nearer = np.concatenate(
+            [np.zeros((0, 2))]
+            + [
+                _ring_places(centre=junction, radius=k * SIGN_STEP_M, towards=bisector, within=within)
+                for k in range(1, rings)
+            ]
+        )
+        taken = (_deepest(s=hochzeiger, points=nearer, but=None) > -tolerance) | _in_plans(s=hochzeiger, points=nearer)
+        assert bool(np.all(taken)), n
+        assert _off_its_runs(s=hochzeiger, node=n, sign=sign, foot=junction + out) <= SIGN_SPLIT_M + tolerance, n
 
 
 def test_a_guest_rides_a_two_way_lift_down_as_designed_any_other_lift_down_apart_and_never_walks(
@@ -325,13 +382,13 @@ def test_a_guest_rides_a_two_way_lift_down_as_designed_any_other_lift_down_apart
         assert all(np.array_equal(w["coords"].floats, up["coords"].floats[::-1]) for w in downs + apart)
 
 
-def test_the_guest_skis_by_the_glide_model_and_poles_at_a_surface_lifts_design_line_speed(
+def test_the_guest_skis_by_the_glide_model_and_one_push_brings_it_to_the_owners_push_speed(
     hochzeiger: Session, rules: Rules
 ) -> None:
     glide = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["glide"]
     assert glide["friction"].num == GLIDE_FRICTION
     assert glide["drag"].num == pytest.approx(DRAG_PER_M)
-    assert glide["push"].num == LINE_SPEED_M_S[LiftType.SURFACE_LIFT]
+    assert glide["push"].num == pytest.approx(PUSH_KMH / KMH_PER_M_S)
     board = call(session=hochzeiger, method="ski_signs", args={"water": []}, buf=None)["board_m"]
     assert board.num == rules.hubs.merge_m
 
@@ -634,36 +691,6 @@ def test_a_cable_clears_the_top_of_another_lifts_station_it_crosses(hochzeiger: 
     assert np.all(cable[inside & beyond] >= top + LIFT_PARAMS[geo.lift_type].clearance - 0.01)
 
 
-def _every_fork_matters(*, choice: Choice, ground: Ground, hubs: HubRules) -> bool:
-    """Every fork's choice taken to matter, so every fork's sign stands and its placement is judged."""
-    del choice, ground, hubs
-    return True
-
-
-def test_no_sign_of_ischgl_stands_on_any_slopes_belt(ischgl: Session, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Owner rule: a signpost stands in its fork at the pistes' edges and never on a run.
-
-    Regression (Ischgl, Greitspitz): judged only against the junction's own runs, 7 of 122 signs stood 1 to 19 m inside
-    another slope's belt, 17.5 m inside run 70 and 19 m inside the Salaaser Kopf run. Every fork's sign is judged, each
-    fork's choice taken to matter.
-    """
-    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
-    signs = _junction_signs(s=ischgl)
-    m, d = ischgl.model, ischgl.der()
-    frame = frame_for(lonlat=d.graph.lonlat)
-    feet = frame.xy_of(lonlat=np.asarray([signs[n]["at"].floats[:2] for n in sorted(signs.keys())]))
-    assert len(feet) > 100, "Ischgl has its signs"
-    for sid, slope in m.slopes.items():
-        xy, width = frame.xy_of(lonlat=slope.coords), d.slopes[sid].width
-        start, step = xy[:-1], np.diff(xy, axis=0)
-        rel = feet[:, None, :] - start[None]
-        t = np.clip(np.einsum("psc,sc->ps", rel, step) / np.maximum(np.einsum("sc,sc->s", step, step), 1e-9), 0, 1)
-        gap = np.hypot(*np.moveaxis(rel - t[..., None] * step, -1, 0))
-        half = (width[:-1] + t * (width[1:] - width[:-1])) / 2.0
-        # The foot is sent to the protocol's decimals of a degree, about a centimetre.
-        assert np.all(gap > half - METRES_PER_DEG * 10.0**-ROPE_LONLAT_DECIMALS), (sid, slope.name)
-
-
 def test_a_detached_carrier_changes_speed_inside_its_station_between_the_round_pillar_and_the_front(
     hochzeiger: Session,
 ) -> None:
@@ -734,42 +761,6 @@ def test_every_tower_holds_its_rope_by_the_sign_of_its_bend_a_compression_tower_
     assert bottoms.count("compression") > len(bottoms) / 2
 
 
-def _slope_ways(*, nodes: J, node: str, frame: LocalFrame) -> list[tuple[float, float]]:
-    """The length of each slope way out of a node and its half width at the node, m."""
-    ways = [w for w in nodes[node]["ways"].items if w["kind"].text == "slope"]
-    lines = [frame.xy_of(lonlat=np.asarray([p.floats[:2] for p in w["coords"].items])) for w in ways]
-    return [
-        (float(np.sum(np.hypot(*np.diff(xy, axis=0).T))), w["width"].floats.item(0) / 2.0)
-        for w, xy in zip(ways, lines, strict=True)
-    ]
-
-
-def test_a_fork_whose_slope_ends_before_its_runs_part_gets_its_sign_where_they_part_beyond(
-    ischgl: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression (Ischgl): where two runs part, one left the junction for 4 m only and the fork got no sign.
-
-    The fork was sought no farther than the shorter slope; each run now leads on along the straightest slope from its
-    end, and the sign stands where they part, beyond that slope's end. The forks are found by their geometry, every
-    fork with a slope that ends within its own half width of the junction, on the junction's own snow, as the
-    generated run names they were once found by change with the design's naming.
-    """
-    monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
-    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
-    nodes, signs = _signs(s=ischgl), _junction_signs(s=ischgl)
-    frame = frame_for(lonlat=ischgl.der().graph.lonlat)
-    ways = {node: _slope_ways(nodes=nodes, node=node, frame=frame) for node in sorted(_forks(s=ischgl))}
-    short = {
-        node: min(length for length, half in out if length < half)
-        for node, out in ways.items()
-        if any(length < half for length, half in out)
-    }
-    assert short, "Ischgl has forks with a slope that ends on the junction's own snow"
-    for node, length in short.items():
-        at = frame.xy_of(lonlat=np.asarray([nodes[node]["at"].floats[:2], signs[node]["at"].floats[:2]]))
-        assert float(np.hypot(*(at[1] - at[0]))) > length, node
-
-
 def _depths(*, points: F64, xy: F64, width: F64) -> F64:
     """How deep each point lies inside a slope's belt, m: its half width there less its distance from the line."""
     start, step = xy[:-1], np.diff(xy, axis=0)
@@ -808,140 +799,32 @@ def _feet(*, s: Session, signs: J) -> F64:
 
 
 @pytest.mark.parametrize("resort", ["hochzeiger", "ischgl"])
-def test_every_fork_whose_choice_matters_has_a_sign_that_stands_on_no_slope_and_in_no_station_plan(
+def test_every_fork_has_a_sign_where_one_stands_at_its_split_on_no_slope_and_in_no_station_plan(
     resort: str, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Owner rule (Ischgl): every fork whose choice matters has its sign, never on a run; signs too close still merge.
+    """Owner rule: every fork has its sign wherever one stands at its split, never on a run; signs too close merge.
 
-    Regression: 9 of 152 Ischgl forks and 2 of 48 Hochzeiger forks got no sign, where the branches never part (Alp
-    Bella and run 76, the two Samnaun Dorf to Ravaisch runs) or the snow between them is always another slope's. Each
-    fork's choice is taken to matter here, so every fork's sign is judged.
+    Regression (Ischgl, Greitspitz): judged only against the junction's own runs, 7 of 122 signs stood 1 to 19 m inside
+    another slope's belt. Most forks find a place at their split; one where another piste or a station fills it has
+    none.
     """
     s = request.getfixturevalue(resort)
-    assert set(_junction_signs(s=s).keys()) < _forks(s=s), "only forks whose choice matters keep a sign"
-    monkeypatch.setattr("skicore.ski.matters", _every_fork_matters)
     merged = _junction_signs(s=s)
     monkeypatch.setattr("skicore.ski._one_per_fork", lambda *, signs: signs)
     every = _junction_signs(s=s)
     forks = _forks(s=s)
-    assert set(every.keys()) == forks, "every fork whose choice matters has its sign"
-    assert set(merged.keys()) <= forks
+    assert set(merged.keys()) <= set(every.keys()) <= forks
+    assert len(every.keys()) >= 3 * len(forks) / 4, "most forks find a place at their split"
     feet, kept = _feet(s=s, signs=every), _feet(s=s, signs=merged)
     # The foot is sent to the protocol's decimals of a degree, about a centimetre.
     assert float(np.max(_deepest(s=s, points=feet, but=None))) < METRES_PER_DEG * 10.0**-ROPE_LONLAT_DECIMALS
+    assert not np.any(_in_plans(s=s, points=feet))
     d = s.der()
-    frame = frame_for(lonlat=d.graph.lonlat)
-    for info in d.lifts.values():
-        for top in (False, True):
-            corners = station_plan(geo=info.geo, top=top, frame=frame)
-            rel, axes = feet - corners[0], (corners[1] - corners[0], corners[2] - corners[0])
-            share = [np.einsum("pc,c->p", rel, a) / float(a @ a) for a in axes]
-            assert not np.any((share[0] > 0) & (share[0] < 1) & (share[1] > 0) & (share[1] < 1)), info.name
     # A fork whose sign merged into another's shares that sign, standing within a piste width of it.
     widest = max(float(w.width.max()) for w in d.slopes.values())
     named = set(merged.keys())
     gone = np.asarray([n not in named for n in sorted(every.keys())])
     assert all(float(np.min(np.hypot(*(kept - foot).T))) <= widest for foot in feet[gone])
-
-
-IDALP = "Idalp - Mittelstation Silvrettabahn A1"
-
-
-def _forks_left_by(*, s: Session, runs: set[str]) -> list[str]:
-    """Every fork that slopes of all these names leave, by node id."""
-    nodes, names = _signs(s=s), {sid: info.name for sid, info in s.der().slopes.items()}
-    leaving = {
-        n: {names[w["id"].text] for w in nodes[n]["ways"].items if w["kind"].text == "slope"} for n in _forks(s=s)
-    }
-    return sorted(n for n, left in leaving.items() if runs <= left)
-
-
-def test_a_sign_stands_at_every_fork_whose_choice_matters_and_at_no_other(ischgl: Session) -> None:
-    """Owner rule (Ischgl): a sign stands where a wrong turn misses a lift or the two ways differ in difficulty.
-
-    Kept: the Nachtweidebahn fork, where 2b leaves the run to the Silvrettabahn mid station; the forks of 7 and 7a and
-    of Brand Run and 1a, as the Velilleckbahn and Fimbabahn I valley stations stand beyond the merge distance; the fork
-    of the two Ischgl valley runs, where a wrong turn misses the Silvrettabahn I; and the fork where a red and a black
-    1a part, a choice of difficulty. Removed: the Rauher Kopf stub, a few metres to the Gratbahn and back onto the
-    Idalp, and the forks at the Fimbabahn II and Silvrettabahn II tops, pistes of one groomed area that all reach each
-    other.
-    """
-    signs = set(_junction_signs(s=ischgl).keys())
-    kept = [
-        {"2b", IDALP},
-        {"7", "7a"},
-        {"Brand Run", "1a"},
-        {"Mittelstation Silvrettabahn A1 - Ischgl", "Idalpe, Mittelstation Silvrettabahn A1 - Ischgl"},
-    ]
-    for runs in kept:
-        forks = _forks_left_by(s=ischgl, runs=runs)
-        assert len(forks) == 1, runs
-        assert forks[0] in signs, runs
-    stub = _forks_left_by(s=ischgl, runs={"Rauher Kopf Run", "6"})
-    assert stub, "the Rauher Kopf stub leaves a fork"
-    assert not set(stub) & signs
-    tops = {x.name: x.top for x in ischgl.model.lifts.values()}
-    tangle = {tops["Fimbabahn II"], tops["Silvrettabahn II"]}
-    assert tangle <= _forks(s=ischgl)
-    assert not tangle & signs
-    nodes, d = _signs(s=ischgl), ischgl.der()
-    choice = [
-        n
-        for n in _forks(s=ischgl)
-        if {
-            (d.slopes[w["id"].text].name, d.slopes[w["id"].text].run_class)
-            for w in nodes[n]["ways"].items
-            if w["kind"].text == "slope"
-        }
-        >= {("1a", RunClass.RED), ("1a", RunClass.BLACK)}
-    ]
-    assert choice, "a red and a black 1a part"
-    assert set(choice) <= signs
-
-
-def test_a_lift_whose_station_stands_within_the_merge_distance_of_the_fork_makes_no_sign(
-    ischgl: Session, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Owner rule (Ischgl): a wrong turn that misses a lift counts unless its boarding station stands at the fork.
-
-    At the fork of the Rumsla-Egg Run and run 40 only the Piz Val Grondabahn makes the choice matter, its valley
-    station farther from the fork than the learned merge distance and nearer than the link distance: the fork keeps
-    its sign. With the merge distance widened past that station, the same station stands at the fork and the sign
-    goes; the two ways run on beyond the link distance either way.
-    """
-    fork = _forks_left_by(s=ischgl, runs={"Rumsla-Egg Run", "40"})
-    assert len(fork) == 1
-    g = ischgl.der().graph
-    frame = frame_for(lonlat=g.lonlat)
-    lift = next(x for x in ischgl.der().lifts.values() if x.name == "Piz Val Grondabahn")
-    at = frame.xy_of(lonlat=g.lonlat[[g.index(node_id=fork[0])]])[0]
-    away = float(np.hypot(*(station_plan(geo=lift.geo, top=False, frame=frame).mean(axis=0) - at)))
-    hubs = ischgl.rules.hubs
-    assert hubs.merge_m < away < hubs.link_m
-    assert fork[0] in _junction_signs(s=ischgl)
-    widened = replace(hubs, merge_m=(away + hubs.link_m) / 2.0)
-    monkeypatch.setattr(ischgl, "rules", replace(ischgl.rules, hubs=widened))
-    assert fork[0] not in _junction_signs(s=ischgl)
-
-
-def test_every_sign_faces_the_skiers_arriving_down_a_run_into_its_fork(ischgl: Session) -> None:
-    """Owner rule (Ischgl, Rauher Kopf): each sign faces the skiers arriving from above, never read looking back.
-
-    Wherever runs arrive at a sign's fork, its reader looks within a quarter turn of the direction one of them arrives
-    in over its last metres, so a skier coming down reads its boards.
-    """
-    nodes, signs = _signs(s=ischgl), _junction_signs(s=ischgl)
-    frame = frame_for(lonlat=ischgl.der().graph.lonlat)
-    ways = [w for n in sorted(nodes.keys()) for w in nodes[n]["ways"].items if w["kind"].text == "slope"]
-    ends = [(w["to"].text, np.diff(frame.xy_of(lonlat=w["coords"].floats[-2:, :2]), axis=0)[0]) for w in ways]
-    judged = 0
-    for n in sorted(signs.keys()):
-        heading = math.radians(signs[n]["heading"].num)
-        face = np.asarray([math.sin(heading), math.cos(heading)])
-        runs = [d for to, d in ends if to == n]
-        assert not runs or max(float(face @ d) for d in runs) > 0.0, n
-        judged += bool(runs)
-    assert judged > len(signs) // 2, "most signs stand where runs arrive"
 
 
 def _edge(*, s: Session, sid: str, at: F64, sense: float) -> F64:
