@@ -1,7 +1,7 @@
 // 🧭 Route planner: a start node and an end node send one route_plan request; between them a straight line follows the mouse from the start.
 import { followFrom, nodeAt } from "./common.mjs";
 import { defined, present, unreachable } from "../strict.mjs";
-import { nodeById } from "../state.mjs";
+import { easiestCap, nodeById } from "../state.mjs";
 
 /**
  * Pick a node as the start, or as the end once a start is picked, which plans the routes.
@@ -23,6 +23,7 @@ const pickEnd = (app, node) => {
         app.routeEnds = [];
       } else if (typeof result === "object") {
         app.routes = result.routes;
+        app.routeCap = easiestCap(result.routes);
         app.routeCriterion = 0;
       } else {
         throw new Error("unreachable: a route plan is refused or answered");

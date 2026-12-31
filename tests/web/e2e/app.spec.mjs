@@ -43,9 +43,9 @@ import {
   lookup,
 } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
-import { isBrowsable, routeCount } from "../../../docs/js/state.mjs";
+import { ROUTE_CAPS, easiestCap, isBrowsable, routeCount } from "../../../docs/js/state.mjs";
 import { readFileSync } from "node:fs";
-import { ROUTE_CAPS, shownRoute } from "../../../docs/js/ui/panel.mjs";
+import { shownRoute } from "../../../docs/js/ui/panel.mjs";
 
 /**
  * @typedef {import("@playwright/test").Page} Page
@@ -461,10 +461,12 @@ const shownRouteOf = async (page) => {
 };
 
 /**
- * Plan the route down a blue slope from a junction, whose blue run differs from the one the harder caps take, and check the browse and cap buttons by the one rule of every control: ▶ offered while the shown cap holds more than one route, a cap's button while the cap holds a route; the enabled 🔵 then shows the other route.
+ * Plan the route down a blue slope from a junction, whose blue run differs from the one the harder caps take, with ⚫ left chosen from the plan before: the new plan opens at 🔵, the easiest cap holding a route. Check the browse and cap buttons by the one rule of every control: ▶ offered while the shown cap holds more than one route, a cap's button while the cap holds a route; ⚫ then shows the other route.
+ * Regression (owner): a plan opened at the cap the last one was left at and showed no route where only another cap held one.
  * @param {Page} page - the app page
  */
 async function browseRoutes(page) {
+  await act(page, async () => page.getByRole("button", { name: "max ⚫" }).click());
   const state = await appState(page);
   // The one blue slope whose top is another slope's bottom, a junction from which the harder caps ski on another way.
   const blue = defined(
@@ -489,6 +491,8 @@ async function browseRoutes(page) {
   const planned = /** @type {import("../../../docs/js/protocol.mjs").Routes} */ (
     /** @type {unknown} */ (present(routes, "the planned routes"))
   );
+  expect(routeCap).toBe(itemAt(ROUTE_CAPS, 0));
+  expect(routeCap).toBe(easiestCap(planned));
   await expect(page.getByRole("button", { name: "▶" })).toBeEnabled({
     enabled: isBrowsable(routeCount(planned, routeCap)),
   });
@@ -498,7 +502,7 @@ async function browseRoutes(page) {
     });
   }
   const before = await shownRouteOf(page);
-  await act(page, async () => page.getByRole("button", { name: "max 🔵" }).click());
+  await act(page, async () => page.getByRole("button", { name: "max ⚫" }).click());
   const after = await shownRouteOf(page);
   expect(after).not.toBeNull();
   expect(after).not.toEqual(before);
@@ -605,7 +609,7 @@ async function acceptAnyFirstThenClose(page, state) {
  * @param {{ k: number, point: ScreenPoint, rand: () => number }} input - the input's number, its point and the random source
  */
 async function fuzzInput(page, mode, { k, point, rand }) {
-  const isDrag = mode === "🔗 Node editor";
+  const isDrag = mode === "🔗 Node";
   const isLast = !isDrag && k === 5;
   const isClick = !isDrag && !isLast;
   if (isDrag) {
@@ -751,7 +755,7 @@ test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Mer
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const state = await appState(page);
   const junction = firstJunction(state);
   const point = await project(page, junction.lon, junction.lat);
@@ -807,6 +811,13 @@ test("route planner between two nodes", async ({ page }) => {
   ]);
   expect(layer.float).toBeCloseTo(ROUTE_FLOAT_M, 6);
   await expect(page.locator("#panel-body .best-for")).toContainText("Best for:");
+  // The card folds to its head by its triangle, so the route can be viewed with the map free, and opens again.
+  const fold = page.locator(".route-fold");
+  await fold.click();
+  await expect(fold).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("#panel-body .best-for")).toBeHidden();
+  await fold.click();
+  await expect(page.locator("#panel-body .best-for")).toBeVisible();
   await browseRoutes(page);
   await expectHealthy(page, errors);
 });
@@ -925,7 +936,7 @@ test("fuzzed valid clicks and drags never crash the app", async ({ page }) => {
     return seed / 2_147_483_648;
   };
   const point = () => ({ x: 400 + rand() * (box.width - 850), y: 80 + rand() * (box.height - 160) });
-  for (const mode of ["⛷️ Slope", "🔗 Node editor", "🧭 Route planner"]) {
+  for (const mode of ["⛷️ Slope", "🔗 Node", "🧭 Route planner"]) {
     await enterMode(page, mode);
     for (let k = 0; k < 6; k += 1) {
       await fuzzInput(page, mode, { k, point: point(), rand });
@@ -1454,7 +1465,7 @@ test("a cable the terrain hides is neither drawn nor picked; a visible one is pi
 test("a node drag released outside the map puts the node back where the state has it", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const state = await appState(page);
   const junction = firstJunction(state);
   const start = await project(page, junction.lon, junction.lat);
@@ -1693,7 +1704,7 @@ test("a click on each edge of the loaded terrain loads the next range beyond it 
  */
 const selectJunction = async (page, input) => {
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const junction = firstJunction(await appState(page));
   const point = await project(page, junction.lon, junction.lat);
   await act(page, async () => input(point));
@@ -1707,16 +1718,16 @@ test("node editor: a click selects a node; a tool is left by Close, by its own b
   await selectJunction(page, async (point) => clickAt(page, point));
   await act(page, async () => page.locator("#panel-body").getByRole("button", { name: "✖️ Close" }).click());
   expect((await stableSnapshot(page)).mode).toBeNull();
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   expect((await stableSnapshot(page)).mode).toBe("nodes");
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   expect((await stableSnapshot(page)).mode).toBeNull();
   await expect(page.locator("#panel")).toBeHidden();
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   await enterMode(page, "🧭 Route planner");
   expect((await stableSnapshot(page)).mode).toBe("route");
   await expect(page.getByRole("button", { name: "🧭 Route planner", exact: true })).toHaveClass(/\bactive\b/u);
-  await expect(page.getByRole("button", { name: "🔗 Node editor", exact: true })).not.toHaveClass(/\bactive\b/u);
+  await expect(page.getByRole("button", { name: "🔗 Node", exact: true })).not.toHaveClass(/\bactive\b/u);
   await page.locator("#fold").click();
   await expect(page.locator("#search")).toBeHidden();
   await page.locator("#fold").click();
@@ -1747,7 +1758,7 @@ test("a selected node is drawn larger and filled in the accent colour, and a lif
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const state = await appState(page);
   const junction = firstJunction(state);
   await viewAndSettle(page, { center: [junction.lon, junction.lat], zoom: 15, pitch: 0, bearing: 0 });
@@ -1778,7 +1789,7 @@ test("a selected node is drawn larger and filled in the accent colour, and a lif
   expect(showsColour(itemAt(after, 0), ACCENT_RGB)).toBe(true);
   expect(showsColour(itemAt(after, 1), ACCENT_RGB)).toBe(true);
   // The first station of a lift shows as a point of the sketch before the second click.
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
   const run = longestSlope(state);
   const [lon, lat] = itemAt(run.coords, -1);
@@ -1817,7 +1828,7 @@ test.describe("on a phone", () => {
   test("the tool card sits below the menu, and the folded menu leaves the map free", async ({ page }) => {
     const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
     await searchAndLoad(page, GRUENTEN);
-    await enterMode(page, "🔗 Node editor");
+    await enterMode(page, "🔗 Node");
     const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
     const card = present(await page.locator("#panel").boundingBox(), "the tool card");
     // The card lies wholly below the menu, so neither covers the other.

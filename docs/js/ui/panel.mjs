@@ -1,5 +1,5 @@
 // The right panel: the selected object's statistics, profile, warnings, notes and actions; the refusal sentence of the last action; and the per-mode content (node editor, route planner, extension proposals).
-import { CLASS_CHOICES, COLOURS, COLOUR_EMOJI, LIFT_EMOJI, ROUTE_CRITERIA, colourLabel, lookup } from "../planner.mjs";
+import { CLASS_CHOICES, COLOUR_EMOJI, LIFT_EMOJI, ROUTE_CRITERIA, colourLabel, lookup } from "../planner.mjs";
 import {
   CHANNEL_MAX,
   colourOf,
@@ -30,6 +30,7 @@ import {
   slopeWarnings,
   routeBestFor,
   routeLines,
+  ROUTE_CAPS,
   routeCount,
   routeRgba,
 } from "../state.mjs";
@@ -50,12 +51,6 @@ import { centreButton, showFold, showOffer } from "./sidebar.mjs";
  * The attributes of a panel element: event handlers under on…, the disabled flag, and plain attributes.
  * @typedef {Readonly<Record<string, string | boolean | ((event: Event) => void)>>} Attributes
  */
-
-/**
- * Route-planner caps in display order: the maximum class of each difficulty colour.
- * @type {readonly RunClass[]}
- */
-export const ROUTE_CAPS = COLOURS;
 
 /**
  * The shown one of the planned routes: the route of the chosen difficulty cap and criterion, null where none reaches the end.
@@ -1043,16 +1038,34 @@ const plannedRoute = (app, routes, busy, out) => {
 };
 
 /**
- * The route planner.
+ * The triangle that folds a tool's card to its head, as the menu's fold triangle does: the ski simulator's card in its 3D view and the route planner's.
+ * @param {{isFolded: boolean, toggle: () => void, cls: string}} fold - whether the card is folded, what folds or opens it, and the triangle's own class
+ * @returns {HTMLButtonElement} the button
+ */
+const foldButton = ({ isFolded, toggle, cls }) => {
+  const triangle = h("button", { class: `pill card-fold ${cls}`, onclick: toggle });
+  showFold(triangle, { isFolded, what: "panel" });
+  return triangle;
+};
+
+/**
+ * The route planner, whose card folds to its head by its triangle, as the ski simulator's does, so a planned route can be viewed with the map free.
  * @param {App} app - the app
  * @param {boolean} busy - whether an action is in flight
  * @returns {Element[]} its content
  */
 const routeView = (app, busy) => {
+  const fold = foldButton({
+    isFolded: app.routeFolded,
+    toggle: () => {
+      app.actions.routeFold();
+    },
+    cls: "route-fold",
+  });
   /**
    * @type {Element[]}
    */
-  const out = [modeHeader("🧭 Route planner", app)];
+  const out = [headWith("🧭 Route planner", app, [fold])];
   if (app.routes === null) {
     out.push(hint(routePrompt(app)));
     return out;
@@ -1122,20 +1135,6 @@ const skierStatus = (skier) => {
 const SKI_TITLE = "🏂 Ski as a guest";
 
 /**
- * The triangle that folds the ski simulator's card in the 3D view to its head, the menu's fold triangle.
- * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
- * @returns {HTMLButtonElement} the button
- */
-const foldButton = (skier) => {
-  const onclick = () => {
-    skier.fold();
-  };
-  const triangle = h("button", { class: "pill card-fold ski-fold", onclick });
-  showFold(triangle, { isFolded: skier.isFolded(), what: "panel" });
-  return triangle;
-};
-
-/**
  * The Fly switch at the bottom of the ski simulator's card in the 3D view, on while the guest flies and offered by the one rule of every control, while a flight can start or end: flipped, it lifts the guest into a flight or ends it, as a double press of the space bar does.
  * @param {ReturnType<typeof import("../skier.mjs").createSkier>} skier - the simulator
  * @param {boolean} busy - whether an action is in flight
@@ -1162,7 +1161,14 @@ const skiView = (app, busy) => {
   const isInView = skier.isInView();
   const status = [...skierStatus(skier), skier.readout()];
   if (isInView) {
-    return [headWith(SKI_TITLE, app, [foldButton(skier)]), ...status, flySwitch(skier, busy)];
+    const fold = foldButton({
+      isFolded: skier.isFolded(),
+      toggle: () => {
+        skier.fold();
+      },
+      cls: "ski-fold",
+    });
+    return [headWith(SKI_TITLE, app, [fold]), ...status, flySwitch(skier, busy)];
   } else if (!isInView) {
     return [modeHeader(SKI_TITLE, app), ...status];
   } else {

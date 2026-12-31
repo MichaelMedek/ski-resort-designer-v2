@@ -631,7 +631,7 @@ const liftSteps = async (page, along) => {
   await select(page, lift, lift.cable, look);
   await shot(page, "lift-details.jpg");
   await press(page, "✖️ Close");
-  await press(page, "🔗 Node editor");
+  await press(page, "🔗 Node");
   const top = defined(
     state.nodes.find((node) => node.id === lift.top),
     `no top station of ${lift.name}`,
@@ -640,7 +640,7 @@ const liftSteps = async (page, along) => {
   await clickGround(page, [top.lon, top.lat]);
   await look();
   await shot(page, "node-editor.jpg");
-  await press(page, "🔗 Node editor");
+  await press(page, "🔗 Node");
 };
 
 /**
@@ -813,7 +813,7 @@ const skiViews = async (browser) => {
   await booted(page);
   await loadResorts(page, [FLUMS]);
   const state = await appState(page);
-  await press(page, "🏂 Ski");
+  await press(page, "🏂 Ski Mode");
   await skiFrom(page, nodeAt(state, SEEBENPISTE));
   await speedStep(page, PAUSE);
   await lookAround(page, SKI_LOOK.hero);
@@ -823,8 +823,8 @@ const skiViews = async (browser) => {
   await lookAround(page, SKI_LOOK.flying);
   await shot(page, "ski-flying.jpg");
   await foldPanels(page);
-  await press(page, "🏂 Ski");
-  await press(page, "🏂 Ski");
+  await press(page, "🏂 Ski Mode");
+  await press(page, "🏂 Ski Mode");
   const bottom = defined(
     state.lifts.find((lift) => lift.source_id !== null && lift.name === SEEBEN),
     `no real lift ${SEEBEN}`,
@@ -1201,7 +1201,7 @@ const skiDesignStep = async (page) => {
         `no top station of ${lift.name}`,
       ),
     );
-  await press(page, "🏂 Ski");
+  await press(page, "🏂 Ski Mode");
   await skiFrom(
     page,
     itemAt(
@@ -1214,7 +1214,7 @@ const skiDesignStep = async (page) => {
   await foldPanels(page);
   await shot(page, "ski-fimbatal.jpg");
   await foldPanels(page);
-  await press(page, "🏂 Ski");
+  await press(page, "🏂 Ski Mode");
 };
 
 /** @type {Showcase[]} */

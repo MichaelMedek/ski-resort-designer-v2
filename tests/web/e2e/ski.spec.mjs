@@ -13,6 +13,7 @@ import {
   holdablePlanner,
   lasso,
   openApp,
+  openMenu,
   project,
   sceneCount,
   searchAndLoad,
@@ -191,7 +192,7 @@ const skierNow = async (page) =>
  * @returns {Promise<{name: string, lon: number, lat: number}>} the lift's name and its bottom's position
  */
 const startAtLiftBottom = async (page) => {
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const bottom = await liftBottom(page);
   const scenes = await sceneCount(page);
   await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
@@ -300,7 +301,7 @@ test("the ski simulator draws only in its mode, and leaving it shows the map whe
   await expect(page.locator("#ski-controls")).toBeVisible();
   await holdKey(page, "KeyW");
   const last = await skierNow(page);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await waitCameraRest(page);
   expect(await skiLayerIds(page)).toEqual([]);
   expect((await overlayIds(page)).effects).toEqual([]);
@@ -349,7 +350,7 @@ test("a loading screen covers the start of the scene, the guest stands still beh
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const bottom = await liftBottom(page);
   const scenes = await sceneCount(page);
   await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
@@ -440,7 +441,7 @@ test("the loading screen's steps tick one by one in the order the scene loads, e
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const bottom = await liftBottom(page);
   const scenes = await sceneCount(page);
   // The card is recorded from before the click, so the download of the landscape, its first step, is seen too.
@@ -548,7 +549,7 @@ test("a lift boards only by choice: by its button or by its number key", async (
   await page.keyboard.press(`Digit${String(index + 1)}`);
   await expect(panel).toContainText(`Riding ${bottom.name} up`);
   await expect(buttons).toHaveCount(0);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await waitCameraRest(page);
   await startAtLiftBottom(page);
   await buttons.nth(index).click();
@@ -562,7 +563,10 @@ test("leaving the ski simulator while riding clears its card and every layer it 
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   await rideAndLeave(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
-  await rideAndLeave(page, async () => page.getByRole("button", { name: "🏂 Ski", exact: true }).click());
+  await rideAndLeave(page, async () => {
+    await openMenu(page);
+    await page.getByRole("button", { name: "🏂 Ski Mode", exact: true }).click();
+  });
   await expectHealthy(page, errors);
 });
 
@@ -623,7 +627,7 @@ const START_ZOOM = 15;
  */
 const startAtNode = async (page, node) => {
   await viewAndSettle(page, { center: [node.lon, node.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const scenes = await sceneCount(page);
   await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
   await waitScenes(page, scenes + 1);
@@ -719,11 +723,11 @@ test("a lift boards going down at its top, highlighted exactly while ✏️ Edit
     await setRidesDown(page, chair, down);
     await startAtNode(page, top);
     expect(await offered(page, chair.name, "↓")).toEqual({ highlighted: Number(down), plain: Number(!down) });
-    await enterMode(page, "🏂 Ski");
+    await enterMode(page, "🏂 Ski Mode");
     await waitCameraRest(page);
     await startAtNode(page, bottom);
     expect((await offered(page, chair.name, "↑")).highlighted).toBeGreaterThan(0);
-    await enterMode(page, "🏂 Ski");
+    await enterMode(page, "🏂 Ski Mode");
     await waitCameraRest(page);
   }
   // Riding up only, it carries a guest down all the same: the guest waits for its chair, counts down, rides and steps off at the bottom.
@@ -944,7 +948,7 @@ const expectChairCountdowns = async (page, { state, chair, shot }) => {
   await startAtNode(page, nodeOf(state, chair.bottom));
   await page.locator("#ski-boards button", { hasText: chair.name }).first().click();
   const { lift } = present((await rideNow(page)).ride, "the first chair ride");
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await startAtNode(page, nodeOf(state, chair.bottom));
   await page.keyboard.down("KeyS");
   const wait = JUST_LEFT * present(lift.headway, "the chairlift's headway");
@@ -960,7 +964,7 @@ const expectChairCountdowns = async (page, { state, chair, shot }) => {
   const shown = expectCountdowns(seated.ride, seated.readings);
   expect(new Set(shown.departure).size).toBeGreaterThan(1);
   expect(new Set(shown.arrival).size).toBeGreaterThan(1);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
 };
 
 test("while a guest waits for a chairlift or an aerial tram and rides it, the panel counts down in whole seconds to its departure and then to its arrival, and riding the tram both ways shows the scene from above the snow", async ({
@@ -1175,7 +1179,7 @@ test("every entry shows the arrows and the speed slider with no switch to hide t
   }
   expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
   // Regression: a guest entering the simulator again kept the speed its last visit was left at, so at ×10 it fell down the mountain before the camera had even reached it.
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await waitCameraRest(page);
   await startAtLiftBottom(page);
   await expect(page.locator(".ski-speed-value")).toHaveText(REAL_TIME);
@@ -1225,10 +1229,12 @@ test("a triangle folds the ski card to its head in the 3D view only, never on th
   ];
   await expect(credits).toBeVisible();
   await expect(credits).toContainText("OpenStreetMap contributors");
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await expect(page.locator("#panel-body")).toContainText("Click a node");
   await expect(fold).toHaveCount(0);
-  await enterMode(page, "🏂 Ski");
+  // Entering 🏂 Ski Mode folds the menu to its title, so it never covers the skiing.
+  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "false");
+  await enterMode(page, "🏂 Ski Mode");
   await startAtLiftBottom(page);
   // Regression (owner): the scene showed an ⓘ of the credits; it shows no map, so it shows none.
   await expect(credits).toBeHidden();
@@ -1246,14 +1252,14 @@ test("a triangle folds the ski card to its head in the 3D view only, never on th
   expect(Math.abs(card.head - card.content)).toBeLessThan(HEAD_FIT_PX);
   await fold.click();
   await expect(status).toBeVisible();
-  // The menu folds by the same triangle to the same fit.
-  await page.locator("#fold").click();
+  // The menu, which the entry folded by the same triangle, fits its head the same way.
+  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "false");
   const menu = await headWidths(page, "#sidebar .sidebar-head");
   expect(Math.abs(menu.head - menu.content)).toBeLessThan(HEAD_FIT_PX);
-  await page.locator("#fold").click();
-  // Folded on leaving, the next entry starts unfolded, and the map shows the full credits again.
+  // Folded on leaving, the next entry starts unfolded; leaving opens the menu again, and the map shows the full credits.
   await fold.click();
-  await enterMode(page, "🏂 Ski");
+  await act(page, async () => page.locator("#panel-body").getByRole("button", { name: "✖️ Close" }).click());
+  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "true");
   await expect(credits).toBeVisible();
   await waitCameraRest(page);
   await startAtLiftBottom(page);
@@ -1266,7 +1272,7 @@ test("every signpost near the guest stands on the snow drawn under it", async ({
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   const fork = found(forkNodes(await appState(page)).at(0), "a node where slopes part");
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await act(page, async () => clickAt(page, await project(page, fork.lon, fork.lat)));
   await waitCameraRest(page);
   await page.keyboard.down("KeyS");
@@ -1343,7 +1349,7 @@ test("a guest paused at its start stands on the snow as drawn once deeper terrai
       { timeout: SKIING_MS },
     )
     .toBe(true);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await waitCameraRest(page);
   await startAtLiftBottom(page);
   await pause(page, HOLD_MS);
@@ -1371,7 +1377,7 @@ test("a guest riding a lift accepted moments ago reads the names the planner giv
     accepted.lifts.find((candidate) => PLACEHOLDER.test(candidate.name)),
     "an accepted lift with its placeholder",
   );
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const bottom = found(
     accepted.nodes.find((node) => node.id === lift.bottom),
     "the accepted lift's bottom",
@@ -1423,7 +1429,7 @@ test("a 2 km chairlift at the greatest capacity of its type rides with every fra
   await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
   const huge = liftOf(await appState(page), placed.id);
   expect(huge.stats.capacity).toBe(present(placed.capacity_range, "the chairlift's capacity range").greatest);
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const bottom = found(
     (await appState(page)).nodes.find((node) => node.id === huge.bottom),
     "the chairlift's bottom",
@@ -1545,7 +1551,7 @@ test("in the simulator every slope lies level across its belt on graded terrain,
   const pairs = await beltPairsNear(page, (await skierNow(page)).at);
   const graded = await meshAt(page, pairs);
   await page.keyboard.up("KeyS");
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   await waitCameraRest(page);
   const natural = await meshAt(page, pairs);
   // The mesh is the planner's own terrain again, from its own tiles.
@@ -1809,7 +1815,7 @@ const aboveSnow = async (page) =>
 const startOnPhone = async (page) => {
   const bottom = await liftBottom(page);
   await viewAndSettle(page, { center: [bottom.lon, bottom.lat], zoom: START_ZOOM, pitch: 0, bearing: 0 });
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const scenes = await sceneCount(page);
   const station = await project(page, bottom.lon, bottom.lat);
   await act(page, async () => page.touchscreen.tap(station.x, station.y));
@@ -1960,7 +1966,7 @@ test.describe("on a phone held upright", () => {
     await pinch(cdp, { at: await middleOf(page, "#panel"), spreads: SPREADING });
     await pause(page, HOLD_MS);
     expect(await pageShown(page)).toEqual({ scale: 1, wider: 0, taller: 0 });
-    await enterMode(page, "🏂 Ski");
+    await enterMode(page, "🏂 Ski Mode");
     await startOnPhone(page);
     expect(Math.abs((await eyeGap(page)) - entered)).toBeLessThan(SAME_ZOOM_M);
     await expectHealthy(page, errors);

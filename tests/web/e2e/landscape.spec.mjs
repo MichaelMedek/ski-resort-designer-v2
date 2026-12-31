@@ -7,6 +7,7 @@ import {
   enterMode,
   expectHealthy,
   openApp,
+  openMenu,
   project,
   searchAndLoad,
   waitCameraRest,
@@ -180,7 +181,7 @@ const landscapeIds = async (page) => {
  * @param {Page} page - the app page
  */
 const skiAtFirstNode = async (page) => {
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const node = itemAt((await appState(page)).nodes, 0);
   await act(page, async () => clickAt(page, await project(page, node.lon, node.lat)));
   await waitCameraRest(page);
@@ -214,7 +215,8 @@ test("the map draws no landscape; 🏂 Ski downloads it on every entry, stands i
     // Every entry downloads the index of the cells and the cell under the terrain anew; the browser keeps no copy.
     expect(requestsOf(hf.urls, GRUENTEN_CELL)).toHaveLength(entry);
     expect(requestsOf(hf.urls, INDEX)).toHaveLength(entry);
-    await act(page, async () => page.getByRole("button", { name: "🏂 Ski", exact: true }).click());
+    await openMenu(page);
+    await act(page, async () => page.getByRole("button", { name: "🏂 Ski Mode", exact: true }).click());
     await waitCameraRest(page);
     expect(await landscapeIds(page)).toEqual([]);
     expect(Object.keys(await deckItems(page)).filter((id) => id.startsWith("ski-"))).toEqual([]);
@@ -230,7 +232,7 @@ test("a broken landscape cell stops the app with the crash screen once 🏂 Ski 
   await openApp(page, { overrides: { [GRUENTEN_CELL]: JSON.stringify(cell) }, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   await expect(page.locator("#crash")).toBeHidden();
-  await enterMode(page, "🏂 Ski");
+  await enterMode(page, "🏂 Ski Mode");
   const node = itemAt((await appState(page)).nodes, 0);
   await clickAt(page, await project(page, node.lon, node.lat));
   await expect(page.locator("#crash")).toBeVisible();

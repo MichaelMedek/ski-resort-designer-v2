@@ -319,7 +319,7 @@ test("two node drags back to back are both built, the second dragging the first 
   await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const before = await appState(page);
   const { node, drops, screen } = await freeDrag(page, new Set());
   const [start, first, second] = screen;
@@ -350,7 +350,7 @@ test("a node drag stands in at once, and a lift placed right after it is built t
   await searchAndLoad(page, GRUENTEN);
   const before = await appState(page);
   const { top, bottom } = await runEnds(page);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const { node, drops, screen } = await freeDrag(page, new Set([longestRun(before).id]));
   const [start, first] = screen;
   await watchBuilding(page);
@@ -457,7 +457,7 @@ test("node editor edits queue back to back: an insert, a refused drag, a cut and
   await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const before = await appState(page);
   const { insertAt, lift, cut, deleted, screens } = await nodeEdits(page, before);
   const at = (/** @type {string} */ node) => defined(screens.get(node), `the node ${node}`);
@@ -604,7 +604,7 @@ test("↩️ Undo, 💾 Save, 🗑️ Clear and 🤝 Connect are greyed exactly 
     save,
     clear,
     page.getByRole("button", { name: "🧭 Route planner", exact: true }),
-    page.getByRole("button", { name: "🏂 Ski", exact: true }),
+    page.getByRole("button", { name: "🏂 Ski Mode", exact: true }),
   ];
   for (const reader of readers) {
     await expect(reader).toBeDisabled();
@@ -701,7 +701,7 @@ async function acceptThenLeave(page) {
   const done = await doneCount(page);
   await holdPlanner(page);
   await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
-  await page.getByRole("button", { name: "🔗 Node editor", exact: true }).click();
+  await page.getByRole("button", { name: "🔗 Node", exact: true }).click();
   // Both actions complete while the planner still holds every request, so leaving the tool waited for nothing.
   await waitDone(page, done + 2);
   expect(
@@ -759,7 +759,7 @@ test("a dragged node stays where the drag holds it while a queued build lands, a
   await page.addInitScript(holdablePlanner);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🔗 Node");
   const before = await appState(page);
   const { insertAt } = await nodeEdits(page, before);
   const { node, drops, screen } = await freeDrag(page, new Set());

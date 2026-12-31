@@ -33,9 +33,9 @@ The progress bar follows real progress and only moves forward; a failed download
 |---|---|
 | **Menu (left)** | Search, tools, Undo, resort data and resort summary; ▴ beside the title folds it to the title, ▾ opens it again |
 | **Map (centre)** | The 3D terrain with slopes, lifts, nodes and proposals |
-| **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen, and in the 3D view of 🏂 Ski at the top under the menu |
+| **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen, and in the 3D view of 🏂 Ski Mode at the top under the menu |
 
-While the design is empty, a welcome card names the first steps, the last that 🏂 Ski starts from any node of a loaded resort.
+While the design is empty, a welcome card names the first steps, the last that 🏂 Ski Mode starts from any node of a loaded resort.
 Drag pans the map, right-drag rotates and tilts it, the wheel zooms, and a click selects an object.
 A button is greyed out exactly while it cannot act, such as ↩️ Undo with nothing to undo or 🤝 Connect with one resort loaded, and comes back the moment it can; while the app starts, the search and every button but the menu's fold are greyed out, saying so.
 Hovering a button with a mouse shows in a few words what it does, and while it is greyed out why, such as "Nothing to undo" or "Waiting for the planner"; a touch screen never pops these hints up.
@@ -98,7 +98,7 @@ The tool's card, with its **✖️ Close**, names the next click in bold.
 From the double-click the new slope stands at once along its sketch until the planner has built it, or the right panel names why it is refused; building never waits on a loading screen.
 You can place, retype, drag nodes, edit, delete, accept and discard as fast as you click: each edit stands in at once while the planner builds them one after another, a dragged node where you dropped it with its slopes and lifts running straight to it, a deleted object gone.
 An edit the planner refuses names its reason in the right panel once its turn comes and leaves the design unchanged, and one whose node, object or proposal an earlier edit took away is refused.
-↩️ Undo is offered once every edit you queued is built, and the search, 📂 Load, 💾 Save, 🗑️ Clear, the route planner and 🏂 Ski are greyed out until then.
+↩️ Undo is offered once every edit you queued is built, and the search, 📂 Load, 💾 Save, 🗑️ Clear, the route planner and 🏂 Ski Mode are greyed out until then.
 The sketch is a **guide, not a rail**: the planner routes a realistic descending run near your points that holds a skiable grade and avoids heavy cross-slope and earthwork.
 
 ![Finished slope](images/slope-finished.jpg)
@@ -198,9 +198,9 @@ While a lift is selected, another type button changes its type and rebuilds it a
 | **Vertical rise** / **Inclination** | Elevation gain and average steepness |
 | **Pylons** | Number of towers |
 | **Ride time** | The rope's length at its line speed |
-| **Line speed** | Its type's line speed, the same in 🏂 Ski |
+| **Line speed** | Its type's line speed, the same in 🏂 Ski Mode |
 | **Capacity** | Persons per hour |
-| **Carriers** | Each chair's, cabin's or hanger's persons and how far apart they run, exactly as in 🏂 Ski, or an aerial tram's two cabins |
+| **Carriers** | Each chair's, cabin's or hanger's persons and how far apart they run, exactly as in 🏂 Ski Mode, or an aerial tram's two cabins |
 | **Direction** | ⬆️ **Up only**, or ⬆️⬇️ **Up and down** where it rides down |
 
 A **profile** shows terrain, cable and pylons.
@@ -333,7 +333,7 @@ The panel lists the route leg by leg: lifts by type and name, a ride down as **(
 
 ### Starting
 
-1. Click **🏂 Ski**.
+1. Click **🏂 Ski Mode**.
 2. Click a **node**: the guest starts there, facing down the first slope that leaves it. A loading card with a real progress bar covers the start while the scene loads; until then the guest and every lift stand still.
 3. Ski anywhere on the loaded terrain, on and off the slopes, and board a lift by choice near one of its stations.
 
@@ -363,7 +363,7 @@ No panel covers them, and on a touch screen the page never zooms or scrolls: a p
 
 ### The panel
 
-The 🏂 Ski card names what the guest does now, with its speed and elevation: the slope it skis or **Off-piste**, the lift it rides and its direction, **Flying over the map** or **Falling to the snow**.
+The 🏂 Ski Mode card names what the guest does now, with its speed and elevation: the slope it skis or **Off-piste**, the lift it rides and its direction, **Flying over the map** or **Falling to the snow**.
 In the 3D view it adds:
 
 - **Fly**, a switch at its bottom that is on while the guest flies: flipped, it starts or ends a flight, as the space bar pressed twice does, which flips it too;

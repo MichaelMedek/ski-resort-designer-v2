@@ -11,7 +11,7 @@ import {
 } from "./loading.mjs";
 import { ContractError, areaUrl, downloadJson, fetchVersion, parseArea, parseIndex, pinRevisions } from "./hf.mjs";
 import { LASSO_MODES, connectMode, extendMode } from "./modes/extend.mjs";
-import { ROUTE_CAPS, newDraft, panelContent, shownRoute } from "./ui/panel.mjs";
+import { newDraft, panelContent, shownRoute } from "./ui/panel.mjs";
 import { WorkerError, createClient, createRpc } from "./rpc.mjs";
 import {
   areasToFetch,
@@ -20,6 +20,7 @@ import {
   cornersOf,
   deletedObjects,
   READS_BUILT,
+  ROUTE_CAPS,
   findObject,
   isBuilt,
   isEmptyDesign,
@@ -122,6 +123,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {() => void} cut - cut the connection between the two selected nodes
  * @property {(cap: string) => void} routeCap - show the routes up to a difficulty
  * @property {(step: number) => void} routeBrowse - show the next or previous route criterion
+ * @property {() => void} routeFold - fold the route planner's card to its head or open it again
  * @property {(step: number) => void} proposalBrowse - show the next or previous proposal
  * @property {(id: string) => void} accept - accept the shown proposal, with every proposal it builds on
  * @property {(id: string) => void} discard - discard the shown proposal, with every proposal built on it
@@ -163,6 +165,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {Routes | null} routes - the planned routes
  * @property {string} routeCap - the difficulty cap of the shown route
  * @property {number} routeCriterion - the index of the shown route criterion
+ * @property {boolean} routeFolded - whether the route planner's card is folded to its head; every entry opens it
  * @property {number} proposal - the index of the shown proposal
  * @property {MapView | null} view - the map, set at boot
  * @property {ReturnType<typeof createSkier> | null} skier - the ski simulator, set at boot
@@ -266,6 +269,7 @@ const app = {
   routes: null,
   routeCap: itemAt(ROUTE_CAPS, -1),
   routeCriterion: 0,
+  routeFolded: false,
   proposal: 0,
   view: null,
   skier: null,
@@ -875,12 +879,29 @@ const discardInBackground = (ids, method, args, settle) => {
 };
 
 /**
+ * Fold the menu to its title on entering 🏂 Ski Mode, so it never covers the skiing, and open it again on leaving the mode by any of its ways; any other change of tool leaves the menu as the user folded it.
+ * @param {Mode | null} mode - the mode entered
+ */
+const foldMenuFor = (mode) => {
+  const isEnteringSki = mode === "ski" && app.mode !== "ski";
+  const isLeavingSki = app.mode === "ski" && mode !== "ski";
+  if (isEnteringSki || isLeavingSki) {
+    present(ui.sidebar, "the sidebar").foldMenu(isEnteringSki);
+  } else if (!isEnteringSki && !isLeavingSki) {
+    // Neither entering nor leaving 🏂 Ski Mode leaves the menu as it is.
+  } else {
+    throw new Error("unreachable: a tool change enters or leaves 🏂 Ski Mode or neither");
+  }
+};
+
+/**
  * Enter a mode, or none, with a fresh sketch and no selection, at once. Leaving a lasso tool, by ✖️ Close, its button again or another tool's button, discards every proposal still open, unasked, and no undo brings one back: proposals live only while their tool is open, and they leave the map and the card at once while the planner drops them in their turn.
  * Regression: ✖️ Close in the Connect card left the proposals open and the card on screen, so it did nothing.
  * Regression (owner): leaving Connect or Extend waited for the builds in the planner's queue before the next tool came.
  * @param {Mode | null} mode - the mode
  */
 const enterMode = (mode) => {
+  foldMenuFor(mode);
   const isLeavingLasso = app.mode === "connect" || app.mode === "extend";
   if (isLeavingLasso) {
     const open = offeredProposals(present(app.state, "the state"), app.building).map((proposal) => proposal.id);
@@ -894,6 +915,7 @@ const enterMode = (mode) => {
   app.sketch = [];
   app.routeEnds = [];
   app.routes = null;
+  app.routeFolded = false;
   app.selectedNodes.clear();
   app.selectedId = null;
   app.draft = null;
@@ -1419,6 +1441,11 @@ function createActions() {
     routeBrowse: (step) => {
       run(() => {
         app.routeCriterion = (app.routeCriterion + step + ROUTE_CRITERIA.length) % ROUTE_CRITERIA.length;
+      });
+    },
+    routeFold: () => {
+      run(() => {
+        app.routeFolded = !app.routeFolded;
       });
     },
     proposalBrowse: (step) => {

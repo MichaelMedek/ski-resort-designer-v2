@@ -560,6 +560,7 @@ export async function waitCameraRest(page) {
  * @param {string} text - the search text
  */
 export async function searchAndLoad(page, text) {
+  await openMenu(page);
   await page.locator("#search").fill(text);
   await act(page, async () => page.locator("#search").press("Enter"));
   await waitCameraRest(page);
@@ -721,7 +722,24 @@ export async function expectHealthy(page, errors) {
  * @param {string} label - the button's exact label
  */
 export async function enterMode(page, label) {
+  await openMenu(page);
   await act(page, async () => page.getByRole("button", { name: label, exact: true }).click());
+}
+
+/**
+ * Open the menu where it is folded, as a user does before using its controls: entering 🏂 Ski Mode folds it.
+ * @param {Page} page - the app page
+ */
+export async function openMenu(page) {
+  const fold = page.locator("#fold");
+  const isFolded = (await fold.getAttribute("aria-expanded")) === String(false);
+  if (isFolded) {
+    await fold.click();
+  } else if (!isFolded) {
+    // The menu is open already.
+  } else {
+    throw new Error("unreachable: the menu is folded or not");
+  }
 }
 
 /**

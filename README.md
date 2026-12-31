@@ -39,7 +39,7 @@ Every other join is by blue and red slopes skiers cross both ways.
 
 ## 🏂 The ski simulator
 
-Click **🏂 Ski** and a node, and the map turns into a snow scene of your design: groomed pistes with edge poles and signposts at the forks, every lift with its stations, towers and moving chairs, cabins and T-bars, and the forests, rocks and lakes of the real landscape.
+Click **🏂 Ski Mode** and a node, and the map turns into a snow scene of your design: groomed pistes with edge poles and signposts at the forks, every lift with its stations, towers and moving chairs, cabins and T-bars, and the forests, rocks and lakes of the real landscape.
 Ski anywhere on the loaded terrain, board any lift near its station, ride it up or down, and fly over the map to look at your resort from above.
 
 | Control | Keyboard | Touch screen |
@@ -49,7 +49,7 @@ Ski anywhere on the loaded terrain, board any lift near its station, ride it up 
 | Brake to a stop | **S** or **↓** | **▼** |
 | Board a lift near its station | **1** to **9** | its button |
 | Look around and zoom | drag and wheel | drag and pinch |
-| Fly and land | the **space bar** twice, or the **Fly** switch | the **Fly** switch in the 🏂 Ski card |
+| Fly and land | the **space bar** twice, or the **Fly** switch | the **Fly** switch in the 🏂 Ski Mode card |
 | Simulation speed, ×0 pausing | **−** and **+** | the speed slider |
 
 | | |
@@ -63,7 +63,7 @@ The [User Guide](documentation/DETAILS_UI.md) explains every screen, tool and co
 
 ## Data
 
-- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) only, republished per ski area as the Hugging Face dataset [`MichaelMedek/alpinfans_ski_areas`](https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas) with each area's [OpenStreetMap](https://www.openstreetmap.org/copyright) place names, which name generated slopes and lifts, and its forests and lakes, which only 🏂 Ski draws, all from the [Geofabrik](https://download.geofabrik.de) extracts. A funicular, such as the Pitztal Glacier's Gletscherexpress, is imported as an aerial tram, a known limitation; a piste alpinfans maps twice loads once, as the longer piste.
+- **Lifts and slopes:** [alpinfans](https://explorer.alpinfans.com) only, republished per ski area as the Hugging Face dataset [`MichaelMedek/alpinfans_ski_areas`](https://huggingface.co/datasets/MichaelMedek/alpinfans_ski_areas) with each area's [OpenStreetMap](https://www.openstreetmap.org/copyright) place names, which name generated slopes and lifts, and its forests and lakes, which only 🏂 Ski Mode draws, all from the [Geofabrik](https://download.geofabrik.de) extracts. A funicular, such as the Pitztal Glacier's Gletscherexpress, is imported as an aerial tram, a known limitation; a piste alpinfans maps twice loads once, as the longer piste.
 - **Terrain:** [EuroDEM](https://www.mapsforeurope.org/datasets/euro-dem) © EuroGeographics, hosted as [`MichaelMedek/alps_eurodem`](https://huggingface.co/datasets/MichaelMedek/alps_eurodem), the only terrain source.
 - **Base map:** [OpenTopoMap](https://opentopomap.org/about) (CC-BY-SA) tiles, draped over the loaded terrain only.
 

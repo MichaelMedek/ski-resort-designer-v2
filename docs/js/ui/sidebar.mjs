@@ -420,20 +420,46 @@ const linesInto = (div) => (text) => {
 };
 
 /**
- * The figures of some objects: their counts with their lengths, then their elevation, difficulty and lift type lines where there are any.
- * @param {Figures} figures - the figures
- * @param {(text: string) => void} line - appends one line
+ * Keep a fold of the summary open or closed across every render, by its key in the summary's open set.
+ * @param {HTMLDetailsElement} details - the fold
+ * @param {{key: string, picking: Picking}} where - its key, and the summary's interaction state
  */
-function figureLines(figures, line) {
-  line(
-    `${SLOPE_EMOJI} ${figures.n_slopes} slopes (${fmtKm(figures.total_slope_length)}) · ${figures.n_lifts} lifts (${fmtKm(figures.total_lift_length)})`,
-  );
-  if (figures.n_slopes + figures.n_lifts > 0) {
-    designLines(figures, line);
-  } else if (figures.n_slopes + figures.n_lifts <= 0) {
-    // The other case leaves everything as it is.
+const keptOpen = (details, { key, picking }) => {
+  details.open = picking.open.has(key);
+  details.addEventListener("toggle", () => {
+    if (details.open) {
+      picking.opened(key);
+    } else if (!details.open) {
+      picking.closed(key);
+    } else {
+      throw new Error("unreachable: a fold is open or closed");
+    }
+  });
+};
+
+/**
+ * The figures of some objects: their counts with their lengths, always shown, as the head of a fold that opens their elevation, difficulty and lift type lines, folded at the start; the counts alone while there are no objects, as such a fold would open nothing.
+ * @param {Figures} figures - the figures
+ * @param {Picking} picking - the summary's interaction state
+ * @returns {HTMLElement} the fold, or the counts' line
+ */
+function figureFold(figures, picking) {
+  const counts = `${SLOPE_EMOJI} ${figures.n_slopes} slopes (${fmtKm(figures.total_slope_length)}) · ${figures.n_lifts} lifts (${fmtKm(figures.total_lift_length)})`;
+  const hasObjects = figures.n_slopes + figures.n_lifts > 0;
+  if (hasObjects) {
+    const details = document.createElement("details");
+    details.className = "figures";
+    details.dataset["figures"] = "";
+    keptOpen(details, { key: "figures", picking });
+    const head = document.createElement("summary");
+    head.textContent = counts;
+    details.append(head);
+    designLines(figures, linesInto(details));
+    return details;
+  } else if (!hasObjects) {
+    return summaryLine(counts);
   } else {
-    throw new Error("unreachable: the condition holds or not");
+    throw unreachable(hasObjects);
   }
 }
 
@@ -524,16 +550,7 @@ function looseDetails(title, list, where) {
   const details = document.createElement("details");
   details.className = "loose";
   details.dataset["loose"] = key;
-  details.open = picking.open.has(key);
-  details.addEventListener("toggle", () => {
-    if (details.open) {
-      picking.opened(key);
-    } else if (!details.open) {
-      picking.closed(key);
-    } else {
-      throw new Error("unreachable: a list is open or closed");
-    }
-  });
+  keptOpen(details, where);
   const head = document.createElement("summary");
   head.textContent = `⚠️ ${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
   const names = document.createElement("ul");
@@ -563,14 +580,13 @@ function looseDetails(title, list, where) {
 /**
  * One core's summary: its own figures, then the loose objects nearest it, counted and named in two collapsed lists, the disconnected ones and the dead ends, each only while it holds an object.
  * @param {CoreSummary} core - the core
- * @param {(text: string) => void} line - appends one line
  * @param {{div: HTMLElement, picking: Picking}} into - the element the lines go into, and the summary's interaction state
  */
-function coreLines(core, line, into) {
+function coreLines(core, into) {
   const { div, picking } = into;
-  figureLines(core.figures, line);
   const { loose } = core;
   div.append(
+    figureFold(core.figures, picking),
     ...looseList("Disconnected", loose.disconnected, { key: "disconnected", picking }),
     ...looseList("Dead ends", loose.dead_ends, { key: "dead_ends", picking }),
   );
@@ -644,7 +660,6 @@ export function summary(state, picking) {
  */
 function summaryOf(totals, picking) {
   const div = document.createElement("div");
-  const line = linesInto(div);
   const hasCores = totals.cores.length > 0;
   const hasNoCore = !hasCores;
   if (hasCores) {
@@ -653,9 +668,9 @@ function summaryOf(totals, picking) {
     head.className = "core-head";
     head.append(corePicker(totals.cores, chosen, picking), picking.frame(chosen));
     div.append(head);
-    coreLines(chosen, line, { div, picking });
+    coreLines(chosen, { div, picking });
   } else if (hasNoCore) {
-    figureLines(totals.whole, line);
+    div.append(figureFold(totals.whole, picking));
   } else {
     throw new Error("unreachable: a design holds a core or none");
   }
@@ -683,7 +698,7 @@ function designLines(totals, line) {
 /**
  * The sidebar of the app.
  * @param {App} app - the app
- * @returns {{render: (busy: boolean) => void, forgetCore: () => void}} its rendering, and forgetting the chosen core when a loaded design replaces the current one
+ * @returns {{render: (busy: boolean) => void, forgetCore: () => void, foldMenu: (isFolded: boolean) => void}} its rendering, forgetting the chosen core when a loaded design replaces the current one, and folding the menu or opening it
  */
 export const createSidebar = (app) => {
   const root = requireElement(document, "#sidebar", HTMLElement);
@@ -769,6 +784,13 @@ export const createSidebar = (app) => {
      */
     forgetCore() {
       shown.core = null;
+    },
+    /**
+     * Fold the menu to its title or open it, as its triangle does: entering 🏂 Ski Mode folds it so it never covers the skiing, and leaving the mode opens it again.
+     * @param {boolean} isFolded - whether the menu folds
+     */
+    foldMenu(isFolded) {
+      showFold(requireElement(root, "#fold", HTMLButtonElement), { isFolded, what: "menu" });
     },
   };
 };

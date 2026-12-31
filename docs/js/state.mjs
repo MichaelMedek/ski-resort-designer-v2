@@ -3,6 +3,7 @@ Pure view-model helpers: everything the UI derives from the worker's state for d
 No DOM access, so node --test covers them directly.
 */
 import {
+  COLOURS,
   COLOUR_EMOJI,
   COLOUR_HEX,
   LIFT_EMOJI,
@@ -1210,6 +1211,24 @@ export const routeCount = (routes, cap) =>
     const route = lookup(lookup(routes, cap, "route cap"), criterion, "route criterion");
     return route !== null && itemAt(route.criteria, 0) === criterion;
   }).length;
+
+/**
+ * Route-planner caps in display order: the maximum class of each difficulty colour.
+ * @type {readonly import("./planner.mjs").RunClass[]}
+ */
+export const ROUTE_CAPS = COLOURS;
+
+/**
+ * The easiest difficulty cap that holds a route, which every new plan shows first, never a cap an earlier plan left that holds none; a plan the planner answers holds a route, as it refuses one without any.
+ * Regression (owner): a plan opened at the cap the last one was left at and showed no route where only a harder cap held one.
+ * @param {import("./protocol.mjs").Routes} routes - the planned routes
+ * @returns {string} the cap
+ */
+export const easiestCap = (routes) =>
+  defined(
+    ROUTE_CAPS.find((cap) => routeCount(routes, cap) > 0),
+    "a planned route",
+  );
 
 /**
  * Whether ◀ ▶ can act: more than one proposal or route is open to browse to.

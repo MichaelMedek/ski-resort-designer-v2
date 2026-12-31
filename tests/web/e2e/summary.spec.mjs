@@ -122,6 +122,10 @@ async function expectFiguresAddUp(page, state) {
     const lists = [core.loose.disconnected, core.loose.dead_ends].filter((list) => list.objects.length > 0);
     await expect(page.locator("details[data-loose]")).toHaveCount(lists.length);
     await expect(page.locator("details[data-loose][open]")).toHaveCount(0);
+    // The counts always show as the head of a fold that opens the elevation, difficulty and lift type lines, folded at the start.
+    const figures = page.locator("details[data-figures]");
+    await expect(figures).not.toHaveAttribute("open");
+    await expect(figures.getByText("Elevation")).toBeHidden();
     const shown = await shownCounts(page);
     expect(shown.own).toEqual({ slopes: core.figures.n_slopes, lifts: core.figures.n_lifts });
     expect(shown.loose).toEqual({ slopes: core.loose.n_slopes, lifts: core.loose.n_lifts });
@@ -130,6 +134,8 @@ async function expectFiguresAddUp(page, state) {
     texts.push(shown.text);
   }
   expect(new Set(texts).size).toBe(texts.length);
+  await page.locator("details[data-figures] > summary").click();
+  await expect(page.locator("details[data-figures]").getByText("Elevation")).toBeVisible();
   expect(total).toEqual({ slopes: state.slopes.length, lifts: state.lifts.length });
   expect(total).toEqual({ slopes: summary.whole.n_slopes, lifts: summary.whole.n_lifts });
   // Regression: the picker showed bare names; each entry shows its resort's unconnected share.

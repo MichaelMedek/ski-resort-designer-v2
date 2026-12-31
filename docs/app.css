@@ -240,7 +240,12 @@ section h2 {
   color: var(--muted);
 }
 
-#summary .loose summary {
+/* The figures fold: its counts always show as its head, its elevation, difficulty and lift type lines below once opened. */
+#summary .figures {
+  margin: 4px 0;
+}
+
+#summary :is(.loose, .figures) summary {
   cursor: pointer;
 }
 
