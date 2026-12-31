@@ -64,6 +64,7 @@ from skicore.graph import build_graph, scc_labels, skiable_labels
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_rows, json_str, load_json
 from skicore.kinds import (
     GENERATABLE,
+    PLANNED_AS,
     RUN_CLASS_ORDER,
     Kind,
     LiftType,
@@ -719,13 +720,14 @@ def _hidden_tops(*, hide: AreaData, win: DemWindow, frame_ll: F64, eps: float) -
     frame = frame_for(lonlat=frame_ll)
     tops: list[F64] = []
     for x in hide.lifts:
-        if x.lift_type in GENERATABLE:
+        # A hidden 3S lift counts as the gondola the planner plans it as (PLANNED_AS).
+        if PLANNED_AS[x.lift_type] in GENERATABLE:
             st = lift_stations(lift=x)
             z = elevation(window=win, lon=st[:, 0], lat=st[:, 1])
             tops.append(
                 frame.xy_of(lonlat=st)[int(bottom_first(z=z, eps=eps))]
             )  # the top: the second station when the first is the bottom, as import orients them
-        elif x.lift_type not in GENERATABLE:
+        elif PLANNED_AS[x.lift_type] not in GENERATABLE:
             pass  # the other case leaves everything as it is
         else:
             msg = "unreachable: the condition holds or not"
@@ -777,9 +779,9 @@ def _opportunity(*, s: Session, hide: AreaData, lasso: F64) -> bool:
     A kept network with a lift touches the lasso (Extend has something to grow) and the hidden half holds a real
     serious lift (real terrain there carries a system). It proves no strict, typical system fits inside the lasso.
     """
-    if not any(x.lift_type in GENERATABLE for x in hide.lifts):
+    if not any(PLANNED_AS[x.lift_type] in GENERATABLE for x in hide.lifts):
         return False
-    elif any(x.lift_type in GENERATABLE for x in hide.lifts):
+    elif any(PLANNED_AS[x.lift_type] in GENERATABLE for x in hide.lifts):
         g = s.der().graph
         labels = scc_labels(graph=g)
         with_lift = {
@@ -910,7 +912,8 @@ def _both_fit(*, s: Session) -> Counter[str]:
         lines = measure_lines(window=s.win(), frame=frame, bottom_ll=bottom, top_ll=top, rules=s.rules)
         masks = preferred_masks(lines=lines, rules=s.rules)
         both = (masks[LiftType.CHAIRLIFT] & masks[LiftType.GONDOLA]).tolist()
-        return Counter(g.lift_type.value for g, k in zip(geos, both, strict=True) if k)
+        # The mix counts a lift by its planned type, a 3S lift proposed from a gondola as that gondola.
+        return Counter(PLANNED_AS[g.lift_type].value for g, k in zip(geos, both, strict=True) if k)
     else:
         msg = "unreachable: there are generated lifts or not"
         raise ValueError(msg)

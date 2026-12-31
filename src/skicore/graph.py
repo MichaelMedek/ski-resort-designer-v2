@@ -18,7 +18,7 @@ from scipy.sparse import csr_array
 from scipy.sparse.csgraph import breadth_first_order, connected_components, dijkstra
 from scipy.spatial import cKDTree
 
-from skicore.geo import F64, Arr, LocalFrame, pair_distance
+from skicore.geo import F64, Arr, LocalFrame, frame_for, pair_distance
 from skicore.junctions import (
     Crossings,
     Places,
@@ -306,21 +306,20 @@ def _walked(*, walks: _WalkSet, z: F64) -> _Walked:
 
 @dataclass(frozen=True, eq=False)
 class _Transfers:
-    """Per model node whether a completing transfer may leave it and lead into it, and the ends of a runless station's.
+    """Per model node whether a completing transfer may leave it and lead into it, and each runless station's run node.
 
-    A real station no slope holds is joined to the real run nodes within the link distance both ways.
+    A real station no slope holds is joined both ways to its own run node, the one the import gave it.
     """
 
     out_of: Arr
     into: Arr
-    run_node: Arr  # a node of a real run
-    runless: Arr  # a real lift station no slope holds
+    run_node: I64  # per model node, the run node of the runless real station it is, else -1
 
     def allowed(self, *, u: I64, v: I64) -> Arr:
         """Per walk u -> v whether the second pass may build it, its distance and ground aside."""
         station_walk = self.out_of[u] & self.into[v]
-        to_runless = self.run_node[u] & self.runless[v] & self.into[v]
-        from_runless = self.runless[u] & self.out_of[u] & self.run_node[v]
+        to_runless = (self.run_node[v] == u) & self.into[v]
+        from_runless = (self.run_node[u] == v) & self.out_of[u]
         return np.asarray(station_walk | to_runless | from_runless)
 
 
@@ -382,7 +381,7 @@ def _real_lifts(*, model: Model) -> Model:
     return replace(model, lifts=frozen_map(d=real))
 
 
-def _transfers(*, model: Model, index: Mapping[str, int]) -> _Transfers:
+def _transfers(*, model: Model, index: Mapping[str, int], link_m: float) -> _Transfers:
     """The nodes a completing transfer leaves and the real lift stations it enters.
 
     Owner rule: a transfer leaves a station where riders leave a real lift, or the end of a real run, and enters a
@@ -391,18 +390,52 @@ def _transfers(*, model: Model, index: Mapping[str, int]) -> _Transfers:
     """
     real = _stations(model=_real_lifts(model=model), index=index)
     runs = [x.nodes for x in model.slopes.values() if x.sources]  # a real run has its imported sources
-    ends, starts, on_run, held = np.zeros((4, len(index)), dtype=np.bool_)
+    ends, starts = np.zeros((2, len(index)), dtype=np.bool_)
     ends[np.asarray([index[n[-1]] for n in runs], dtype=np.intp)] = True
     starts[np.asarray([index[n[0]] for n in runs], dtype=np.intp)] = True
-    on_run[np.asarray([index[k] for n in runs for k in n], dtype=np.intp)] = True
-    held[np.asarray([index[k] for x in model.slopes.values() for k in x.nodes], dtype=np.intp)] = True
     station = real.leave | real.board
     return _Transfers(
         out_of=real.leave | ends,
         into=real.board | (station & starts),
-        run_node=on_run,
-        runless=station & ~held,
+        run_node=_run_nodes(model=model, index=index, link_m=link_m),
     )
+
+
+def runless_station_nodes(*, model: Model, link_m: float) -> dict[str, str]:
+    """Per real lift station no slope holds, its run node: the nearest node of a real run within the link distance.
+
+    Owner rule (real resorts stay whole): the import gives such a station a node on the nearest real run, where a walk
+    joins them both ways; this one choice names that node for the walks and for the pass-node cleanup alike.
+
+    Args:
+        model: The design.
+        link_m: The learned link distance, m.
+    """
+    held = {n for s in model.slopes.values() for n in s.nodes}
+    stations = sorted({n for x in model.lifts.values() if x.sources for n in (x.bottom, x.top)} - held)
+    on_runs = sorted({n for s in model.slopes.values() if s.sources for n in s.nodes})
+    found = bool(stations) and bool(on_runs)
+    if not found:
+        return {}
+    elif found:
+        a, b = model.lonlats(ids=stations), model.lonlats(ids=on_runs)
+        frame = frame_for(lonlat=np.vstack((a, b)))
+        d, k = cKDTree(frame.xy_of(lonlat=b)).query(frame.xy_of(lonlat=a))
+        near = np.asarray(d) <= link_m
+        return {
+            stations[i]: on_runs[j]
+            for i, j in zip(np.flatnonzero(near).tolist(), np.asarray(k)[near].tolist(), strict=True)
+        }
+    else:
+        assert_never(found)
+
+
+def _run_nodes(*, model: Model, index: Mapping[str, int], link_m: float) -> I64:
+    """Per model node, the graph index of the run node of the runless real station it is, else -1."""
+    out = np.full(len(index), -1, dtype=np.int64)
+    for station, node in runless_station_nodes(model=model, link_m=link_m).items():
+        out[index[station]] = index[node]
+    return out
 
 
 def _slope_reached(*, slopes: _Edges, n: int, u: I64, v: I64) -> Arr:
@@ -456,8 +489,8 @@ def _completing_transfers(*, walk: tuple[I64, I64], z: F64, candidate: Arr, kept
     Owner rule: the walk rule stands first; for the import of real resorts only, a walk out of a station riders leave a
     real lift at, or out of the end of a real run, into another real lift's station riders board or a real run starts
     at, within the link distance measured at the lifts' own mapped stations, is then built even though it climbs, least
-    climb first, and so is the walk either way between a real station no run reaches and a real run's node within the
-    link distance; any other slope node, a drawn lift and a proposed one never take part, so planning builds none.
+    climb first, and so is the walk either way between a real station no slope holds and its own run node, the one the
+    import gave it; any other slope node, a drawn lift and a proposed one never take part, so planning builds none.
 
     Args:
         walk: Every walk's start and end (graph nodes).
@@ -654,7 +687,7 @@ def build_graph(*, model: Model, window: DemWindow, rules: Rules) -> SkiGraph:
     pairs = _pairs(model=model, index=index, search=search, rules=rules, stations=stations)
     ends = _WalkEnds(
         stations=stations,
-        real=_transfers(model=model, index=index),
+        real=_transfers(model=model, index=index, link_m=rules.hubs.link_m),
         slopes=_slope_edges(runs=runs, stops=_run_stops(runs=runs, junctions=junctions, n_model=len(ids))),
         lifts=_lift_edges(model=model, index=index, lonlat=lonlat, z=z),
         gap=_mapped_gaps(model=model, index=index, pairs=pairs, merge_m=rules.hubs.merge_m),

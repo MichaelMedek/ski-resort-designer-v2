@@ -149,7 +149,9 @@ def _loop_stations(*, lift: RealLift) -> F64:
         raise ValueError(msg)
 
 
-def with_inner_stations(*, areas: list[AreaData], window: DemWindow, rules: Rules) -> list[AreaData]:
+def with_inner_stations(
+    *, areas: list[AreaData], loaded: list[AreaData], window: DemWindow, rules: Rules
+) -> list[AreaData]:
     """The areas with every chairlift or gondola whose mapped line runs through a mid station as the lifts it holds.
 
     Owner rule (data contracts): only a chairlift or gondola line gets a mid station, at an inner vertex a real run of
@@ -160,13 +162,18 @@ def with_inner_stations(*, areas: list[AreaData], window: DemWindow, rules: Rule
 
     Args:
         areas: The validated areas.
+        loaded: The areas loaded before, whose runs judge every lift they list too.
         window: The terrain window they lie in.
         rules: The height noise and the merge distance.
     """
+    # The loaded areas as validated, without the routes admitted since, so a load judges as a reload of them does.
+    held = [(replace(a, joining_runs=(), joining_lifts=()), a.mapped) for a in loaded] + [(a, a.lifts) for a in areas]
+    wanted = {lift_identity(lift=x) for a in areas for x in a.lifts}  # a lift only loaded areas list stays as split
     split = {
         lift_identity(lift=x): _split_lift(lift=x, evidence=e, on=(window, rules))
-        for lifts, e in _evidence_groups(held=[(a, a.lifts) for a in areas], window=window, rules=rules)
+        for lifts, e in _evidence_groups(held=held, window=window, rules=rules)
         for x in lifts
+        if lift_identity(lift=x) in wanted
     }
     return [replace(a, lifts=tuple(x for lift in a.lifts for x in split[lift_identity(lift=lift)])) for a in areas]
 
@@ -419,8 +426,10 @@ def _met(*, at: F64, tips: F64, merge_m: float) -> bool:
     return bool(np.any(pair_distance(a=np.broadcast_to(at, tips.shape), b=tips) <= merge_m))
 
 
-def design_stations(*, areas: list[AreaData], window: DemWindow, rules: Rules) -> dict[Identity, F64]:
-    """Every lift's two stations as the design places them, in the order of its mapped stations.
+def design_stations(
+    *, areas: list[AreaData], loaded: list[AreaData], window: DemWindow, rules: Rules
+) -> dict[Identity, F64]:
+    """Every lift of the areas to import with its two stations as the design places them, in its mapped order.
 
     Owner rule (data contracts): a real surface lift whose inner station lies within the section share of one end ends
     there, and each of its stations no slope passes within the merge distance of moves along its line to the first
@@ -429,14 +438,17 @@ def design_stations(*, areas: list[AreaData], window: DemWindow, rules: Rules) -
 
     Args:
         areas: The areas to import, their lifts split at their mid stations.
+        loaded: The areas loaded before, whose runs judge every lift they list too.
         window: The terrain window they lie in.
         rules: The height noise, the merge distance and the routing step.
     """
-    used = [(a, importable(area=a, merge_m=rules.hubs.merge_m).lifts) for a in areas]
+    used = [(a, importable(area=a, merge_m=rules.hubs.merge_m).lifts) for a in (*loaded, *areas)]
+    wanted = {lift_identity(lift=x) for _, lifts in used[len(loaded) :] for x in lifts}  # placed loaded lifts stay
     return {
         lift_identity(lift=x): _design_lift(lift=x, evidence=e, on=(window, rules))
         for lifts, e in _evidence_groups(held=used, window=window, rules=rules)
         for x in lifts
+        if lift_identity(lift=x) in wanted
     }
 
 
@@ -1521,7 +1533,7 @@ def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rule
     runs, lifts = unique_features(areas=load.areas, merge_m=rules.hubs.merge_m)
     fresh_runs = [r for r in runs if run_identity(run=r) not in skip]
     fresh_lifts = [x for x in lifts if lift_identity(lift=x) not in skip]
-    placed = design_stations(areas=load.areas, window=window, rules=rules)
+    placed = design_stations(areas=load.areas, loaded=load.loaded, window=window, rules=rules)
     new = pieces(
         runs=fresh_runs,
         lifts=[(x, placed[lift_identity(lift=x)]) for x in fresh_lifts],
@@ -1566,10 +1578,9 @@ def _level_runs_oriented(
 ) -> tuple[list[Piece], list[tuple[str, str]]]:
     """Every run piece whose ends lie level within the height noise oriented by the pieces it meets.
 
-    Owner rule (real resorts stay whole): once every other piece runs its way, a level piece runs from the end its
-    oriented neighbours arrive at to the end they leave from, counted as arrivals less departures; where its two ends
-    count alike it keeps its mapped direction, the one rule a level run has alone. A lift is a neighbour like a run:
-    its riders leave it at its top and board it at its bottom, and the design's slopes and lifts count alike.
+    Owner rule (real resorts stay whole): each end ranks as an arrival, a departure or neither end by the sign of its
+    oriented neighbours' arrivals less departures, a lift arriving at its top and leaving at its bottom, and a level
+    piece turns only where its mapped end ranks above its mapped start, so ends alike keep it (Sölden's ski tunnel).
 
     Args:
         b: The design so far, whose slopes and lifts run their way.
@@ -1596,12 +1607,12 @@ def _level_runs_oriented(
     out, now = list(new), list(ends)
     for k in sorted(level):
         start, end = ends[k]
-        turns = arrive[end] - leave[end] > arrive[start] - leave[start]
+        turns = bool(np.sign(arrive[end] - leave[end]) > np.sign(arrive[start] - leave[start]))
         if turns:
             out[k] = replace(new[k], lonlat=new[k].lonlat[::-1].copy(), mapped=new[k].mapped[::-1].copy())
             now[k] = (end, start)
         elif not turns:
-            pass  # its neighbours arrive where it starts, or count alike at both ends: it runs as mapped
+            pass  # its two ends are alike, or its neighbours arrive where it starts: it runs as mapped
         else:
             assert_never(turns)
     return out, now

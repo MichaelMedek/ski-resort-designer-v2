@@ -164,7 +164,7 @@ An accepted proposal first shows a placeholder such as **New funny bear Lift**, 
 
 ![Lift type buttons](images/lift-types.png)
 
-*The five lift type buttons beside ⛷️ Slope.*
+*The five lift type buttons below ⛷️ Slope.*
 
 | Button | Type | Use |
 |---|---|---|
@@ -233,7 +233,7 @@ Every resort with a station or slope end inside the lasso is joined, one proposa
 
 - **is skied both ways:** every new lift has its own slope back to its bottom and further slopes carry you where no lift is needed, so you never ride a lift down; no proposed slope needs pushing;
 - **uses the fewest lifts:** among those, it prefers a crossing on blue and red, black only as an extra slope, then the least to build;
-- **uses real ropeways:** a chairlift, a gondola, a 3S lift or an aerial tram, whichever fits its line's length, steepness and rise best;
+- **uses real ropeways:** a chairlift or a gondola, and an aerial tram only where neither fits; a gondola whose final line fits a real 3S lift better becomes a 3S lift;
 - **stands inside the lasso:** every new station and slope lies inside it, while a lift's straight line may cross outside it, as across the gap of a C-shaped lasso;
 - **tops out where the slopes part** and climbs no higher, **shares stations** close by, and opens a blue or red slope down every other side of each new top where the terrain allows one.
 

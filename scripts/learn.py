@@ -74,6 +74,7 @@ from skicore.jsonvalue import Json
 from skicore.kinds import (
     COMPASS_ORDER,
     GENERATABLE,
+    PLANNED_AS,
     PROFILES,
     RUN_CLASS_ORDER,
     Kind,
@@ -642,7 +643,7 @@ def domain_patterns(*, pieces: list[RunPiece], lifts: list[LearnLift]) -> Domain
         pieces: The domain's classified run pieces, oriented downhill, sorted by identity.
         lifts: The domain's lifts, sorted by identity.
     """
-    gen = np.asarray([k for k, x in enumerate(lifts) if x.lift_type in GENERATABLE], dtype=np.intp)
+    gen = np.asarray([k for k, x in enumerate(lifts) if PLANNED_AS[x.lift_type] in GENERATABLE], dtype=np.intp)
     held = bool(pieces) and bool(gen.size)
     if not held:
         return DomainPatterns(lifts={})
@@ -718,8 +719,8 @@ def _shares(*, lifts: list[LearnLift]) -> dict[LiftType, float]:
     Returns:
         The share per generatable type.
     """
-    serious = [x for x in lifts if x.lift_type in GENERATABLE]
-    share = {t: r(x=sum(1 for x in serious if x.lift_type == t) / len(serious)) for t in GENERATABLE}
+    serious = [x for x in lifts if PLANNED_AS[x.lift_type] in GENERATABLE]
+    share = {t: r(x=sum(1 for x in serious if PLANNED_AS[x.lift_type] == t) / len(serious)) for t in GENERATABLE}
     share[GENERATABLE[0]] = r(x=1.0 - sum(share[t] for t in GENERATABLE[1:]))
     return share
 
@@ -749,7 +750,8 @@ def lift_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
     share = _shares(lifts=lifts)
     out: dict[str, Json] = {}
     for t in LiftType:
-        ls = [x for x in lifts if x.lift_type == t and x.length > 0]
+        # A type's own lifts, and a planned type's the lifts it is learned from too (PLANNED_AS).
+        ls = [x for x in lifts if t in {x.lift_type, PLANNED_AS[x.lift_type]} and x.length > 0]
         length = [x.length for x in ls]
         incl = [100.0 * x.rise / x.length for x in ls]
         vert = [x.rise for x in ls]
@@ -831,7 +833,7 @@ def serving(*, samples: list[AreaSample]) -> tuple[float, float, float]:
         m, and the median over them of the number of those lifts per area of their hull, per km2.
     """
     step = learning_steps().step
-    candidates = [(smp, [x for x in smp.lifts if x.lift_type in GENERATABLE]) for smp in samples]
+    candidates = [(smp, [x for x in smp.lifts if PLANNED_AS[x.lift_type] in GENERATABLE]) for smp in samples]
     served = [(smp, lifts) for smp, lifts in candidates if smp.runs and lifts]
     d: list[F64] = []
     run_m: list[float] = []
@@ -911,7 +913,7 @@ def commonness_rules(*, lifts: list[LearnLift]) -> dict[str, Json]:
     tables: dict[str, Json] = {}
     joint: dict[str, Json] = {}
     for t in GENERATABLE:
-        ls = [x for x in lifts if x.lift_type == t and x.length > 0]
+        ls = [x for x in lifts if PLANNED_AS[x.lift_type] == t and x.length > 0]
         pts = sorted((r(x=x.length), r(x=x.rise)) for x in ls)  # sorted, so the learning order never shows
         joint[t.value] = {"length": [a for a, _ in pts], "vertical": [b for _, b in pts]}
         by: dict[LiftMeasure, list[float]] = {
@@ -1084,7 +1086,7 @@ def _stations_of(*, a: AreaData, window: DemWindow) -> dict[tuple[Identity, Stat
         The (lon, lat) and height of every station.
     """
     out: dict[tuple[Identity, StationRole], tuple[F64, float]] = {}
-    for lift in (x for x in a.lifts if x.lift_type in GENERATABLE):
+    for lift in (x for x in a.lifts if PLANNED_AS[x.lift_type] in GENERATABLE):
         key, st, z = _oriented_stations(lift=lift, window=window)
         out[key, StationRole.BOTTOM] = (st[0, :], z.item(0))
         out[key, StationRole.TOP] = (st[1, :], z.item(1))
@@ -1228,7 +1230,7 @@ def station_distances(*, samples: list[AreaSample]) -> tuple[list[float], list[f
     """
     near_top: list[Record] = []
     to_net: list[Record] = []
-    lifts_of = ([x for x in smp.lifts if x.lift_type in GENERATABLE] for smp in samples)
+    lifts_of = ([x for x in smp.lifts if PLANNED_AS[x.lift_type] in GENERATABLE] for smp in samples)
     for serious in (lifts for lifts in lifts_of if len(lifts) > 1):
         keys = [x.key for x in serious]
         tops = np.asarray([x.top_xy for x in serious], dtype=np.float64)
@@ -1254,7 +1256,7 @@ def side_by_side_gaps(*, samples: list[AreaSample], same_direction: bool) -> F64
     """
     near: list[Record] = []
     for smp in samples:
-        ls = [x for x in smp.lifts if x.lift_type in GENERATABLE]
+        ls = [x for x in smp.lifts if PLANNED_AS[x.lift_type] in GENERATABLE]
         b0 = np.asarray([x.bottom_xy for x in ls], dtype=np.float64).reshape(-1, 2)
         b1 = np.asarray([x.top_xy for x in ls], dtype=np.float64).reshape(-1, 2)
         for i, x in enumerate(ls):

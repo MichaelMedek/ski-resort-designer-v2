@@ -17,7 +17,7 @@ from skicore import catenary
 from skicore.constants import LIFT_PARAMS, LINE_SPEED_M_S, MIN_LIFT_LENGTH_SPANS, PERCENT, PROFILE_MATRIX_BYTES
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for, pair_distance
-from skicore.kinds import LiftMeasure, LiftOrigin, LiftType, RefusalReason
+from skicore.kinds import PLANNED_AS, LiftMeasure, LiftOrigin, LiftType, RefusalReason
 from skicore.pylons import Ground, PylonSolution, place, place_over, station_boxes
 from skicore.rules import Rules
 from skicore.terrain import DemWindow, elevation, gradient_at, patch_edges
@@ -972,14 +972,51 @@ def range_notes(*, geo: LiftGeometry, rules: Rules) -> tuple[list[dict[str, str]
     Returns:
         (notes, warnings), each a list of {field, band}.
     """
-    lr = rules.lifts[geo.lift_type]
-    incl = PERCENT * geo.rise / geo.length
+    return type_notes(line=(geo.length, geo.rise), lift_type=geo.lift_type, rules=rules)
+
+
+def final_type(*, line: tuple[float, float], planned: LiftType, rules: Rules) -> LiftType:
+    """The type a proposed lift of a line takes once the line is final, of the types learned as its planned one.
+
+    Owner rule: a type it fits strictly better than the planned one, fewer warnings first and then fewer notes as a
+    lift's details judge them, wins, the least fit of several; on a tie the planned type stays.
+
+    Args:
+        line: The line's horizontal length and rise, m.
+        planned: The type the planner planned it as.
+        rules: The learned rules.
+    """
+
+    def fit(*, lift_type: LiftType) -> tuple[int, int]:
+        notes, warnings = type_notes(line=line, lift_type=lift_type, rules=rules)
+        return len(warnings), len(notes)
+
+    better = [t for t in LiftType if PLANNED_AS[t] == planned and fit(lift_type=t) < fit(lift_type=planned)]
+    return min(better, key=lambda t: fit(lift_type=t), default=planned)
+
+
+def type_notes(
+    *, line: tuple[float, float], lift_type: LiftType, rules: Rules
+) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    """A lift line's notes and warnings against one type's learned ranges, as its details would show them.
+
+    Args:
+        line: The line's horizontal length and rise, m.
+        lift_type: The type whose learned ranges judge it.
+        rules: The learned rules.
+
+    Returns:
+        (notes, warnings), each a list of {field, band}.
+    """
+    lr = rules.lifts[lift_type]
+    length, rise = line
+    incl = PERCENT * rise / length
     notes: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
     for field, value, typ, ext in (
-        ("length", geo.length, lr.length, lr.extreme.length),
+        ("length", length, lr.length, lr.extreme.length),
         ("inclination", incl, lr.inclination, lr.extreme.inclination),
-        ("vertical", geo.rise, lr.vertical, lr.extreme.vertical),
+        ("vertical", rise, lr.vertical, lr.extreme.vertical),
     ):
         if value < ext[0]:
             warnings.append({"field": field, "band": "low"})

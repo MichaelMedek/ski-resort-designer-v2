@@ -83,11 +83,15 @@ class LiftType(StrEnum):
 
 
 # The lift types of Connect's join where no lift with its own slope fits, which skiers also ride down (owner rule).
-TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.THREE_S, LiftType.AERIAL_TRAM})
+TWO_WAY_JOIN: frozenset[LiftType] = frozenset({LiftType.GONDOLA, LiftType.AERIAL_TRAM})
 # The lift types that shuttle two cabins between the stations, one up while the other comes down.
 SHUTTLES: frozenset[LiftType] = frozenset({LiftType.AERIAL_TRAM})
-# Generated lift types, in the typing order of the extension's lift rule.
-GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.THREE_S, LiftType.AERIAL_TRAM)
+# Generated lift types, in the typing order of the extension's lift rule: Connect and Extend plan with these three.
+GENERATABLE: tuple[LiftType, ...] = (LiftType.CHAIRLIFT, LiftType.GONDOLA, LiftType.AERIAL_TRAM)
+# Owner rule: alpinfans maps a 3S lift (a funitel among them) as a gondola, so every table the planner plans by learns
+# it as one, and a proposed gondola whose final line fits the 3S lift's own learned ranges better becomes one.
+PLANNED_AS: dict[LiftType, LiftType] = {t: t for t in LiftType} | {LiftType.THREE_S: LiftType.GONDOLA}
+assert set(PLANNED_AS.values()) - {LiftType.SURFACE_LIFT} == set(GENERATABLE), "every planned type is a generatable one"
 
 
 class LiftMeasure(StrEnum):

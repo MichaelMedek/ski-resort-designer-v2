@@ -710,8 +710,9 @@ def test_every_tower_holds_its_rope_by_the_sign_of_its_bend_a_compression_tower_
 ) -> None:
     """A rope bending up over a head is held down from above; bending down it rests on it.
 
-    Regression: every head held its rope from below, though the Pardatschgratbahn's rope bends up by about 23 degrees
-    over one of its pylons in a hollow. A level rope rising from a bottom exit tower is held down there.
+    Regression: every head held its rope from below, though a gondola's rope bends up over a pylon in a hollow, the
+    Fimbabahn II's (the Pardatschgratbahn's before it imported as a 3S lift on three lattice towers, all of them
+    bending its rope down). A level rope rising from a bottom exit tower is held down there.
     """
     ropes, lifts = _ropes_and_lifts(s=ischgl)
     bottoms: list[str] = []
@@ -728,8 +729,8 @@ def test_every_tower_holds_its_rope_by_the_sign_of_its_bend_a_compression_tower_
         clear = [(hold, bend) for hold, bend in bends if abs(bend) > 0.05]
         assert all((hold == "compression") == (bend > 0.0) for hold, bend in clear), lift["name"].text
         assert all((hold == "support") == (bend < 0.0) for hold, bend in clear), lift["name"].text
-    pardatschgrat = next(x for x in lifts if x["name"].text == "Pardatschgratbahn")
-    assert "compression" in [x.text for x in ropes[pardatschgrat["id"].text]["pylon_holds"].items]
+    fimba = next(x for x in lifts if x["name"].text == "Fimbabahn II")
+    assert "compression" in [x.text for x in ropes[fimba["id"].text]["pylon_holds"].items]
     assert bottoms.count("compression") > len(bottoms) / 2
 
 

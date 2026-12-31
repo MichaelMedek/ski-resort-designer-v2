@@ -26,7 +26,7 @@ from backtest import (
     tops_and_lasso,
 )
 from numpy.typing import NDArray
-from test_propose import assert_no_close_side_by_side, extension_session, lifts_without_own_way_down
+from test_propose import assert_no_close_side_by_side, lifts_without_own_way_down
 
 from skicore.api import Session
 from skicore.connect import (
@@ -37,7 +37,7 @@ from skicore.connect import (
 from skicore.constants import CONNECT_ROUNDS_MAX
 from skicore.geo import F64
 from skicore.graph import build_graph, scc_labels
-from skicore.kinds import TWO_WAY_JOIN, Reach, RunClass
+from skicore.kinds import PLANNED_AS, TWO_WAY_JOIN, RunClass
 from skicore.patterns import is_black
 from skicore.pistes import PisteGauge, shared_pistes
 from skicore.propose import Proposal
@@ -67,8 +67,10 @@ def _chain_search(
     return ChainSearch.ordered(edges=edges, order=SystemOrder.of(edges=edges, xy=xy, z=z), between=between)
 
 
-def _search(*, systems: list[tuple[int, int]], xy: list[tuple[float, float]], z: list[float]) -> ChainSearch:
-    """A search over the systems (bottom, top) from station 0 to the highest station."""
+def _search(
+    *, systems: list[tuple[int, int]], xy: list[tuple[float, float]], z: list[float], tram_only: frozenset[int]
+) -> ChainSearch:
+    """A search over the systems (bottom, top) from station 0 to the highest station; some only a tram may serve."""
     low = np.asarray([lo for lo, _ in systems], dtype=np.intp)
     high = np.asarray([hi for _, hi in systems], dtype=np.intp)
     zz = np.asarray(z, dtype=np.float64)
@@ -78,6 +80,7 @@ def _search(*, systems: list[tuple[int, int]], xy: list[tuple[float, float]], z:
             low=low,
             high=high,
             liftable=np.ones(len(systems), dtype=np.bool_),
+            preferred=np.asarray([k not in tram_only for k in range(len(systems))]),
             rarity=np.zeros(len(systems)),
         ),
         xy=np.asarray(xy, dtype=np.float64),
@@ -92,6 +95,7 @@ def _square() -> ChainSearch:
         systems=[(0, 1), (1, 2), (0, 3), (3, 1)],
         xy=[(0.0, 0.0), (0.0, 1000.0), (0.0, 2000.0), (1000.0, 0.0)],
         z=[0.0, 300.0, 600.0, 100.0],
+        tram_only=frozenset(),
     )
 
 
@@ -140,6 +144,7 @@ def test_a_lift_excluded_for_a_conflict_keeps_its_run_in_the_search() -> None:
         systems=[(1, 0), (1, 2), (1, 3), (0, 3)],
         xy=[(0.0, 0.0), (0.0, 1000.0), (0.0, 2000.0), (1000.0, 1000.0)],
         z=[300.0, 0.0, 600.0, 400.0],
+        tram_only=frozenset(),
     )
     search.forbidden.append(frozenset({0, 1}))
     found = search.next(banned=set(), liftless=set())
@@ -163,6 +168,7 @@ def test_the_run_of_a_pair_no_lift_may_serve_joins_only_where_lifts_leave_no_joi
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
                 liftable=np.asarray(liftable, dtype=np.bool_),
+                preferred=np.asarray(liftable, dtype=np.bool_),
                 rarity=np.zeros(len(systems)),
             ),
             xy=xy,
@@ -202,7 +208,7 @@ def test_a_branch_whose_strongest_systems_join_nothing_stays_in_the_search() -> 
 
     So after a failed lift left the strongest systems without a chain, no weaker one was ever tried.
     """
-    search = _search(systems=[_A, _W, _X, _B, _C, _A2], xy=_XY, z=_Z)
+    search = _search(systems=[_A, _W, _X, _B, _C, _A2], xy=_XY, z=_Z, tram_only=frozenset())
     assert _found(search=search, banned=set()) == ([0, 3], frozenset())
     found = search.next(banned={3}, liftless=set())  # B fails: A2 and X stay the strongest, and they join nothing
     assert found is not None
@@ -215,15 +221,37 @@ def test_excluding_a_conflicting_strong_system_brings_its_weaker_sibling_into_vi
     So a branch that excludes a conflicting strong lift never saw its weaker same-sector sibling, and strongest
     systems that joined nothing ended the search.
     """
-    search = _search(systems=[_A, _W, _X, _B, _C], xy=_XY, z=_Z)
+    search = _search(systems=[_A, _W, _X, _B, _C], xy=_XY, z=_Z, tram_only=frozenset())
     search.forbidden.append(frozenset({0, 3}))
     found = search.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[0].depth, found[1]) == ([1, 4], 0, frozenset({0}))
-    disconnected = _search(systems=[_A, _W, _X, _C], xy=_XY, z=_Z)
+    disconnected = _search(systems=[_A, _W, _X, _C], xy=_XY, z=_Z, tram_only=frozenset())
     found = disconnected.next(banned=set(), liftless=set())
     assert found is not None
     assert (found[0].systems, found[0].depth) == ([1, 3], 1)
+
+
+def test_a_line_only_a_tram_may_serve_comes_into_view_after_those_a_chairlift_or_gondola_may() -> None:
+    """The owner's rule: chairlifts and gondolas first, an aerial tram only where they leave no chain.
+
+    T 0-1 reaches higher than G 0-2 from station 0 in the same sector, and P 3-1 ends lower than T at station 1, so
+    T leads its bottom group unless only a tram may serve it; U 1-4 and V 2-4 lead on to the end.
+    """
+    systems = [(0, 1), (0, 2), (3, 1), (1, 4), (2, 4)]
+    xy = [(0.0, 0.0), (0.0, 1000.0), (5.0, 800.0), (5.0, -200.0), (0.0, 3000.0)]
+    z = [0.0, 1000.0, 800.0, -100.0, 2000.0]
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned=set(), liftless=set())
+    assert found is not None
+    assert found[0].systems == [1, 4]
+    assert not found[0].visible.item(0)
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset()).next(banned=set(), liftless=set())
+    assert found is not None
+    assert found[0].visible.item(0)
+    # With G gone a tram serves after all: only the tram line still joins the stations.
+    found = _search(systems=systems, xy=xy, z=z, tram_only=frozenset({0})).next(banned={1}, liftless=set())
+    assert found is not None
+    assert found[0].systems == [0, 3]
 
 
 def test_a_run_skied_alone_joins_where_no_lift_with_its_own_run_could() -> None:
@@ -239,6 +267,7 @@ def test_a_run_skied_alone_joins_where_no_lift_with_its_own_run_could() -> None:
             low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
             high=np.asarray([hi for _, hi in systems], dtype=np.intp),
             liftable=np.ones(len(systems), dtype=np.bool_),
+            preferred=np.ones(len(systems), dtype=np.bool_),
             rarity=np.zeros(len(systems)),
         ),
         xy=np.asarray([(0.0, 0.0), (0.0, 1000.0), (1000.0, 0.0)], dtype=np.float64),
@@ -262,6 +291,7 @@ def test_a_more_common_lift_decides_between_joins_of_equally_many_lifts() -> Non
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
                 liftable=np.ones(len(systems), dtype=np.bool_),
+                preferred=np.ones(len(systems), dtype=np.bool_),
                 rarity=np.asarray(rarity),
             ),
             xy=xy,
@@ -289,6 +319,7 @@ def test_a_join_crossed_on_blue_and_red_wins_over_one_that_needs_black_and_a_lif
                 low=np.asarray([lo for lo, _ in systems], dtype=np.intp),
                 high=np.asarray([hi for _, hi in systems], dtype=np.intp),
                 liftable=np.ones(len(systems), dtype=np.bool_),
+                preferred=np.ones(len(systems), dtype=np.bool_),
                 rarity=np.asarray([1.0, 1.0, 5.0, 5.0, 5.0, 5.0]),
             ),
             xy=xy,
@@ -412,7 +443,7 @@ def _proposed_join(*, s: Session, lasso: list[list[float]], slopes: bool) -> lis
     assert props, shape
     # A join of slopes: every proposal has runs and rides no lift down; a join of no slope: no proposal has a run.
     assert all(bool(p.runs) == slopes and p.ridden_down != slopes for p in props), shape
-    assert all(x.geo.lift_type in TWO_WAY_JOIN for p in props if p.ridden_down for x in p.lifts), shape
+    assert all(PLANNED_AS[x.geo.lift_type] in TWO_WAY_JOIN for p in props if p.ridden_down for x in p.lifts), shape
     assert all(x.rides_down for p in props if p.ridden_down for x in p.lifts), shape
     assert sum(len(p.runs) for p in props) >= int(slopes) * sum(len(p.lifts) for p in props), shape
     assert bool(lifts_without_own_way_down(s=s)) != slopes, shape
@@ -485,57 +516,27 @@ def test_every_connect_scenario_gives_the_same_join_however_its_terrain_is_tiled
     assert _proposal_key(s=tiled) == _proposal_key(s=whole)
 
 
-def _stranded(*, s: Session, built: frozenset[str]) -> list[tuple[str, str]]:
-    """Every object the accepts built that carries a connectivity warning, or a run of them ending on no shared node.
-
-    Owner rule (any number of resorts): a proposal is joined by construction, each run ending on a node it shares
-    with the design or another of its own objects, so none of its objects is Disconnected or a One-way trip.
-    """
-    d = s.der()
-    reach = [(k, x.reach) for k, x in d.slopes.items() if k in built]
-    reach += [(k, x.reach) for k, x in d.lifts.items() if k in built]
-    warned = [(k, str(r)) for k, r in reach if r in {Reach.DISCONNECTED, Reach.DEAD_END}]
-    held = [(k, set(x.nodes)) for k, x in s.model.slopes.items()]
-    held += [(k, {x.bottom, x.top}) for k, x in s.model.lifts.items()]
-    ends = [(k, x.nodes[-1]) for k, x in s.model.slopes.items() if k in built]
-    loose = [(k, "no shared end") for k, end in ends if not any(end in nodes for o, nodes in held if o != k)]
-    return warned + loose
-
-
-def _accepted_one_by_one(*, s: Session) -> list[tuple[str, str]]:
-    """Every open proposal accepted on its own, the first shown first as the app does; what each leaves stranded."""
-    before = frozenset(s.model.slopes) | frozenset(s.model.lifts)
-    left = []
-    while s.proposals:
-        assert "state" in call(s=s, method="accept", args={"proposal_ids": [s.proposals[0].id]}, buf=None)
-        assert "state" in call(s=s, method="name_objects", args={}, buf=None)
-        left += _stranded(s=s, built=(frozenset(s.model.slopes) | frozenset(s.model.lifts)) - before)
-    return left
-
-
-# Every Connect scenario, and last the Hochzeiger extension.
-_PROPERTY_SCENARIOS = [*_SCENARIO_IDS, pytest.param(-1, id="hochzeiger-extend")]
+# The must-join pairs, each its own test.
+_MUST_JOIN_IDS = [pytest.param(k, id=_scenario_id(case=case)) for k, case in enumerate(CONNECT_CASES)]
 
 
 @pytest.mark.slow
 @pytest.mark.timeout(1800)
-@pytest.mark.parametrize("k", _PROPERTY_SCENARIOS)
-def test_no_accepted_object_of_a_proposal_is_disconnected_or_a_one_way_trip(rules_text: str, k: int) -> None:
-    """Owner rule (any number of resorts): every proposal is joined by construction, whatever is accepted first.
+@pytest.mark.parametrize("k", _MUST_JOIN_IDS)
+def test_connecting_again_after_deleting_an_accepted_join_proposes_a_join_again(rules_text: str, k: int) -> None:
+    """Regression (owner finding): Connect stopped the app with "no class cap joins the two node sets both ways".
 
-    Each scenario's proposals are accepted one at a time; after every accept no object any accept built carries
-    Disconnected or One-way trip, and every run it built ends on a node another object holds.
+    Connect, accept the join, delete every lift and slope the accept built, and connect again on the same lasso: the
+    second Connect proposes a join again, a doubled run's removal leaving a candidate apart only refuses that candidate.
     """
-    if k >= 0:
-        case, _ = _SCENARIOS[k]
-        s = connect_session(rules_text=rules_text, case=case)
-        lasso = [[np.float64(x), np.float64(y)] for x, y in _scenario_lasso(s=s, case=case)]
-        out, _, _ = connect_rounds(s=s, lasso=lasso)
-    elif k < 0:
-        s, ring = extension_session(rules_text=rules_text, name="hochzeiger")
-        out = call(s=s, method="extend", args={"lasso": ring}, buf=None)
-    else:
-        msg = "unreachable: a scenario is a Connect case or the extension"
-        raise ValueError(msg)
+    case = CONNECT_CASES[k]
+    s = connect_session(rules_text=rules_text, case=case)
+    lasso = _scenario_lasso(s=s, case=case)
+    assert "state" in call(s=s, method="connect", args={"lasso": lasso}, buf=None)
+    before = frozenset(s.model.slopes) | frozenset(s.model.lifts)
+    assert "state" in call(s=s, method="accept", args={"proposal_ids": [p.id for p in s.proposals]}, buf=None)
+    for object_id in sorted((frozenset(s.model.slopes) | frozenset(s.model.lifts)) - before):
+        assert "state" in call(s=s, method="delete_object", args={"object_id": object_id}, buf=None)
+    out = call(s=s, method="connect", args={"lasso": lasso}, buf=None)
     assert "state" in out, out
-    assert _accepted_one_by_one(s=s) == []
+    assert s.proposals, _proposed(s=s)

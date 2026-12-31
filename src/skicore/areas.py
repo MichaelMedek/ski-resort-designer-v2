@@ -125,6 +125,7 @@ class AreaData:
     excluded: tuple[str, ...]  # source ids of the lifts outside the lift-type table, listed to the user
     places: tuple[RealPlace, ...]  # the named terrain points within the area's terrain window
     children: tuple[RealLift, ...]  # its children's lifts as surface lifts, imported only where one joins
+    mapped: tuple[RealLift, ...]  # its lifts as mapped, before any is split at a mid station
     joining_runs: tuple[RealRun, ...]  # the freeride routes that join its network
     joining_lifts: tuple[RealLift, ...]  # the children's lifts that join its network
 
@@ -362,6 +363,7 @@ def _collection(*, area: dict[str, Json]) -> AreaData:
             excluded=tuple(out.excluded),
             places=_places(value=area["places"], where=f"{where0}.places"),
             children=tuple(out.children),
+            mapped=tuple(out.lifts),
             joining_runs=(),
             joining_lifts=(),
         )

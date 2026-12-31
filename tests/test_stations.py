@@ -287,14 +287,18 @@ def _pardatschgrat(*, rules_text: str) -> tuple[dict[str, LiftGeometry], LocalFr
 
 def test_the_pardatschgrat_tops_stand_side_by_side_with_no_rope_over_the_other_hood(rules_text: str) -> None:
     geos, frame, node, (grat, rama) = _pardatschgrat(rules_text=rules_text)
-    moves = {}
+    moves, ahead = {}, {}
     for k in (grat, rama):
         at, d = station_axis(geo=geos[k], top=True, frame=frame)
         moves[k] = (float((at - node) @ d), float((at - node) @ np.asarray([-d[1], d[0]])))
+        ahead[k] = float((station_plan(geo=geos[k], top=True, frame=frame).mean(axis=0) - at) @ d)
     # The Pardoramabahn arrives west of the Pardatschgratbahn: it stands to its own left, the other to its right.
+    assert geos[grat].lift_type == LiftType.THREE_S  # an alpinfans gondola of 28 places imports as a 3S lift
     assert moves[rama][1] > 4.0
     assert moves[grat][1] < -4.0
-    assert all(abs(forward) <= 1.0 for forward, _left in moves.values())
+    # The pair parts along the line through its plans' centres, so a station moves forward at most as far as the 3S
+    # lift's larger plan puts its centre ahead of the gondola's, within the metre two equal plans part by.
+    assert all(abs(forward) <= 1.0 + abs(ahead[grat] - ahead[rama]) for forward, _left in moves.values())
     boxes = {k: _top_box(geo=geos[k], frame=frame, shift=(0.0, 0.0)) for k in (grat, rama)}
     assert not plans_overlap(a=boxes[grat], b=boxes[rama])
     for k, other in ((grat, rama), (rama, grat)):

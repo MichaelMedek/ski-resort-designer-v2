@@ -421,9 +421,10 @@ class Session:
             self.model,
             alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
         )
+        loaded_before = list(self.areas.values())
         data = with_joining(
-            areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
-            design=(base, list(self.areas.values())),
+            areas=with_inner_stations(areas=data, loaded=loaded_before, window=self.win(), rules=self.rules),
+            loaded=loaded_before,
             on=(self.win(), self.rules),
             progress=self.progress,
         )
@@ -807,9 +808,7 @@ class Session:
             return self._refused(r=Refusal(reason=RefusalReason.PROPOSAL_CLOSED, detail={}))
         elif known:
             taken = with_dependencies(proposals=self.proposals, ids=set(proposal_ids))
-            built = accept(
-                model=self.model, proposals=self.proposals, ids=taken, accepted=self.accepted, window=self.win()
-            )
+            built = accept(model=self.model, proposals=self.proposals, ids=taken, accepted=self.accepted)
             return self._accepted(res=built, ids=frozenset(taken))
         else:
             assert_never(known)
@@ -994,8 +993,8 @@ class Session:
         self._set_window(dem_meta=dem_meta, buf=buf)
         # The areas as a resort import reads them, so the stored design re-matches the very features it was built from.
         data = with_joining(
-            areas=with_inner_stations(areas=data, window=self.win(), rules=self.rules),
-            design=(empty_model(alpinfans_version=stored.alpinfans_version), []),
+            areas=with_inner_stations(areas=data, loaded=[], window=self.win(), rules=self.rules),
+            loaded=[],
             on=(self.win(), self.rules),
             progress=self.progress,
         )

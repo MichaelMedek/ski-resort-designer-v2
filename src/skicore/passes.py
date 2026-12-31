@@ -11,41 +11,15 @@ from typing import assert_never
 import numpy as np
 from numpy.typing import NDArray
 from scipy.sparse.csgraph import dijkstra
-from scipy.spatial import cKDTree
 
 from skicore.edits import EditContext, joined_at
-from skicore.geo import Arr, frame_for
-from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph
+from skicore.geo import Arr
+from skicore.graph import EdgeKind, SkiGraph, adjacency, build_graph, runless_station_nodes
 from skicore.model import Model, id_number
 from skicore.walks import WalkKind
 
 I64 = NDArray[np.int64]
 RIDES = frozenset({EdgeKind.LIFT, EdgeKind.LIFT_DOWN})  # the edges a skier rides, never skis or walks
-
-
-def runless_station_nodes(*, model: Model, link_m: float) -> frozenset[str]:
-    """The node of every real lift station no slope holds: the nearest node of a real run within the link distance.
-
-    Owner rule (real resorts stay whole): the import gives such a station a node on the nearest real run, where a walk
-    joins them, so that node matters as a junction does.
-
-    Args:
-        model: The design.
-        link_m: The learned link distance, m.
-    """
-    held = {n for s in model.slopes.values() for n in s.nodes}
-    stations = sorted({n for x in model.lifts.values() if x.sources for n in (x.bottom, x.top)} - held)
-    on_runs = sorted({n for s in model.slopes.values() if s.sources for n in s.nodes})
-    found = bool(stations) and bool(on_runs)
-    if not found:
-        return frozenset()
-    elif found:
-        a, b = model.lonlats(ids=stations), model.lonlats(ids=on_runs)
-        frame = frame_for(lonlat=np.vstack((a, b)))
-        d, k = cKDTree(frame.xy_of(lonlat=b)).query(frame.xy_of(lonlat=a))
-        return frozenset(on_runs[j] for j in np.asarray(k)[np.asarray(d) <= link_m].tolist())
-    else:
-        assert_never(found)
 
 
 def pass_nodes(*, model: Model, among: frozenset[str], link_m: float) -> list[str]:
@@ -68,7 +42,7 @@ def pass_nodes(*, model: Model, among: frozenset[str], link_m: float) -> list[st
     arrive = np.bincount(np.asarray(last + inner, dtype=np.intp), minlength=len(ids))
     leave = np.bincount(np.asarray(first + inner, dtype=np.intp), minlength=len(ids))
     station = np.isin(ids, [n for x in model.lifts.values() for n in (x.bottom, x.top)])
-    kept = np.isin(ids, sorted(runless_station_nodes(model=model, link_m=link_m)))
+    kept = np.isin(ids, sorted(runless_station_nodes(model=model, link_m=link_m).values()))
     through = (arrive == 1) & (leave == 1) & ~station & ~kept & np.isin(ids, sorted(among))
     return sorted((ids[k] for k in np.flatnonzero(through).tolist()), key=lambda n: id_number(object_id=n))
 
