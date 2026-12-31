@@ -229,6 +229,9 @@ const MODES = {
  */
 const isMode = (name) => Object.hasOwn(MODES, name);
 
+// The tools that show every node: the node editor, the route planner, the ski simulator and the slope and lift tools.
+const NODE_MODES = new Set(["nodes", "route", "ski", "slope", "lift"]);
+
 installCrashHandlers(clearApp);
 // The current design the browser keeps; it is read once the crash screen is ready, so storage the browser denies stops the app with it.
 const store = createStore(localStorage);
@@ -894,7 +897,8 @@ const enterMode = (mode) => {
   app.selectedNodes.clear();
   app.selectedId = null;
   app.draft = null;
-  present(app.view, "the map").showAllNodes(mode === "nodes" || mode === "route" || mode === "ski");
+  // Owner rule: the slope and lift tools show every node too, so a slope or a station is built onto the nodes that stand.
+  present(app.view, "the map").showAllNodes(mode !== null && NODE_MODES.has(mode));
   present(app.skier, "the skier").stop();
 };
 
@@ -1195,7 +1199,7 @@ const forgetPersons = (id) => {
 };
 
 /**
- * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, cutting a connection, clearing the app, changing a built lift's type), while discarding proposals never asks; declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
+ * Run an action once the user confirms its question: every destructive action is confirmed first (deleting objects or nodes, clearing the app, changing a built lift's type), while a cut, a merge and discarding proposals never ask; declining changes nothing. ↩️ Undo still reverts a confirmed edit, while clearing the app starts it anew.
  * @param {string} question - the question
  * @param {() => void} action - the action
  */
@@ -1404,10 +1408,8 @@ function createActions() {
       });
     },
     cut: () => {
-      whenConfirmed("Cut the connection between these two nodes?", () => {
-        const [first, second] = app.selectedNodes;
-        nodesBuild("cut_connection", { a: first, b: second });
-      });
+      const [first, second] = app.selectedNodes;
+      nodesBuild("cut_connection", { a: first, b: second });
     },
     routeCap: (cap) => {
       run(() => {

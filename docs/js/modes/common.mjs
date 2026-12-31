@@ -1,5 +1,5 @@
 // Shared input helpers of the build modes.
-import { present } from "../strict.mjs";
+import { defined, present } from "../strict.mjs";
 
 /**
  * @typedef {import("../main.mjs").App} App
@@ -29,19 +29,19 @@ export const lngLatOf = (event) => [event.lngLat.lng, event.lngLat.lat];
  * Append a clicked point unless it repeats the previous one on screen.
  * @param {App} app - the app
  * @param {LonLat[]} points - the sketch or lasso
- * @param {MapMouseEvent} event - the click
+ * @param {{event: MapMouseEvent, at: LonLat}} click - the click and the point it places
  */
-export const addPoint = (app, points, event) => {
+export const addPoint = (app, points, { event, at }) => {
   const last = points.at(-1);
   if (last === undefined) {
-    points.push(lngLatOf(event));
+    points.push(at);
   } else if (last !== undefined) {
     const screen = viewOf(app).map.project(last);
     const isRepeat = Math.hypot(screen.x - event.point.x, screen.y - event.point.y) < SAME_POINT_PX;
     if (isRepeat) {
       // A point that repeats the previous one on screen is not appended.
     } else if (!isRepeat) {
-      points.push(lngLatOf(event));
+      points.push(at);
     } else {
       throw new Error("unreachable: a point repeats the previous one or not");
     }
@@ -90,17 +90,6 @@ export const keepState = () => {
 export const buildFromClick = (app, standIn, method, args) => {
   void app.act(() => {
     app.build(standIn, method, args, keepState);
-  });
-};
-
-/**
- * A click of the slope sketch or a lasso: one action that adds its point.
- * @param {App} app - the app
- * @param {MapMouseEvent} event - the click
- */
-export const sketchClick = (app, event) => {
-  void app.act(() => {
-    addPoint(app, app.sketch, event);
   });
 };
 
@@ -159,6 +148,38 @@ const featureAt = (app, event, layer) => {
  * @returns {string | null} the node id
  */
 export const nodeAt = (app, event) => featureAt(app, event, "nodes");
+
+/**
+ * Where a click of a building tool places its point: on a node the map shows under the pointer exactly that node, so a slope's point or a lift's station clicked on a node is that node however far the map is zoomed out; elsewhere where it is clicked.
+ * @param {App} app - the app
+ * @param {MapMouseEvent} event - the click
+ * @returns {LonLat} [lon, lat]
+ */
+export const placedAt = (app, event) => {
+  const id = nodeAt(app, event);
+  if (id === null) {
+    return lngLatOf(event);
+  } else if (typeof id === "string") {
+    const node = defined(
+      present(app.state, "the state").nodes.find((n) => n.id === id),
+      `the clicked node ${id}`,
+    );
+    return [node.lon, node.lat];
+  } else {
+    throw new Error("unreachable: a node is under the pointer or none");
+  }
+};
+
+/**
+ * A click of the slope sketch or a lasso: one action that adds its point.
+ * @param {App} app - the app
+ * @param {MapMouseEvent} event - the click
+ */
+export const sketchClick = (app, event) => {
+  void app.act(() => {
+    addPoint(app, app.sketch, { event, at: placedAt(app, event) });
+  });
+};
 
 /**
  * The slope under the mouse, or null.

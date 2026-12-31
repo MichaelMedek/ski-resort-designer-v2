@@ -739,7 +739,7 @@ test("a lift of each type, a type change, an edit of difficulty, name and capaci
   await expectHealthy(page, errors);
 });
 
-test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Merge is greyed for a lift's two stations", async ({
+test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Merge is offered for any two selected nodes", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -757,7 +757,7 @@ test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Mer
   });
   const moved = await appState(page);
   expect(moved.version).toBeGreaterThan(state.version);
-  // A lift's two stations never become one node, so 🔗 Merge is not offered for them, and the design and the selection stay as they were.
+  // Owner rule: 🔗 Merge is offered for any two or more nodes, a lift's two stations too, whose lift it then deletes; selecting them changes neither the design nor the selection.
   const lift = itemAt(moved.lifts, 0);
   const nodes = new Map(moved.nodes.map((node) => [node.id, node]));
   for (const id of [lift.bottom, lift.top]) {
@@ -766,7 +766,7 @@ test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Mer
   }
   const selected = await stableSnapshot(page);
   expect(selected.selectedNodes.toSorted(byCodeUnits)).toEqual([lift.bottom, lift.top].toSorted(byCodeUnits));
-  await expect(page.getByRole("button", { name: "🔗 Merge" })).toBeDisabled();
+  await expect(page.getByRole("button", { name: "🔗 Merge" })).toBeEnabled();
   await expect(page.getByRole("button", { name: "🗑️ Delete node(s)" })).toBeEnabled();
   expect(await stableSnapshot(page)).toEqual(selected);
   await expectHealthy(page, errors);

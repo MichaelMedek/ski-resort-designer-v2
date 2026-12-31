@@ -6,7 +6,6 @@ import {
   assertHintWords,
   canEnterTool,
   greyedBecause,
-  isMergeable,
   isBrowsable,
   isEmptyApp,
   isEmptyDesign,
@@ -96,17 +95,13 @@ await test("◀ ▶ are greyed with one proposal or route open, a cap without a 
   assert.equal(areNeighbours(ONE, new Set(["n2"])), false);
 });
 
-await test("the tools that read the built design are greyed while a build is pending, and Merge never joins a lift's two stations", () => {
+await test("the tools that read the built design are greyed while a build is pending", () => {
   const pending = [{ kind: /** @type {const} */ ("edit") }];
   assert.deepEqual(
     [canEnterTool(TWO, [], "route"), canEnterTool(TWO, pending, "route"), canEnterTool(TWO, pending, "ski")],
     [true, false, false],
   );
   assert.equal(canEnterTool(TWO, pending, "slope"), true);
-  const lifted = stateOf({ ...TWO, lifts: [{ id: "l1", bottom: "n1", top: "n3" }] });
-  assert.equal(isMergeable(lifted, new Set(["n1", "n3"])), false);
-  assert.equal(isMergeable(lifted, new Set(["n1", "n2"])), true);
-  assert.equal(isMergeable(lifted, new Set(["n1"])), false);
 });
 
 await test("a greyed control names why by the rule that greys it, an offered one what it does, each in at most ten words", () => {

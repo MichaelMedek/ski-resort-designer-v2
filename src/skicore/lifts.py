@@ -37,7 +37,7 @@ class LiftGeometry:
     rise: float
     inclined_length: float
     ride_time: float  # s
-    solution: PylonSolution | None  # None: a short real lift without a full layout, or a proposal's straight line
+    solution: PylonSolution | None  # None: a proposal's straight line
     cable: F64  # (n, 3) lon, lat, z
     along: F64  # (n,) horizontal distance of each cable vertex from the bottom station, m
     ground: F64  # (n,) exact terrain height under each cable vertex, for the profile
@@ -54,7 +54,7 @@ class LiftGeometry:
 
     @property
     def pylon_s(self) -> F64:
-        """Where along the line each pylon stands, m from the bottom station; none for a short real lift's chord."""
+        """Where along the line each pylon stands, m from the bottom station; none for a proposal's chord."""
         sol = self.solution
         if sol is None:
             return np.zeros(0)
@@ -84,6 +84,21 @@ def min_length(*, lift_type: LiftType) -> float:
         The minimum horizontal length, m.
     """
     return MIN_LIFT_LENGTH_SPANS * LIFT_PARAMS[lift_type].span_min
+
+
+def station_span(*, stations: F64) -> float:
+    """The horizontal distance between a lift's two stations, (2, 2+) lon/lat first, m."""
+    return float(pair_distance(a=stations[:1, :2], b=stations[1:, :2]).item(0))
+
+
+def long_enough(*, lift_type: LiftType, stations: F64) -> bool:
+    """Whether a lift between two stations is at least its type's shortest, the one rule for real, placed and proposed.
+
+    Args:
+        lift_type: The lift type.
+        stations: Its two stations, (2, 2+) lon/lat first.
+    """
+    return station_span(stations=stations) >= min_length(lift_type=lift_type)
 
 
 # No other station lies under a line built on its own, and no graded earthwork.
@@ -288,7 +303,7 @@ def _graded_spans(*, frame: LocalFrame, start: F64, d: F64, graded: F64) -> tupl
 
 
 def _chord(*, prof: _Profile, ends_z: F64) -> F64:
-    """The straight cable from station to station of a short real lift without a layout.
+    """The straight cable from station to station of a proposal's lift, which has no layout.
 
     Returns:
         (n, 3) lon, lat, z.
@@ -302,7 +317,7 @@ def _chord(*, prof: _Profile, ends_z: F64) -> F64:
 def _cable(*, prof: _Profile, sol: PylonSolution | None, ends_z: F64, sag: float) -> F64:
     """The 3D cable: catenaries between consecutive attachment points (stations and pylon tops).
 
-    A short real lift without a layout keeps the owner's exception exactly: a straight cable from station to station.
+    A proposal's lift, which has no layout, runs a straight cable from station to station.
 
     Returns:
         (n, 3) lon, lat, z.
@@ -368,7 +383,7 @@ def cable_heights(*, geo: LiftGeometry, at: F64) -> F64:
     """
     sol = geo.solution
     if sol is None:
-        # A short real lift's straight cable, exact between its vertices.
+        # A proposal's straight cable, exact between its vertices.
         return np.asarray(np.interp(at, geo.along, geo.cable[:, 2]), dtype=np.float64)
     elif isinstance(sol, PylonSolution):
         # The rope runs level out of each station to its exit, where its first and last span start.
@@ -379,31 +394,19 @@ def cable_heights(*, geo: LiftGeometry, at: F64) -> F64:
         assert_never(sol)
 
 
-def _pylons(*, origin: LiftOrigin, prof: _Profile, lift_type: LiftType, laid: bool) -> PylonSolution | None:
+def _pylons(*, prof: _Profile, lift_type: LiftType, laid: bool) -> PylonSolution | None:
     """The pylon layout of a built lift, or none for a proposal's straight cable."""
     if laid:
-        return _layout(origin=origin, prof=prof, lift_type=lift_type)
+        return _layout(prof=prof, lift_type=lift_type)
     elif not laid:
         return None
     else:
         assert_never(laid)
 
 
-def _layout(*, origin: LiftOrigin, prof: _Profile, lift_type: LiftType) -> PylonSolution | None:
-    """Lay out the pylons; every lift gets a layout and none is refused or stops a load for one (owner rule).
-
-    Only a real lift shorter than three minimum spacings keeps a straight cable (None) where no layout keeps the full
-    clearance.
-    """
-    sol = _crossing_over(ground=prof.surface, passes=prof.passes, lift_type=lift_type)
-    short = float(prof.surface.s[-1]) < min_length(lift_type=lift_type)
-    straight = origin == LiftOrigin.REAL and short and not sol.full
-    if straight:
-        return None
-    elif not straight:
-        return sol
-    else:
-        assert_never(straight)
+def _layout(*, prof: _Profile, lift_type: LiftType) -> PylonSolution:
+    """Lay out the pylons; every lift gets a layout and none is refused or stops a load for one (owner rule)."""
+    return _crossing_over(ground=prof.surface, passes=prof.passes, lift_type=lift_type)
 
 
 def _crossing_over(*, ground: Ground, passes: Passes, lift_type: LiftType) -> PylonSolution:
@@ -467,24 +470,34 @@ def climbs(*, ground: F64, lift_type: LiftType, rules: Rules) -> bool:
     return overshoot <= lr.overshoot_max and counter <= lr.counter_max
 
 
-def _refusal(*, prof: _Profile, lift_type: LiftType, origin: LiftOrigin, rules: Rules) -> Refusal | None:
+def _refusal(*, prof: _Profile, line: tuple[F64, LiftType, LiftOrigin], rules: Rules) -> Refusal | None:
     """The refusal of a line the origin does not accept, before any layout; None when it is acceptable.
 
-    Returns:
-        The refusal, or None.
+    Owner rule: a placed or generated lift shorter than its type's minimum is refused, by the very check the import
+    skips a real one by (long_enough).
+
+    Args:
+        prof: The line's terrain profile.
+        line: Its two stations, (2, 2) lon/lat, its type and its origin.
+        rules: The learned rules.
     """
+    stations, lift_type, origin = line
+    planned = origin in {LiftOrigin.PLACED, LiftOrigin.GENERATED}
     if not bool(np.all(np.isfinite(prof.surface.knot_z)) and np.all(np.isfinite(prof.surface.mid_z))):
         return _outside_terrain(origin=origin)
-    elif (length := prof.s.item(-1)) <= 0:
+    elif prof.s.item(-1) <= 0:
         return Refusal(reason=RefusalReason.SAME_STATION, detail={})
     elif origin == LiftOrigin.GENERATED and not climbs(ground=prof.ground, lift_type=lift_type, rules=rules):
         return Refusal(reason=RefusalReason.LINE_PROFILE, detail={})
-    elif origin in {LiftOrigin.PLACED, LiftOrigin.GENERATED} and length < min_length(lift_type=lift_type):
+    elif planned and not long_enough(lift_type=lift_type, stations=stations):
         return Refusal(
             reason=RefusalReason.LIFT_TOO_SHORT,
-            detail={"length": round(length), "minimum": round(min_length(lift_type=lift_type))},
+            detail={
+                "length": round(station_span(stations=stations)),
+                "minimum": round(min_length(lift_type=lift_type)),
+            },
         )
-    elif not (origin in {LiftOrigin.PLACED, LiftOrigin.GENERATED} and length < min_length(lift_type=lift_type)):
+    elif not (planned and not long_enough(lift_type=lift_type, stations=stations)):
         return None
     else:
         msg = "unreachable: a planned lift is shorter than its type's minimum or not"
@@ -702,7 +715,7 @@ def _build_on(
     else:
         assert_never(a_first)
     prof = _profile(window=window, a=a, b=b, rules=rules, beneath=beneath)
-    refusal = _refusal(prof=prof, lift_type=lift_type, origin=origin, rules=rules)
+    refusal = _refusal(prof=prof, line=(np.vstack([a, b]), lift_type, origin), rules=rules)
     if isinstance(refusal, Refusal):
         return refusal
     elif refusal is None:
@@ -722,7 +735,7 @@ def _laid(
     """The geometry of an acceptable lift line from its bottom to its top station."""
     (a, za), (b, zb) = ends
     lift_type = line.lift_type
-    sol = _pylons(origin=line.origin, prof=prof, lift_type=lift_type, laid=laid)
+    sol = _pylons(prof=prof, lift_type=lift_type, laid=laid)
     bottom = np.asarray((a.item(0), a.item(1), za), dtype=np.float64)
     top = np.asarray((b.item(0), b.item(1), zb), dtype=np.float64)
     built = _Built(bottom=bottom, top=top, prof=prof, sol=sol)

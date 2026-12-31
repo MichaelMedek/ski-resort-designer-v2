@@ -3027,11 +3027,13 @@ const tilesShare = ({ requested, answered }, map) => {
 };
 
 /**
- * A live line of the panel, which the simulator updates every frame.
+ * A live line of the panel, which the simulator updates every frame: a paragraph of text, or a block where it holds blocks of its own, as the sign ahead's boards.
+ * @template {"p" | "div"} T
+ * @param {T} tag - its element, a paragraph or a block
  * @param {string} kind - its class besides the panel's info line
- * @returns {HTMLParagraphElement} the line
+ * @returns {HTMLElementTagNameMap[T]} the line
  */
-const liveLine = (kind) => Object.assign(document.createElement("p"), { className: `info ${kind}` });
+const liveLine = (tag, kind) => Object.assign(document.createElement(tag), { className: `info ${kind}` });
 
 /**
  * Start the simulator on a map and its deck overlay.
@@ -3172,9 +3174,9 @@ export const createSkier = (
   const screen = onScreenControls(map.getContainer());
   // The live lines of the guest's speed and elevation, of its ride's countdown, which the panel shows while it rides, and of the sign ahead, which it shows while it skis.
   const [readout, countdown, signAheadLine] = [
-    liveLine("ski-readout"),
-    liveLine("ski-countdown"),
-    liveLine("ski-sign-ahead"),
+    liveLine("p", "ski-readout"),
+    liveLine("p", "ski-countdown"),
+    liveLine("div", "ski-sign-ahead"),
   ];
   // The textures the scene draws its corduroy and its snow lips with, and its one sun and the sky's light, which every mesh takes while the simulator runs.
   /** @type {{corduroy: HTMLCanvasElement, lip: HTMLCanvasElement, sunlight: import("./layers.mjs").Effects}} */
@@ -4541,7 +4543,7 @@ export const createSkier = (
     countdown: () => countdown,
     /**
      * The live line of the nearest signpost ahead of the skiing guest, which the simulator updates every frame.
-     * @returns {HTMLParagraphElement} the line
+     * @returns {HTMLDivElement} the line
      */
     signAhead: () => signAheadLine,
     /**

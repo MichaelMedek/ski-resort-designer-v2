@@ -178,9 +178,9 @@ An accepted proposal first shows a placeholder such as **New funny bear Lift**, 
 
 *A chairlift being placed, its first station clicked at the bottom of the new slope and its straight line running to the mouse.*
 
-Choose a type and click both stations in any order; a straight line runs from the first station to the mouse, nothing is planned before the second click, and the tool's card names the next station.
+Choose a type and click both stations in any order; a straight line runs from the first station to the mouse, nothing is planned before the second click, and the tool's card names the next station. Every node shows while you place a lift or sketch a slope, and a click on one puts the station or the point exactly on that node.
 The lower station becomes the bottom, and slopes' snapping applies.
-A lift shorter than its type's minimum length is refused with the reason; every other lift gets its **pylons**, and its **cable** keeps its type's clearance above the ground.
+A lift shorter than its type's minimum length is refused with the reason, and a real one that short is never imported; every other lift gets its **pylons**, and its **cable** keeps its type's clearance above the ground.
 Where two lift lines cross, the higher one carries its carriers over the other's.
 A gondola, 3S lift, chairlift or surface lift starts at its published **capacity**, else at the middle of its type's range; an aerial tram shuttles two cabins.
 While a lift is selected, another type button changes its type and rebuilds it after you confirm, keeping the name; the panel says that it then rides up only.
@@ -216,9 +216,9 @@ The actions are those of slopes.
 Click **🔗 Node editor** to show every node; click or tap a node to select or deselect it.
 
 - **Move:** drag a node with the left mouse button, or a selected node with one finger. Every lift ending there is rebuilt and every slope through it re-routed, harder only where its own difficulty no longer reaches; a slope that can no longer descend there stays as it was and detaches. A drop near another node or slope snaps there.
-- **🔗 Merge:** select several nodes to collapse them to their median position; refused where a slope cannot descend there, the nodes lie too far apart, or it would make a loop, and greyed out for a lift's two stations.
-- **🗑️ Delete node(s):** after you confirm, an interior node of a slope fuses its two parts and an end node trims that end; lift stations, shared junctions and single-segment paths are deleted with their lift or slope instead.
-- **✂️ Cut:** select two neighbouring nodes to remove the segment between them, after you confirm.
+- **🔗 Merge:** select two or more nodes to make them one at their median position, with no question asked, as ↩️ Undo takes it back. What can no longer exist goes first, a slope's stretch between two of them, which would make a loop, a lift between two of them and a lift that cannot be built there; then each node moves there as a drag moves it, so a slope that cannot follow stays where it was. Only nodes too far apart to be one place are refused.
+- **🗑️ Delete node(s):** after you confirm, the nodes go with every lift that has a station there and, of a slope that starts or ends there, its segment there; a slope that runs through a node keeps its line, so a node you added on a slope goes again without changing it. A delete is never refused.
+- **✂️ Cut:** select two neighbouring nodes to remove every slope segment between them, with no question asked, as ↩️ Undo takes it back.
 - **Add a node:** with no node selected, click a slope to add a node there.
 
 Merge, Delete node(s) and Cut take their nodes out of the selection at once, so you select the next nodes while the planner works.
@@ -377,7 +377,7 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 - The guest keeps its heading and never turns on its own; left and right turn it on the spot when standing and in a wider carve the faster it runs, a press as far at every simulation speed as at real time.
 - It speeds up downhill and slows uphill, where it stops rather than climbs.
-- While it skis, the panel writes its run in the run's colour and, on the stretch above a junction with a signpost, shows that sign as a little sign: how far it stands, and on each side its run and up to three of the boards under it; past the junction or off the pistes it shows none.
+- While it skis, the panel writes its run in the run's colour and, on the stretch above a junction with a signpost, shows that sign as a little sign: how far it stands, and on each side its run and the first few of the boards under it; past the junction or off the pistes it shows none.
 - One forward press is a skating push that brings a slower guest straight to a brisk skating speed and leaves a faster one as it is, enough for level ground and out of a hollow; held, forward tucks for speed downhill, faster on red or black than on blue.
 - Backward brakes to a stop in a wedge, even on the steepest slope.
 - Looking around and zooming never turn the guest and work while riding too; the camera follows behind and keeps the angle and distance you set.
@@ -405,7 +405,7 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 *Flying over the Seebenalp: the forest of the real landscape, the Seeben chairlift with its chairs and the lifts on the slopes beyond.*
 
-- The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles, every fourth carrying its run's name, and every lift with its stations, towers, rope and moving carriers, its stations carrying its name.
+- The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles, some of them carrying its run's name, and every lift with its stations, towers, rope and moving carriers, its stations carrying its name.
 - A signpost stands at every fork, right where its two runs split at their edges and read looking halfway between them, and none where another piste or a station fills the split: each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to, a lift both runs lead to only under the run with the shorter way.
 - Only the scene draws the forests and lakes OpenStreetMap maps: trees on the mapped forest, flat lakes on the mapped water, sparse rocks and small bushes on open ground, and snow cannons beside the pistes. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
 - The ground is graded as built: each piste lies level across with cut and fill banks, stations and tunnel portals stand on level platforms, and every surface lift has a groomed track up its line.

@@ -1,5 +1,5 @@
 // The two lasso tools: clicks add lasso vertices, a double-click closes the lasso and sends one request, 🤝 Connect to join the resorts the lasso touches, 🪄 Extend to fill it with new lifts and slopes.
-import { addPoint, sketchClick } from "./common.mjs";
+import { addPoint, lngLatOf, sketchClick } from "./common.mjs";
 
 /**
  * @typedef {import("../main.mjs").ModeHandlers} ModeHandlers
@@ -19,7 +19,7 @@ const lassoMode = (method) => ({
   dblclick: (app, event) => {
     // One action either way: a lasso still too small to close keeps the new vertex on screen and counts as done.
     void app.act(async () => {
-      addPoint(app, app.sketch, event);
+      addPoint(app, app.sketch, { event, at: lngLatOf(event) });
       if (app.sketch.length < MIN_LASSO) {
         // A lasso still too small to close does nothing more.
       } else if (app.sketch.length >= MIN_LASSO) {

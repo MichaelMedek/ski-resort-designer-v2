@@ -220,15 +220,16 @@ def test_every_real_lift_of_the_learning_set_gets_a_layout_nine_in_ten_a_strict_
     """Owner rule: every lift gets a pylon layout and a resort always loads, nine in ten real lifts a strict one.
 
     Each resort loads whole, so every cable clears the final shown ground, its slopes', tracks' and platforms' graded
-    fills included. Only a real lift shorter than three minimum spacings keeps its straight cable, and at least 90 % of
-    the real lifts clear fully. Owner bar: a layout takes less than a second at the 99th percentile of the lifts.
+    fills included. No lift shorter than its type's minimum is imported, and at least 90 % of the real lifts clear
+    fully. Owner bar: a layout takes less than a second at the 99th percentile of the lifts.
     """
     seconds, strict = [], 0
     for row in learning_set():
         a = area(area_id=row.id)
         s = session_for(rules_text=rules_text, areas=[area_json(area_id=row.id)], win=area_window(boxes=(a.bbox,)))
         for geo in (info.geo for info in s.der().lifts.values()):
-            assert isinstance(geo.solution, PylonSolution) or geo.length < min_length(lift_type=geo.lift_type)
+            assert isinstance(geo.solution, PylonSolution)
+            assert geo.length >= min_length(lift_type=geo.lift_type)
             strict += int(geo.strict)
             t = time.perf_counter()
             place(ground=geo.surface, lift_type=geo.lift_type)
@@ -334,23 +335,6 @@ def test_a_line_over_a_station_standing_far_above_its_terrain_still_gets_a_layou
     assert not sol.full
     assert not np.any((sol.s > plan[0]) & (sol.s < plan[1]))
     assert plan[0] in sol.s.tolist()
-
-
-def test_a_short_real_lift_without_a_layout_keeps_a_straight_cable(rules: Rules) -> None:
-    # Regression: the owner's exception for a real lift too short for a pylon fell through to a sagging catenary; it
-    # allows only the straight cable from station to station.
-    line = LiftLine(
-        a=_centre(i=ROW, j=BOTTOM_J),
-        b=_centre(i=ROW, j=BOTTOM_J + 3),
-        lift_type=LiftType.CHAIRLIFT,
-        origin=LiftOrigin.REAL,
-    )
-    geo = _built(res=build(line=line, window=_window(ridge=600.0), rules=rules))
-    assert geo.length < min_length(lift_type=LiftType.CHAIRLIFT)
-    assert geo.n_pylons == 0
-    assert not geo.strict
-    z = geo.cable[:, 2]
-    assert np.allclose(z, np.linspace(z[0], z[-1], z.size))
 
 
 @pytest.mark.parametrize("ridge", [0.0, 10.0, 40.0])

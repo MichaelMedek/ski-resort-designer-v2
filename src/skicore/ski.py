@@ -560,7 +560,7 @@ def ski_signs(
 
 @dataclass
 class _Steps:
-    """The signs' progress: one step per fork whose sign stands, then one per further part of the signs.
+    """The signs' progress: one step per fork judged, whether its sign stands or not, then one per further part.
 
     Attributes:
         progress: Receives each step.

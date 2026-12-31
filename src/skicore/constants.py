@@ -638,9 +638,9 @@ assert set(NAME_TYPE_NOUNS) == {Kind.LIFT, Kind.SLOPE}
 
 # Owner rule: a junction's sign lists at most this many lifts on each of its two sides.
 SIGN_LIFTS: Final = 5
-# CHOICE architecture, rendering: a sign stands at its split where its foot lies within this far of both its runs'
-# belts, m; a free place farther from either lies beyond another piste or a station, where a skier no longer chooses
-# between its runs. The nearest free place at a split lies within about a metre of both.
+# ENG, owner design: a sign stands at its split where its foot lies within this far of both its runs' belts, m, so it
+# decides which forks keep a sign; a free place farther from either lies beyond another piste or a station, where a
+# skier no longer chooses between its runs. The nearest free place at a split lies within about a metre of both.
 SIGN_SPLIT_M: Final = 2.0
 # CHOICE architecture, rendering: a slope's edges, where its piste markers stand, are judged against every other
 # slope's belt this often, m, and this many places at a time; no planning step reads them.

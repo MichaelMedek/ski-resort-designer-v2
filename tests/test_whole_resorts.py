@@ -4,15 +4,17 @@
 import json
 import operator
 import sys
+from typing import assert_never
 
+import numpy as np
 import pytest
 from backtest import session_for
-from conftest import J, decoded
+from conftest import J, call, decoded
 from sets import ROOT, area, area_json, area_window, full_area, index, learning_set, validation_set
 
 from skicore.api import Session
 from skicore.areas import base_id
-from skicore.geo import F64, pair_distance
+from skicore.geo import F64, frame_for, pair_distance
 from skicore.graph import scc_labels
 from skicore.kinds import Reach
 from skicore.loading import lift_stations
@@ -295,3 +297,40 @@ def test_a_freeride_route_or_childrens_lift_that_joins_its_resort_is_imported(
     sources = [src.id for x in s.model.slopes.values() for src in x.sources]
     sources += [src.id for x in s.model.lifts.values() for src in x.sources]
     assert any(k.startswith(source) for k in sources)
+
+
+@pytest.mark.slow
+@pytest.mark.timeout(3600)
+def test_every_courchevel_node_dropped_onto_its_nearest_node_merges_or_is_refused_and_never_crashes(
+    rules_text: str,
+) -> None:
+    """Regression (owner, Courchevel): a node dropped beside another merges with it, and two kinds crashed.
+
+    The landing after the merge moved a slope's end where its next node stood, a segment of no length, and a merge whose
+    kept node had every segment left behind fused the nodes into one that had gone. Every drop onto a node within the
+    merge distance now applies or is refused, and an undo takes back each that applies.
+    """
+    rid = next(r.id for r in index() if r.name == "Courchevel")
+    s = session_for(
+        rules_text=rules_text, areas=[area_json(area_id=rid)], win=area_window(boxes=(area(area_id=rid).bbox,))
+    )
+    m = s.model
+    ids = sorted(m.nodes)
+    xy = frame_for(lonlat=np.asarray([m.nodes[n].lonlat for n in ids])).xy_of(
+        lonlat=np.asarray([m.nodes[n].lonlat for n in ids])
+    )
+    gap = np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])
+    np.fill_diagonal(gap, np.inf)
+    nearest = gap.argmin(axis=1).tolist()
+    near = [(ids[i], ids[j]) for i, j in enumerate(nearest) if gap[i, j] <= s.rules.hubs.merge_m]
+    assert near, "Courchevel has nodes within the merge distance of each other"
+    for node, onto in near:
+        out = call(session=s, method="move_node", args={"node_id": node, "to": m.nodes[onto].lonlat.tolist()}, buf=None)
+        assert out.keys() & {"state", "refused"}, out.value
+        applied = "state" in out
+        if applied:
+            assert "state" in call(session=s, method="undo", args={}, buf=None)
+        elif not applied:
+            pass  # a drop the design cannot take is refused and changes nothing
+        else:
+            assert_never(applied)

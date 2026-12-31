@@ -13,7 +13,7 @@ from collections import Counter
 from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, assert_never, cast
+from typing import TYPE_CHECKING, assert_never, cast
 
 import numpy as np
 import pytest
@@ -85,7 +85,7 @@ from skicore.geo import F64, LocalFrame, frame_for, pair_distance
 from skicore.graph import EdgeKind, build_graph
 from skicore.jsonvalue import Json, json_arr, json_num, json_obj, json_str, load_json
 from skicore.kinds import RUN_CLASS_ORDER, SHUTTLES, LiftOrigin, LiftType, RefusalReason, RunClass
-from skicore.lifts import measure_lines
+from skicore.lifts import long_enough, measure_lines
 from skicore.loading import landed_on_lines
 from skicore.model import Model, Slope, frozen_map, id_number
 from skicore.polyline import cumulative_length, points_to_polyline, resample_n
@@ -130,6 +130,11 @@ def two_points(*, s: Session, dy: float) -> tuple[list[float], list[float]]:
     lon = b.west + 0.3 * (b.east - b.west)
     lat = b.south + 0.3 * (b.north - b.south)
     return [lon, lat], [lon, lat + dy]
+
+
+def _unversioned(*, st: J) -> dict[str, Json]:
+    """A state without its version, which every change counts on, an undo too."""
+    return {k: st[k].value for k in sorted(st.keys() - {"version"})}
 
 
 def test_the_protocol_has_exactly_the_documented_methods() -> None:
@@ -415,9 +420,9 @@ def test_dragging_a_station_rebuilds_its_lift_there_or_is_refused_and_changes_no
             msg = f"unreachable: move_node answered {out.value}"
             raise ValueError(msg)
     # Under the learned router weights every slope at these tops descends to where the top lands; a top dropped onto
-    # a shared crossing node of its own slope would close a loop, and one that leaves a slope steeper over 300 m than
-    # black's cap would build no piste of any class: both are refused and change nothing.
-    assert set(refused.values()) <= {"merge_closes_loop", "too_steep"}
+    # a shared crossing node of its own slope drops the stretch that would close a loop, and one that leaves a slope
+    # steeper over 300 m than black's cap would build no piste of any class, which is refused and changes nothing.
+    assert set(refused.values()) <= {"too_steep"}
 
 
 @settings(max_examples=12, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
@@ -450,6 +455,41 @@ def test_fuzzed_valid_drags_never_crash(fresh: "Callable[[], Session]", dx: floa
     else:
         msg = f"unreachable: move_node answered {out.value}"
         raise ValueError(msg)
+
+
+def test_a_design_holding_a_lift_shorter_than_its_types_minimum_loads_without_it(
+    hochzeiger: Session, rules_text: str
+) -> None:
+    """Owner rule (Courchevel, La Croisette): no lift shorter than its type's minimum exists in a design.
+
+    The import skips one, placing and proposing refuse one, and a design saved before the rule loads without it.
+    """
+    lift = min(hochzeiger.model.lifts.values(), key=lambda x: x.id)
+    doc = json.loads(call(session=hochzeiger, method="save", args={}, buf=None)["project_json"].text)
+    win = load_window(name="hochzeiger")
+    # The lift's top on a node of its own a few metres from its bottom, so it is far shorter than its type's minimum.
+    lon, lat = hochzeiger.model.nodes[lift.bottom].lon + 0.0001, hochzeiger.model.nodes[lift.bottom].lat
+    top = f"n{doc['counters']['node'] + 1}"
+    z = float(elevation(window=win, lon=np.asarray([lon]), lat=np.asarray([lat])).item(0))
+    doc["counters"]["node"] += 1
+    doc["nodes"][top] = {"lon": lon, "lat": lat, "z": z}
+    doc["lifts"][lift.id]["top"] = top
+    fresh = loaded_session(rules_text=rules_text, areas=[load_area(name="hochzeiger")], win=win)
+    out = call(
+        session=fresh,
+        method="load_project",
+        args={"project_json": json.dumps(doc), "areas": [load_area(name="hochzeiger")], "dem_meta": meta_of(win=win)},
+        buf=win.buffer(),
+    )
+    assert "state" in out, out.value
+    assert lift.id not in fresh.model.lifts
+    assert all(
+        long_enough(
+            lift_type=x.lift_type,
+            stations=np.vstack([fresh.model.nodes[x.bottom].lonlat, fresh.model.nodes[x.top].lonlat]),
+        )
+        for x in hochzeiger.model.lifts.values()
+    )
 
 
 def test_save_and_load_give_an_identical_state(hochzeiger: Session, rules_text: str) -> None:
@@ -651,8 +691,12 @@ def test_a_route_reads_as_its_lift_rides_and_the_slopes_between_two_rides(hochze
         assert not same or all([c.text for c in r["criteria"]] == [c.value for c in Criterion] for r in both)
 
 
-def test_merging_two_nodes_of_one_path_is_refused_and_leaves_the_state_unchanged(hochzeiger: Session) -> None:
-    """Two nodes of one path within the walk distance would close it into a loop; farther apart they span too far."""
+def test_merging_two_nodes_of_one_path_drops_the_stretch_between_them_and_undo_restores_it(hochzeiger: Session) -> None:
+    """Owner rule: the stretch between two merged nodes of one path would close a loop, so it goes.
+
+    The path keeps its parts before and after it at the merged node; farther apart than the walk distance the nodes
+    span too far.
+    """
     slope = max(hochzeiger.model.slopes.values(), key=lambda x: len(x.coords))
     # Three places two merge distances apart in the middle of the slope's longest stretch between its chain nodes, so
     # each insert makes its own node and the first and third lie within the walk distance.
@@ -673,13 +717,20 @@ def test_merging_two_nodes_of_one_path_is_refused_and_leaves_the_state_unchanged
     chain = list(hochzeiger.model.slopes[slope.id].nodes)
     assert chain.index(inserted[2]) - chain.index(inserted[0]) >= 2  # another node of the path lies between them
     before = state(s=hochzeiger)
-    out = call(session=hochzeiger, method="merge_nodes", args={"node_ids": [inserted[0], inserted[2]]}, buf=None)
-    assert out["refused"]["reason"].text == "merge_closes_loop"
-    assert state(s=hochzeiger).value == before.value
     out = call(session=hochzeiger, method="merge_nodes", args={"node_ids": [chain[0], chain[-1]]}, buf=None)
     assert out["refused"]["reason"].text == "merge_span_too_large"
     assert out["refused"]["detail"]["limit"].num == round(hochzeiger.rules.hubs.walk_m)
     assert state(s=hochzeiger).value == before.value
+    out = call(session=hochzeiger, method="merge_nodes", args={"node_ids": [inserted[0], inserted[2]]}, buf=None)
+    assert "state" in out, out.value
+    kept, m = min(inserted[0], inserted[2]), hochzeiger.model
+    assert not {max(inserted[0], inserted[2]), inserted[1]} & set(m.nodes)
+    assert m.slopes[slope.id].nodes[-1] == kept
+    # Its part after the stretch is a slope of its own, named anew, from the merged node.
+    assert any(x.nodes[0] == kept for x in m.slopes.values())
+    assert "state" in call(session=hochzeiger, method="undo", args={}, buf=None)
+    # The undo restores the design; only the state's version counts on.
+    assert _unversioned(st=state(s=hochzeiger)) == _unversioned(st=before)
 
 
 def test_merging_two_stations_of_different_lifts_refuses_or_applies_never_crashes(hochzeiger: Session) -> None:
@@ -692,12 +743,53 @@ def test_merging_two_stations_of_different_lifts_refuses_or_applies_never_crashe
     assert state(s=hochzeiger).value == before.value
 
 
-def test_merging_the_two_stations_of_one_lift_is_refused_and_leaves_the_state_unchanged(hochzeiger: Session) -> None:
-    lift = min(hochzeiger.model.lifts.values(), key=lambda x: x.id)
-    before = state(s=hochzeiger)
+def test_merging_the_two_stations_of_one_lift_deletes_the_lift(hochzeiger: Session) -> None:
+    """Owner rule: a lift whose two stations become one node can no longer exist, so the merge deletes it."""
+    a, b = two_points(s=hochzeiger, dy=0.0016)
+    placed = call(session=hochzeiger, method="place_lift", args={"a": a, "b": b, "type": "surface_lift"}, buf=None)
+    assert "lift_id" in placed, placed.value
+    lid = placed["lift_id"].text
+    lift = hochzeiger.model.lifts[lid]
     out = call(session=hochzeiger, method="merge_nodes", args={"node_ids": [lift.bottom, lift.top]}, buf=None)
-    assert out["refused"]["reason"].text == "merge_lift_stations"
-    assert state(s=hochzeiger).value == before.value
+    assert "state" in out, out.value
+    assert lid not in hochzeiger.model.lifts
+    for _ in range(2):
+        assert "state" in call(session=hochzeiger, method="undo", args={}, buf=None)
+
+
+def test_deleting_nodes_takes_their_lifts_and_slope_segments_never_refuses_and_undo_restores_it(
+    hochzeiger: Session,
+) -> None:
+    """Owner rule: a deleted node takes every lift with a station there, and a slope through it keeps its line.
+
+    A delete is never refused, and a node inserted on a slope and deleted again leaves the slope exactly as it was.
+    """
+    m = hochzeiger.model
+    lift = min(m.lifts.values(), key=lambda x: x.id)
+    sl = max((x for x in m.slopes.values() if lift.top not in x.nodes), key=lambda x: (len(x.coords), x.id))
+    before = state(s=hochzeiger)
+    out = call(session=hochzeiger, method="delete_nodes", args={"node_ids": [lift.top]}, buf=None)
+    assert "state" in out, out.value
+    assert lift.id not in hochzeiger.model.lifts
+    assert lift.top not in hochzeiger.model.nodes
+    assert "state" in call(session=hochzeiger, method="undo", args={}, buf=None)
+    # The undo restores the design; only the state's version counts on.
+    assert _unversioned(st=state(s=hochzeiger)) == _unversioned(st=before)
+    # A node added on a slope's line, at its vertex farthest along it from every chain node, so it is a node of its
+    # own, and deleted again leaves the slope exactly as it was.
+    cum = cumulative_length(xy=frame_for(lonlat=sl.coords[:, :2]).xy_of(lonlat=sl.coords[:, :2]))
+    away = np.min(np.abs(cum[:, None] - cum[list(sl.breaks)][None, :]), axis=1)
+    k = int(np.argmax(away))
+    assert away[k] > 2.0 * hochzeiger.rules.hubs.merge_m
+    at = sl.coords[k, :2].tolist()
+    added = call(session=hochzeiger, method="insert_node", args={"object_id": sl.id, "at": at}, buf=None)
+    assert "state" in added, added.value
+    out = call(session=hochzeiger, method="delete_nodes", args={"node_ids": [added["node_id"].text]}, buf=None)
+    assert "state" in out, out.value
+    assert hochzeiger.model.slopes[sl.id].nodes == sl.nodes
+    assert np.array_equal(hochzeiger.model.slopes[sl.id].coords, sl.coords)
+    for _ in range(2):
+        assert "state" in call(session=hochzeiger, method="undo", args={}, buf=None)
 
 
 def test_an_empty_design_loads_without_terrain(rules_text: str) -> None:
@@ -2044,10 +2136,6 @@ ISCHGL = "af-pin26"
 FIMBATAL_LIFT = ([10.262, 46.905], [10.252, 46.895])
 
 
-def _no_layout(**_: object) -> NoReturn:
-    pytest.fail("the edit laid out pylons of its own")
-
-
 def _layouts_of(*, session: Session, method: str, args: dict[str, object]) -> tuple[J, list[str], list[str]]:
     """An edit's reply, the lifts whose geometry it changed, and the type and origin of each layout it made."""
     kept = {k: x.geo for k, x in session.der().lifts.items()}
@@ -2057,9 +2145,7 @@ def _layouts_of(*, session: Session, method: str, args: dict[str, object]) -> tu
     return out, changed, sorted(kind for kind, _key in set(session.cache.lifts) - known)
 
 
-def test_a_lift_placed_or_retyped_beside_ischgl_lays_out_only_its_own_pylons(
-    rules_text: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_lift_placed_or_retyped_beside_ischgl_lays_out_only_its_own_pylons(rules_text: str) -> None:
     """Regression (owner): placing one lift took longer than the pylon layouts of all of Ischgl's lifts at its load.
 
     The edit's own check laid the lift out once more, and every lift crossing another was laid out anew whenever a
@@ -2071,7 +2157,6 @@ def test_a_lift_placed_or_retyped_beside_ischgl_lays_out_only_its_own_pylons(
     m = WINDOW_MARGIN_DEG
     win = read_window(path=cache_path(), bounds=Bounds(west=w - m, south=s - m, east=e + m, north=n + m))
     session = loaded_session(rules_text=rules_text, areas=[cast("dict[str, Json]", area)], win=win)
-    monkeypatch.setattr("skicore.edits.build", _no_layout)
     a, b = FIMBATAL_LIFT
     out, changed, made = _layouts_of(
         session=session, method="place_lift", args={"a": a, "b": b, "type": LiftType.CHAIRLIFT.value}

@@ -139,10 +139,6 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     no_pylon_solution: { deficit: 4 },
     outside_terrain: {},
     merge_span_too_large: { span: 812, limit: 500 },
-    merge_closes_loop: {},
-    merge_lift_stations: {},
-    merge_no_descent: {},
-    node_not_deletable: { why: "lift station" },
     not_adjacent: {},
     no_route: { why: "separate" },
     same_node: {},
@@ -176,14 +172,10 @@ await test("every refusal reason has its sentence, and the extension refusal rea
     refusalSentence({ reason: "no_feasible_class", detail: details.no_feasible_class }),
     /the least steep 300 m section found is 30\.4 %, cap 20\.0 %\.$/u,
   );
-  for (const why of ["lift station", "shared junction", "sole segment"]) {
-    assert.match(refusalSentence({ reason: "node_not_deletable", detail: { why } }), /delete the/u);
-  }
   assert.match(refusalSentence({ reason: "no_route", detail: { why: "separate" } }), /^No route /u);
   assert.match(refusalSentence({ reason: "no_route", detail: { why: "direction" } }), /^No route /u);
   assert.throws(() => refusalSentence({ reason: "no_route", detail: { why: "unknown" } }));
   assert.throws(() => refusalSentence({ reason: "something_else", detail: {} }));
-  assert.throws(() => refusalSentence({ reason: "node_not_deletable", detail: { why: "unknown" } }));
 });
 
 await test("every label is a stage of an operation, every progress stage of the planner among them, and booting is the app's own", () => {

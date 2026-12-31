@@ -759,8 +759,11 @@ def test_an_extension_whose_corridors_reach_past_the_loaded_terrain_plans_on_the
             assert np.isfinite(r.run.m.z).all(), p.id
 
 
-def test_a_merge_a_slope_cannot_descend_to_is_refused_and_changes_nothing(hochzeiger: Session) -> None:
-    """Regression: a merge moved slope ends onto the merged node without re-routing, so a slope could climb."""
+def test_a_merge_leaves_a_slope_that_cannot_descend_to_the_merged_node_where_it_was(hochzeiger: Session) -> None:
+    """Owner rule: a merge moves each node as a drag moves it, so a slope that cannot follow stays behind.
+
+    It keeps its exact line, on a node where its end was; nothing is refused or interpolated.
+    """
     s = hochzeiger
     model = s.model
     ids = sorted(model.nodes)
@@ -777,21 +780,25 @@ def test_a_merge_a_slope_cannot_descend_to_is_refused_and_changes_nothing(hochze
         above = [n for n in ids if n not in sl.nodes and model.nodes[n].z > model.nodes[top].z + drop]
         return [n for n in above if gap(a=n, b=bottom) < s.rules.hubs.walk_m]
 
-    def no_descent(*, pair: list[str]) -> bool:
+    def stays(*, sl: Slope, pair: list[str]) -> bool:
         res = edits.merge_nodes(
             model=model, node_ids=pair, ctx=edits.EditContext(window=s.win(), rules=s.rules, cache=new_cache())
         )
-        return res.kind == Outcome.REFUSED and res.reason == RefusalReason.MERGE_NO_DESCENT
+        assert res.kind == Outcome.DONE, res
+        left = res.value.slopes[sl.id]
+        end = res.value.nodes[left.nodes[-1]]
+        kept = np.array_equal(left.coords, sl.coords) and left.nodes[-1] not in pair
+        return kept and np.array_equal(end.lonlat, model.nodes[sl.nodes[-1]].lonlat)
 
-    # Lazily, slope by slope, so the merges run in the order and number the first refused one needs.
+    # Lazily, slope by slope, so the merges run in the order and number the first one left behind needs.
     nears = ((sl, near_above(sl=sl)) for sl in sorted(model.slopes.values(), key=lambda x: x.id))
-    pairs = ([sl.nodes[-1], min(near, key=lambda n: gap(a=n, b=sl.nodes[-1]))] for sl, near in nears if near)
-    group = next((pair for pair in pairs if no_descent(pair=pair)), None)
-    assert group is not None
-    before = s.state()
-    out = call(session=s, method="merge_nodes", args={"node_ids": group}, buf=None)
-    assert out["refused"]["reason"].text == "merge_no_descent"
-    assert s.state() == before
+    pairs = ((sl, [sl.nodes[-1], min(near, key=lambda n: gap(a=n, b=sl.nodes[-1]))]) for sl, near in nears if near)
+    found = next(((sl, pair) for sl, pair in pairs if stays(sl=sl, pair=pair)), None)
+    assert found is not None
+    # The session applies the same merge, never refusing it.
+    out = call(session=s, method="merge_nodes", args={"node_ids": found[1]}, buf=None)
+    assert "state" in out, out.value
+    assert "state" in call(session=s, method="undo", args={}, buf=None)
 
 
 def test_extend_admits_nothing_that_joins_two_networks(connected: tuple[Session, J, list[list[float]]]) -> None:

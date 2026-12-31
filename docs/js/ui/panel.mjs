@@ -13,7 +13,6 @@ import {
   assertHintWords,
   greyedBecause,
   isBrowsable,
-  isMergeable,
   isOffered,
   need,
   REASON,
@@ -869,6 +868,9 @@ const routePrompt = (app) => {
   }
 };
 
+// 🔗 Merge makes one node of at least this many.
+const MERGED_LEAST = 2;
+
 /**
  * The node editor.
  * @param {App} app - the app
@@ -894,7 +896,7 @@ const nodesView = (app, busy) => {
         () => {
           app.actions.mergeNodes();
         },
-        greyedBecause(busy, need(isMergeable(present(app.state, "the state"), app.selectedNodes), REASON.notMergeable)),
+        greyedBecause(busy, need(count >= MERGED_LEAST, REASON.notMergeable)),
       ),
       button(
         "🗑️ Delete node(s)",

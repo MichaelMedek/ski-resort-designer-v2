@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Michael Medek
 """The immutable design model: nodes, slopes and lifts with the user's own facts only; everything else is derived."""
 
+import itertools
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -88,6 +89,16 @@ def _along(*, at: F64, mapped: F64, tol: tuple[float, float, float], chain: Arr)
     return inner and bool(np.all(end_gap <= end_tol))
 
 
+def has_flat_segment(*, coords: F64, breaks: tuple[int, ...]) -> bool:
+    """Whether a segment between two chain nodes of a line has no length: all its vertices at one place.
+
+    Args:
+        coords: The line's vertices, (n, 2+) lon, lat first.
+        breaks: The vertex index at each chain node.
+    """
+    return any(bool(np.all(coords[i : j + 1, :2] == coords[i, :2])) for i, j in itertools.pairwise(breaks))
+
+
 @dataclass(frozen=True, eq=False)
 class Slope:
     """A chain of segments between consecutive chain nodes; breaks[i] is the coords index at nodes[i]."""
@@ -117,10 +128,7 @@ class Slope:
         elif loop := any(a == b for a, b in zip(self.nodes[:-1], self.nodes[1:], strict=True)):
             msg = f"slope {self.id}: a segment joins a node to itself"
             raise ContractError(msg)
-        elif any(
-            bool(np.all(self.coords[i : j + 1, :2] == self.coords[i, :2]))
-            for i, j in zip(self.breaks[:-1], self.breaks[1:], strict=True)
-        ):
+        elif has_flat_segment(coords=self.coords, breaks=self.breaks):
             msg = f"slope {self.id}: a segment between chain nodes has no length"
             raise ContractError(msg)
         elif not loop:

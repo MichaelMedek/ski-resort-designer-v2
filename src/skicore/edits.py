@@ -12,7 +12,7 @@ import numpy as np
 
 from skicore.capacity import CapacityRange, capacity_range, checked_persons
 from skicore.constants import PERCENT, RESAMPLE_SKETCH_POINTS, STEEP_LONG_M
-from skicore.derive import DeriveCache, lift_geometry, measure_line, measure_slope, slope_class
+from skicore.derive import DeriveCache, measure_line, measure_slope, slope_class
 from skicore.errors import ContractError, Done, Refusal
 from skicore.geo import F64, LocalFrame, frame_for
 from skicore.junctions import slope_arc
@@ -25,7 +25,7 @@ from skicore.kinds import (
     RunClass,
 )
 from skicore.landing import EditResult, point_z, points_z
-from skicore.lifts import LiftGeometry, LiftLine, bottom_first, build, straight
+from skicore.lifts import LiftGeometry, LiftLine, bottom_first, straight
 from skicore.model import Builder, Lift, Model, Node, Slope, Source, stretch_of, successor
 from skicore.polyline import (
     LineMeasure,
@@ -680,31 +680,16 @@ def _same_place(*, a: Node, b: Node) -> bool:
     return (a.lon, a.lat, a.z) == (b.lon, b.lat, b.z)
 
 
-def _rebuild_ok(*, lift: Lift, model: Model, window: DemWindow, rules: Rules, had_solution: bool) -> Refusal | None:
-    """A moved or retyped lift must still be buildable; a short real lift only refuses if it loses a layout it had.
+def _rebuild_ok(*, lift: Lift, model: Model, window: DemWindow, rules: Rules) -> Refusal | None:
+    """A moved or retyped lift must still be buildable, judged as the user placed it, so the edit is refused.
 
-    The edited line is judged as the user placed it, so the edit is refused and never breaks a contract. Every placed
-    lift gets a layout (owner rule), so its line is judged without one and the derivation lays it out once; only a real
-    lift shorter than three minimum spacings, which keeps the straight cable its data gives it, is laid out here.
+    It never breaks a contract; every placed lift gets a layout (owner rule), laid out once by the derivation.
     """
     a, b = model.nodes[lift.bottom].lonlat, model.nodes[lift.top].lonlat
     placed = straight(
         line=LiftLine(a=a, b=b, lift_type=lift.lift_type, origin=LiftOrigin.PLACED), window=window, rules=rules
     )
-    short_real = (
-        lift.origin == LiftOrigin.REAL
-        and placed.kind == Outcome.REFUSED
-        and placed.reason == RefusalReason.LIFT_TOO_SHORT
-    )
-    if short_real:
-        real = build(
-            line=LiftLine(a=a, b=b, lift_type=lift.lift_type, origin=LiftOrigin.REAL), window=window, rules=rules
-        )
-        return _lost_layout(geo=real, had_solution=had_solution)
-    elif not short_real:
-        return _refusal_of(judged=placed)
-    else:
-        assert_never(short_real)
+    return _refusal_of(judged=placed)
 
 
 def _refusal_of(*, judged: Done[LiftGeometry] | Refusal) -> Refusal | None:
@@ -717,22 +702,6 @@ def _refusal_of(*, judged: Done[LiftGeometry] | Refusal) -> Refusal | None:
         assert_never(judged)
 
 
-def _lost_layout(*, geo: Done[LiftGeometry] | Refusal, had_solution: bool) -> Refusal | None:
-    """The refusal of a short real lift's rebuild: it refuses, or it loses the layout it had."""
-    if geo.kind == Outcome.REFUSED:
-        return geo
-    elif geo.kind == Outcome.DONE:
-        lost = had_solution and geo.value.solution is None
-        if lost:
-            return Refusal(reason=RefusalReason.NO_PYLON_SOLUTION, detail={})
-        elif not lost:
-            return None
-        else:
-            assert_never(lost)
-    else:
-        assert_never(geo)
-
-
 def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: EditContext) -> Done[Model] | Refusal:
     """Retype a lift; it is estimated anew and must stay buildable.
 
@@ -742,11 +711,10 @@ def change_lift_type(*, model: Model, lift_id: str, lift_type: LiftType, ctx: Ed
         lift_type: Its new type.
         ctx: The terrain window, rules and derive cache the lift is rebuilt with.
     """
-    window, rules, cache = ctx.window, ctx.rules, ctx.cache
+    window, rules = ctx.window, ctx.rules
     old = model.lifts[lift_id]
-    had = lift_geometry(lift=old, model=model, window=window, rules=rules, cache=cache).solution is not None
     new = _reestimated(old=old, new=_retyped(lift=old, lift_type=lift_type), before=model.nodes, after=model.nodes)
-    refused = _rebuild_ok(lift=new, model=model, window=window, rules=rules, had_solution=had)
+    refused = _rebuild_ok(lift=new, model=model, window=window, rules=rules)
     if isinstance(refused, Refusal):
         return refused
     elif refused is None:
@@ -913,11 +881,11 @@ def delete_object(*, model: Model, object_id: str) -> Model:
 # --- node move -------------------------------------------------------------------------------------------------
 
 
-def _reroute_chain(*, b: Builder, slope: Slope, moved: str, ctx: EditContext) -> bool:
+def _reroute_chain(*, b: Builder, slope: Slope, moved: str, behind: dict[str, str], ctx: EditContext) -> bool:
     """Re-route the segments touching the moved node, and tell whether the slope detached.
 
-    A segment that cannot follow keeps its exact geometry and ends on a new node at its old end, which detaches the
-    slope there.
+    A segment that cannot follow keeps its exact geometry and ends on the new node left behind at its old end, one for
+    every slope of the move, which detaches the slope there.
     """
     segs = segments(slope=slope)
     nodes = list(slope.nodes)
@@ -939,8 +907,8 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, ctx: EditContext) ->
             pieces[-1][1].append(new)
         elif new is None:
             detached = True
-            a2 = _left_end(b=b, node=a, moved=moved, at=seg[0])
-            z2 = _left_end(b=b, node=z, moved=moved, at=seg[-1])
+            a2 = _left_end(b=b, node=a, moved=moved, at=(seg[0], behind))
+            z2 = _left_end(b=b, node=z, moved=moved, at=(seg[-1], behind))
             # A left end that is a new node starts a piece of its own, before and after the kept segment.
             pieces.extend([([a2], [])] * (a2 != a))
             pieces[-1][0].append(z2)
@@ -953,10 +921,22 @@ def _reroute_chain(*, b: Builder, slope: Slope, moved: str, ctx: EditContext) ->
     return detached
 
 
-def _left_end(*, b: Builder, node: str, moved: str, at: F64) -> str:
-    """The end of a segment that could not follow the move: a new node where the moved one was, else unchanged."""
+def _left_end(*, b: Builder, node: str, moved: str, at: tuple[F64, dict[str, str]]) -> str:
+    """The end of a segment that could not follow the move: the node left where the moved one was, else unchanged.
+
+    Regression (Hochzeiger): two slopes left behind on a node of their own each stood two nodes at one place, and
+    joining them made a segment of no length; every segment one move leaves behind ends on its one node.
+    """
+    point, behind = at
     if node == moved:
-        return b.new_node(lon=float(at[0]), lat=float(at[1]), z=float(at[2]))
+        known = moved in behind
+        if known:
+            return behind[moved]
+        elif not known:
+            behind[moved] = b.new_node(lon=float(point[0]), lat=float(point[1]), z=float(point[2]))
+            return behind[moved]
+        else:
+            assert_never(known)
     elif node != moved:
         return node
     else:
@@ -1000,10 +980,11 @@ def _move_to(*, model: Model, node: Node, ctx: EditContext) -> Done[EditResult] 
         return refused
     elif refused is None:
         # Re-routing has effects on the builder: every slope through the node is visited, the detached ones kept.
+        behind: dict[str, str] = {}
         detached = [
             s.id
             for s in list(b.slopes.values())
-            if node_id in s.nodes and _reroute_chain(b=b, slope=s, moved=node_id, ctx=ctx)
+            if node_id in s.nodes and _reroute_chain(b=b, slope=s, moved=node_id, behind=behind, ctx=ctx)
         ]
         return Done(value=EditResult(model=b.done(), new_id=node_id, detached=tuple(dict.fromkeys(detached))))
     else:
@@ -1020,38 +1001,20 @@ def _rebuild_moved(*, b: Builder, lift: Lift, model: Model, moved_model: Model, 
         moved_model: The design with the node at its new place.
         ctx: The terrain window, rules and derive cache the lift is rebuilt with.
     """
-    window, rules, cache = ctx.window, ctx.rules, ctx.cache
-    had = lift_geometry(lift=lift, model=model, window=window, rules=rules, cache=cache).solution is not None
+    window, rules = ctx.window, ctx.rules
     bottom, top = _upright(nodes=moved_model.nodes, a=lift.bottom, b=lift.top, eps=rules.hubs.level_eps_m)
     rebuilt = _reestimated(
         old=lift, new=replace(lift, bottom=bottom, top=top), before=model.nodes, after=moved_model.nodes
     )
     b.lifts[rebuilt.id] = rebuilt
-    return _rebuild_ok(lift=rebuilt, model=moved_model, window=window, rules=rules, had_solution=had)
+    return _rebuild_ok(lift=rebuilt, model=moved_model, window=window, rules=rules)
 
 
 # --- chain operations ------------------------------------------------------------------------------------------
 
 
-def _merge_refusal(*, model: Model, node_ids: list[str], rules: Rules) -> Refusal | None:
-    """Why nodes cannot become one: a lift's two stations, a span beyond the walk distance, or a path that would close.
-
-    Two nodes farther apart than the longest real walk between two places (the learned walk distance) are no single
-    place.
-    """
-    group = set(node_ids)
-    # A lift's two stations never become one node, whatever their distance; this is checked before the span.
-    stations = any(x.bottom in group and x.top in group for x in model.lifts.values())
-    if stations:
-        return Refusal(reason=RefusalReason.MERGE_LIFT_STATIONS, detail={})
-    elif not stations:
-        return _span_refusal(model=model, node_ids=node_ids, group=group, rules=rules)
-    else:
-        assert_never(stations)
-
-
-def _span_refusal(*, model: Model, node_ids: list[str], group: set[str], rules: Rules) -> Refusal | None:
-    """Why nodes no lift joins cannot become one: a span beyond the walk distance, or a path that would close."""
+def _span_refusal(*, model: Model, node_ids: list[str], rules: Rules) -> Refusal | None:
+    """Why nodes cannot become one: two farther apart than the longest real walk between two places, no single place."""
     pts = np.asarray([model.nodes[n].lonlat for n in node_ids])
     xy = frame_for(lonlat=pts).xy_of(lonlat=pts)
     span = float(np.max(np.hypot(xy[:, None, 0] - xy[None, :, 0], xy[:, None, 1] - xy[None, :, 1])))
@@ -1060,130 +1023,17 @@ def _span_refusal(*, model: Model, node_ids: list[str], group: set[str], rules: 
     if wide:
         return Refusal(reason=RefusalReason.MERGE_SPAN_TOO_LARGE, detail={"span": round(span), "limit": round(limit)})
     elif not wide:
-        closes = any(_closes_loop(slope=s, group=group) for s in model.slopes.values())
-        if closes:
-            return Refusal(reason=RefusalReason.MERGE_CLOSES_LOOP, detail={})  # the path would turn into a loop
-        elif not closes:
-            return None
-        else:
-            assert_never(closes)
+        return None
     else:
         assert_never(wide)
 
 
-def _closes_loop(*, slope: Slope, group: set[str]) -> bool:
-    """Whether merging the nodes would turn the slope's path into a loop."""
-    idx = [i for i, n in enumerate(slope.nodes) if n in group]
-    return len(idx) > 1 and (max(idx) - min(idx) > 1 or len(slope.nodes) == SOLE_SEGMENT_NODES)
-
-
-def _merge_slopes(*, b: Builder, group: set[str], target: str, ctx: EditContext) -> Refusal | None:
-    """Every chain through a merged node passes the target at its new place, re-routed like a node move.
-
-    A segment whose ends stay where they are keeps its line, one between two merged nodes collapses, and every other
-    segment at the target is re-routed to it; a segment that cannot descend there refuses the whole merge.
-
-    Args:
-        b: The builder holding the target at its new place, changed in place.
-        group: The merged nodes.
-        target: The node they become.
-        ctx: The terrain window, rules and derive cache the slopes are re-routed with.
-
-    Returns:
-        None, or the refusal when a slope cannot follow.
-    """
-    through = [s for s in list(b.slopes.values()) if group & set(s.nodes)]
-    # Lazily, so the slopes are written in order and the first refusal stops the merge, as each one writes b.
-    merges = (
-        _merge_slope(
-            b=b,
-            slope=s,
-            chain=[successor(ref=n, renames=dict.fromkeys(group, target)) for n in s.nodes],
-            ctx=ctx,
-        )
-        for s in through
-    )
-    return next((r for r in merges if r is not None), None)
-
-
-def _merge_slope(*, b: Builder, slope: Slope, chain: list[str], ctx: EditContext) -> Refusal | None:
-    """One chain through a merged node written along its merged nodes, or the refusal when a segment cannot descend.
-
-    Args:
-        b: The builder holding the target at its new place, changed in place.
-        slope: The slope through a merged node.
-        chain: Its chain nodes after the merge.
-        ctx: The terrain window, rules and derive cache it is re-routed with.
-    """
-    run_class = _class_now(slope=slope, ctx=ctx)
-    nodes, segs = [chain[0]], []
-    # The segment between two merged nodes collapses into the target.
-    kept = [(seg, chain[i], chain[i + 1]) for i, seg in enumerate(segments(slope=slope)) if chain[i] != chain[i + 1]]
-    for seg, a, z in kept:
-        start, end = b.nodes[a].lonlat, b.nodes[z].lonlat
-        new: F64 | None = seg
-        if not (np.array_equal(seg[0, :2], start) and np.array_equal(seg[-1, :2], end)):
-            new = route_segment(seg=seg, start=start, end=end, run_class=run_class, ctx=ctx)
-        elif np.array_equal(seg[0, :2], start) and np.array_equal(seg[-1, :2], end):
-            pass  # the other case leaves everything as it is
-        else:
-            msg = "unreachable: the condition holds or not"
-            raise ValueError(msg)
-        if new is None:
-            return Refusal(reason=RefusalReason.MERGE_NO_DESCENT, detail={})
-        elif isinstance(new, np.ndarray):
-            nodes.append(z)
-            segs.append(new)
-        else:
-            assert_never(new)
-    assemble(b=b, base=slope, chain=(nodes, segs), keep_id=True, ctx=ctx)
-    return None
-
-
-def _merge_target(*, group: set[str]) -> str:
-    """The node a merge keeps: the smallest id."""
-    return min(group)
-
-
-def _merge_lifts(
-    *, b: Builder, before: Mapping[str, Node], group: set[str], had: dict[str, bool], ctx: EditContext
-) -> Done[Model] | Refusal:
-    """Every lift at a merged node moves to the target, oriented by the one lift rule, and must stay buildable.
-
-    All are moved first, so each rebuild sees the merged model; had tells which lifts had a pylon layout before.
-    """
-    renames = dict.fromkeys(group, _merge_target(group=group))
-    moved: list[tuple[Lift, bool]] = []
-    for lift in [x for x in list(b.lifts.values()) if x.bottom in group or x.top in group]:
-        bottom, top = _upright(
-            nodes=b.nodes,
-            a=successor(ref=lift.bottom, renames=renames),
-            b=successor(ref=lift.top, renames=renames),
-            eps=ctx.rules.hubs.level_eps_m,
-        )
-        new = _reestimated(old=lift, new=replace(lift, bottom=bottom, top=top), before=before, after=b.nodes)
-        b.lifts[lift.id] = new
-        moved.append((new, had[lift.id]))
-    merged = b.done()
-    rebuilds = (
-        _rebuild_ok(lift=new, model=merged, window=ctx.window, rules=ctx.rules, had_solution=had_solution)
-        for new, had_solution in moved
-    )
-    refused = next((r for r in rebuilds if r is not None), None)
-    if isinstance(refused, Refusal):
-        return refused
-    elif refused is None:
-        return Done(value=merged)
-    else:
-        assert_never(refused)
-
-
 def merge_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Done[Model] | Refusal:
-    """Merge into one node at the component-wise median, every slope at it re-routed like a node move.
+    """Merge nodes into one at their component-wise median; refused only beyond the walk distance or off the terrain.
 
-    Refused above the walk distance, where a path would close, or where a slope cannot descend to the merged node.
+    Owner rule: what can no longer exist goes, then each node moves there as a drag moves it and they become one.
     """
-    refused = _merge_refusal(model=model, node_ids=node_ids, rules=ctx.rules)
+    refused = _span_refusal(model=model, node_ids=node_ids, rules=ctx.rules)
     if isinstance(refused, Refusal):
         return refused
     elif refused is None:
@@ -1192,144 +1042,163 @@ def merge_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Done[
         if z is None:
             return Refusal(reason=RefusalReason.OUTSIDE_TERRAIN, detail={})
         elif isinstance(z, float):
-            return _merge_at(model=model, node_ids=node_ids, med=med, z=z, ctx=ctx)
+            place = {n: Node(id=n, lon=float(med[0]), lat=float(med[1]), z=z) for n in node_ids}
+            return Done(value=_merged(model=model, place=place, ctx=ctx))
         else:
             assert_never(z)
     else:
         assert_never(refused)
 
 
-def _merge_at(*, model: Model, node_ids: list[str], med: F64, z: float, ctx: EditContext) -> Done[Model] | Refusal:
-    """The merge at the median point on known terrain: its slopes re-routed, then its lifts rebuilt.
+def _merged(*, model: Model, place: Mapping[str, Node], ctx: EditContext) -> Model:
+    """The merged design: what cannot exist gone, each node moved to its place by the node move, then the nodes one.
 
     Args:
         model: The design.
-        node_ids: The nodes to merge.
-        med: Their component-wise median, lon and lat.
-        z: The terrain elevation there.
+        place: Each merged node at the merged place.
         ctx: The terrain window, rules and derive cache the edit plans on.
     """
-    window, rules, cache = ctx.window, ctx.rules, ctx.cache
-    group = set(node_ids)
-    target = _merge_target(group=group)
-    had = {
-        x.id: lift_geometry(lift=x, model=model, window=window, rules=rules, cache=cache).solution is not None
-        for x in model.lifts.values()
-        if x.bottom in group or x.top in group
-    }
-    b = Builder.of(model=model)
-    b.nodes[target] = Node(id=target, lon=float(med[0]), lat=float(med[1]), z=z)
-    refused = _merge_slopes(b=b, group=group, target=target, ctx=ctx)
-    if isinstance(refused, Refusal):
-        return refused
-    elif refused is None:
-        for n in (n for n in node_ids if n != target):  # the merged nodes leave, the target stays
-            del b.nodes[n]
-        return _merge_lifts(b=b, before=model.nodes, group=group, had=had, ctx=ctx)
-    else:
-        assert_never(refused)
-
-
-def _users(*, model: Model, node_id: str) -> tuple[list[str], list[str]]:
-    return [s.id for s in model.slopes.values() if node_id in s.nodes], [
-        x.id for x in model.lifts.values() if node_id in {x.bottom, x.top}
-    ]
-
-
-def delete_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Done[Model] | Refusal:
-    """Delete nodes: an interior node fuses its two segments, a clean end of a multi-segment path trims it.
-
-    Stations, shared junctions and sole segments cannot be deleted this way.
-    """
-    b = Builder.of(model=model)
-    # Lazily, so the nodes are deleted in order and the first refusal stops the deletion, as each one writes b.
-    refusals = (_delete_node(b=b, node_id=nid, ctx=ctx) for nid in node_ids)
-    refused = next((r for r in refusals if r is not None), None)
-    if isinstance(refused, Refusal):
-        return refused
-    elif refused is None:
-        return Done(value=b.done())
-    else:
-        assert_never(refused)
-
-
-def _delete_node(*, b: Builder, node_id: str, ctx: EditContext) -> Refusal | None:
-    """Delete one node from the builder's design, or refuse a station or a shared junction."""
-    current = b.done()
-    slopes, lifts = _users(model=current, node_id=node_id)
-    if lifts:
-        return Refusal(reason=RefusalReason.NODE_NOT_DELETABLE, detail={"why": "lift station"})
-    elif len(slopes) != 1:
-        return Refusal(reason=RefusalReason.NODE_NOT_DELETABLE, detail={"why": "shared junction"})
-    elif len(slopes) == 1:
-        return _delete_chain_node(b=b, slope=current.slopes[slopes[0]], node_id=node_id, ctx=ctx)
-    else:
-        msg = f"unreachable: {len(slopes)} slopes at node {node_id}"
-        raise ValueError(msg)
-
-
-def _delete_chain_node(*, b: Builder, slope: Slope, node_id: str, ctx: EditContext) -> Refusal | None:
-    """Trim a clean end of the one slope through the node or fuse its two segments there; a sole segment refuses."""
-    s = slope
-    k = s.nodes.index(node_id)
-    segs = segments(slope=s)
-    if len(segs) == 1:
-        return Refusal(reason=RefusalReason.NODE_NOT_DELETABLE, detail={"why": "sole segment"})
-    elif len(segs) != 1:
-        nodes = list(s.nodes)
-        if k == 0:
-            assemble(b=b, base=s, chain=(nodes[1:], segs[1:]), keep_id=True, ctx=ctx)
-        elif k == len(nodes) - 1:
-            assemble(b=b, base=s, chain=(nodes[:-1], segs[:-1]), keep_id=True, ctx=ctx)
-        elif 0 < k < len(nodes) - 1:
-            fused = np.vstack([segs[k - 1], segs[k][1:]])
-            assemble(
-                b=b,
-                base=s,
-                chain=(nodes[:k] + nodes[k + 1 :], [*segs[: k - 1], fused, *segs[k + 1 :]]),
-                keep_id=True,
-                ctx=ctx,
-            )
-        else:
-            msg = f"unreachable: chain index {k}"
+    moved = _cleared(model=model, place=place, ctx=ctx)
+    for node in [place[n] for n in sorted(place)]:
+        res = _move_to(model=moved, node=node, ctx=ctx)
+        if res.kind == Outcome.DONE:
+            moved = res.value.model
+        elif res.kind == Outcome.REFUSED:
+            msg = f"unreachable: lift kept by a merge refused its move to {node.id}"
             raise ValueError(msg)
-        return None
+        else:
+            assert_never(res)
+    # Regression (owner, Courchevel): a merged node whose every segment stayed behind is gone, so the nodes become the
+    # first of them still standing at the merged place, and where none stands there nothing is left to make one.
+    standing = sorted(frozenset(place) & set(moved.nodes))
+    stands = bool(standing)
+    if stands:
+        return _fused(model=moved, renames=dict.fromkeys(standing[1:], standing[0]))
+    elif not stands:
+        return moved
     else:
-        msg = f"unreachable: {len(segs)} segments"
-        raise ValueError(msg)
+        assert_never(stands)
+
+
+def _fused(*, model: Model, renames: Mapping[str, str]) -> Model:
+    """The nodes standing at one place made one node, every slope and lift at them kept on their lines."""
+    b = Builder.of(model=model)
+    for s in [s for s in model.slopes.values() if set(renames) & set(s.nodes)]:
+        b.slopes[s.id] = replace(s, nodes=tuple(successor(ref=n, renames=renames) for n in s.nodes))
+    for x in [x for x in model.lifts.values() if set(renames) & {x.bottom, x.top}]:
+        b.lifts[x.id] = replace(
+            x, bottom=successor(ref=x.bottom, renames=renames), top=successor(ref=x.top, renames=renames)
+        )
+    return b.done()
+
+
+def _cleared(*, model: Model, place: Mapping[str, Node], ctx: EditContext) -> Model:
+    """The design without what a merge leaves no room for, a slope's stretch between merged nodes and some lifts.
+
+    A slope's stretch between two merged nodes would close a loop, so it goes, its slope keeping the rest.
+
+    Args:
+        model: The design.
+        place: Each merged node at the merged place.
+        ctx: The terrain window, rules and derive cache the lifts are judged with.
+    """
+    group = set(place)
+    b = Builder.of(model=model)
+    for s in [s for s in model.slopes.values() if len(group & set(s.nodes)) > 1]:
+        at = [k for k, n in enumerate(s.nodes) if n in group]
+        _drop_segments(b=b, slope=s, drop=frozenset(range(min(at), max(at))), ctx=ctx)
+    for x in [x for x in model.lifts.values() if _no_room(model=model, lift=x, place=place, ctx=ctx)]:
+        b.remove_lift(lift_id=x.id)
+    return b.done()
+
+
+def _no_room(*, model: Model, lift: Lift, place: Mapping[str, Node], ctx: EditContext) -> bool:
+    """Whether a merge leaves a lift no room: both its stations merge, or one does at a place it cannot be built at."""
+    stations = set(place) & {lift.bottom, lift.top}
+    both = stations == {lift.bottom, lift.top}
+    return both or any(not _follows(model=model, lift=lift, node=place[n], ctx=ctx) for n in sorted(stations))
+
+
+def _follows(*, model: Model, lift: Lift, node: Node, ctx: EditContext) -> bool:
+    """Whether a lift is still built with its station at a node moved, as the node move rebuilds it."""
+    b = Builder.of(model=model)
+    b.nodes[node.id] = node
+    return _rebuild_moved(b=b, lift=lift, model=model, moved_model=b.done(), ctx=ctx) is None
+
+
+def delete_nodes(*, model: Model, node_ids: list[str], ctx: EditContext) -> Done[Model]:
+    """Delete nodes, every lift with a station at one, and the slope segment at each slope end at one.
+
+    Owner rule: a slope running through a deleted node keeps its line exactly, the inverse of a node inserted on it, and
+    a slope that starts or ends at one loses only its segment there; a delete is never refused.
+    """
+    gone = frozenset(node_ids)
+    b = Builder.of(model=model)
+    for x in [x for x in model.lifts.values() if gone & {x.bottom, x.top}]:
+        b.remove_lift(lift_id=x.id)
+    for s in [s for s in model.slopes.values() if gone & set(s.nodes)]:
+        last = len(s.nodes) - 1
+        keep = [k for k, n in enumerate(s.nodes) if k in {0, last} or n not in gone]
+        through = replace(s, nodes=tuple(s.nodes[k] for k in keep), breaks=tuple(s.breaks[k] for k in keep))
+        b.slopes[s.id] = through
+        # A slope that starts or ends at a deleted node loses its segment there.
+        ends = frozenset(
+            k for k, n in ((0, through.nodes[0]), (len(through.nodes) - 2, through.nodes[-1])) if n in gone
+        )
+        at_end = bool(ends)
+        if at_end:
+            _drop_segments(b=b, slope=through, drop=ends, ctx=ctx)
+        elif not at_end:
+            pass  # a slope that only runs through deleted nodes keeps its whole line
+        else:
+            assert_never(at_end)
+    return Done(value=b.done())
 
 
 def cut_connection(*, model: Model, a: str, b_node: str, ctx: EditContext) -> Done[Model] | Refusal:
-    """Remove the segment joining two adjacent nodes; the path splits into the chains before and after it."""
-    hit = next(
-        (
-            (s, i)
-            for s in model.slopes.values()
-            for i in range(len(s.nodes) - 1)
-            if {s.nodes[i], s.nodes[i + 1]} == {a, b_node}
-        ),
-        None,
-    )
-    if hit is None:
+    """Remove every slope segment joining two adjacent nodes; each slope splits into its chains before and after it.
+
+    Owner rule: a cut takes all the slope segments between the two nodes, never a lift, and is refused only where none
+    joins them.
+    """
+    ends = {a, b_node}
+    hits = [
+        (s, i) for s in model.slopes.values() for i in range(len(s.nodes) - 1) if {s.nodes[i], s.nodes[i + 1]} == ends
+    ]
+    found = bool(hits)
+    if found:
+        b = Builder.of(model=model)
+        for s, i in hits:
+            _drop_segments(b=b, slope=s, drop=frozenset({i}), ctx=ctx)
+        return Done(value=b.done())
+    elif not found:
         return Refusal(reason=RefusalReason.NOT_ADJACENT, detail={})
-    elif isinstance(hit, tuple):
-        return _cut(model=model, slope=hit[0], i=hit[1], ctx=ctx)
     else:
-        assert_never(hit)
+        assert_never(found)
 
 
-def _cut(*, model: Model, slope: Slope, i: int, ctx: EditContext) -> Done[Model]:
-    """The slope split at its segment i, which goes; a slope of that sole segment goes as a whole."""
-    s = slope
-    segs = segments(slope=s)
-    bld = Builder.of(model=model)
-    pieces = [(list(s.nodes[: i + 1]), segs[:i]), (list(s.nodes[i + 1 :]), segs[i + 1 :])]
+def _drop_segments(*, b: Builder, slope: Slope, drop: frozenset[int], ctx: EditContext) -> None:
+    """The slope without some segments, as a cut, a delete and a merge drop them alike.
+
+    The pieces around them stay, the first with the slope's identity; a slope with none left goes, a real one
+    remembered as deleted.
+    """
+    nodes, segs = list(slope.nodes), segments(slope=slope)
+    pieces: list[tuple[list[str], list[F64]]] = [([nodes[0]], [])]
+    for k, seg in enumerate(segs):
+        dropped = k in drop
+        if dropped:
+            pieces.append(([nodes[k + 1]], []))
+        elif not dropped:
+            pieces[-1][0].append(nodes[k + 1])
+            pieces[-1][1].append(seg)
+        else:
+            assert_never(dropped)
     remains = any(ss for _, ss in pieces)
     if remains:
-        del bld.slopes[s.id]
-        _assemble_pieces(b=bld, base=s, pieces=pieces, ctx=ctx)
-    elif not remains:  # its sole segment: the slope goes, and a real one is remembered as deleted
-        bld.remove_slope(slope_id=s.id)
+        del b.slopes[slope.id]
+        _assemble_pieces(b=b, base=slope, pieces=pieces, ctx=ctx)
+    elif not remains:
+        b.remove_slope(slope_id=slope.id)
     else:
         assert_never(remains)
-    return Done(value=bld.done())

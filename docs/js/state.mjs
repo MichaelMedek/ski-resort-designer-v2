@@ -204,12 +204,6 @@ export const fmtDuration = (seconds) => {
 
 // --- refusals, notes and warnings -------------------------------------------------------------------------------
 
-const NODE_NOT_DELETABLE = Object.freeze({
-  "lift station": "A lift station cannot be deleted this way: delete the lift itself.",
-  "shared junction": "A junction shared with another path cannot be deleted this way: delete the path itself.",
-  "sole segment": "This is the only segment of its path: delete the path itself.",
-});
-
 const NO_ROUTE = Object.freeze({
   separate: "No route connects these two nodes: they lie in networks no slope, lift or walk joins.",
   direction: "No route leads there: the end is reached only the other way, for example uphill where no lift goes.",
@@ -267,11 +261,6 @@ export const REFUSALS = Object.freeze({
     "This lies outside the loaded terrain, so it has no elevation; click an edge of the terrain to load the range beyond it.",
   merge_span_too_large: (detail) =>
     `These nodes are ${fmtM(numberOf(detail, "span"))} apart; only nodes within ${fmtM(numberOf(detail, "limit"))} can be merged.`,
-  merge_lift_stations: () => "A lift's two stations cannot become one node.",
-  merge_no_descent: () => "A slope at these nodes cannot descend to the merged node, so they are not merged.",
-  merge_closes_loop: () =>
-    "These nodes belong to one path with other nodes between them; merging them would turn the path into a loop.",
-  node_not_deletable: (detail) => lookup(NODE_NOT_DELETABLE, String(detail["why"]), "node_not_deletable reason"),
   not_adjacent: () => "Cut needs two neighbouring nodes joined by one segment.",
   no_route: (detail) => lookup(NO_ROUTE, String(detail["why"]), "no_route reason"),
   same_node: () => "The start and the end of a route are the same node.",
@@ -1034,7 +1023,7 @@ export const REASON = Object.freeze({
   nothingToSave: "Nothing to save yet",
   nothingToClear: "Nothing to clear",
   noName: "Give it a name first",
-  notMergeable: "Select two nodes, not one lift's two stations",
+  notMergeable: "Select at least two nodes to merge",
   noNode: "Select a node first",
   notNeighbours: "Select two neighbouring nodes",
   oneOpen: "Only one route or proposal open",
@@ -1209,15 +1198,6 @@ export const canEnterTool = (state, building, mode) => toolNeed(state, building,
 export const areNeighbours = (state, nodes) =>
   nodes.size === 2 &&
   state.slopes.some((slope) => chainStretches(slope).some(({ start, end }) => nodes.has(start) && nodes.has(end)));
-
-/**
- * Whether some nodes can become one: at least two, and never a lift's two stations, which 🔗 Merge never joins.
- * @param {import("./protocol.mjs").State} state - the planner state
- * @param {ReadonlySet<string>} nodes - the nodes
- * @returns {boolean} true for nodes a merge may join
- */
-export const isMergeable = (state, nodes) =>
-  nodes.size >= 2 && state.lifts.every((lift) => !nodes.has(lift.bottom) || !nodes.has(lift.top));
 
 /**
  * The distinct routes of one difficulty cap: each route is listed under the first criterion it wins, so the criteria that list a route of their own count them.

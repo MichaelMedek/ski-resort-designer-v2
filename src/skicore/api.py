@@ -40,7 +40,14 @@ from skicore.jsonvalue import (
 )
 from skicore.kinds import RUN_CLASS_ORDER, Kind, LiftType, Outcome, RefusalReason, RunClass
 from skicore.lakes import water_masks
-from skicore.loading import AreaLoad, at_crossings, import_areas, same_object_tol, with_inner_stations
+from skicore.loading import (
+    AreaLoad,
+    at_crossings,
+    import_areas,
+    same_object_tol,
+    with_inner_stations,
+    without_short_lifts,
+)
 from skicore.model import Lift, Model, Slope, empty_model, frozen_map, id_kind, id_number, successor
 from skicore.passes import without_passes
 from skicore.patterns import no_way_back
@@ -1000,11 +1007,13 @@ class Session:
         )
         project.check_heights(model=stored, window=self.win())
         project.check_ends(model=stored, rules=self.rules)
-        model = project.rematch(
-            stored=stored,
-            areas=data,
-            rules=self.rules,
-            alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
+        model = without_short_lifts(
+            model=project.rematch(
+                stored=stored,
+                areas=data,
+                rules=self.rules,
+                alpinfans_version=json_str(value=dem_meta["alpinfans_version"], where="DEM meta alpinfans_version"),
+            )
         )
         self.areas = {a.id: a for a in data}
         self.undo_stack, self.proposals, self.accepted = [], [], {}  # a loaded design replaces the open proposals too

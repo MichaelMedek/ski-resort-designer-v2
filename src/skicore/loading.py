@@ -40,8 +40,8 @@ from skicore.landing import (
     push_at_rest,
     shared_crossings,
 )
-from skicore.lifts import LiftLine, bottom_first, keeps_layout
-from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source, frozen_map, successor
+from skicore.lifts import LiftLine, bottom_first, keeps_layout, long_enough
+from skicore.model import Builder, Deleted, Lift, Model, Node, Slope, Source, frozen_map, has_flat_segment, successor
 from skicore.polyline import cumulative_length, distinct_points, hausdorff, points_at, resample
 from skicore.progress import Progress
 from skicore.rules import Rules
@@ -1364,15 +1364,11 @@ def _substituted(*, model: Model, old: str, new: str, on: tuple[DemWindow, Rules
     window, rules = on
     lifts = {k: x for k, x in model.lifts.items() if old in {x.bottom, x.top}}
     slopes = {k: x for k, x in model.slopes.items() if old in x.nodes}
-    loops = any(new in {x.bottom, x.top} for x in lifts.values()) or any(new in x.nodes for x in slopes.values())
-    inner = any(old in x.nodes[1:-1] for x in slopes.values())  # a slope's own junction stays where it is
-    lonlat = model.lonlats(ids=[old, new])
-    far = pair_distance(a=lonlat[:1], b=lonlat[1:]).item(0) > rules.hubs.merge_m
-    stays = loops or inner or far
+    node = model.nodes[new]
+    stays = _stays(model=model, old=old, node=node, objects=(lifts, slopes), merge_m=rules.hubs.merge_m)
     if stays:
         return model
     elif not stays:
-        node = model.nodes[new]
         moved = {k: _joined_end(slope=x, old=old, new=node) for k, x in slopes.items()}
         eps = rules.hubs.level_eps_m
         pushes = all(
@@ -1419,21 +1415,54 @@ def _if_gliding(*, pushes: bool, model: Model, done: tuple[str, str, Mapping[str
         assert_never(pushes)
 
 
+def _stays(
+    *, model: Model, old: str, node: Node, objects: tuple[Mapping[str, Lift], Mapping[str, Slope]], merge_m: float
+) -> bool:
+    """Whether a node stays rather than land on another node.
+
+    It stays where an object would end on itself, at a slope's own junction, beyond the merge distance, or where a
+    slope's end there would leave a segment of no length.
+
+    Args:
+        model: The design.
+        old: The node that would land.
+        node: The node it would land on.
+        objects: The lifts and the slopes at the node that would land.
+        merge_m: The learned merge distance, m.
+    """
+    lifts, slopes = objects
+    new = node.id
+    loops = any(new in {x.bottom, x.top} for x in lifts.values()) or any(new in x.nodes for x in slopes.values())
+    inner = any(old in x.nodes[1:-1] for x in slopes.values())  # a slope's own junction stays where it is
+    lonlat = model.lonlats(ids=[old, new])
+    far = pair_distance(a=lonlat[:1], b=lonlat[1:]).item(0) > merge_m
+    # Regression (owner, Courchevel): an end landing where its slope's next node stands left a segment of no length.
+    flat = any(
+        has_flat_segment(coords=_end_coords(slope=x, old=old, new=node), breaks=x.breaks) for x in slopes.values()
+    )
+    return loops or inner or far or flat
+
+
+def _end_coords(*, slope: Slope, old: str, new: Node) -> F64:
+    """A slope's vertices with each of its ends at a node moved onto another node, its vertices between as mapped."""
+    coords = slope.coords.copy()
+    coords[[k for k, n in ((0, slope.nodes[0]), (-1, slope.nodes[-1])) if n == old], :] = [new.lon, new.lat, new.z]
+    return coords
+
+
 def _joined_end(*, slope: Slope, old: str, new: Node) -> Slope:
     """A slope whose end node is replaced, its end vertex on the new node; its vertices between stay as mapped.
 
     Raises:
         ContractError: The node is no end of the slope; an import lands only the ends of its new pieces.
     """
-    row = np.asarray([new.lon, new.lat, new.z], dtype=np.float64)
     ends = [k for k, n in ((0, slope.nodes[0]), (-1, slope.nodes[-1])) if n == old]
     held = bool(ends)
     if held:
-        coords, sketch = slope.coords.copy(), slope.sketch.copy()
-        coords[ends, :] = row
-        sketch[ends, :] = row[:2]
+        sketch = slope.sketch.copy()
+        sketch[ends, :] = new.lonlat
         nodes = tuple(successor(ref=n, renames={old: new.id}) for n in slope.nodes)
-        return replace(slope, nodes=nodes, coords=coords, sketch=sketch)
+        return replace(slope, nodes=nodes, coords=_end_coords(slope=slope, old=old, new=new), sketch=sketch)
     elif not held:
         msg = f"slope {slope.id}: node {old} is no end of it"
         raise ContractError(msg)
@@ -1503,6 +1532,24 @@ class AreaLoad:
     loaded: list[AreaData]
 
 
+def without_short_lifts(*, model: Model) -> Model:
+    """The design without a lift shorter than its type's minimum, which no import, placing or proposal makes.
+
+    Owner rule: a design saved before keeps none either, so it loads without them; a real one is remembered as deleted.
+    """
+    b = Builder.of(model=model)
+    for x in model.lifts.values():
+        stations = np.vstack([model.nodes[x.bottom].lonlat, model.nodes[x.top].lonlat])
+        short = not long_enough(lift_type=x.lift_type, stations=stations)
+        if short:
+            b.remove_lift(lift_id=x.id)
+        elif not short:
+            pass  # a lift of its type's length stays
+        else:
+            assert_never(short)
+    return b.done()
+
+
 def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rules, progress: Progress) -> Model:
     """Add the areas' operating lifts and downhill runs that the model does not hold yet.
 
@@ -1532,8 +1579,14 @@ def import_areas(*, model: Model, load: AreaLoad, window: DemWindow, rules: Rule
     skip = known_features(areas=load.loaded, merge_m=rules.hubs.merge_m) | gone
     runs, lifts = unique_features(areas=load.areas, merge_m=rules.hubs.merge_m)
     fresh_runs = [r for r in runs if run_identity(run=r) not in skip]
-    fresh_lifts = [x for x in lifts if lift_identity(lift=x) not in skip]
     placed = design_stations(areas=load.areas, loaded=load.loaded, window=window, rules=rules)
+    # Owner rule: a lift shorter than its type's minimum between its design stations is no lift of the design.
+    fresh_lifts = [
+        x
+        for x in lifts
+        if lift_identity(lift=x) not in skip
+        and long_enough(lift_type=x.lift_type, stations=placed[lift_identity(lift=x)])
+    ]
     new = pieces(
         runs=fresh_runs,
         lifts=[(x, placed[lift_identity(lift=x)]) for x in fresh_lifts],

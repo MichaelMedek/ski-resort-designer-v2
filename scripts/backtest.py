@@ -71,7 +71,7 @@ from skicore.kinds import (
     Outcome,
     RunClass,
 )
-from skicore.lifts import bottom_first, measure_lines, min_length
+from skicore.lifts import bottom_first, measure_lines
 from skicore.loading import (
     Identity,
     identity,
@@ -136,7 +136,6 @@ class PylonReport(TypedDict):
 
     lifts: int
     strict: int
-    short_without_layout: int  # real lifts shorter than three minimum spacings, which may keep a straight cable
     pylons_per_km_median: dict[str, float]
 
 
@@ -488,7 +487,7 @@ def pylon_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> PylonRepor
         rows: The validation resorts.
         rules_text: The rules.json text.
     """
-    strict = total = short = 0
+    strict = total = 0
     per_km: dict[str, list[float]] = {t.value: [] for t in GENERATABLE}
     for row in rows:
         a = area(area_id=row.id)
@@ -496,13 +495,11 @@ def pylon_protocol(*, rows: tuple[IndexRow, ...], rules_text: str) -> PylonRepor
         geos = [info.geo for info in s.der().lifts.values()]
         total += len(geos)
         strict += sum(g.strict for g in geos)
-        short += sum((not g.strict) and g.length < min_length(lift_type=g.lift_type) for g in geos)
         for g in (g for g in geos if g.strict and g.lift_type in GENERATABLE and g.length > 0):
             per_km[g.lift_type.value].append(M_PER_KM * g.n_pylons / g.length)
     return {
         "lifts": total,
         "strict": strict,
-        "short_without_layout": short,
         "pylons_per_km_median": {k: float(np.median(v)) for k, v in per_km.items() if v},
     }
 

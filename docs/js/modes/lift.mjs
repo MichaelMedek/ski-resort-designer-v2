@@ -1,5 +1,5 @@
 // 🎿 💺 🚡 🚟 🚠: two clicks in any order send one place_lift request with the active type; between them a straight line follows the mouse from the first station, and from the second click the lift stands as that line until the planner has built it.
-import { buildFromClick, followPointer, lngLatOf } from "./common.mjs";
+import { buildFromClick, followPointer, placedAt } from "./common.mjs";
 import { present } from "../strict.mjs";
 
 /**
@@ -15,11 +15,11 @@ export const liftMode = {
     const [first] = app.sketch;
     if (first === undefined) {
       void app.act(() => {
-        app.sketch = [lngLatOf(event)];
+        app.sketch = [placedAt(app, event)];
       });
     } else if (first !== undefined) {
       app.sketch = [];
-      const second = lngLatOf(event);
+      const second = placedAt(app, event);
       const type = present(app.liftType, "the lift type");
       buildFromClick(app, { kind: "lift", type, line: [first, second] }, "place_lift", { a: first, b: second, type });
     } else {

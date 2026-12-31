@@ -1886,7 +1886,7 @@ const pushOff = async (page, coords) => {
 
 // The owner's rule: a tucked skier tops out at about 120 km/h on a typical red or black slope and about 80 km/h on a typical blue one.
 for (const grade of ["blue", "red", "black"]) {
-  test(`holding forward down an Ischgl ${grade} slope, the skier tucks to its top speed, faster than skiers' mean speed, and logs it`, async ({
+  test(`holding forward down an Ischgl ${grade} slope, the skier tucks faster than skiers' mean speed and logs the speed it reaches`, async ({
     page,
   }, info) => {
     expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
