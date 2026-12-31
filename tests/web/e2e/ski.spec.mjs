@@ -1922,11 +1922,16 @@ test.describe("on a phone held upright", () => {
     const card = page.locator("#panel");
     const open = present(await card.boundingBox(), "the open card");
     for (const triangle of [".ski-fold", "#fold", ".ski-fold", "#fold"]) {
-      const [menuBox, cardBox] = [
-        present(await page.locator("#sidebar").boundingBox(), "the menu"),
-        present(await card.boundingBox(), "the card"),
-      ];
-      expect(cardBox.y).toBeGreaterThanOrEqual(menuBox.y + menuBox.height);
+      // The card follows the menu's height in the frame after it changes, so the start's folded menu opened grows over it for that frame only.
+      await expect
+        .poll(async () => {
+          const [menuBox, cardBox] = [
+            present(await page.locator("#sidebar").boundingBox(), "the menu"),
+            present(await card.boundingBox(), "the card"),
+          ];
+          return cardBox.y - (menuBox.y + menuBox.height);
+        })
+        .toBeGreaterThanOrEqual(0);
       await expectGuestClear(page);
       await page.locator(triangle).tap();
     }
