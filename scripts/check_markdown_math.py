@@ -250,7 +250,8 @@ TEXT_MODE = ("text", "textrm", "textbf", "textit", "mbox")
 TOKEN = re.compile(r"\\([A-Za-z]+|.)", re.DOTALL)
 ENVIRONMENT = re.compile(r"\\(?:begin|end)\{([^}]*)\}")
 TEXT_GROUP = re.compile(r"\\(?:" + "|".join(TEXT_MODE) + r")\{")
-FENCE = re.compile(r"^(?P<indent> *)(?P<marker>`{3,}|~{3,})\s*(?P<info>[^\s`]*)")
+# A fence on a line of its own or right after a list item's marker, whose text column it then stands at.
+FENCE = re.compile(r"^(?P<indent> *)(?P<item>(?:(?:[-*+]|\d+[.)]) +)?)(?P<marker>`{3,}|~{3,})\s*(?P<info>[^\s`]*)")
 # In a prose line: inline math, a code span, an escaped dollar, or a bare dollar that starts plain math.
 PROSE = re.compile(r"\$`(?P<math>[^`]*)`\$|(?P<ticks>`+).+?(?P=ticks)|\\\$|(?P<dollar>\$\$?)")
 # GitHub drops inline math whose closing `$` touches the closer of emphasis or of link text.
@@ -278,9 +279,10 @@ class Math:
 
 @dataclass
 class _Fence:
-    """An open fenced block: where it starts, its marker, whether it holds math, and the math lines read so far."""
+    """An open fenced block: its start, column and marker, whether it holds math, and its math lines so far."""
 
     line: int
+    column: int
     marker: str
     math: bool
     body: list[str] = field(default_factory=list)
@@ -302,6 +304,20 @@ def _closes(*, fence: _Fence, line: str) -> bool:
     return len(bare) >= len(fence.marker) and bare == fence.marker[0] * len(bare)
 
 
+def _outdented(*, fence: _Fence, line: str, at: str) -> list[str]:
+    """A fence line left of its fence's column, where GitHub ends the list item and the fence there.
+
+    Args:
+        fence: The open fence.
+        line: One of its lines, the closing one included.
+        at: The file and line number, for the finding.
+    """
+    return _when(
+        holds=bool(line.strip()) and len(line) - len(line.lstrip(" ")) < fence.column,
+        finding=f"{at}: a fence line indented less than its fence ends the list item and the fence there",
+    )
+
+
 def _fenced(*, lines: list[str], where: str) -> tuple[list[Math], list[tuple[int, str]], list[str]]:
     """Splits a file into its math fences, its prose lines outside every fence, and the fence findings.
 
@@ -318,15 +334,18 @@ def _fenced(*, lines: list[str], where: str) -> tuple[list[Math], list[tuple[int
         if fence is None and opened is None:
             prose.append((number, line))
         elif fence is None and isinstance(opened, re.Match):
-            fence = _Fence(line=number, marker=opened["marker"], math=opened["info"] == "math")
+            column = len(opened["indent"]) + len(opened["item"])
+            fence = _Fence(line=number, column=column, marker=opened["marker"], math=opened["info"] == "math")
             found += _when(
                 holds=fence.math and len(opened["indent"]) >= CODE_INDENT,
                 finding=f"{where}:{number}: a math fence indented {CODE_INDENT} or more spaces is shown as code",
             )
         elif isinstance(fence, _Fence) and _closes(fence=fence, line=line):
+            found += _outdented(fence=fence, line=line, at=f"{where}:{number}")
             maths += [Math(tex="\n".join(fence.body), line=fence.line, table=False) for f in [fence] if f.math]
             fence = None
         elif isinstance(fence, _Fence):
+            found += _outdented(fence=fence, line=line, at=f"{where}:{number}")
             fence.body.append(line)
             found += _when(
                 holds=fence.math and line.rstrip().endswith("\\"),

@@ -668,10 +668,10 @@ With $`R`$ the nodes reached from a core area and $`F`$ the nodes from which a w
 A lift that rides down always lies in a circuit; the properties are undefined while $`\mathcal{A}`$ is empty.
 
 - **Objects of a core area** (definition). An entity in core belongs to its core area, and a loose entity to the core area nearest it in the plane,
-- ```math
-K(e) = \arg\min_{K \in \mathcal{A}} \; \min\Big(\min_{p \in V(e)} d\big(p, S(K)\big),\; \min_{q \in V(K)} d\big(q, S(e)\big)\Big) ,
-```
-- with $`V`$ the vertices and $`S`$ the segments of the plan lines. Core areas are ordered by summed lift length, longest first, breaking exact ties, so the figures of all core areas add up to the whole design.
+  ```math
+  K(e) = \arg\min_{K \in \mathcal{A}} \; \min\Big(\min_{p \in V(e)} d\big(p, S(K)\big),\; \min_{q \in V(K)} d\big(q, S(e)\big)\Big) ,
+  ```
+  with $`V`$ the vertices and $`S`$ the segments of the plan lines. Core areas are ordered by summed lift length, longest first, breaking exact ties, so the figures of all core areas add up to the whole design.
 - **Name of a core area** (definition). The names of the loaded resorts it is a part of, joined by a plus, the one listing most of its real lifts first and the first loaded on a tie, and a name two of them share once; a core area that is a part of no loaded resort takes the nearest free place to its highest lift station (*Names*). A name several core areas hold, as the parts of one resort do, is followed in each by its number among them, from 1 in their order, so no two core areas share a name.
 
 ## Automatic extension

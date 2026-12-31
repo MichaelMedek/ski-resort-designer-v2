@@ -61,6 +61,9 @@ def test_every_allowed_sample_passes_the_gate() -> None:
         pytest.param(f"{FENCE}math\na \\\\\nb\n{FENCE}", "ends with a backslash", id="\\\\ line break at a line end"),
         pytest.param(f"t\n\n    {FENCE}math\n    x\n    {FENCE}", "is shown as code", id="a fence indented as code"),
         pytest.param(f"{FENCE}math\nx", "unclosed fence", id="an unclosed fence"),
+        pytest.param(
+            f"- a\n- {FENCE}math\nx\n{FENCE}\n- b", "ends the list item", id="a list item's fence with unindented lines"
+        ),
         pytest.param("a $`100%`$ b", "starts a TeX comment", id="an unescaped percent sign"),
         pytest.param(r"a $`v_{\text{aerial_tram}}`$ b", "in text mode", id="an underscore in text mode"),
         pytest.param(r"a $`\newcommand{a}{b}`$ b", "\\newcommand does not render", id="a macro outside the list"),
