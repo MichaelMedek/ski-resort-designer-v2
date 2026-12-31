@@ -1,7 +1,7 @@
 // The resort summary: its figure lines, one warning line per kind of unconnected object, and the picker entry of each resort with the share of its length that is unconnected.
 import { coreEntry, summary } from "../../../docs/js/ui/sidebar.mjs";
 import assert from "node:assert/strict";
-import { itemAt } from "../../../docs/js/strict.mjs";
+import { defined, itemAt } from "../../../docs/js/strict.mjs";
 import { test } from "node:test";
 
 /**
@@ -178,15 +178,25 @@ const looseNames = (div) =>
     .filter((child) => child.className === "loose")
     .flatMap((list) => itemAt(list.children, 1).children.map((item) => itemAt(item.children, 0)));
 
-const FIGURES = [
-  "⛷️ 192 slopes (145.7 km) · 42 lifts (58.0 km)",
-  "🏔️ Elevation 1,352 m – 2,850 m",
-  "🔵 0.0 km 🔴 145.7 km ⚫ 0.0 km",
-  "💺 42 Chairlift",
-];
+// The counts with their lengths, the head of the figures fold, always shown.
+const FIGURES = ["⛷️ 192 slopes (145.7 km) · 42 lifts (58.0 km)"];
+// The lines the figures fold opens.
+const FOLDED = ["🏔️ Elevation 1,352 m – 2,850 m", "🔵 0.0 km 🔴 145.7 km ⚫ 0.0 km", "💺 42 Chairlift"];
 
 await test("the summary shows its counts with their lengths, then one warning line per kind of unconnected object it holds", () => {
   // Owner: the drop and rise lines went, and each warning count merged into the title of the list it opens.
+  // Owner: the counts always show as the head of a fold, folded at the start, that opens the elevation, difficulty and lift type lines.
+  const fold = defined(
+    builtSummary({ disconnected: 0, deadEnds: 0, canSelect: true, hovers: true }).children.find(
+      (child) => child.className === "figures",
+    ),
+    "the figures fold",
+  );
+  assert.equal(fold.open, false);
+  assert.deepEqual(
+    fold.children.map((line) => line.textContent),
+    [...FIGURES, ...FOLDED],
+  );
   assert.deepEqual(shownLines({ disconnected: 3, deadEnds: 8 }), [
     ...FIGURES,
     "⚠️ Disconnected: 3 slopes, 3.0 km · 0 lifts, 0.0 km",

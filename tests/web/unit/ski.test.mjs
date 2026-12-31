@@ -249,7 +249,7 @@ await test("snow cannons stand by the markers' stepping: one every cannon step o
   }
   // Another slope's belt along the left edge to 400 m takes the cannons there; the right edge carries none.
   const merged = cannonSitesOf(slope, { left: [[400, 1e6]], right: [[0, 1e6]] });
-  assert.deepEqual(merged, cannons.slice(2));
+  assert.deepEqual(merged, cannons.slice(Math.floor(400 / CANNON_LOOK.stepM) + 1));
   assert.deepEqual(cannonSitesOf(slope, { left: [], right: [[0, 1e6]] }), []);
 });
 

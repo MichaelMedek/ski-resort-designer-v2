@@ -787,6 +787,8 @@ test("route planner between two nodes", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   await enterMode(page, "🧭 Route planner");
+  // The prompt offers no fold, as folding it would show nothing; the planned route below does.
+  await expect(page.locator(".route-fold")).toHaveCount(0);
   const state = await appState(page);
   const lift = itemAt(state.lifts, 0);
   const nodes = new Map(state.nodes.map((node) => [node.id, node]));

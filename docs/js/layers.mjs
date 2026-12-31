@@ -506,7 +506,7 @@ const NO_TREES = Object.freeze({
   matrix: new Float32Array(0),
 });
 
-// CHOICE rendering: a rock of the ski scene, one unit across its foot and one high, a comic grey boulder of this many corners round its axis, each reaching out to a share of its foot's half width between this least and the whole, stepping round the corners by this stride so its outline is jagged, on rings at these heights at these shares of it, joined by flat triangular facets, and a snow cap fanned from its apex, this far east and north off its axis; seen from its middle at this height every facet faces out, and its foot runs on straight down this many of its heights into the ground, as a tower's plinth does, so no steep ground shows its foot; a bush, one unit across and one high, a low dome of two green cones, the upper from this height and this share across.
+// CHOICE rendering: a rock of the ski scene, one unit across its foot and one high, a comic grey boulder of this many corners round its axis, each reaching out to a share of its foot's half width between this least and the whole, stepping round the corners by this stride so its outline is jagged, on rings at these heights at these shares of it, joined by flat triangular facets, and a top of the same grey fanned from its apex, this far east and north off its axis, with no snow on it as on no tree or bush; seen from its middle at this height every facet faces out, and its foot runs on straight down this many of its heights into the ground, as a tower's plinth does, so no steep ground shows its foot; a bush, one unit across and one high, a low dome of two green cones, the upper from this height and this share across.
 const ROCK = Object.freeze({
   sides: 7,
   jagLeast: 0.8,
@@ -519,7 +519,7 @@ const ROCK = Object.freeze({
   apex: Object.freeze({ east: 0.07, north: -0.05 }),
   middle: 0.4,
   sinkHeights: 4,
-  hex: Object.freeze({ side: "#8b8f94", top: "#eef2f5" }),
+  hex: "#8b8f94",
 });
 const BUSH = Object.freeze({
   upperFrom: 0.35,
@@ -528,7 +528,7 @@ const BUSH = Object.freeze({
 });
 
 /**
- * The faces of a boulder round the upright axis: its plinth from below its foot up to it, its rings of jagged corners joined by flat triangles, and its cap fanned from its apex, each facet facing out from its middle.
+ * The faces of a boulder round the upright axis: its plinth from below its foot up to it, its rings of jagged corners joined by flat triangles, and its top fanned from its apex, each facet facing out from its middle.
  * @param {typeof ROCK} rock - the boulder
  * @returns {Face[]} the faces
  */
@@ -563,15 +563,15 @@ const boulderFaces = ({ sides, jagLeast, jagStride, rings, apex, middle, sinkHei
   const bands = stack.slice(0, -1).flatMap((low, r) => {
     const high = itemAt(stack, r + 1);
     return Array.from({ length: sides }, (_unused, k) => [
-      facet([corner(k, low), corner(k + 1, low), corner(k + 1, high)], hex.side),
-      facet([corner(k, low), corner(k + 1, high), corner(k, high)], hex.side),
+      facet([corner(k, low), corner(k + 1, low), corner(k + 1, high)], hex),
+      facet([corner(k, low), corner(k + 1, high), corner(k, high)], hex),
     ]).flat();
   });
   const top = itemAt(stack, -1);
-  const cap = Array.from({ length: sides }, (_unused, k) =>
-    facet([corner(k, top), corner(k + 1, top), [apex.east, apex.north, 1]], hex.top),
+  const crown = Array.from({ length: sides }, (_unused, k) =>
+    facet([corner(k, top), corner(k + 1, top), [apex.east, apex.north, 1]], hex),
   );
-  return [...bands, ...cap];
+  return [...bands, ...crown];
 };
 
 const ROCK_MESH = facesMesh(boulderFaces(ROCK));

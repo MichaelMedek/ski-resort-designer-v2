@@ -2,7 +2,7 @@
 Low-poly meshes of the ski simulator, built in code: the skier, the carriers, the towers, the stations, the signposts and the shadows.
 Positions are metres with x to the right, y forward (the direction of travel) and z up; each vertex carries its colour, which a layer's colour multiplies.
 */
-import { CHANNEL_MAX, RAD_PER_DEG, XYZ, rgbOf } from "./state.mjs";
+import { CHANNEL_MAX, RAD_PER_DEG, XYZ, lerp, rgbOf } from "./state.mjs";
 import { LIFT_TYPES, lookup } from "./planner.mjs";
 import { itemAt, memo, unreachable } from "./strict.mjs";
 
@@ -1652,8 +1652,8 @@ const tramHangerParts = (hang) => {
   const look = { r: strut, colour: COLOUR.frame };
   const at = (/** @type {number} */ side, /** @type {number} */ share) => [
     0,
-    side * foot * (1 - share),
-    low + share * (hang - low),
+    lerp(side * foot, 0, share),
+    lerp(low, hang, share),
   ];
   return {
     limbs: [...[-1, 1].map((side) => rod(at(side, 0), at(side, 1), look)), rod(at(-1, brace), at(1, brace), look)],
@@ -2326,7 +2326,7 @@ const alongPrism = ({ y0, y1, z0, z1, w0, w1 }, colour) => ({
  */
 const hallColumnsAlong = ({ back, front }) => {
   const [first, last] = [HALL_M.wall + HALL_M.spread - back, front];
-  return Array.from({ length: HALL_M.columns }, (_unused, k) => first + (k * (last - first)) / (HALL_M.columns - 1));
+  return Array.from({ length: HALL_M.columns }, (_unused, k) => lerp(first, last, k / (HALL_M.columns - 1)));
 };
 
 /**
@@ -2448,7 +2448,7 @@ export const hallTrackOf = (plan, slope) => {
   };
   const firstDeg = touchDeg - saddleLeadDeg;
   const arc = Array.from({ length: saddleSteps + 1 }, (_unused, k) =>
-    arcAt(firstDeg + (k * (saddleDeg - firstDeg)) / saddleSteps),
+    arcAt(lerp(firstDeg, saddleDeg, k / saddleSteps)),
   );
   const touch = arcAt(touchDeg);
   const drum = { y: HALL_M.wall - plan.back + drumR, z: -drumDown };
@@ -2838,11 +2838,11 @@ export const meshRoom = (mesh) =>
 
 // --- the snow cannon ------------------------------------------------------------------------------------------------
 
-// CHOICE rendering: a fan-gun snow cannon of the ski scene in metres, a comic model facing along its own y axis: a round yellow drum of this radius and this half length, pivoted on its axis at this height and tilted up towards its open front by this angle, degrees, a silver grill ring this wide round its front standing this far proud of the drum, and its dark mouth opening inside the ring at this share of the drum's radius and narrowing to this share of it this deep inside, where a still silver propeller stands this far behind the front: a hub of this radius reaching this far ahead of its blades, and this many blades each this half wide and this thick, out to this share of the drum's radius and pitched by this angle, degrees; under the drum a round yellow post of this radius from this far in the ground up into a black yoke: a crossbar this thick and this half long along the line, this far below the drum, a plate this thick and this half long along either side of the drum, rising this far above its pivot, and a black pin of this radius through the plates on the drum's pivot, standing this far out of them.
+// CHOICE rendering: a fan-gun snow cannon of the ski scene in metres, a comic model facing along its own y axis: a round yellow drum of this radius and this half length, pivoted on its axis at this height and tilted up towards its open front by this angle, degrees, a silver grill ring this wide round its front standing this far proud of the drum, and its dark mouth opening inside the ring at this share of the drum's radius and narrowing to this share of it this deep inside, where a still silver propeller stands this far behind the front: a hub of this radius reaching this far ahead of its blades, and this many blades each this half wide and this thick, out to this share of the drum's radius and pitched by this angle, degrees; under the drum a round yellow post of this radius from as deep in the ground as a tower's plinth, so a cannon on a slope never floats, up into a black yoke: a crossbar this thick and this half long along the line, this far below the drum, a plate this thick and this half long along either side of the drum, rising this far above its pivot, and a black pin of this radius through the plates on the drum's pivot, standing this far out of them.
 const CANNON = Object.freeze({
   drumR: 0.6,
   halfLong: 0.85,
-  pivot: 2.7,
+  pivot: 3.7,
   tiltDeg: 18,
   ringWide: 0.14,
   ringProud: 0.06,
@@ -2858,7 +2858,6 @@ const CANNON = Object.freeze({
   bladeShare: 0.74,
   pitchDeg: 30,
   postR: 0.12,
-  postFrom: -0.6,
   yokeThick: 0.12,
   yokeHalf: 0.16,
   gap: 0.04,
@@ -2987,7 +2986,7 @@ const cannonStand = () => {
         x: 0,
         r0: CANNON.postR,
         r1: CANNON.postR,
-        z0: CANNON.postFrom,
+        z0: -PLINTH_M.sink,
         z1: YOKE_TOP - CANNON.yokeThick / 2,
         capped: true,
       },

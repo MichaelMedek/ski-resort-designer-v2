@@ -577,7 +577,7 @@ const landscapeImage = async (pixels) => {
 };
 
 /**
- * The ski scene's tile of the forests and lakes of the landscape it holds, shown exactly where the topo tile's drape shows: none where it shows nothing, and none outside the scene, which holds no cell.
+ * The ski scene's tile of the forests and the bare rock of steep ground of the landscape it holds, shown exactly where the topo tile's drape shows: none where it shows nothing, and none outside the scene, which holds no cell.
  * @param {{z: number, x: number, y: number}} tileId - the tile
  * @returns {Promise<OpResult>} the tile, with its image transferred
  */
@@ -588,7 +588,9 @@ const landscapeTile = async (tileId) => {
     // A tile beyond every held cell lies beyond the loaded terrain or outside the scene, so it is not even draped.
     return { result: { kind: "none" }, transfer: [] };
   } else if (!isBeyond) {
-    return landscapeImage(landscapePixels({ tile: tileId, cells, drape: drapeOf(tileId, elevation) }));
+    return landscapeImage(
+      landscapePixels({ tile: tileId, cells, drape: drapeOf(tileId, elevation), heightAt: elevation }),
+    );
   } else {
     throw unreachable(isBeyond);
   }

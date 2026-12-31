@@ -1038,39 +1038,34 @@ const plannedRoute = (app, routes, busy, out) => {
 };
 
 /**
- * The triangle that folds a tool's card to its head, as the menu's fold triangle does: the ski simulator's card in its 3D view and the route planner's.
- * @param {{isFolded: boolean, toggle: () => void, cls: string}} fold - whether the card is folded, what folds or opens it, and the triangle's own class
+ * The triangle that folds the open tool's card to its head, as the menu's fold triangle does: the ski simulator's card in its 3D view and the route planner's.
+ * @param {App} app - the app
+ * @param {string} cls - the triangle's own class
  * @returns {HTMLButtonElement} the button
  */
-const foldButton = ({ isFolded, toggle, cls }) => {
-  const triangle = h("button", { class: `pill card-fold ${cls}`, onclick: toggle });
-  showFold(triangle, { isFolded, what: "panel" });
+const foldButton = (app, cls) => {
+  const onclick = () => {
+    app.actions.foldCard();
+  };
+  const triangle = h("button", { class: `pill card-fold ${cls}`, onclick });
+  showFold(triangle, { isFolded: app.cardFolded, what: "panel" });
   return triangle;
 };
 
+// The title of the route planner's card.
+const ROUTE_TITLE = "🧭 Route planner";
+
 /**
- * The route planner, whose card folds to its head by its triangle, as the ski simulator's does, so a planned route can be viewed with the map free.
+ * The route planner: its prompt until a route is planned, then the planned routes, whose card folds to its head by its triangle, as the ski simulator's does once its scene shows, so a route can be viewed with the map free; a prompt offers no fold, as folding it shows nothing.
  * @param {App} app - the app
  * @param {boolean} busy - whether an action is in flight
  * @returns {Element[]} its content
  */
 const routeView = (app, busy) => {
-  const fold = foldButton({
-    isFolded: app.routeFolded,
-    toggle: () => {
-      app.actions.routeFold();
-    },
-    cls: "route-fold",
-  });
-  /**
-   * @type {Element[]}
-   */
-  const out = [headWith("🧭 Route planner", app, [fold])];
   if (app.routes === null) {
-    out.push(hint(routePrompt(app)));
-    return out;
+    return [modeHeader(ROUTE_TITLE, app), hint(routePrompt(app))];
   } else if (typeof app.routes === "object") {
-    return plannedRoute(app, app.routes, busy, out);
+    return plannedRoute(app, app.routes, busy, [headWith(ROUTE_TITLE, app, [foldButton(app, "route-fold")])]);
   } else {
     throw unreachable(app.routes);
   }
@@ -1161,14 +1156,7 @@ const skiView = (app, busy) => {
   const isInView = skier.isInView();
   const status = [...skierStatus(skier), skier.readout()];
   if (isInView) {
-    const fold = foldButton({
-      isFolded: skier.isFolded(),
-      toggle: () => {
-        skier.fold();
-      },
-      cls: "ski-fold",
-    });
-    return [headWith(SKI_TITLE, app, [fold]), ...status, flySwitch(skier, busy)];
+    return [headWith(SKI_TITLE, app, [foldButton(app, "ski-fold")]), ...status, flySwitch(skier, busy)];
   } else if (!isInView) {
     return [modeHeader(SKI_TITLE, app), ...status];
   } else {

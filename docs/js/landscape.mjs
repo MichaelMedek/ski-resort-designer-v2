@@ -1,5 +1,5 @@
 /*
-The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake, the snow cannons along the slopes' left edges, and on the open ground beside them the bushes and then the rocks.
+The dataset's landscape cells: their contract, the masks they hold, the raster tiles of the forest floor and of the bare rock of steep ground the ski scene lays on its snow, on the loaded terrain only, and the trees it stands on that terrain beyond every piste, platform, lift lane and lake, the snow cannons along the slopes' left edges, and on the open ground beside them the bushes and then the rocks.
 The planner's lakes: their basins sunk into the scene's drawn terrain and the flat sheets of their water.
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
@@ -9,7 +9,10 @@ import {
   METRES_PER_DEGREE,
   RAD_PER_DEG,
   XYZ,
+  bilinear,
   distanceBetween,
+  eased,
+  lerp,
   metresBetween,
   metresPerLonAt,
   ramp,
@@ -357,14 +360,7 @@ const maskShare = (cells, layer, lon, lat) => {
   const y = lat * ARCSEC_PER_DEGREE - PIXEL_CENTRE;
   const column = Math.floor(x);
   const row = Math.floor(y);
-  const east = x - column;
-  const north = y - row;
-  return (
-    (1 - east) * (1 - north) * maskPixel(cells, layer, column, row) +
-    east * (1 - north) * maskPixel(cells, layer, column + 1, row) +
-    (1 - east) * north * maskPixel(cells, layer, column, row + 1) +
-    east * north * maskPixel(cells, layer, column + 1, row + 1)
-  );
+  return bilinear((across, along) => maskPixel(cells, layer, column + across, row + along), x - column, y - row);
 };
 
 /**
@@ -378,7 +374,7 @@ const forestShares = (tile, cells) => {
   const soft = Math.min((2 * DEGREES_PER_HALF_TURN * ARCSEC_PER_DEGREE) / (TILE_PX * 2 ** tile.z), 1);
   return Float32Array.from(
     tileHeights(tile, (lon, lat) => maskShare(cells, "forest", lon, lat)),
-    (share) => ramp(share, OUTLINE_SHARE * (1 - soft), OUTLINE_SHARE + (1 - OUTLINE_SHARE) * soft),
+    (share) => ramp(share, lerp(OUTLINE_SHARE, 0, soft), lerp(OUTLINE_SHARE, 1, soft)),
   );
 };
 
@@ -401,33 +397,6 @@ const keptPixels = (drape) => {
     default: {
       throw unreachable(drape);
     }
-  }
-};
-
-/**
- * The raster of one tile of the ski scene: the forest floor's tint, its share of each pixel bilinear between the mask's pixel centres, shown only where the drape keeps the pixel, on the loaded terrain. The lakes are sheets of their own, never painted.
- * @param {object} args - the tile and what it shows
- * @param {Tile} args.tile - the tile
- * @param {readonly LandscapeCell[]} args.cells - the cells under it
- * @param {Drape} args.drape - its drape on the loaded terrain
- * @returns {Uint8ClampedArray<ArrayBuffer> | null} its RGBA pixels, null where it shows nothing
- */
-export const landscapePixels = ({ tile, cells, drape }) => {
-  const tint = rgbOf(FOREST_FLOOR.hex);
-  const kept = keptPixels(drape);
-  const shares = forestShares(tile, cells);
-  const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
-  const shown = Array.from(kept, (flag, pixel) => {
-    const alpha = CHANNEL_MAX * FOREST_FLOOR.alpha * numberAt(shares, pixel) * flag;
-    rgba.set([...tint, alpha], RGBA * pixel);
-    return alpha > 0;
-  }).filter(Boolean).length;
-  if (shown > 0) {
-    return rgba;
-  } else if (shown === 0) {
-    return null;
-  } else {
-    throw new Error("unreachable: a tile shows some pixel or none");
   }
 };
 
@@ -499,7 +468,7 @@ const BIN_STRIDE = 1_000_000;
  * @property {number} half - its half width, m
  */
 /**
- * How the ski scene lays its landscape out: every lift's lane, where no tree stands, the snow cannons that stand, and the planner's merge distance, m, which the rocks and bushes keep from what was placed before them.
+ * How the ski scene lays its landscape out: every lift's lane, where no tree stands, the snow cannons that stand, and the planner's merge distance, m, whose share the rocks and bushes keep from what was placed before them.
  * @typedef {{lanes: ReadonlyArray<Lane>, cannons: ReadonlyArray<Cannon>, merge: number}} Layout
  */
 
@@ -823,7 +792,7 @@ const standing = (things, ground) => grounded(nearTo(things, ground.at), ground)
 
 // Owner design: a snow cannon stands every this many metres along each slope's left edge looking downhill, by the very stepping its piste markers stand by. CHOICE drawing: its foot stands this far beyond the marker line on that edge, m, so the cannon never stands on the piste or on a marker; nothing else stands within this reach of its foot, m, judged at its foot and this many places round it, and no signpost within the merge distance.
 export const CANNON_LOOK = Object.freeze({
-  stepM: 300,
+  stepM: 150,
   outM: 2.5,
   reachM: 3,
   ring: 12,
@@ -925,42 +894,52 @@ export const offOtherBelts = (sites, { own, belts }) =>
 
 // --- the rocks and bushes -----------------------------------------------------------------------------------------
 
-// CHOICE drawing: on the open ground beside the forest, never on water, a rock and a bush each stand on a share of the mask's pixels that follows the grade of the fall line there, judged this far either way, m: a bush's share falls linearly from its level ground share to none at its gone grade, and a rock's rises linearly from its level ground share to its steep share at its steep grade and holds beyond, so bushes stand the more the flatter and rocks the more the steeper; bushes stand only below this height, m. Each stands at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a bush's to a full tree's height high, spread uniformly from the lowest bush to the tallest tree, a bush a quarter of a tree's height high, each as wide as it is high, and each reaches this share of its height into the drawn terrain.
+// CHOICE drawing: on the open ground beside the forest, never on water, a rock and a bush each stand on a share of the mask's pixels that follows the grade of the fall line there, judged this far either way, m: a bush's share falls linearly from its level ground share to none at its gone grade, and a rock's rises from its level ground share to its steep share at its steep grade by this power of its way there and holds beyond, so bushes stand the more the flatter and rocks the more the steeper, the rocks ever faster on steep ground; bushes stand only below this height, m. Each stands at a repeatable place inside its pixel, so they lie far sparser than a forest's trees; a rock is a bush's to a full tree's height high, from the lowest bush to the tallest tree, a bush this share of a tree's height high at most and this share of that at least, each sized by its size draw raised to this power, so most are small and the big ones few, each as wide as it is high, and each reaches this share of its height into the drawn terrain; each keeps this share of the merge distance from what was placed before it.
 export const OPEN_LOOK = Object.freeze({
-  gradeStepM: 10,
-  bushFlat: 0.12,
+  gradeStepM: 20,
+  bushFlat: 0.24,
   bushGoneGrade: 0.9,
   rockFlat: 0.01,
-  rockSteep: 0.16,
+  rockSteep: 0.4,
   rockSteepGrade: 1.2,
+  rockRise: 2,
   bushBelowM: 2300,
   bushHeight: 0.25,
+  bushLowShare: 0.5,
+  sizePower: 3,
   sinkShare: 0.2,
+  spacingShare: 0.5,
 });
-// The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, the height of the tree it is sized by, its own share of that, its turn and its place in its kind's order.
+// The draws of a pixel's rock and then its bush follow its trees' draws, so neither repeats a tree's place: whether it stands, its place across and along the pixel, its size, its turn and its place in its kind's order.
 const OPEN_SHARES = Object.freeze({
   stands: 0,
   east: 1,
   south: 2,
-  tree: 3,
-  size: 4,
-  turn: 5,
-  order: 6,
+  size: 3,
+  turn: 4,
+  order: 5,
 });
 const OPEN_DRAW = TREE_LOOK.perPixel * SHARES_PER_TREE;
 const BUSH_DRAW = OPEN_DRAW + Object.keys(OPEN_SHARES).length;
-// The height of the lowest rock, m: the lowest bush, a quarter of the lowest tree.
+// The height of the lowest rock, m: a quarter of the lowest tree.
 const ROCK_LOW_M = TREE_LOOK.lowM * OPEN_LOOK.bushHeight;
-// Whether a rock stands depends on the bushes within the merge distance of it, and whether those stand on the bushes within the merge distance of them.
+// The heights each kind of the open ground spans, m: a rock from the lowest rock to the tallest tree, a bush from its share of the lowest rock to its share of the tallest tree.
+const OPEN_HEIGHTS = Object.freeze({
+  rock: Object.freeze({ low: ROCK_LOW_M, high: TREE_LOOK.highM }),
+  bush: Object.freeze({ low: ROCK_LOW_M * OPEN_LOOK.bushLowShare, high: TREE_LOOK.highM * OPEN_LOOK.bushHeight }),
+});
+// Whether a rock stands depends on the bushes within its spacing, and whether those stand on the bushes within their spacing.
 const ORDER_REACH = 2;
 
 /**
- * The shares of the open ground's pixels a rock and a bush stand on where the fall line has a grade: bushes the more the flatter and rocks the more the steeper, each a continuous function of the grade.
+ * The shares of the open ground's pixels a rock and a bush stand on where the fall line has a grade: bushes the more the flatter and rocks the more the steeper, the rocks ever faster, each a continuous function of the grade.
  * @param {number} grade - the fall line's grade, rise over run
  * @returns {{rock: number, bush: number}} the shares
  */
 export const openShares = (grade) => ({
-  rock: OPEN_LOOK.rockFlat + (OPEN_LOOK.rockSteep - OPEN_LOOK.rockFlat) * ramp(grade, 0, OPEN_LOOK.rockSteepGrade),
+  rock:
+    OPEN_LOOK.rockFlat +
+    (OPEN_LOOK.rockSteep - OPEN_LOOK.rockFlat) * ramp(grade, 0, OPEN_LOOK.rockSteepGrade) ** OPEN_LOOK.rockRise,
   bush: OPEN_LOOK.bushFlat * (1 - ramp(grade, 0, OPEN_LOOK.bushGoneGrade)),
 });
 // The most of the pixels each kind ever stands on, at the grade its share is greatest.
@@ -984,6 +963,172 @@ const fallGrade = (heightAt, { lon, lat }) => {
   );
 };
 
+// --- the bare rock of steep ground and the scene's tiles -----------------------------------------------------------
+
+// CHOICE rendering: steep ground shows bare rock instead of snow, its grade judged as the open ground's is (fallGrade) and sampled on a lattice of the tile every this many of its pixels, whose nodes lie on whole multiples of that step, so two tiles agree on their shared edge: none below the snow's angle and whole above the rock's, degrees, the grade bent by up to this much either way by a noise this many arc seconds across, so the edge breaks into ribs; rock just bared is a light grey that darkens to its full tone over this share of its band, the full tone between a warm and a cool rock by a noise this many arc seconds across.
+const WALL_LOOK = Object.freeze({
+  latticePx: 16,
+  snowDeg: 35,
+  rockDeg: 50,
+  bendGrade: 0.08,
+  bendArcsec: 2,
+  darkShare: 0.6,
+  toneArcsec: 4,
+  hex: Object.freeze({ light: "#77736c", warm: "#3d3832", cool: "#3a4152" }),
+});
+// The grades the rock bares from and is whole at.
+const WALL_GRADES = Object.freeze({
+  from: Math.tan(WALL_LOOK.snowDeg * RAD_PER_DEG),
+  to: Math.tan(WALL_LOOK.rockDeg * RAD_PER_DEG),
+});
+const WALL_RGB = Object.freeze({
+  light: rgbOf(WALL_LOOK.hex.light),
+  warm: rgbOf(WALL_LOOK.hex.warm),
+  cool: rgbOf(WALL_LOOK.hex.cool),
+});
+const FLOOR_RGB = rgbOf(FOREST_FLOOR.hex);
+// The lattice's nodes along a tile's side, both edges included.
+const LATTICE_SIDE = TILE_PX / WALL_LOOK.latticePx + 1;
+// The draws of the two noises follow every draw of a pixel's things; their grid's indices reach some hundred thousand, where the sine stays exact far below the noise's own steps.
+const NOISE_FROM = BUSH_DRAW + Object.keys(OPEN_SHARES).length;
+const NOISE_DRAW = Object.freeze({ bend: NOISE_FROM, tone: NOISE_FROM + 1 });
+// A pixel's alpha follows its red, green and blue.
+const ALPHA_AT = 3;
+
+/**
+ * A smooth noise from 0 to 1 at a point of a grid: the repeatable shares of the four nodes round it, blended across and along by eased shares, so it has no kink at a node.
+ * @param {number} x - the point across, in the grid's steps
+ * @param {number} y - the point along, in the grid's steps
+ * @param {number} draw - the noise's draw
+ * @returns {number} the noise
+ */
+const valueNoise = (x, y, draw) => {
+  const [column, row] = [Math.floor(x), Math.floor(y)];
+  return bilinear((across, along) => shareOf(column + across, row + along, draw), eased(x - column), eased(y - row));
+};
+
+/**
+ * The lattice of a tile: at each node the fall line's grade bent by its noise, and the rock's tone; a node beyond the loaded terrain has no grade.
+ * @param {Tile} tile - the tile
+ * @param {(lon: number, lat: number) => number} heightAt - the terrain, NaN beyond the loaded terrain
+ * @returns {{grade: Float64Array, tone: Float64Array}} the nodes' grades and tones, row by row from the north-west
+ */
+const wallLattice = (tile, heightAt) => {
+  const grade = new Float64Array(LATTICE_SIDE * LATTICE_SIDE);
+  const tone = new Float64Array(LATTICE_SIDE * LATTICE_SIDE);
+  for (let row = 0; row < LATTICE_SIDE; row += 1) {
+    const lat = tileLat(tile.y + (row * WALL_LOOK.latticePx) / TILE_PX, tile.z);
+    for (let column = 0; column < LATTICE_SIDE; column += 1) {
+      const lon = tileLon(tile.x + (column * WALL_LOOK.latticePx) / TILE_PX, tile.z);
+      const [x, y] = [lon * ARCSEC_PER_DEGREE, lat * ARCSEC_PER_DEGREE];
+      const bend = 2 * valueNoise(x / WALL_LOOK.bendArcsec, y / WALL_LOOK.bendArcsec, NOISE_DRAW.bend) - 1;
+      grade[row * LATTICE_SIDE + column] = fallGrade(heightAt, { lon, lat }) + WALL_LOOK.bendGrade * bend;
+      tone[row * LATTICE_SIDE + column] = valueNoise(
+        x / WALL_LOOK.toneArcsec,
+        y / WALL_LOOK.toneArcsec,
+        NOISE_DRAW.tone,
+      );
+    }
+  }
+  return { grade, tone };
+};
+
+/**
+ * A lattice's value at a tile pixel's centre, bilinear between the four nodes round it.
+ * @param {Float64Array} values - the lattice's values, row by row from the north-west
+ * @param {number} pixel - the pixel, row by row from the north-west
+ * @returns {number} the value, NaN where a node round it has none
+ */
+const latticeAt = (values, pixel) => {
+  const u = ((pixel % TILE_PX) + PIXEL_CENTRE) / WALL_LOOK.latticePx;
+  const v = (Math.floor(pixel / TILE_PX) + PIXEL_CENTRE) / WALL_LOOK.latticePx;
+  const [column, row] = [Math.floor(u), Math.floor(v)];
+  return bilinear(
+    (across, along) => numberAt(values, (row + along) * LATTICE_SIDE + column + across),
+    u - column,
+    v - row,
+  );
+};
+
+/**
+ * How far a tile pixel's rock bares through its band, from none to whole: none on a tile whose every node lies below the band, and none where a node round the pixel lies beyond the loaded terrain, whose grade no one knows.
+ * @param {{grade: Float64Array, tone: Float64Array}} lattice - the tile's lattice
+ * @param {number} pixel - the pixel, row by row from the north-west
+ * @param {boolean} isSteep - whether any node of the tile lies above the band's start
+ * @returns {number} the share, from 0 to 1
+ */
+const bareAt = (lattice, pixel, isSteep) => {
+  const grade = latticeAt(lattice.grade, pixel);
+  const isKnown = isSteep && Number.isFinite(grade);
+  if (isKnown) {
+    return ramp(grade, WALL_GRADES.from, WALL_GRADES.to);
+  } else if (!isKnown) {
+    return 0;
+  } else {
+    throw unreachable(isKnown);
+  }
+};
+
+/**
+ * One pixel of a landscape tile: the forest floor over the bare rock, composited over each other and kept where the drape keeps the pixel.
+ * @param {{forest: number, bare: number, tone: number, kept: number}} pixel - the forest floor's alpha, how far the rock bares, the rock's tone from warm to cool, and 1 where the drape keeps the pixel
+ * @returns {number[]} its red, green, blue and alpha, 0 to 255
+ */
+const tilePixel = ({ forest, bare, tone, kept }) => {
+  // The forest floor over the rock: as opaque as the floor, and the rest of the way as the rock is.
+  const alpha = lerp(bare, 1, forest);
+  const isShown = alpha > 0 && kept > 0;
+  if (isShown) {
+    const dark = Math.min(bare / WALL_LOOK.darkShare, 1);
+    return [
+      ...FLOOR_RGB.map((floor, k) => {
+        const full = lerp(numberAt(WALL_RGB.warm, k), numberAt(WALL_RGB.cool, k), tone);
+        const rock = lerp(numberAt(WALL_RGB.light, k), full, dark);
+        return lerp(rock, floor, forest / alpha);
+      }),
+      CHANNEL_MAX * alpha,
+    ];
+  } else if (!isShown) {
+    return [0, 0, 0, 0];
+  } else {
+    throw unreachable(isShown);
+  }
+};
+
+/**
+ * The raster of one tile of the ski scene: the forest floor's tint, its share of each pixel bilinear between the mask's pixel centres, over the bare rock of the tile's steep ground, shown only where the drape keeps the pixel, on the loaded terrain. The lakes are sheets of their own, never painted.
+ * @param {object} args - the tile and what it shows
+ * @param {Tile} args.tile - the tile
+ * @param {readonly LandscapeCell[]} args.cells - the cells under it
+ * @param {Drape} args.drape - its drape on the loaded terrain
+ * @param {(lon: number, lat: number) => number} args.heightAt - the terrain the drape lies on, NaN beyond the loaded terrain
+ * @returns {Uint8ClampedArray<ArrayBuffer> | null} its RGBA pixels, null where it shows nothing
+ */
+export const landscapePixels = ({ tile, cells, drape, heightAt }) => {
+  const kept = keptPixels(drape);
+  const shares = forestShares(tile, cells);
+  const lattice = wallLattice(tile, heightAt);
+  const isSteep = lattice.grade.some((grade) => grade > WALL_GRADES.from);
+  const rgba = new Uint8ClampedArray(TILE_PX * TILE_PX * RGBA);
+  const shown = Array.from(kept, (flag, pixel) => {
+    const values = tilePixel({
+      forest: FOREST_FLOOR.alpha * numberAt(shares, pixel),
+      bare: bareAt(lattice, pixel, isSteep),
+      tone: latticeAt(lattice.tone, pixel),
+      kept: flag,
+    });
+    rgba.set(values, RGBA * pixel);
+    return numberAt(values, ALPHA_AT) > 0;
+  }).filter(Boolean).length;
+  if (shown > 0) {
+    return rgba;
+  } else if (shown === 0) {
+    return null;
+  } else {
+    throw new Error("unreachable: a tile shows some pixel or none");
+  }
+};
+
 /**
  * A thing of the open ground: a rock or a bush at a repeatable place, with its height and turn, the draw that decides whether it stands and its place in its kind's order.
  * @typedef {{kind: "rock" | "bush", lon: number, lat: number, height: number, turn: number, stands: number, order: number}} OpenThing
@@ -1004,16 +1149,12 @@ const pixelOpenThings = (cell, column, row) =>
     .filter(({ kind, draw }) => shareOf(column, row, draw + OPEN_SHARES.stands) < MOST_SHARES[kind])
     .map(({ kind, draw }) => {
       const share = (/** @type {number} */ k) => shareOf(column, row, draw + k);
-      const tree = TREE_LOOK.lowM + share(OPEN_SHARES.tree) * (TREE_LOOK.highM - TREE_LOOK.lowM);
-      const sizes = {
-        rock: ROCK_LOW_M + share(OPEN_SHARES.size) * (TREE_LOOK.highM - ROCK_LOW_M),
-        bush: tree * OPEN_LOOK.bushHeight,
-      };
+      const { low, high } = OPEN_HEIGHTS[kind];
       return {
         kind,
         lon: cell.box.west + (column + share(OPEN_SHARES.east)) / ARCSEC_PER_DEGREE,
         lat: cell.box.north - (row + share(OPEN_SHARES.south)) / ARCSEC_PER_DEGREE,
-        height: sizes[kind],
+        height: low + share(OPEN_SHARES.size) ** OPEN_LOOK.sizePower * (high - low),
         turn: share(OPEN_SHARES.turn) * FULL_TURN_DEG,
         stands: share(OPEN_SHARES.stands),
         order: share(OPEN_SHARES.order),
@@ -1021,22 +1162,22 @@ const pixelOpenThings = (cell, column, row) =>
     });
 
 /**
- * The things of one kind that stand in the order of placement: none within the merge distance of a thing placed before its kind, and none within it of a thing of its own kind earlier in its order, so whether each stands depends only on the things round it and is the same wherever the guest is.
+ * The things of one kind that stand in the order of placement: none within a spacing of a thing placed before its kind, and none within it of a thing of its own kind earlier in its order, so whether each stands depends only on the things round it and is the same wherever the guest is.
  * @template {{lon: number, lat: number, order: number}} T
  * @param {readonly T[]} things - the things of the kind
  * @param {readonly {lon: number, lat: number}[]} before - the things placed before the kind
- * @param {number} merge - the merge distance, m
+ * @param {number} spacing - the spacing, m
  * @returns {T[]} the things that stand
  */
-const placedInOrder = (things, before, merge) => {
-  const earlier = placesNear(before, merge);
+const placedInOrder = (things, before, spacing) => {
+  const earlier = placesNear(before, spacing);
   const free = things.filter((thing) => earlier(thing).length === 0);
-  const own = placesNear(free, merge);
+  const own = placesNear(free, spacing);
   return free.filter((thing) => own(thing).every((other) => other === thing || other.order > thing.order));
 };
 
 /**
- * The ski scene's rocks and bushes near a point, placed after its snow cannons: on the open ground the forest and the water masks leave, each kind on the share of the pixels the fall line's grade there gives it (openShares), at repeatable places, each standing on the drawn terrain beyond every clearing and within the trees' distance of the point, the bushes only below their height; first the bushes, then the rocks, none within the merge distance of a cannon or of a thing placed before it (placedInOrder).
+ * The ski scene's rocks and bushes near a point, placed after its snow cannons: on the open ground the forest and the water masks leave, each kind on the share of the pixels the fall line's grade there gives it (openShares), at repeatable places, each standing on the drawn terrain beyond every clearing and within the trees' distance of the point, the bushes only below their height; first the bushes, then the rocks, none within their share of the merge distance of a cannon or of a thing placed before it (placedInOrder).
  * @param {object} args - where and on what they stand
  * @param {readonly LandscapeCell[]} args.cells - the loaded cells
  * @param {readonly [number, number]} args.at - the point, lon and lat
@@ -1047,7 +1188,8 @@ const placedInOrder = (things, before, merge) => {
  * @returns {{rocks: Placed, bushes: Placed}} the rocks and the bushes
  */
 export const openGround = ({ cells, at, heightAt, clearings, cannons, merge }) => {
-  const box = reachBox(at, TREE_LOOK.nearM + ORDER_REACH * merge);
+  const spacing = merge * OPEN_LOOK.spacingShare;
+  const box = reachBox(at, TREE_LOOK.nearM + ORDER_REACH * spacing);
   const drawn = grounded(
     cells
       .filter((cell) => overlaps(cell.box, box))
@@ -1061,12 +1203,12 @@ export const openGround = ({ cells, at, heightAt, clearings, cannons, merge }) =
   const bushes = placedInOrder(
     drawn.filter((thing) => thing.kind === "bush"),
     cannons,
-    merge,
+    spacing,
   );
   const rocks = placedInOrder(
     drawn.filter((thing) => thing.kind === "rock"),
     [...cannons, ...bushes],
-    merge,
+    spacing,
   );
   /**
    * The things of one kind near the point (nearTo), placed.
@@ -1254,7 +1396,7 @@ const basinGround = ({ bins, floor }, { flat, face }, { terrain, at, box }) => {
     .reduce((nearest, { polygon }) => Math.min(nearest, distanceTo(polygon, column, row)), Infinity);
   const share = ramp(distance - flat, 0, face);
   // Weighted at both ends, so the floor and the terrain each hold exactly where the face starts and ends.
-  return floor * (1 - share) + terrain * share;
+  return lerp(floor, terrain, share);
 };
 
 /**

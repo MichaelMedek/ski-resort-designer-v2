@@ -359,6 +359,15 @@ const unmetOf = (app, button) => {
 };
 
 /**
+ * Fold the menu to its title or open it, the one fold of the menu: its triangle's, and entering and leaving 🏂 Ski Mode.
+ * @param {HTMLElement} root - the sidebar
+ * @param {boolean} isFolded - whether the menu folds
+ */
+const showMenuFolded = (root, isFolded) => {
+  showFold(requireElement(root, "#fold", HTMLButtonElement), { isFolded, what: "menu" });
+};
+
+/**
  * Wire the mode, lift, Undo, Save, Load and Clear buttons.
  * @param {App} app - the app
  * @param {HTMLElement} root - the sidebar
@@ -381,7 +390,7 @@ const wireButtons = (app, root) => {
   const fold = requireElement(root, "#fold", HTMLButtonElement);
   fold.addEventListener("click", () => {
     // Folding only hides the menu so the map is free on a small screen; it changes no state of the design.
-    showFold(fold, { isFolded: fold.getAttribute("aria-expanded") === String(true), what: "menu" });
+    showMenuFolded(root, fold.getAttribute("aria-expanded") === String(true));
   });
   requireElement(root, "#save", HTMLButtonElement).addEventListener("click", () => {
     app.actions.save();
@@ -420,11 +429,15 @@ const linesInto = (div) => (text) => {
 };
 
 /**
- * Keep a fold of the summary open or closed across every render, by its key in the summary's open set.
- * @param {HTMLDetailsElement} details - the fold
- * @param {{key: string, picking: Picking}} where - its key, and the summary's interaction state
+ * A fold of the summary, its title always shown as its head, kept open or closed across every render by its key in the summary's open set.
+ * @param {string} title - its head's text
+ * @param {{kind: string, key: string, picking: Picking}} fold - its class and data attribute, its key, and the summary's interaction state
+ * @returns {HTMLDetailsElement} the fold with its head
  */
-const keptOpen = (details, { key, picking }) => {
+const summaryFold = (title, { kind, key, picking }) => {
+  const details = document.createElement("details");
+  details.className = kind;
+  details.dataset[kind] = key;
   details.open = picking.open.has(key);
   details.addEventListener("toggle", () => {
     if (details.open) {
@@ -435,6 +448,10 @@ const keptOpen = (details, { key, picking }) => {
       throw new Error("unreachable: a fold is open or closed");
     }
   });
+  const head = document.createElement("summary");
+  head.textContent = title;
+  details.append(head);
+  return details;
 };
 
 /**
@@ -447,13 +464,7 @@ function figureFold(figures, picking) {
   const counts = `${SLOPE_EMOJI} ${figures.n_slopes} slopes (${fmtKm(figures.total_slope_length)}) · ${figures.n_lifts} lifts (${fmtKm(figures.total_lift_length)})`;
   const hasObjects = figures.n_slopes + figures.n_lifts > 0;
   if (hasObjects) {
-    const details = document.createElement("details");
-    details.className = "figures";
-    details.dataset["figures"] = "";
-    keptOpen(details, { key: "figures", picking });
-    const head = document.createElement("summary");
-    head.textContent = counts;
-    details.append(head);
+    const details = summaryFold(counts, { kind: "figures", key: "figures", picking });
     designLines(figures, linesInto(details));
     return details;
   } else if (!hasObjects) {
@@ -547,12 +558,10 @@ function looseList(title, list, where) {
  */
 function looseDetails(title, list, where) {
   const { key, picking } = where;
-  const details = document.createElement("details");
-  details.className = "loose";
-  details.dataset["loose"] = key;
-  keptOpen(details, where);
-  const head = document.createElement("summary");
-  head.textContent = `⚠️ ${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`;
+  const details = summaryFold(
+    `⚠️ ${title}: ${list.n_slopes} slopes, ${fmtKm(list.total_slope_length)} · ${list.n_lifts} lifts, ${fmtKm(list.total_lift_length)}`,
+    { kind: "loose", key, picking },
+  );
   const names = document.createElement("ul");
   for (const object of list.objects) {
     const item = document.createElement("li");
@@ -573,7 +582,7 @@ function looseDetails(title, list, where) {
     item.append(name);
     names.append(item);
   }
-  details.append(head, names);
+  details.append(names);
   return details;
 }
 
@@ -790,7 +799,7 @@ export const createSidebar = (app) => {
      * @param {boolean} isFolded - whether the menu folds
      */
     foldMenu(isFolded) {
-      showFold(requireElement(root, "#fold", HTMLButtonElement), { isFolded, what: "menu" });
+      showMenuFolded(root, isFolded);
     },
   };
 };

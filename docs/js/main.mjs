@@ -123,7 +123,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {() => void} cut - cut the connection between the two selected nodes
  * @property {(cap: string) => void} routeCap - show the routes up to a difficulty
  * @property {(step: number) => void} routeBrowse - show the next or previous route criterion
- * @property {() => void} routeFold - fold the route planner's card to its head or open it again
+ * @property {() => void} foldCard - fold the open tool's card to its head or open it again
  * @property {(step: number) => void} proposalBrowse - show the next or previous proposal
  * @property {(id: string) => void} accept - accept the shown proposal, with every proposal it builds on
  * @property {(id: string) => void} discard - discard the shown proposal, with every proposal built on it
@@ -165,7 +165,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {Routes | null} routes - the planned routes
  * @property {string} routeCap - the difficulty cap of the shown route
  * @property {number} routeCriterion - the index of the shown route criterion
- * @property {boolean} routeFolded - whether the route planner's card is folded to its head; every entry opens it
+ * @property {boolean} cardFolded - whether the open tool's card, the ski simulator's in its 3D view or the route planner's, is folded to its head; every entry into a tool opens it
  * @property {number} proposal - the index of the shown proposal
  * @property {MapView | null} view - the map, set at boot
  * @property {ReturnType<typeof createSkier> | null} skier - the ski simulator, set at boot
@@ -175,6 +175,7 @@ import { slopeMode } from "./modes/slope.mjs";
  * @property {<M extends Method>(method: M, args: Arguments, buf: Float32Array | null) => Promise<Replies[M] | null>} request - one planner request
  * @property {(method: LassoTool, lasso: LonLat[]) => Promise<Replies[LassoTool] | null>} lassoTool - one lasso request with its progress bar
  * @property {(id: string) => string} nameOf - the name of a slope or lift
+ * @property {(isFolded: boolean) => void} foldMenu - fold the menu to its title or open it again, as its triangle does
  */
 /**
  * The loaded terrain as the terrain worker answers it: the disjoint rectangles, their values concatenated in the same order, and the bounds of the whole.
@@ -269,7 +270,7 @@ const app = {
   routes: null,
   routeCap: itemAt(ROUTE_CAPS, -1),
   routeCriterion: 0,
-  routeFolded: false,
+  cardFolded: false,
   proposal: 0,
   view: null,
   skier: null,
@@ -279,6 +280,7 @@ const app = {
   request,
   lassoTool,
   nameOf,
+  foldMenu,
 };
 /**
  * The ids of the loaded areas, derived from the planner's area_ids in setState, so the page never keeps the features the planner holds; the rectangles of the planner's terrain mosaic, none while it holds no terrain; the session's pinned dataset revisions; the URL of the last download.
@@ -879,18 +881,25 @@ const discardInBackground = (ids, method, args, settle) => {
 };
 
 /**
- * Fold the menu to its title on entering 🏂 Ski Mode, so it never covers the skiing, and open it again on leaving the mode by any of its ways; any other change of tool leaves the menu as the user folded it.
+ * Fold the menu to its title or open it again, as its triangle does: a start node chosen in 🏂 Ski Mode folds it before the scene replaces the map, so it never covers the skiing.
+ * @param {boolean} isFolded - whether the menu folds
+ */
+function foldMenu(isFolded) {
+  present(ui.sidebar, "the sidebar").foldMenu(isFolded);
+}
+
+/**
+ * Open the menu again on leaving 🏂 Ski Mode by any of its ways, whose guest's start folded it; any other change of tool leaves the menu as it is.
  * @param {Mode | null} mode - the mode entered
  */
-const foldMenuFor = (mode) => {
-  const isEnteringSki = mode === "ski" && app.mode !== "ski";
+const openMenuLeavingSki = (mode) => {
   const isLeavingSki = app.mode === "ski" && mode !== "ski";
-  if (isEnteringSki || isLeavingSki) {
-    present(ui.sidebar, "the sidebar").foldMenu(isEnteringSki);
-  } else if (!isEnteringSki && !isLeavingSki) {
-    // Neither entering nor leaving 🏂 Ski Mode leaves the menu as it is.
+  if (isLeavingSki) {
+    foldMenu(false);
+  } else if (!isLeavingSki) {
+    // A change of tool that leaves no 🏂 Ski Mode leaves the menu as it is.
   } else {
-    throw new Error("unreachable: a tool change enters or leaves 🏂 Ski Mode or neither");
+    throw new Error("unreachable: a tool change leaves 🏂 Ski Mode or not");
   }
 };
 
@@ -901,7 +910,7 @@ const foldMenuFor = (mode) => {
  * @param {Mode | null} mode - the mode
  */
 const enterMode = (mode) => {
-  foldMenuFor(mode);
+  openMenuLeavingSki(mode);
   const isLeavingLasso = app.mode === "connect" || app.mode === "extend";
   if (isLeavingLasso) {
     const open = offeredProposals(present(app.state, "the state"), app.building).map((proposal) => proposal.id);
@@ -915,7 +924,7 @@ const enterMode = (mode) => {
   app.sketch = [];
   app.routeEnds = [];
   app.routes = null;
-  app.routeFolded = false;
+  app.cardFolded = false;
   app.selectedNodes.clear();
   app.selectedId = null;
   app.draft = null;
@@ -1443,9 +1452,9 @@ function createActions() {
         app.routeCriterion = (app.routeCriterion + step + ROUTE_CRITERIA.length) % ROUTE_CRITERIA.length;
       });
     },
-    routeFold: () => {
+    foldCard: () => {
       run(() => {
-        app.routeFolded = !app.routeFolded;
+        app.cardFolded = !app.cardFolded;
       });
     },
     proposalBrowse: (step) => {

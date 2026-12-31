@@ -5,6 +5,7 @@ import {
   areNeighbours,
   assertHintWords,
   canEnterTool,
+  easiestCap,
   greyedBecause,
   isBrowsable,
   isEmptyApp,
@@ -79,7 +80,7 @@ await test("the tools need terrain, two nodes, a slope or lift, or two resorts, 
   assert.deepEqual([isEmptyDesign(emptied), isEmptyApp(emptied)], [true, false]);
 });
 
-await test("◀ ▶ are greyed with one proposal or route open, a cap without a route is greyed, and Cut needs two neighbours", () => {
+await test("◀ ▶ are greyed with one proposal or route open, a cap without a route is greyed, a new plan opens at the easiest cap that holds a route, and Cut needs two neighbours", () => {
   assert.deepEqual([isBrowsable(0), isBrowsable(1), isBrowsable(2)], [false, false, true]);
   const route = { criteria: ["fewest_lifts", "shortest_slope"] };
   const routes = /** @type {import("../../../docs/js/protocol.mjs").Routes} */ (
@@ -90,6 +91,15 @@ await test("◀ ▶ are greyed with one proposal or route open, a cap without a 
   );
   // One route that wins both criteria is one route to show, so the criteria are not browsed.
   assert.deepEqual([routeCount(routes, "blue"), routeCount(routes, "black")], [0, 1]);
+  // Regression (owner): a plan opened at the cap the last one was left at, 🔵, and showed no route where only 🔴 and ⚫ held one.
+  const harder = /** @type {import("../../../docs/js/protocol.mjs").Routes} */ (
+    /** @type {unknown} */ ({
+      blue: { fewest_lifts: null, shortest_slope: null },
+      red: { fewest_lifts: route, shortest_slope: route },
+      black: { fewest_lifts: route, shortest_slope: route },
+    })
+  );
+  assert.equal(easiestCap(harder), "red");
   assert.equal(areNeighbours(ONE, new Set(["n1", "n2"])), true);
   assert.equal(areNeighbours(ONE, new Set(["n1", "n3"])), false);
   assert.equal(areNeighbours(ONE, new Set(["n2"])), false);

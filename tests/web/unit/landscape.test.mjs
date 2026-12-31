@@ -1,4 +1,4 @@
-// The landscape cells: the contract every cell holds and the crash on a broken one, the forest mask's rows north to south, the ski scene's tiles of the forest floor shown on the loaded terrain only, its trees beyond every piste, every lift's lane and every lake, its snow cannons along the slopes' left edges, then its bushes and rocks on the open ground in that order by the fall line's grade, and the planner's lakes: the basins they sink the scene's terrain into and the flat sheets of their water.
+// The landscape cells: the contract every cell holds and the crash on a broken one, the forest mask's rows north to south, the ski scene's tiles of the forest floor and the bare rock of steep ground shown on the loaded terrain only, its trees beyond every piste, every lift's lane and every lake, its snow cannons along the slopes' left edges, then its bushes and rocks on the open ground in that order by the fall line's grade, and the planner's lakes: the basins they sink the scene's terrain into and the flat sheets of their water.
 import {
   CANNON_LOOK,
   LAKE_LOOK,
@@ -228,6 +228,66 @@ await test("landscape.json lists each cell once with its own box, and a terrain 
   assert.throws(() => parseLandscapeIndex([["40-188", [...BOX]]]), ContractError);
 });
 
+// Level terrain, where no rock bares.
+const LEVEL = () => 1500;
+
+/**
+ * A plane rising to the east at a grade.
+ * @param {number} grade - rise over run
+ * @returns {(lon: number, lat: number) => number} the terrain
+ */
+const planeOf = (grade) => (lon, lat) => 1500 + grade * (lon - 10.1) * METRES_PER_DEGREE * Math.cos(lat * RAD_PER_DEG);
+
+await test("steep ground shows bare rock on the scene's tiles: none below the snow's angle, whole above the rock's, darker the steeper, under the forest floor", async () => {
+  const cell = await parseCell(validCell(), KEY);
+  const open = tileAt(10.2, 47.2, ZOOM);
+  /**
+   * A tile of open ground on a plane of a grade.
+   * @param {number} grade - rise over run
+   * @returns {Uint8ClampedArray | null} its pixels
+   */
+  const tileOn = (grade) =>
+    landscapePixels({ tile: open.tile, cells: [cell], drape: { kind: "whole" }, heightAt: planeOf(grade) });
+  assert.equal(tileOn(Math.tan(25 * RAD_PER_DEG)), null, "snow below the snow's angle");
+  const cliff = tileOn(Math.tan(60 * RAD_PER_DEG));
+  assert.ok(cliff !== null);
+  assert.ok(
+    Array.from({ length: TILE_PX * TILE_PX }, (_unused, k) => numberAt(cliff, RGBA * k + ALPHA)).every(
+      (alpha) => alpha === 255,
+    ),
+    "whole rock above the rock's angle",
+  );
+  const middle = tileOn(Math.tan(42 * RAD_PER_DEG));
+  assert.ok(middle !== null);
+  const alphas = Array.from({ length: TILE_PX * TILE_PX }, (_unused, k) => numberAt(middle, RGBA * k + ALPHA));
+  assert.ok(
+    alphas.some((alpha) => alpha > 0 && alpha < 255),
+    "partly bared inside the band",
+  );
+  assert.ok(new Set(alphas).size > 1, "the edge bent by noise, never one flat band");
+  const brightness = (/** @type {Uint8ClampedArray} */ rgba, /** @type {number} */ k) =>
+    numberAt(rgba, RGBA * k) + numberAt(rgba, RGBA * k + 1) + numberAt(rgba, RGBA * k + 2);
+  const justBared = alphas.findIndex((alpha) => alpha > 0 && alpha < 128);
+  assert.ok(justBared !== -1);
+  assert.ok(brightness(cliff, 0) < brightness(middle, justBared), "darker the steeper");
+  // On a steep forest the forest floor lies over the rock.
+  const forest = tileAt(10.105, 47.105, ZOOM);
+  const wooded = landscapePixels({
+    tile: forest.tile,
+    cells: [cell],
+    drape: { kind: "whole" },
+    heightAt: planeOf(Math.tan(60 * RAD_PER_DEG)),
+  });
+  const floor = landscapePixels({ tile: forest.tile, cells: [cell], drape: { kind: "whole" }, heightAt: LEVEL });
+  assert.ok(wooded !== null && floor !== null);
+  const inside = RGBA * forest.pixel(10.105, 47.105);
+  assert.equal(numberAt(wooded, inside + ALPHA), 255);
+  assert.ok(
+    Math.abs(numberAt(wooded, inside) - numberAt(floor, inside)) < 40,
+    "the forest floor's colour over the rock",
+  );
+});
+
 await test("a tile of the ski scene's landscape shows the forest floor on the loaded terrain and nothing beyond it, and never paints a lake", async () => {
   const cell = await parseCell(validCell(), KEY);
   const { tile, pixel } = tileAt(10.105, 47.105, ZOOM);
@@ -235,7 +295,7 @@ await test("a tile of the ski scene's landscape shows the forest floor on the lo
   const heightAt = terrainWestOf(10.107, () => 1500);
   const cells = cellsOver([cell], tile);
   assert.equal(cells.length, 1);
-  const forest = landscapePixels({ tile, cells, drape: drapeOf(tile, heightAt) });
+  const forest = landscapePixels({ tile, cells, drape: drapeOf(tile, heightAt), heightAt });
   assert.ok(forest !== null);
   const alpha = (/** @type {number} */ lon, /** @type {number} */ lat) => forest[RGBA * pixel(lon, lat) + ALPHA];
   assert.ok(Number(alpha(10.103, 47.105)) > 0, "forest on the terrain");
@@ -243,15 +303,15 @@ await test("a tile of the ski scene's landscape shows the forest floor on the lo
   assert.equal(alpha(10.097, 47.105), 0, "no forest");
   // The lake is a sheet of its own: its tile, which holds no forest, shows nothing.
   const lake = tileAt(10.1025, 47.0525, ZOOM);
-  assert.equal(landscapePixels({ tile: lake.tile, cells: [cell], drape: { kind: "whole" } }), null);
-  assert.equal(landscapePixels({ tile, cells, drape: { kind: "none" } }), null);
+  assert.equal(landscapePixels({ tile: lake.tile, cells: [cell], drape: { kind: "whole" }, heightAt: LEVEL }), null);
+  assert.equal(landscapePixels({ tile, cells, drape: { kind: "none" }, heightAt }), null);
 });
 
 await test("a forest's edge is drawn crisp on the deepest landscape tile, halfway between the mask's pixel centres, not smeared over a mask pixel", async () => {
   const cell = await parseCell(validCell(), KEY);
   // The forest's west edge runs along 10.1 E, between the centres of its westernmost marked pixels and the unmarked ones beside them.
   const edge = tileAt(10.1, 47.105, LANDSCAPE_MAXZOOM);
-  const rgba = landscapePixels({ tile: edge.tile, cells: [cell], drape: { kind: "whole" } });
+  const rgba = landscapePixels({ tile: edge.tile, cells: [cell], drape: { kind: "whole" }, heightAt: LEVEL });
   assert.ok(rgba !== null);
   const alpha = (/** @type {number} */ arcsec) =>
     numberAt(rgba, RGBA * edge.pixel(10.1 + arcsec / 3600, 47.105) + ALPHA);
@@ -633,16 +693,17 @@ await test("a lake the terrain worker receives is whole: a finite level and its 
   }
 });
 
-// A merge distance of the size the planner learns, which the rocks and bushes keep from what was placed before them, m.
+// A merge distance of the size the planner learns, whose share the rocks and bushes keep from what was placed before them, m.
 const MERGE_M = 40;
+const SPACING_M = MERGE_M * OPEN_LOOK.spacingShare;
 
 /**
- * Whether no two places lie within the merge distance of each other.
+ * Whether no two places lie within the open ground's spacing of each other.
  * @param {readonly [number, number][]} places - the places, lon and lat
  * @returns {boolean} true where all lie apart
  */
 const isApart = (places) =>
-  places.every((place, k) => places.every((other, j) => j === k || distanceBetween(place, other) > MERGE_M));
+  places.every((place, k) => places.every((other, j) => j === k || distanceBetween(place, other) > SPACING_M));
 
 /**
  * The open ground's things round a point on a terrain, with no cannon placed before them.
@@ -673,21 +734,31 @@ await test("rocks and bushes stand sparsely and repeatably on the open ground on
   // Far sparser than a forest, whose every pixel holds its trees.
   const forest = forestTrees({ ...low, clearings: clearingsOf([], [], []), cannons: [] });
   assert.ok(places.length < forest.count / TREE_LOOK.perPixel);
-  // A rock is a bush's to a full tree's height, spread over that whole range, a bush a quarter of a tree's, each partly sunk into the terrain.
-  const rockHeights = Array.from(
-    { length: rocks.count },
-    (_unused, k) => stretchOf(rocks, k).up / (1 + OPEN_LOOK.sinkShare),
-  );
+  // A rock is a bush's to a full tree's height, a bush an eighth to a quarter of a tree's, each partly sunk into the terrain, most of them small and the big ones few.
+  const heightsOf = (/** @type {import("../../../docs/js/landscape.mjs").Placed} */ placed) =>
+    Array.from({ length: placed.count }, (_unused, k) => stretchOf(placed, k).up / (1 + OPEN_LOOK.sinkShare));
+  // The rocks are judged on a steep plane, where they stand many.
+  const [rockHeights, bushHeights] = [
+    heightsOf(openGround(openArgs(cell, planeOf(OPEN_LOOK.rockSteepGrade))).rocks),
+    heightsOf(bushes),
+  ];
   const [lowest, tallest] = [TREE_LOOK.lowM * OPEN_LOOK.bushHeight, TREE_LOOK.highM];
   assert.ok(rockHeights.every((height) => height >= lowest - 1e-6 && height <= tallest + 1e-6));
   const third = (tallest - lowest) / 3;
   assert.ok(
-    rockHeights.some((height) => height < lowest + third),
-    "some rocks as low as a bush",
-  );
-  assert.ok(
     rockHeights.some((height) => height > tallest - third),
     "some rocks as tall as a tree",
+  );
+  const middle = (lowest + tallest) / 2;
+  assert.ok(
+    rockHeights.filter((height) => height < middle).length > (2 * rockHeights.length) / 3,
+    "most rocks smaller than the middle of their range",
+  );
+  const [bushLow, bushHigh] = [lowest * OPEN_LOOK.bushLowShare, TREE_LOOK.highM * OPEN_LOOK.bushHeight];
+  assert.ok(bushHeights.every((height) => height >= bushLow - 1e-6 && height <= bushHigh + 1e-6));
+  assert.ok(
+    bushHeights.filter((height) => height < (bushLow + bushHigh) / 2).length > (2 * bushHeights.length) / 3,
+    "most bushes small",
   );
   // At and above their height no bush stands, and every rock stays, joined by those the bushes kept away.
   const high = openGround({ ...low, heightAt: () => OPEN_LOOK.bushBelowM });
@@ -737,10 +808,13 @@ await test("bushes stand the more the flatter and rocks the more the steeper the
     const before = itemAt(shares, k);
     assert.ok(share.bush <= before.bush && share.rock >= before.rock, "bushes never rise and rocks never fall");
     // Continuous: a step of a two-hundredth of the grade changes either share by little.
-    assert.ok(Math.abs(share.bush - before.bush) < 1e-3 && Math.abs(share.rock - before.rock) < 1e-3);
+    assert.ok(Math.abs(share.bush - before.bush) < 5e-3 && Math.abs(share.rock - before.rock) < 5e-3);
   }
   assert.ok(itemAt(shares, 0).bush > itemAt(shares, 0).rock, "level ground holds more bushes than rocks");
   assert.ok(itemAt(shares, -1).rock > itemAt(shares, -1).bush, "a cliff holds more rocks than bushes");
+  // The rocks rise ever faster: the second half of the way to the steep grade adds more than the first.
+  const rises = [0, OPEN_LOOK.rockSteepGrade / 2, OPEN_LOOK.rockSteepGrade].map((grade) => openShares(grade).rock);
+  assert.ok(itemAt(rises, 2) - itemAt(rises, 1) > itemAt(rises, 1) - itemAt(rises, 0));
   assert.equal(itemAt(shares, -1).bush, 0);
   // On the terrain the ground's own fall line decides: a plane rising one in one to the east against a level one.
   const cell = await parseCell(validCell(), KEY);
@@ -753,28 +827,30 @@ await test("bushes stand the more the flatter and rocks the more the steeper the
   assert.ok(level.bushes.count > level.rocks.count, "on level ground bushes outnumber rocks");
 });
 
-await test("the open ground is placed in order, snow cannons, bushes, rocks, none within the merge distance of one placed before, the same wherever the guest stands", async () => {
+await test("the open ground is placed in order, snow cannons, bushes, rocks, none within half the merge distance of one placed before, the same wherever the guest stands", async () => {
   const cell = await parseCell(validCell(), KEY);
-  const cannon = { lon: 10.112, lat: 47.105, heading: 0 };
+  // The cannon stands where a bush would, so without it something stands there.
+  const [cannonLon, cannonLat] = itemAt(placesOf(openGround(openArgs(cell, () => 1500)).bushes), 0);
+  const cannon = { lon: cannonLon, lat: cannonLat, heading: 0 };
   const args = { ...openArgs(cell, () => 1500), cannons: [cannon] };
   const { rocks, bushes } = openGround(args);
   const [bushPlaces, rockPlaces] = [placesOf(bushes), placesOf(rocks)];
   assert.ok(bushPlaces.length > 0 && rockPlaces.length > 0);
   const foot = [cannon.lon, cannon.lat];
   assert.ok(
-    [...bushPlaces, ...rockPlaces].every((place) => distanceBetween(place, foot) > MERGE_M),
-    "nothing within the merge distance of a cannon",
+    [...bushPlaces, ...rockPlaces].every((place) => distanceBetween(place, foot) > SPACING_M),
+    "nothing within the spacing of a cannon",
   );
   assert.ok(
-    rockPlaces.every((rock) => bushPlaces.every((bush) => distanceBetween(rock, bush) > MERGE_M)),
-    "no rock within the merge distance of a bush",
+    rockPlaces.every((rock) => bushPlaces.every((bush) => distanceBetween(rock, bush) > SPACING_M)),
+    "no rock within the spacing of a bush",
   );
-  assert.ok(isApart(bushPlaces), "no two bushes within the merge distance");
-  assert.ok(isApart(rockPlaces), "no two rocks within the merge distance");
+  assert.ok(isApart(bushPlaces), "no two bushes within the spacing");
+  assert.ok(isApart(rockPlaces), "no two rocks within the spacing");
   // Without the cannon, things stand where it stood.
   const free = openGround({ ...args, cannons: [] });
   assert.ok(
-    [...placesOf(free.bushes), ...placesOf(free.rocks)].some((place) => distanceBetween(place, foot) <= MERGE_M),
+    [...placesOf(free.bushes), ...placesOf(free.rocks)].some((place) => distanceBetween(place, foot) <= SPACING_M),
   );
   // A guest a little away sees the same things wherever both views reach, so nothing flickers as it skis.
   const moved = openGround({ ...args, at: [10.107, 47.106] });

@@ -1232,10 +1232,11 @@ test("a triangle folds the ski card to its head in the 3D view only, never on th
   await enterMode(page, "🏂 Ski Mode");
   await expect(page.locator("#panel-body")).toContainText("Click a node");
   await expect(fold).toHaveCount(0);
-  // Entering 🏂 Ski Mode folds the menu to its title, so it never covers the skiing.
-  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "false");
+  // The mode's map of nodes leaves the menu open; the chosen start folds it before the scene replaces the map.
+  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "true");
   await enterMode(page, "🏂 Ski Mode");
   await startAtLiftBottom(page);
+  await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "false");
   // Regression (owner): the scene showed an ⓘ of the credits; it shows no map, so it shows none.
   await expect(credits).toBeHidden();
   // The triangle folds the card to its head and unfolds it again.
@@ -1252,7 +1253,7 @@ test("a triangle folds the ski card to its head in the 3D view only, never on th
   expect(Math.abs(card.head - card.content)).toBeLessThan(HEAD_FIT_PX);
   await fold.click();
   await expect(status).toBeVisible();
-  // The menu, which the entry folded by the same triangle, fits its head the same way.
+  // The menu, which the start folded by the same triangle, fits its head the same way.
   await expect(page.locator("#fold")).toHaveAttribute("aria-expanded", "false");
   const menu = await headWidths(page, "#sidebar .sidebar-head");
   expect(Math.abs(menu.head - menu.content)).toBeLessThan(HEAD_FIT_PX);

@@ -107,9 +107,12 @@ import {
   MS_PER_S,
   RAD_PER_DEG,
   assertHintWords,
+  bilinear,
   distanceBetween,
+  eased,
   fmtDuration,
   fmtM,
+  lerp,
   metresBetween,
   ramp,
   rgbOf,
@@ -401,8 +404,6 @@ const SNOW_HEX = Object.freeze({
   piste: "#d4dcea",
   sunlit: "#ffffff",
 });
-// CHOICE rendering: the steepest terrain reads as rock, tinted in this cool grey at most at this opacity by a shading at the map's greatest exaggeration, the least steep rock any hillshade marks: MapLibre's basic hillshade turns from its highlight to its shadow where the light falls 60° from a slope's normal, which at that exaggeration happens on the ski scene's tiles from about 41° on, tan 41° ≈ tan 60° · TRUE_SLOPE.
-const ROCK = Object.freeze({ hex: "#8b95a1", opacity: 0.9 });
 // CHOICE rendering: the corduroy's texture is this many pixels across its repeat of two groomer's passes and this many rows from full strength down to none; its fine ribs this far apart darken the snow with this colour by up to this opacity, and the two passes differ by this much, so the ribs read clearly near the guest.
 const CORD_TEXTURE = Object.freeze({
   px: 512,
@@ -443,13 +444,9 @@ const SKY = Object.freeze({
  * @returns {string} the rgba colour
  */
 const rgba = (hex, opacity) => `rgba(${rgbOf(hex).join(", ")}, ${String(opacity)})`;
-// The sky's light falls from straight above, degrees; the map steepens the slopes of terrain tiles only below zoom 15, which no ski zoom lies below, and shades a slope as it is at half its exaggeration's range, up to its greatest exaggeration, so the terrain's true slopes take the neutral exaggeration.
+// The sky's light falls from straight above, degrees; the map steepens the slopes of terrain tiles only below zoom 15, which no ski zoom lies below, and shades a slope as it is at half its exaggeration's range, so the terrain's true slopes take that neutral exaggeration.
 const ZENITH_DEG = 90;
-const HILLSHADE = Object.freeze({
-  neutral: 0.5,
-  most: 1,
-});
-const TRUE_SLOPE = HILLSHADE.neutral;
+const TRUE_SLOPE = 0.5;
 
 /**
  * A shading of the snow by the terrain's slopes at an exaggeration, from a light at an altitude, in the sun's azimuth.
@@ -471,7 +468,7 @@ const snowShade = (id, { shadow, highlight, altitude, exaggeration }) => ({
     "hillshade-exaggeration": exaggeration,
   },
 });
-// The snow ground: loose snow, the pistes feathered into it, shaded by the sun, then the sky's light from above, then the rock tint on the steepest slopes.
+// The snow ground: loose snow, the pistes feathered into it, shaded by the sun, then the sky's light from above; the bare rock of steep ground lies under the pistes in the landscape's tiles.
 const SNOW_LAYERS = Object.freeze([
   {
     id: "ski-snow",
@@ -507,19 +504,12 @@ const SNOW_LAYERS = Object.freeze([
     altitude: ZENITH_DEG,
     exaggeration: TRUE_SLOPE,
   }),
-  snowShade("ski-rock", {
-    shadow: rgba(ROCK.hex, ROCK.opacity),
-    highlight: rgba(WHITE_HEX, 0),
-    altitude: ZENITH_DEG,
-    // Regression: a rock angle chosen apart from the exaggeration it implies made it exceed the map's greatest, 1, which MapLibre rejects.
-    exaggeration: HILLSHADE.most,
-  }),
 ]);
 // The shade of level snow the sun does not reach, under the sky's full light, which every silhouette on the snow takes, so a shadow on snow already in shade changes nothing.
 const SHADE_RGB = /** @type {Rgb} */ (
   rgbOf(SNOW_HEX.lit).map((channel, k) => {
-    const shaded = channel + SUN.shadeOpacity * (itemAt(rgbOf(SUN.shadeHex), k) - channel);
-    return Math.round(shaded + SUN.skyLight * (CHANNEL_MAX - shaded));
+    const shaded = lerp(channel, itemAt(rgbOf(SUN.shadeHex), k), SUN.shadeOpacity);
+    return Math.round(lerp(shaded, CHANNEL_MAX, SUN.skyLight));
   })
 );
 // The one key table of the controls, by physical key so it sits alike on every layout: A or ← turns left, D or → right, W or ↑ poles or tucks, S or ↓ brakes, and the space bar pressed twice flies.
@@ -1574,13 +1564,6 @@ const noiseAt = (k) => {
 };
 
 /**
- * A smooth step from 0 to 1, level at both ends, so the powder's bumps have no creases.
- * @param {number} t - 0 to 1
- * @returns {number} 0 to 1
- */
-const smooth = (t) => (1 - Math.cos(Math.PI * t)) / 2;
-
-/**
  * How much a powder texel brightens by its noise: to full white where the noise falls below the sparkle share, so a crystal sparkles there, not at all elsewhere.
  * @param {number} noise - the texel's noise, 0 to 1
  * @returns {number} the added brightness, 0 to the channel's maximum
@@ -1610,11 +1593,10 @@ function powderImage() {
       const [i, j, u, v] = [
         Math.floor(x / step),
         Math.floor(y / step),
-        smooth((x % step) / step),
-        smooth((y % step) / step),
+        eased((x % step) / step),
+        eased((y % step) / step),
       ];
-      const [a, b, c, d] = [height(i, j), height(i + 1, j), height(i, j + 1), height(i + 1, j + 1)];
-      const bump = a + u * (b - a) + v * (c - a) + u * v * (a - b - c + d);
+      const bump = bilinear((across, along) => height(i + across, j + along), u, v);
       const sparkle = sparkleOf(noiseAt(px * px + y * px + x));
       const shade = 1 + POWDER.depth * (2 * bump - 1);
       const rgb = lit.map((channel) => Math.min(Math.round(channel * shade) + sparkle, CHANNEL_MAX));
@@ -2331,7 +2313,7 @@ function castMatrix({ at, heading, pitch, scale }, { hit, normal }) {
  */
 function shadeAt(height) {
   const share = 1 - SHADOW.strength * (1 - ramp(height, 0, SHADOW.fadeM));
-  return /** @type {Rgb} */ (SHADE_RGB.map((channel, k) => Math.round(channel + share * (itemAt(WHITE, k) - channel))));
+  return /** @type {Rgb} */ (SHADE_RGB.map((channel, k) => Math.round(lerp(channel, itemAt(WHITE, k), share))));
 }
 
 /**
@@ -3157,8 +3139,6 @@ export const createSkier = (
     frame: null,
     // Whether the scene still loads behind its loading screen, where the guest and every carrier stand still and the controls steer nothing.
     isLoading: false,
-    // Whether the panel is folded in the scene, never on an entry.
-    isFolded: false,
     // The share of the scene's layers the last frame drew, 1 once it drew every one.
     layersShown: 0,
     last: 0,
@@ -4337,12 +4317,11 @@ export const createSkier = (
     for (const handler of sim.saved.handlers) {
       handler.disable();
     }
-    // Every entry runs at real time, whatever speed the last one was left at, its panel unfolded.
+    // Every entry runs at real time, whatever speed the last one was left at.
     sim.speed = SPEED.normal;
     showSpeed(screen.speed, sim.speed);
     // Every entry views the guest from the middle of the zooms, whatever zoom the last one was left at.
     zoomTo(sim, { zoom: MIDDLE_ZOOM });
-    sim.isFolded = false;
     map.setMaxPitch(CAMERA.maxPitch);
     // The camera looks at the skier or its carrier at their own height, which a centre held on the ground would shift.
     map.setCenterClampedToGround(false);
@@ -4486,8 +4465,8 @@ export const createSkier = (
     });
     const share = (flat + CAMERA.lookAheadM) / flat;
     return lookFromTo(map, from, [
-      from[0] + share * (at[0] - from[0]),
-      from[1] + share * (at[1] - from[1]),
+      lerp(from[0], at[0], share),
+      lerp(from[1], at[1], share),
       from[2] - share * flat * Math.tan(down),
     ]);
   }
@@ -4509,11 +4488,6 @@ export const createSkier = (
      */
     isInView: () => sim.frame !== null && !sim.isLoading,
     /**
-     * Whether the panel is folded in the 3D view; every entry starts unfolded.
-     * @returns {boolean} true while folded
-     */
-    isFolded: () => sim.isFolded,
-    /**
      * Whether a flight can start or end now, so the Fly switch acts.
      * @returns {boolean} true while it can
      */
@@ -4523,13 +4497,6 @@ export const createSkier = (
      */
     toggleFlight() {
       takeFlight(true);
-    },
-    /**
-     * Fold the panel in the 3D view, or unfold it, and tell the panel.
-     */
-    fold() {
-      sim.isFolded = !sim.isFolded;
-      onChange();
     },
     /**
      * The live line of the guest's speed and elevation, which the simulator updates every frame.

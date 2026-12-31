@@ -8,6 +8,8 @@ import { present, unreachable } from "../strict.mjs";
  * @param {string} node - the clicked node
  */
 const startAt = (app, node) => {
+  // The chosen start folds the menu before the scene replaces the map, so it never covers the skiing; the mode's map of nodes leaves it open.
+  app.foldMenu(true);
   void app.act(async () => {
     const state = present(app.state, "the state");
     const skier = present(app.skier, "the skier");

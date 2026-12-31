@@ -8,6 +8,7 @@ import {
   METRES_PER_DEGREE,
   RAD_PER_DEG,
   distanceBetween,
+  lerp,
   metresBetween,
   metresPerLonAt,
   nearestShare,
@@ -187,7 +188,7 @@ export const pointAt = (coords, along, distance) => {
   const start = itemAt(coords, segment - 1);
   const end = itemAt(coords, segment);
   const [east, north] = metresBetween(start, end);
-  const at = /** @type {LonLatZ} */ (start.map((value, axis) => value + t * (itemAt(end, axis) - value)));
+  const at = /** @type {LonLatZ} */ (start.map((value, axis) => lerp(value, itemAt(end, axis), t)));
   return { at, heading: Math.atan2(east, north) / RAD_PER_DEG };
 };
 
@@ -201,7 +202,7 @@ export const pointAt = (coords, along, distance) => {
 export const valueAt = (values, along, distance) => {
   const { segment, t } = segmentAt(along, distance);
   const before = itemAt(values, segment - 1);
-  return before + t * (itemAt(values, segment) - before);
+  return lerp(before, itemAt(values, segment), t);
 };
 
 /**
@@ -481,8 +482,8 @@ const cutCorners = (points) => {
   const cut = points.slice(1).flatMap((point, k) => {
     const before = itemAt(points, k);
     const mix = (/** @type {number} */ share) => ({
-      at: before.at.map((value, axis) => value + share * (itemAt(point.at, axis) - value)),
-      width: before.width + share * (point.width - before.width),
+      at: before.at.map((value, axis) => lerp(value, itemAt(point.at, axis), share)),
+      width: lerp(before.width, point.width, share),
     });
     return [mix(SURFACE.cut), mix(1 - SURFACE.cut)];
   });
@@ -741,7 +742,7 @@ const cordRow = (line, vertex, { at, columns, order, index, snow }) => {
   const isEnd = isEndOf(line, vertex);
   return Array.from({ length: columns }, (_unused, j) => {
     const share = j / (columns - 1);
-    const point = /** @type {LonLatZ} */ (left.map((value, axis) => value + share * (itemAt(right, axis) - value)));
+    const point = /** @type {LonLatZ} */ (left.map((value, axis) => lerp(value, itemAt(right, axis), share)));
     const [east, north] = metresBetween(at, point);
     const corner = {
       point,
@@ -773,7 +774,7 @@ const ribLight = ({ normal, across, sun }) => {
   const lit = ramp(dot(normal, sun) / itemAt(sun, 2), 0, 1);
   const flat = Math.hypot(itemAt(sun, 0), itemAt(sun, 1));
   const square = Math.abs(itemAt(across, 0) * itemAt(sun, 0) + itemAt(across, 1) * itemAt(sun, 1)) / flat;
-  return CORDUROY.shadeKeep + (1 - CORDUROY.shadeKeep) * lit * square;
+  return lerp(CORDUROY.shadeKeep, 1, lit * square);
 };
 
 /**
@@ -1160,11 +1161,7 @@ export const clearSight = (rooms, { subject, camera, nearest }) => {
     Math.min(1, ...rooms.map((room) => entryShare(room, { subject, camera }) - SIGHT_WALL_M / length)),
     Math.min(1, nearest / length),
   );
-  return [
-    subject[0] + share * (camera[0] - subject[0]),
-    subject[1] + share * (camera[1] - subject[1]),
-    subject[2] + share * (camera[2] - subject[2]),
-  ];
+  return [lerp(subject[0], camera[0], share), lerp(subject[1], camera[1], share), lerp(subject[2], camera[2], share)];
 };
 
 /**

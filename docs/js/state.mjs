@@ -558,6 +558,32 @@ export const pxPerMetreZ0 = (lat) => WORLD_PX / (EARTH_CIRCUMFERENCE_M * Math.co
 export const ramp = (value, from, to) => Math.min(Math.max((value - from) / (to - from), 0), 1);
 
 /**
+ * The linear mix of two values: the first at share 0, the second at share 1.
+ * @param {number} from - the value at share 0
+ * @param {number} to - the value at share 1
+ * @param {number} share - the share of the way from the first to the second
+ * @returns {number} the mix
+ */
+export const lerp = (from, to, share) => from * (1 - share) + to * share;
+
+/**
+ * The bilinear blend of the four corners round a point of a grid: mixed across by the point's share across, then along by its share along, so a grid sampled this way has no step between its nodes.
+ * @param {(across: number, along: number) => number} corner - the value at the corner 0 or 1 steps across and along from the first
+ * @param {number} across - the point's share of the way across, from 0 to 1
+ * @param {number} along - its share of the way along, from 0 to 1
+ * @returns {number} the blend
+ */
+export const bilinear = (corner, across, along) =>
+  lerp(lerp(corner(0, 0), corner(1, 0), across), lerp(corner(0, 1), corner(1, 1), across), along);
+
+/**
+ * A share eased so it leaves 0 and reaches 1 level: half a cosine wave, so a grid blended by it has no crease at its nodes.
+ * @param {number} share - the share, from 0 to 1
+ * @returns {number} the eased share, from 0 to 1
+ */
+export const eased = (share) => (1 - Math.cos(Math.PI * share)) / 2;
+
+/**
  * The share along a segment, from its start by its run, of the point of its line nearest the origin; a segment of no length has its start nearest.
  * @param {{x0: number, y0: number, dx: number, dy: number}} segment - its start and its run, in one plane's units
  * @returns {number} the share, unbounded

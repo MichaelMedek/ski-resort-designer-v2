@@ -3,6 +3,7 @@ Reader of the published EuroDEM file alps_dem.tif: IFD check, strip tables, TIFF
 Pure functions without DOM access, so the terrain worker and node --test both import them.
 */
 import { defined, itemAt, numberAt, unreachable } from "./strict.mjs";
+import { bilinear } from "./state.mjs";
 
 const probe = new Uint8Array([1, 0]);
 const isLittleEndian = new Uint16Array(probe.buffer, probe.byteOffset, 1)[0] === 1;
@@ -1116,11 +1117,11 @@ export const sampleMosaic = (rects, lon, lat) => {
   const [column, row] = toCell(lon, lat);
   const left = Math.floor(column - CELL_CENTRE);
   const top = Math.floor(row - CELL_CENTRE);
-  const fx = column - CELL_CENTRE - left;
-  const fy = row - CELL_CENTRE - top;
-  const upper = mosaicCell(rects, top, left) * (1 - fx) + mosaicCell(rects, top, left + 1) * fx;
-  const lower = mosaicCell(rects, top + 1, left) * (1 - fx) + mosaicCell(rects, top + 1, left + 1) * fx;
-  return upper * (1 - fy) + lower * fy;
+  return bilinear(
+    (across, along) => mosaicCell(rects, top + along, left + across),
+    column - CELL_CENTRE - left,
+    row - CELL_CENTRE - top,
+  );
 };
 
 /**

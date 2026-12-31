@@ -31,7 +31,7 @@ The progress bar follows real progress and only moves forward; a failed download
 
 | Area | Purpose |
 |---|---|
-| **Menu (left)** | Search, tools, Undo, resort data and resort summary; ▴ beside the title folds it to the title, ▾ opens it again |
+| **Menu (left)** | Search, then **🏗️ Building** with the slope, lift, node, Connect and Extend tools and Undo, **🔭 Exploring** with 🏂 Ski Mode and the route planner, resort data and resort summary; ▴ beside the title folds it to the title, ▾ opens it again |
 | **Map (centre)** | The 3D terrain with slopes, lifts, nodes and proposals |
 | **Panel (right)** | The selected object or the open tool; on a phone it sits at the bottom of the screen, and in the 3D view of 🏂 Ski Mode at the top under the menu |
 
@@ -77,7 +77,7 @@ Type a resort name into 🔍 and choose a match with a click, or press **Enter**
 The menu's **📊 Resort summary** shows one connected resort at a time, a network in which you ride a lift up and ski back to it, so two loaded resorts are two entries until slopes and lifts join them.
 
 - **Resort picker:** the pill at the top names the shown resort, the largest until you choose another; click it for every connected resort, largest first, each with its unconnected share. **🎯 Centre** beside the pill frames every slope and lift of the shown resort on the map. A resort joining several loaded ones is named after all of them ("Serfaus Fiss Ladis + See"). A loaded resort whose network falls apart into islands shows each island large enough to matter as a numbered part of its own, the largest first ("Les Portes du Soleil 1", "Les Portes du Soleil 2"), and the slopes and lifts of every smaller island as disconnected objects of the nearest resort, for you to connect, move or delete; once you join the parts again, the resort shows its name alone. Two loaded resorts of one name are numbered the same way.
-- **Figures:** the counts of slopes and lifts with their lengths, the 🏔️ elevation range, the km per difficulty and the count per lift type.
+- **Figures:** the counts of slopes and lifts with their lengths, always shown; click them to open the 🏔️ elevation range, the km per difficulty and the count per lift type, folded at the start.
 - **Unconnected:** one ⚠️ line for each kind of nearby slopes and lifts outside every connected resort, **Disconnected** (no resort reaches them) and **Dead ends** (reached, but leading back into none), with their counts and lengths; a click opens the list of their names, and a name selects its object.
 
 While the design holds no lift circuit, the summary shows the whole design without a picker.
@@ -213,7 +213,7 @@ The actions are those of slopes.
 
 *The node editor showing every node, with the new chairlift's top station selected.*
 
-Click **🔗 Node editor** to show every node; click or tap a node to select or deselect it.
+Click **🔗 Node** to open the node editor and show every node; click or tap a node to select or deselect it.
 
 - **Move:** drag a node with the left mouse button, or a selected node with one finger. Every lift ending there is rebuilt and every slope through it re-routed, harder only where its own difficulty no longer reaches; a slope that can no longer descend there stays as it was and detaches. A drop near another node or slope snaps there.
 - **🔗 Merge:** select two or more nodes to make them one at their median position, with no question asked, as ↩️ Undo takes it back. What can no longer exist goes first, a slope's stretch between two of them, which would make a loop, a lift between two of them and a lift that cannot be built there; then each node moves there as a drag moves it, so a slope that cannot follow stays where it was. Only nodes too far apart to be one place are refused.
@@ -314,7 +314,7 @@ While the tool is open, ↩️ Undo brings back the proposals open before the st
 
 1. Click **🧭 Route planner**.
 2. Click a **start node** and a different **end node**; a straight line runs from the start to the mouse, and nothing is planned before the end click.
-3. The best routes appear for each **maximum difficulty** (🔵 🔴 ⚫), browsed with **◀ ▶**:
+3. The best routes appear for each **maximum difficulty** (🔵 🔴 ⚫), opening at the easiest one that holds a route, and are browsed with **◀ ▶**; once routes show, ▴ in the card's head folds it to its head, so the route shows with the map free, and ▾ opens it again:
 
 | Criterion | Colour | Picks the route with |
 |---|---|---|
@@ -334,7 +334,7 @@ The panel lists the route leg by leg: lifts by type and name, a ride down as **(
 ### Starting
 
 1. Click **🏂 Ski Mode**.
-2. Click a **node**: the guest starts there, facing down the first slope that leaves it. A loading card with a real progress bar covers the start while the scene loads; until then the guest and every lift stand still.
+2. Click a **node**: the guest starts there, facing down the first slope that leaves it. A loading card with a real progress bar covers the start while the scene loads; until then the guest and every lift stand still. The menu folds to its title, so it never covers the skiing; ▾ opens it, and leaving the mode opens it again.
 3. Ski anywhere on the loaded terrain, on and off the slopes, and board a lift by choice near one of its stations.
 
 Click another node to start again there.
@@ -407,7 +407,7 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 - The map becomes a snow scene of the design: pistes at their real width on groomed snow, with edge poles, some of them carrying its run's name, and every lift with its stations, towers, rope and moving carriers, its stations carrying its name.
 - A signpost stands at every fork, right where its two runs split at their edges and read looking halfway between them, and none where another piste or a station fills the split: each side's top board names the run it branches onto in that run's colour, and the boards below list the nearest lifts that run leads to, a lift both runs lead to only under the run with the shorter way.
-- Only the scene draws the forests and lakes OpenStreetMap maps: trees on the mapped forest, flat lakes on the mapped water, sparse rocks and small bushes on open ground, and snow cannons beside the pistes. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
+- Only the scene draws the forests and lakes OpenStreetMap maps: trees on the mapped forest, flat lakes on the mapped water, rocks and small bushes on open ground, bare rock on steep faces, and snow cannons beside the pistes. Nothing stands on a piste or in a lift's lane, and the scene draws no buildings or roads.
 - The ground is graded as built: each piste lies level across with cut and fill banks, stations and tunnel portals stand on level platforms, and every surface lift has a groomed track up its line.
 - Names the planner gives new lifts and slopes appear as soon as they arrive.
 
@@ -415,15 +415,15 @@ The map shows the credits; the scene, which shows no map, shows none.
 
 | Control | Action |
 |---|---|
+| 🔍 **Search** | Load a resort |
 | ⛷️ **Slope** | Sketch a new slope |
-| 🎿 💺 🚡 🚠 | Place a lift of that type, or change the selected lift's type |
-| 🔗 **Node editor** | Move, merge, delete, cut and add nodes |
-| 🧭 **Route planner** | Find routes between two nodes |
-| 🏂 **Ski** | Ski the resort as a guest |
+| 🎿 💺 🚡 🚟 🚠 | Place a lift of that type, or change the selected lift's type |
+| 🔗 **Node** | Move, merge, delete, cut and add nodes |
 | 🤝 **Connect** | Join resorts inside a lasso |
 | 🪄 **Extend** | Get proposals inside a lasso |
-| 🔍 **Search** | Load a resort |
 | ↩️ **Undo** | Reverse the last change |
+| 🏂 **Ski Mode** | Ski the resort as a guest |
+| 🧭 **Route planner** | Find routes between two nodes |
 | 💾 **Save** | Download your design as a file for another browser or device |
 | 📂 **Load** | Open a saved design, replacing the current one after you confirm |
 | 🗑️ **Clear** | Empty the app, the kept design too, after you confirm |
