@@ -32,6 +32,11 @@ const STATION_M = 6;
 const INK_HEX = "#15251d";
 // The screen pixels of a degree in the stand-in map's projection.
 const PX_PER_DEGREE = 10_000;
+// The stand-in map shows a node to a pointer within this, px, and a click lands this far beside one.
+const HIT_PX = 6;
+const BESIDE_PX = 2;
+// A node the stand-in map shows, away from both stations.
+const NODE = Object.freeze({ id: "n1", lon: 10.305, lat: 46.905 });
 
 /**
  * A click at a geographic point.
@@ -44,11 +49,12 @@ const clickAt = ([lng, lat]) =>
   );
 
 /**
- * A stand-in app whose actions run their work at once, record whether it finished without waiting, and whose builds record what they were handed.
+ * A stand-in app whose actions run their work at once, record whether it finished without waiting, and whose builds record what they were handed; its map shows the given nodes to a pointer within HIT_PX.
  * @param {LonLat[]} sketch - the clicked points or the first station
+ * @param {{id: string, lon: number, lat: number}[]} nodes - the nodes the map shows
  * @returns {{app: App, builds: unknown[], waited: boolean[]}} the app, each build's stand-in, method and arguments, and whether each action waited on anything
  */
-const fakeApp = (sketch) => {
+const fakeApp = (sketch, nodes) => {
   /** @type {unknown[]} */
   const builds = [];
   /** @type {boolean[]} */
@@ -60,7 +66,15 @@ const fakeApp = (sketch) => {
       map: {
         project: (/** @type {LonLat} */ [lon, lat]) => ({ x: lon * PX_PER_DEGREE, y: lat * PX_PER_DEGREE }),
       },
+      hit: (/** @type {{x: number, y: number}} */ { x, y }) =>
+        nodes
+          .filter((node) => Math.hypot(node.lon * PX_PER_DEGREE - x, node.lat * PX_PER_DEGREE - y) <= HIT_PX)
+          .map((node) => ({
+            properties: { id: node.id },
+            geometry: { type: "Point", coordinates: [node.lon, node.lat] },
+          })),
     },
+    state: { nodes },
     act: async (/** @type {() => Promise<void> | undefined} */ work) => {
       waited.push(work() !== undefined);
       await Promise.resolve();
@@ -73,7 +87,7 @@ const fakeApp = (sketch) => {
 };
 
 await test("the second station's click builds the lift in the background from its straight line, so the next lift is placed at once", () => {
-  const { app, builds, waited } = fakeApp([TOP]);
+  const { app, builds, waited } = fakeApp([TOP], []);
   const click = liftMode.click;
   assert.ok(click !== undefined);
   click(app, clickAt(BOTTOM));
@@ -98,7 +112,7 @@ await test("the second station's click builds the lift in the background from it
 });
 
 await test("the double-click that finishes a sketch builds the slope in the background from its sketched polyline", () => {
-  const { app, builds, waited } = fakeApp([TOP]);
+  const { app, builds, waited } = fakeApp([TOP], []);
   const dblclick = slopeMode.dblclick;
   assert.ok(dblclick !== undefined);
   dblclick(app, clickAt(BOTTOM));
@@ -107,6 +121,34 @@ await test("the double-click that finishes a sketch builds the slope in the back
   ]);
   assert.deepEqual(app.sketch, []);
   assert.deepEqual(waited, [false]);
+});
+
+await test("a lift's station or a slope's point clicked beside a node the map shows is placed exactly on that node", () => {
+  /** @type {LonLat} */
+  const beside = [NODE.lon + BESIDE_PX / PX_PER_DEGREE, NODE.lat];
+  /** @type {LonLat} */
+  const onNode = [NODE.lon, NODE.lat];
+  const lift = fakeApp([], [NODE]);
+  const click = liftMode.click;
+  assert.ok(click !== undefined);
+  click(lift.app, clickAt(beside));
+  assert.deepEqual(lift.app.sketch, [onNode]);
+  click(lift.app, clickAt(BOTTOM));
+  assert.deepEqual(lift.builds, [
+    [
+      { kind: "lift", type: "gondola", line: [onNode, BOTTOM] },
+      "place_lift",
+      { a: onNode, b: BOTTOM, type: "gondola" },
+      keepState,
+    ],
+  ]);
+  const slope = fakeApp([TOP], [NODE]);
+  const dblclick = slopeMode.dblclick;
+  assert.ok(dblclick !== undefined);
+  dblclick(slope.app, clickAt(beside));
+  assert.deepEqual(slope.builds, [
+    [{ kind: "slope", line: [TOP, onNode] }, "route_slope", { sketch: [TOP, onNode] }, keepState],
+  ]);
 });
 
 /**

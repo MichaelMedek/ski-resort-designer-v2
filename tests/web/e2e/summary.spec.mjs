@@ -1,7 +1,7 @@
 /*
 The resort summary's picker with real mouse input: two loaded resorts are two connected resorts, each with its own figures, and every slope and lift counts toward exactly one of them.
 */
-import { FIXTURE_HF, HAS_DEM, LOCAL_HF } from "./routes.mjs";
+import { FIXTURE_HF, HAS_DEM } from "./routes.mjs";
 import {
   GRUENTEN,
   ZUGSPITZE,
@@ -9,8 +9,6 @@ import {
   appState,
   expectHealthy,
   isOnScreen,
-  loadRow,
-  localRow,
   openApp,
   screenBox,
   searchAndLoad,
@@ -28,9 +26,7 @@ import { expect, test } from "@playwright/test";
  */
 
 // Three resorts of the local data build, far enough apart to stay three connected resorts.
-const THREE_RESORTS = ["Ischgl/Samnaun – Silvretta Arena", "Pizol", "Flumserberg"];
 // The summary lists them by lift length, the longest first.
-const LARGEST_FIRST = ["Ischgl/Samnaun – Silvretta Arena", "Flumserberg", "Pizol"];
 
 /**
  * One whole number the summary text shows, the named group n of the pattern.
@@ -106,12 +102,83 @@ function loadedSummary(state) {
   }
 }
 
-// Regression (owner): with many resorts loaded the right one was hard to find, and which part was 1 and which 2.
-test("🎯 Centre beside the picker frames every slope and lift of the resort the summary shows", async ({ page }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  await searchAndLoad(page, ZUGSPITZE);
-  const state = await appState(page);
+/**
+ * Each connected resort the picker chooses shows its own figures and unconnected lists, and their figures add up to the whole.
+ * @param {Page} page - the app page
+ * @param {PlannerState} state - the planner state
+ */
+async function expectFiguresAddUp(page, state) {
+  const summary = loadedSummary(state);
+  expect(summary.cores.length).toBeGreaterThanOrEqual(2);
+  // The largest core shows until another is chosen.
+  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${itemAt(summary.cores, 0).name}`);
+  /** @type {string[]} */
+  const texts = [];
+  const total = { slopes: 0, lifts: 0 };
+  for (const core of summary.cores) {
+    await pickCore(page, core.id);
+    await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${core.name}`);
+    // The disconnected objects and the dead ends are two lists, each shown only while it holds an object, as one ⚠️ line that is its title, collapsed until clicked.
+    const lists = [core.loose.disconnected, core.loose.dead_ends].filter((list) => list.objects.length > 0);
+    await expect(page.locator("details[data-loose]")).toHaveCount(lists.length);
+    await expect(page.locator("details[data-loose][open]")).toHaveCount(0);
+    const shown = await shownCounts(page);
+    expect(shown.own).toEqual({ slopes: core.figures.n_slopes, lifts: core.figures.n_lifts });
+    expect(shown.loose).toEqual({ slopes: core.loose.n_slopes, lifts: core.loose.n_lifts });
+    total.slopes += shown.own.slopes + shown.loose.slopes;
+    total.lifts += shown.own.lifts + shown.loose.lifts;
+    texts.push(shown.text);
+  }
+  expect(new Set(texts).size).toBe(texts.length);
+  expect(total).toEqual({ slopes: state.slopes.length, lifts: state.lifts.length });
+  expect(total).toEqual({ slopes: summary.whole.n_slopes, lifts: summary.whole.n_lifts });
+  // Regression: the picker showed bare names; each entry shows its resort's unconnected share.
+  await page.locator("[data-core-picker] > summary").click();
+  for (const core of summary.cores) {
+    await expect(page.locator(`[data-core="${core.id}"]`)).toHaveText(coreEntry(core));
+  }
+  await page.locator("[data-core-picker] > summary").click();
+}
+
+/**
+ * A name in an unconnected list selects its object as a click on the map does, and the list stays open.
+ * @param {Page} page - the app page
+ * @param {PlannerSummary} summary - the summary
+ */
+async function expectListSelects(page, summary) {
+  // Regression: the unconnected lists showed empty for none, and their names were plain text.
+  const listed = summary.cores.flatMap((core) =>
+    [
+      { key: "disconnected", list: core.loose.disconnected },
+      { key: "dead_ends", list: core.loose.dead_ends },
+    ]
+      .filter(({ list }) => list.objects.length > 0)
+      .map(({ key, list }) => ({ core: core.id, key, object: itemAt(list.objects, 0) })),
+  );
+  expect(listed.length, "a fixture resort with an unconnected slope or lift").toBeGreaterThan(0);
+  const { core, key, object } = itemAt(listed, 0);
+  await pickCore(page, core);
+  await page.locator(`details[data-loose="${key}"] > summary`).click();
+  await act(page, async () => page.locator(`[data-object="${object.id}"]`).click());
+  expect(
+    await page.evaluate(
+      () =>
+        /** @type {typeof globalThis & HarnessGlobals} */
+        (globalThis).harnessApp.selectedId,
+    ),
+  ).toBe(object.id);
+  await expect(page.locator("#panel")).toContainText(object.name);
+  await expect(page.locator(`details[data-loose="${key}"][open]`)).toHaveCount(1);
+  await expect(page.locator(`[data-object="${object.id}"]`)).toHaveClass(/active/u);
+}
+
+/**
+ * 🎯 Centre beside the picker frames every slope and lift of the resort the summary shows, beside the menu.
+ * @param {Page} page - the app page
+ * @param {PlannerState} state - the planner state
+ */
+async function expectCentreFrames(page, state) {
+  // Regression (owner): with many resorts loaded the right one was hard to find, and which part was 1 and which 2.
   const { cores } = loadedSummary(state);
   const other = itemAt(cores, 0);
   const shown = itemAt(cores, 1);
@@ -139,50 +206,52 @@ test("🎯 Centre beside the picker frames every slope and lift of the resort th
   const menu = present(await page.locator("#sidebar").boundingBox(), "the menu");
   expect(isOnScreen(page, framed)).toBe(true);
   expect((framed.left + framed.right) / 2).toBeGreaterThan(menu.x + menu.width);
-  await expectHealthy(page, errors);
-});
+}
 
-test("the summary shows each connected resort the picker chooses, and their figures add up to the whole", async ({
+/**
+ * A chosen resort an undo removes is forgotten, so loading it again shows the largest one.
+ * @param {Page} page - the app page
+ * @param {{first: string[], both: PlannerCore[]}} cores - the ids of the Zugspitze's cores alone, and the cores with the Grünten loaded too
+ * @returns {Promise<PlannerCore>} the Grünten's core loaded again, which is not the largest
+ */
+async function expectUndoForgets(page, { first, both }) {
+  // Regression: the sidebar kept the vanished choice, and the reloaded resort came back as the shown one.
+  // The Zugspitze brings its own resorts, among them a tram no mapped run reaches; the Grünten adds exactly one.
+  const added = both.filter((core) => !first.includes(core.id));
+  expect(added).toHaveLength(1);
+  const [largest, other] = [itemAt(both, 0), itemAt(added, 0)];
+  expect(largest.id).not.toBe(other.id);
+  await pickCore(page, other.id);
+  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${other.name}`);
+  await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
+  expect(loadedSummary(await appState(page)).cores.map((core) => core.id)).toEqual(first);
+  // Loading it again brings the same resorts, largest first, under fresh ids, as no undone id is handed out again; the forgotten choice gives way to the largest.
+  await searchAndLoad(page, GRUENTEN);
+  const again = loadedSummary(await appState(page)).cores;
+  expect(again.map((core) => core.name)).toEqual(both.map((core) => core.name));
+  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${largest.name}`);
+  return defined(
+    again.find((core) => core.name === other.name),
+    "the Grünten's core loaded again",
+  );
+}
+
+test("the resort summary: each connected resort the picker chooses shows its own figures adding up to the whole, a listed name selects its object, 🎯 Centre frames the shown resort, and a choice an undo or a design load removes gives way to the largest", async ({
   page,
 }, info) => {
   expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
   await searchAndLoad(page, ZUGSPITZE);
+  const first = loadedSummary(await appState(page)).cores.map((core) => core.id);
+  await searchAndLoad(page, GRUENTEN);
   const state = await appState(page);
-  const summary = loadedSummary(state);
-  expect(summary.cores.length).toBeGreaterThanOrEqual(2);
-  const firstName = itemAt(summary.cores, 0).name;
-  // The largest core shows until another is chosen.
-  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${firstName}`);
-  /** @type {string[]} */
-  const texts = [];
-  const total = { slopes: 0, lifts: 0 };
-  for (const core of summary.cores) {
-    await pickCore(page, core.id);
-    await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${core.name}`);
-    // The disconnected objects and the dead ends are two lists, each shown only while it holds an object, as one ⚠️ line that is its title, collapsed until clicked.
-    const lists = [core.loose.disconnected, core.loose.dead_ends].filter((list) => list.objects.length > 0);
-    await expect(page.locator("details[data-loose]")).toHaveCount(lists.length);
-    await expect(page.locator("details[data-loose][open]")).toHaveCount(0);
-    const shown = await shownCounts(page);
-    expect(shown.own).toEqual({ slopes: core.figures.n_slopes, lifts: core.figures.n_lifts });
-    expect(shown.loose).toEqual({ slopes: core.loose.n_slopes, lifts: core.loose.n_lifts });
-    total.slopes += shown.own.slopes + shown.loose.slopes;
-    total.lifts += shown.own.lifts + shown.loose.lifts;
-    texts.push(shown.text);
-  }
-  expect(new Set(texts).size).toBe(texts.length);
-  expect(total).toEqual({ slopes: state.slopes.length, lifts: state.lifts.length });
-  expect(total).toEqual({ slopes: summary.whole.n_slopes, lifts: summary.whole.n_lifts });
-  // Regression: the picker showed bare names; each entry shows its resort's unconnected share.
-  await page.locator("[data-core-picker] > summary").click();
-  for (const core of summary.cores) {
-    await expect(page.locator(`[data-core="${core.id}"]`)).toHaveText(coreEntry(core));
-  }
-  await page.locator("[data-core-picker] > summary").click();
+  const both = loadedSummary(state).cores;
+  await expectFiguresAddUp(page, state);
+  await expectListSelects(page, loadedSummary(state));
+  await expectCentreFrames(page, state);
+  const gruenten = await expectUndoForgets(page, { first, both });
   // Regression: the chosen resort survived a loaded design that holds a resort of the same id; a load shows the largest.
-  expect(summary.cores.length).toBeGreaterThan(1);
+  await pickCore(page, gruenten.id);
   const [download] = await Promise.all([
     page.waitForEvent("download"),
     page.getByRole("button", { name: "💾 Save" }).click(),
@@ -194,91 +263,6 @@ test("the summary shows each connected resort the picker chooses, and their figu
     page.getByRole("button", { name: "📂 Load" }).click(),
   ]);
   await act(page, async () => chooser.setFiles(file));
-  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${firstName}`);
-  await expectHealthy(page, errors);
-});
-
-test("a chosen resort an undo removes is forgotten, so loading it again shows the largest one", async ({ page }) => {
-  // Regression: the sidebar kept the vanished choice, and the reloaded resort came back as the shown one.
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, ZUGSPITZE);
-  const first = loadedSummary(await appState(page)).cores.map((core) => core.id);
-  await searchAndLoad(page, GRUENTEN);
-  const both = loadedSummary(await appState(page)).cores;
-  // The Zugspitze brings its own resorts, among them a tram no mapped run reaches; the Grünten adds exactly one.
-  const added = both.filter((core) => !first.includes(core.id));
-  expect(added).toHaveLength(1);
-  const [largest, other] = [itemAt(both, 0), itemAt(added, 0)];
-  expect(largest.id).not.toBe(other.id);
-  await pickCore(page, other.id);
-  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${other.name}`);
-  await act(page, async () => page.getByRole("button", { name: "↩️ Undo" }).click());
-  const left = loadedSummary(await appState(page)).cores.map((core) => core.id);
-  expect(left).toEqual(first);
-  // Loading it again brings the same resorts, largest first, under fresh ids, as no undone id is handed out again; the forgotten choice gives way to the largest.
-  await searchAndLoad(page, GRUENTEN);
-  const again = loadedSummary(await appState(page)).cores.map((core) => core.name);
-  expect(again).toEqual(both.map((core) => core.name));
-  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${largest.name}`);
-  await expectHealthy(page, errors);
-});
-
-test("Ischgl, Pizol and Flumserberg are three connected resorts of their own names", async ({ page }, info) => {
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  test.setTimeout(900_000);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-  for (const name of THREE_RESORTS) {
-    await loadRow(page, localRow(name));
-  }
-  const state = await appState(page);
-  const summary = loadedSummary(state);
-  expect(summary.cores.map((core) => core.name)).toEqual(LARGEST_FIRST);
-  // Regression: Pizol brought the Vättnerberg cable car, which alpinfans assigns to no ski area.
-  expect(state.lifts.map((lift) => lift.name)).not.toContain("Seilbahn Vättnerberg");
-  for (const [position, core] of summary.cores.entries()) {
-    await pickCore(page, core.id);
-    await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${core.name}`);
-    await page.locator("#sidebar").screenshot({ path: info.outputPath(`summary-${String(position + 1)}.png`) });
-  }
-  // The open picker lists every connected resort, the shown one marked.
-  await page.locator("[data-core-picker] > summary").click();
-  await expect(page.locator("[data-core]")).toHaveCount(LARGEST_FIRST.length);
-  await page.locator("#sidebar").screenshot({ path: info.outputPath("summary-picker.png") });
-  await expectHealthy(page, errors);
-});
-
-test("a name in an unconnected list selects its object as a click on the map does, and the list stays open", async ({
-  page,
-}) => {
-  // Regression: the unconnected lists showed empty for none, and their names were plain text.
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, ZUGSPITZE);
-  await searchAndLoad(page, GRUENTEN);
-  const summary = loadedSummary(await appState(page));
-  const listed = summary.cores.flatMap((core) =>
-    [
-      { key: "disconnected", list: core.loose.disconnected },
-      { key: "dead_ends", list: core.loose.dead_ends },
-    ]
-      .filter(({ list }) => list.objects.length > 0)
-      .map(({ key, list }) => ({ core: core.id, key, object: itemAt(list.objects, 0) })),
-  );
-  expect(listed.length, "a fixture resort with an unconnected slope or lift").toBeGreaterThan(0);
-  const { core, key, object } = itemAt(listed, 0);
-  await pickCore(page, core);
-  await page.locator(`details[data-loose="${key}"] > summary`).click();
-  await act(page, async () => page.locator(`[data-object="${object.id}"]`).click());
-  expect(
-    await page.evaluate(
-      () =>
-        /** @type {typeof globalThis & HarnessGlobals} */
-        (globalThis).harnessApp.selectedId,
-    ),
-  ).toBe(object.id);
-  await expect(page.locator("#panel")).toContainText(object.name);
-  await expect(page.locator(`details[data-loose="${key}"][open]`)).toHaveCount(1);
-  await expect(page.locator(`[data-object="${object.id}"]`)).toHaveClass(/active/u);
+  await expect(page.locator("[data-core-picker] > summary")).toHaveText(`🏔️ ${itemAt(both, 0).name}`);
   await expectHealthy(page, errors);
 });

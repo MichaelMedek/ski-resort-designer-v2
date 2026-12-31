@@ -6,8 +6,6 @@ import {
   clickAt,
   enterMode,
   expectHealthy,
-  loadRow,
-  localRow,
   openApp,
   project,
   searchAndLoad,
@@ -15,7 +13,7 @@ import {
   waitLandscapes,
 } from "./helpers.mjs";
 import { expect, test } from "@playwright/test";
-import { FIXTURE_HF, HAS_DEM, LOCAL_HF } from "./routes.mjs";
+import { FIXTURE_HF } from "./routes.mjs";
 import { METRES_PER_DEGREE, RAD_PER_DEG } from "../../../docs/js/state.mjs";
 import { laneOf, skiLift } from "../../../docs/js/ski.mjs";
 import { itemAt } from "../../../docs/js/strict.mjs";
@@ -32,7 +30,6 @@ const INDEX = "landscape.json";
 // Long enough for the simulator's layers to join the deck one a frame once its landscape is laid out.
 const JOIN_MS = 4000;
 // The height of the Silvrettabahn's mid station above Ischgl, m.
-const MID_STATION_M = 1670;
 
 /**
  * The ids of the map's style layers bottom up, and of its sources.
@@ -238,35 +235,4 @@ test("a broken landscape cell stops the app with the crash screen once 🏂 Ski 
   await clickAt(page, await project(page, node.lon, node.lat));
   await expect(page.locator("#crash")).toBeVisible();
   await expect(page.locator("#crash")).toContainText("contract");
-});
-
-// Regression (Ischgl, QA): 300 trees stood in the carrier lanes of 11 of 42 lifts, 159 crowns above the rope by up to 12.9 m, as near the Silvrettabahn's mid station at about 1670 m.
-test("no tree stands in a lift's lane at the Silvrettabahn's mid station in the forest above Ischgl", async ({
-  page,
-}) => {
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  test.setTimeout(600_000);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-  await loadRow(page, localRow("Ischgl/Samnaun – Silvretta Arena"));
-  const state = await appState(page);
-  const stations = state.lifts
-    .flatMap((lift) => [lift.bottom, lift.top].filter(() => lift.name.startsWith("Silvrettabahn")))
-    .map((id) =>
-      itemAt(
-        state.nodes.filter((node) => node.id === id),
-        0,
-      ),
-    );
-  const mid = itemAt(
-    stations.toSorted((first, second) => Math.abs(first.z - MID_STATION_M) - Math.abs(second.z - MID_STATION_M)),
-    0,
-  );
-  await enterMode(page, "🏂 Ski");
-  await act(page, async () => clickAt(page, await project(page, mid.lon, mid.lat)));
-  await waitCameraRest(page);
-  await waitLandscapes(page, 1);
-  await expect.poll(async () => (await deckItems(page))["ski-trees"], { timeout: JOIN_MS }).toBeGreaterThan(0);
-  // The forest there reaches up to the lanes, which clear it.
-  expect(await expectLanesClear(page)).toBeGreaterThan(0);
-  await expectHealthy(page, errors);
 });

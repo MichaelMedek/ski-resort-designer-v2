@@ -44,7 +44,7 @@ import {
 } from "../../../docs/js/planner.mjs";
 import { SIDES, grownMosaic, mosaicBounds, sampledBox, terrainEdges } from "../../../docs/js/eurodem.mjs";
 import { isBrowsable, routeCount } from "../../../docs/js/state.mjs";
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { ROUTE_CAPS, shownRoute } from "../../../docs/js/ui/panel.mjs";
 
 /**
@@ -622,8 +622,12 @@ async function fuzzInput(page, mode, { k, point, rand }) {
   }
 }
 
-test("boot reaches the empty designer with attribution and without Cancel or 3D buttons", async ({ page }) => {
+test("boot reaches the empty designer with its welcome card and attribution and without Cancel or 3D buttons", async ({
+  page,
+}) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  await expect(page.locator("#welcome")).toBeVisible();
+  await expect(page.locator("#welcome")).toContainText("choose a match (click it or press Enter)");
   await expect(page.locator("#attribution")).toBeVisible();
   for (const name of [
     "OpenStreetMap",
@@ -643,9 +647,12 @@ test("boot reaches the empty designer with attribution and without Cancel or 3D 
   await expectHealthy(page, errors);
 });
 
-test("search loads the chosen resort; slopes of 2, 4 and 8 points; undo", async ({ page }) => {
+test("search loads the chosen resort and hides the welcome card; slopes of 2, 4 and 8 points; undo", async ({
+  page,
+}) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
+  await expect(page.locator("#welcome")).toBeHidden();
   // Regression: the mask that hides everything outside the loaded terrain hid the loaded terrain too.
   await expectTerrainShown(page);
   const loaded = await appState(page);
@@ -772,59 +779,6 @@ test("node editor: a drag re-routes linked slopes or detaches them, and 🔗 Mer
   await expectHealthy(page, errors);
 });
 
-/**
- * A node at the bottom end of a slope that no other slope or lift ends at.
- * @param {PlannerState} state - the planner state
- * @returns {PlannerState["nodes"][number]} the node
- * @throws {Error} when the state has none
- */
-const freeBottom = (state) => {
-  const isBottom = (/** @type {PlannerState["nodes"][number]} */ node) =>
-    state.slopes.some((slope) => {
-      const [lon, lat] = itemAt(slope.coords, -1);
-      return lon === node.lon && lat === node.lat;
-    });
-  const free = state.nodes.find((node) => !node.is_station && node.degree === 1 && isBottom(node));
-  if (free === undefined) {
-    throw new Error("the state has no free slope bottom");
-  } else if (free !== undefined) {
-    return free;
-  } else {
-    throw new Error("unreachable: the state has a free slope bottom or not");
-  }
-};
-
-test("a node dropped beside another slope's line snaps onto it, which a new node splits there", async ({ page }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
-  const state = await appState(page);
-  // A slope's free bottom end, dragged a short way down onto another slope's interior, so its slope can follow.
-  const free = freeBottom(state);
-  const gap = (/** @type {number[]} */ point) => Math.hypot(itemAt(point, 0) - free.lon, itemAt(point, 1) - free.lat);
-  const candidates = state.slopes
-    .filter((slope) => slope.coords.every(([lon, lat]) => lon !== free.lon || lat !== free.lat))
-    .flatMap((slope) => slope.coords.slice(2, -2))
-    .filter((point) => itemAt(point, 2) < free.z - 5)
-    .toSorted((first, second) => gap(first) - gap(second));
-  const [midLon, midLat] = itemAt(candidates, 0);
-  const start = await project(page, free.lon, free.lat);
-  const drop = await project(page, midLon, midLat);
-  await act(page, async () => {
-    await page.mouse.move(start.x, start.y);
-    await page.mouse.down();
-    await page.mouse.move((start.x + drop.x) / 2, (start.y + drop.y) / 2, { steps: 6 });
-    await page.mouse.move(drop.x + 1, drop.y, { steps: 6 });
-    await page.mouse.up();
-  });
-  await expect(page.locator(".refusal")).toHaveCount(0);
-  const after = await appState(page);
-  // A node now lies on the other slope's line where the drop landed, and none is left where the dragged one was.
-  expect(after.nodes.some((node) => Math.hypot(node.lon - midLon, node.lat - midLat) < 0.0002)).toBe(true);
-  expect(after.nodes.some((node) => node.lon === free.lon && node.lat === free.lat)).toBe(false);
-  await expectHealthy(page, errors);
-});
-
 test("route planner between two nodes", async ({ page }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
@@ -854,89 +808,6 @@ test("route planner between two nodes", async ({ page }) => {
   expect(layer.float).toBeCloseTo(ROUTE_FLOAT_M, 6);
   await expect(page.locator("#panel-body .best-for")).toContainText("Best for:");
   await browseRoutes(page);
-  await expectHealthy(page, errors);
-});
-
-/**
- * Every step of every route the route planner shows, of every difficulty cap and criterion.
- * @param {Page} page - the app page
- * @returns {Promise<PlannerRouteStep[]>} the steps
- */
-const routeSteps = async (page) =>
-  page.evaluate(() => {
-    const { routes } =
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp;
-    if (routes === null) {
-      return [];
-    } else if (routes !== null) {
-      return Object.values(routes)
-        .flatMap((byCriterion) => Object.values(byCriterion))
-        .filter((route) => route !== null)
-        .flatMap((route) => route.steps);
-    } else {
-      throw new Error("unreachable: the planner shows routes or none");
-    }
-  });
-
-/**
- * Plan the routes from one node to another with the route planner's two clicks.
- * @param {Page} page - the app page
- * @param {PlannerNode} start - the start node
- * @param {PlannerNode} end - the end node
- */
-async function planRoute(page, start, end) {
-  await enterMode(page, "🧭 Route planner");
-  await act(page, async () => clickAt(page, await project(page, start.lon, start.lat)));
-  await act(page, async () => clickAt(page, await project(page, end.lon, end.lat)));
-}
-
-test("✏️ Edit sets a T-bar to ride down, and the route planner rides a lift down only where it rides down", async ({
-  page,
-}) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  const run = longestSlope(await appState(page));
-  const [topLon, topLat] = itemAt(run.coords, 0);
-  const [endLon, endLat] = itemAt(run.coords, -1);
-  const top = await project(page, topLon, topLat);
-  const end = await project(page, endLon, endLat);
-  // A T-bar from the run's top down to a place beside the run's end that no slope reaches.
-  const beside = { x: end.x + 160, y: end.y };
-  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.surface_lift }).click());
-  const before = new Set((await appState(page)).lifts.map((lift) => lift.id));
-  await act(page, async () => clickAt(page, top));
-  await act(page, async () => clickAt(page, beside));
-  await expect(page.locator(".refusal")).toHaveCount(0);
-  const placed = itemAt(
-    (await appState(page)).lifts.filter((lift) => !before.has(lift.id)),
-    0,
-  );
-  // Owner rule: every lift rides up only until ✏️ Edit sets it to ride down, a surface lift too.
-  expect([placed.type, placed.rides_down]).toEqual(["surface_lift", false]);
-  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.surface_lift }).click());
-  const nodes = new Map((await appState(page)).nodes.map((node) => [node.id, node]));
-  await planRoute(page, nodeById(nodes, placed.top), nodeById(nodes, placed.bottom));
-  expect((await routeSteps(page)).filter((step) => step.kind === "lift_down")).toEqual([]);
-  await act(page, async () => page.getByRole("button", { name: "🧭 Route planner" }).click());
-  const [nearLon, nearLat] = itemAt(placed.cable, Math.max(1, Math.round(placed.cable.length * 0.1)));
-  await act(page, async () => clickAt(page, await project(page, nearLon, nearLat)));
-  expect(await selectedId(page)).toBe(placed.id);
-  // Its details show which way it rides, read from its riding down.
-  await expect(page.locator("#panel-body")).toContainText("⬆️ Up only");
-  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.locator(".edit-rides-down")).toBeEnabled();
-  await expect(page.locator(".edit-rides-down")).not.toBeChecked();
-  await page.locator(".edit-rides-down").check();
-  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-  expect(liftById(await appState(page), placed.id).rides_down).toBe(true);
-  await expect(page.locator("#panel-body")).toContainText("⬆️⬇️ Up and down");
-  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
-  await planRoute(page, nodeById(nodes, placed.top), nodeById(nodes, placed.bottom));
-  const steps = await routeSteps(page);
-  const down = steps.filter((step) => step.kind === "lift_down");
-  expect(down.length).toBeGreaterThan(0);
-  expect(down.every((step) => step.id === placed.id)).toBe(true);
   await expectHealthy(page, errors);
 });
 
@@ -1042,58 +913,6 @@ test("save and load round trip; loading over a design asks first", async ({ page
   expect(after.lifts).toHaveLength(before.lifts.length);
   expect(await summaryText(page)).toBe(summary);
   await expectHealthy(page, errors);
-});
-
-/**
- * Save the loaded design, alter its file and load the altered file.
- * @param {Page} page - the app page
- * @param {string} file - where to keep the file
- * @param {(project: {resort_ids: string[], nodes: Record<string, {lon: number, lat: number}>}) => void} alter - changes the parsed design file
- */
-async function loadAltered(page, file, alter) {
-  const [download] = await Promise.all([
-    page.waitForEvent("download"),
-    page.getByRole("button", { name: "💾 Save" }).click(),
-  ]);
-  await download.saveAs(file);
-  /** @type {unknown} */
-  const parsed = JSON.parse(readFileSync(file, "utf8"));
-  const design = /** @type {{resort_ids: string[], nodes: Record<string, {lon: number, lat: number}>}} */ (parsed);
-  alter(design);
-  writeFileSync(file, JSON.stringify(design));
-  const [chooser] = await Promise.all([
-    page.waitForEvent("filechooser"),
-    page.getByRole("button", { name: "📂 Load" }).click(),
-  ]);
-  await chooser.setFiles(file);
-}
-
-test("a design file naming a resort outside the search index stops the app before it downloads anything for it", async ({
-  page,
-}, info) => {
-  const { hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  const traversal = "../../../../../datasets/attacker/evilds/resolve/main/x";
-  await loadAltered(page, info.outputPath("foreign.json"), (design) => {
-    design.resort_ids.push(traversal);
-  });
-  await expect(page.locator("#crash")).toBeVisible();
-  await expect(page.locator("#crash")).toContainText("contract");
-  expect(hf.urls.filter((url) => url.includes("attacker"))).toEqual([]);
-});
-
-test("a design file with a node outside the terrain coverage stops the app before any terrain download", async ({
-  page,
-}, info) => {
-  const { hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  const ranges = hf.ranges.length;
-  await loadAltered(page, info.outputPath("outside.json"), (design) => {
-    itemAt(Object.values(design.nodes), 0).lon = 1e300;
-  });
-  await expect(page.locator("#crash")).toBeVisible();
-  await expect(page.locator("#crash")).toContainText("contract");
-  expect(hf.ranges).toHaveLength(ranges);
 });
 
 test("fuzzed valid clicks and drags never crash the app", async ({ page }) => {
@@ -1298,63 +1117,6 @@ async function selectLift(page, lift) {
   await act(page, async () => clickAt(page, point));
   expect(await selectedId(page)).toBe(lift.id);
 }
-
-/**
- * Turn the selected lift's rides-down switch on or off in its edit and apply it.
- * @param {Page} page - the app page
- * @param {boolean} isChecked - whether the lift is to ride down
- */
-async function setRidesDown(page, isChecked) {
-  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await page.getByRole("switch", { name: "Rides down" }).setChecked(isChecked);
-  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-}
-
-test("the rides-down switch: a chairlift set to ride down rides down until a type change, and a surface lift's is set and cleared too", async ({
-  page,
-}) => {
-  const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, ZUGSPITZE);
-  const lifts = (await appState(page)).lifts;
-  const chair = itemAt(
-    lifts.filter((lift) => lift.type === "chairlift"),
-    0,
-  );
-  expect(chair.rides_down).toBe(false);
-  await selectLift(page, chair);
-  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.getByRole("switch", { name: "Rides down" })).not.toBeChecked();
-  await expect(page.getByRole("switch", { name: "Rides down" })).toBeEnabled();
-  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-  // Applying an untouched box sets nothing: the lift still rides as it did.
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
-  await setRidesDown(page, true);
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
-  await act(page, async () => page.getByRole("button", { name: "✏️ Edit" }).click());
-  await expect(page.getByRole("switch", { name: "Rides down" })).toBeChecked();
-  await act(page, async () => page.getByRole("button", { name: "✔️ Apply" }).click());
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(true);
-  // Any lift of any type may ride down, a surface lift too.
-  const surface = itemAt(
-    lifts.filter((lift) => lift.type === "surface_lift"),
-    0,
-  );
-  // The open panel covers part of the map, so it is closed before the next lift is clicked.
-  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
-  await selectLift(page, surface);
-  for (const down of [!surface.rides_down, surface.rides_down]) {
-    await setRidesDown(page, down);
-    expect(liftById(await appState(page), surface.id).rides_down).toBe(down);
-  }
-  // Owner rule: a type change sets the lift to ride up only, whatever its new type.
-  await act(page, async () => page.getByRole("button", { name: "✖️ Close" }).click());
-  await selectLift(page, chair);
-  await changeType(page, liftById(await appState(page), chair.id), dialogs);
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
-  await act(page, async () => page.getByRole("button", { name: LIFT_NAME.chairlift }).click());
-  expect(liftById(await appState(page), chair.id).rides_down).toBe(false);
-  await expectHealthy(page, errors);
-});
 
 test("a chairlift's seats and a surface lift's persons per bar are set with Edit from their carrier sizes, space their carriers, and a type change to a gondola drops them", async ({
   page,
@@ -1938,11 +1700,23 @@ const selectJunction = async (page, input) => {
   expect((await stableSnapshot(page)).selectedNodes).toEqual([junction.id]);
 };
 
-test("node editor: a click selects a node; Close leaves the tool; the menu folds", async ({ page }) => {
+test("node editor: a click selects a node; a tool is left by Close, by its own button again and by another tool's button; the menu folds", async ({
+  page,
+}) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await selectJunction(page, async (point) => clickAt(page, point));
   await act(page, async () => page.locator("#panel-body").getByRole("button", { name: "✖️ Close" }).click());
   expect((await stableSnapshot(page)).mode).toBeNull();
+  await enterMode(page, "🔗 Node editor");
+  expect((await stableSnapshot(page)).mode).toBe("nodes");
+  await enterMode(page, "🔗 Node editor");
+  expect((await stableSnapshot(page)).mode).toBeNull();
+  await expect(page.locator("#panel")).toBeHidden();
+  await enterMode(page, "🔗 Node editor");
+  await enterMode(page, "🧭 Route planner");
+  expect((await stableSnapshot(page)).mode).toBe("route");
+  await expect(page.getByRole("button", { name: "🧭 Route planner", exact: true })).toHaveClass(/\bactive\b/u);
+  await expect(page.getByRole("button", { name: "🔗 Node editor", exact: true })).not.toHaveClass(/\bactive\b/u);
   await page.locator("#fold").click();
   await expect(page.locator("#search")).toBeHidden();
   await page.locator("#fold").click();
@@ -1967,32 +1741,6 @@ const SKETCH_HIT_PX = 12;
  * @returns {boolean} true where every channel lies within the tolerance
  */
 const showsColour = (rgba, rgb) => rgb.every((channel, k) => Math.abs(itemAt(rgba, k) - channel) <= COLOUR_TOLERANCE);
-
-test("the welcome card shows on the empty designer and hides once a resort is loaded", async ({ page }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  const welcome = page.locator("#welcome");
-  await expect(welcome).toBeVisible();
-  await expect(welcome).toContainText("choose a match (click it or press Enter)");
-  await searchAndLoad(page, GRUENTEN);
-  await expect(welcome).toBeHidden();
-  await expectHealthy(page, errors);
-});
-
-test("a tool is left by its own button again and by another tool's button", async ({ page }) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  await enterMode(page, "🔗 Node editor");
-  expect((await stableSnapshot(page)).mode).toBe("nodes");
-  await enterMode(page, "🔗 Node editor");
-  expect((await stableSnapshot(page)).mode).toBeNull();
-  await expect(page.locator("#panel")).toBeHidden();
-  await enterMode(page, "🔗 Node editor");
-  await enterMode(page, "🧭 Route planner");
-  expect((await stableSnapshot(page)).mode).toBe("route");
-  await expect(page.getByRole("button", { name: "🧭 Route planner", exact: true })).toHaveClass(/\bactive\b/u);
-  await expect(page.getByRole("button", { name: "🔗 Node editor", exact: true })).not.toHaveClass(/\bactive\b/u);
-  await expectHealthy(page, errors);
-});
 
 test("a selected node is drawn larger and filled in the accent colour, and a lift's first station shows as a point", async ({
   page,

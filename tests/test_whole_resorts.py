@@ -17,6 +17,7 @@ from skicore.areas import base_id
 from skicore.geo import F64, frame_for, pair_distance
 from skicore.graph import scc_labels
 from skicore.kinds import Reach
+from skicore.lifts import long_enough
 from skicore.loading import lift_stations
 from skicore.passes import needed_by_lifts, pass_nodes
 
@@ -208,18 +209,17 @@ def test_a_lift_is_split_only_at_a_valley_station_a_run_ends_at(
 
     Owner rule (data contracts): only a chairlift or gondola gets a mid station, where a real run of its resort ends or
     starts and both sections hold their shares (Lago Ciarcerio, Stiergarten); a line that only dips stays one lift, and
-    so does every tram and funicular (each of Les Deux Alpes' two Dôme Express features). Each mapped feature of the
-    name is judged on its own, by its source.
+    so does every tram and funicular (Les Deux Alpes' Dôme Express). Each mapped feature of the name is judged on its
+    own, by its source, and one shorter than its type's minimum is never imported (the Dôme Express' short piece).
     """
     area_id = _area_named(name=name)
     s = _loaded(rules_text=rules_text, area_id=area_id)
-    features = [x.source_id for x in full_area(area_id=area_id).lifts if x.name == lift_name]
-    assert features
-    for feature in features:
-        assert (
-            len([x for x in s.model.lifts.values() if [base_id(source_id=y.id) for y in x.sources] == [feature]])
-            == parts
-        )
+    mapped = [x for x in full_area(area_id=area_id).lifts if x.name == lift_name]
+    real = [x for x in mapped if long_enough(lift_type=x.lift_type, stations=lift_stations(lift=x))]
+    assert real
+    for x in mapped:
+        n = len([y for y in s.model.lifts.values() if [base_id(source_id=z.id) for z in y.sources] == [x.source_id]])
+        assert n == parts * int(x in real), (x.source_id, n)
 
 
 def test_every_lift_on_the_klein_matterhorn_top_reaches_its_slope_starts_both_ways(rules_text: str) -> None:

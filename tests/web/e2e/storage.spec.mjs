@@ -94,13 +94,69 @@ async function expectEmpty(page) {
   await expect(page.locator("#welcome")).toBeVisible();
 }
 
-test("a reload restores the kept design exactly, downloading only its own resort and terrain once each", async ({
+/**
+ * Load a second resort, then load a design file over the design: declining keeps the design and its copy, accepting loads the file.
+ * @param {Page} page - the app page
+ * @param {{dialogs: {declineNext: boolean}, file: string, both: string}} load - the dialogs, the file to load and where to save the design of both resorts
+ */
+async function loadFileOver(page, { dialogs, file, both }) {
+  // Loading a design file over the kept design asks first: declining keeps the current design and its copy.
+  await searchAndLoad(page, KRANZEGG);
+  const kept = await savedText(page, both);
+  expect(await keptDesign(page)).toBe(kept);
+  dialogs.declineNext = true;
+  const [declined] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "📂 Load" }).click(),
+  ]);
+  await declined.setFiles(file);
+  await expect.poll(() => dialogs.declineNext).toBe(false);
+  expect(await keptDesign(page)).toBe(kept);
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "📂 Load" }).click(),
+  ]);
+  await act(page, async () => chooser.setFiles(file));
+}
+
+/**
+ * Keep a design whose resort the search index no longer lists: every start stops with the crash screen, Reload too, until 🗑️ Start empty clears it.
+ * @param {Page} page - the app page
+ * @param {{hf: {urls: string[]}, saved: string}} kept - the routed downloads and a design file that loads
+ */
+async function expectStoppedUntilStartEmpty(page, { hf, saved }) {
+  // A design kept while its resort was in the search index, which a later data release no longer lists, stops every start.
+  /** @type {unknown} */
+  const parsed = JSON.parse(saved);
+  const design = /** @type {{resort_ids: string[]}} */ (parsed);
+  design.resort_ids.push("0".repeat(GRUENTEN_ID.length));
+  await page.evaluate(
+    ([key, text]) => {
+      localStorage.setItem(key, text);
+    },
+    /** @type {[string, string]} */ ([DESIGN_KEY, JSON.stringify(design)]),
+  );
+  const stopped = hf.urls.length;
+  await startedAnew(page, async () => page.reload());
+  await expect(page.locator("#crash")).toBeVisible();
+  await expect(page.locator("#crash")).toContainText("contract");
+  // Reload starts with the kept design again, so it stops again, until 🗑️ Start empty clears it.
+  await startedAnew(page, async () => page.getByRole("button", { name: "Reload" }).click());
+  await expect(page.locator("#crash")).toBeVisible();
+  await startedAnew(page, async () => page.getByRole("button", { name: "🗑️ Start empty" }).click());
+  await expectEmpty(page);
+  // Each stopped start checked the design before it downloaded anything for it.
+  expect(hf.urls.slice(stopped).filter((url) => AREA_FILE_URL.test(url) || url.endsWith(DEM_FILE))).toEqual([]);
+}
+
+test("the kept design: a reload restores it exactly, loading a file over it asks first, 🗑️ Clear asks first and empties the app for good, and one that cannot load stops every start until 🗑️ Start empty clears it", async ({
   page,
 }, info) => {
-  const { errors, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  const { errors, dialogs, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
   await searchAndLoad(page, GRUENTEN);
   await renameLongestSlope(page, "Kept Run");
-  const saved = await savedText(page, info.outputPath("before.json"));
+  const file = info.outputPath("before.json");
+  const saved = await savedText(page, file);
   // The browser keeps exactly the Save file, written behind every change.
   expect(await keptDesign(page)).toBe(saved);
   const urls = hf.urls.length;
@@ -119,83 +175,26 @@ test("a reload restores the kept design exactly, downloading only its own resort
   const terrain = hf.ranges.slice(ranges);
   expect(terrain.length).toBeGreaterThan(0);
   expect(new Set(terrain).size).toBe(terrain.length);
-  await expectHealthy(page, errors);
-});
 
-test("🗑️ Clear asks first, then empties the app to its start, and a reload stays empty", async ({ page }, info) => {
-  const { errors, dialogs, hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  const saved = await savedText(page, info.outputPath("design.json"));
+  await loadFileOver(page, { dialogs, file, both: info.outputPath("both.json") });
+  expect(await savedText(page, info.outputPath("loaded.json"))).toBe(saved);
+  expect(await keptDesign(page)).toBe(saved);
+
+  // 🗑️ Clear asks first: declining keeps the design and its copy, accepting empties the app, and a reload stays empty.
   const before = await appState(page);
-  // Declining keeps the design and the browser's copy of it.
   dialogs.declineNext = true;
   await page.getByRole("button", { name: "🗑️ Clear" }).click();
   await expect.poll(() => dialogs.declineNext).toBe(false);
   expect(await appState(page)).toEqual(before);
   expect(await keptDesign(page)).toBe(saved);
-  const urls = hf.urls.length;
+  const cleared = hf.urls.length;
   await startedAnew(page, async () => page.getByRole("button", { name: "🗑️ Clear" }).click());
   await expectEmpty(page);
   await startedAnew(page, async () => page.reload());
   await expectEmpty(page);
   // An empty start downloads no resort and no terrain.
-  expect(hf.urls.slice(urls).filter((url) => AREA_FILE_URL.test(url) || url.endsWith(DEM_FILE))).toEqual([]);
+  expect(hf.urls.slice(cleared).filter((url) => AREA_FILE_URL.test(url) || url.endsWith(DEM_FILE))).toEqual([]);
   await expectHealthy(page, errors);
-});
 
-test("a kept design that cannot load stops every start until 🗑️ Start empty clears it", async ({ page }, info) => {
-  const { hf } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  // A design kept while its resort was in the search index, which a later data release no longer lists.
-  /** @type {unknown} */
-  const parsed = JSON.parse(await savedText(page, info.outputPath("design.json")));
-  const design = /** @type {{resort_ids: string[]}} */ (parsed);
-  design.resort_ids.push("0".repeat(GRUENTEN_ID.length));
-  await page.evaluate(
-    ([key, text]) => {
-      localStorage.setItem(key, text);
-    },
-    /** @type {[string, string]} */ ([DESIGN_KEY, JSON.stringify(design)]),
-  );
-  const urls = hf.urls.length;
-  await startedAnew(page, async () => page.reload());
-  await expect(page.locator("#crash")).toBeVisible();
-  await expect(page.locator("#crash")).toContainText("contract");
-  // Reload starts with the kept design again, so it stops again.
-  await startedAnew(page, async () => page.getByRole("button", { name: "Reload" }).click());
-  await expect(page.locator("#crash")).toBeVisible();
-  await expect(page.getByRole("button", { name: "🗑️ Start empty" })).toBeVisible();
-  await startedAnew(page, async () => page.getByRole("button", { name: "🗑️ Start empty" }).click());
-  await expectEmpty(page);
-  // Each stopped start checked the design before it downloaded anything for it.
-  expect(hf.urls.slice(urls).filter((url) => AREA_FILE_URL.test(url) || url.endsWith(DEM_FILE))).toEqual([]);
-});
-
-test("loading a design file over the kept design asks first, and the browser then keeps the loaded design", async ({
-  page,
-}, info) => {
-  const { errors, dialogs } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  const file = info.outputPath("gruenten.json");
-  const gruenten = await savedText(page, file);
-  await searchAndLoad(page, KRANZEGG);
-  const both = await savedText(page, info.outputPath("both.json"));
-  expect(await keptDesign(page)).toBe(both);
-  // Declining keeps the current design and the browser's copy of it.
-  dialogs.declineNext = true;
-  const [declined] = await Promise.all([
-    page.waitForEvent("filechooser"),
-    page.getByRole("button", { name: "📂 Load" }).click(),
-  ]);
-  await declined.setFiles(file);
-  await expect.poll(() => dialogs.declineNext).toBe(false);
-  expect(await keptDesign(page)).toBe(both);
-  const [chooser] = await Promise.all([
-    page.waitForEvent("filechooser"),
-    page.getByRole("button", { name: "📂 Load" }).click(),
-  ]);
-  await act(page, async () => chooser.setFiles(file));
-  expect(await savedText(page, info.outputPath("loaded.json"))).toBe(gruenten);
-  expect(await keptDesign(page)).toBe(gruenten);
-  await expectHealthy(page, errors);
+  await expectStoppedUntilStartEmpty(page, { hf, saved });
 });

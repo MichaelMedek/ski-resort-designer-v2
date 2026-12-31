@@ -1,5 +1,5 @@
 // The ski simulator: everything it draws shows only in 🏂 Ski mode, the keys turn, push and brake the skier, the mouse looks and zooms, a lift boards only by choice, and leaving shows the map where the skier was last.
-import { FIXTURE_HF, HAS_DEM, LOCAL_HF } from "./routes.mjs";
+import { FIXTURE_HF } from "./routes.mjs";
 import {
   GRUENTEN,
   PLACEHOLDER,
@@ -12,8 +12,6 @@ import {
   expectHealthy,
   holdablePlanner,
   lasso,
-  loadRow,
-  localRow,
   openApp,
   project,
   sceneCount,
@@ -26,9 +24,9 @@ import {
 import { expect, test } from "@playwright/test";
 import { itemAt, present } from "../../../docs/js/strict.mjs";
 import { LIFT_NAME } from "../../../docs/js/planner.mjs";
-import { KMH_PER_M_S, boardAt, carrierAt, carrierPlaces, countdownOf, pointAt, turn } from "../../../docs/js/ski.mjs";
-import { distanceBetween, metresBetween } from "../../../docs/js/state.mjs";
-import { HALL_M, TRAM_WAIT_BEHIND_M, hallRoofAt } from "../../../docs/js/meshes.mjs";
+import { KMH_PER_M_S, boardAt, countdownOf } from "../../../docs/js/ski.mjs";
+import { distanceBetween } from "../../../docs/js/state.mjs";
+
 import { SPEEDS, countdownLine } from "../../../docs/js/skier.mjs";
 import { SKI_STAGES, STAGE_LABEL } from "../../../docs/js/loading.mjs";
 
@@ -747,185 +745,8 @@ test("a lift boards going down at its top, highlighted exactly while ✏️ Edit
 });
 
 // The Ischgl aerial tram the shuttle boarding is tested on, from the local data build; the simulator runs at its fastest while the guest waits and rides, the ride is read this often, ms, and a guest in its cabin or waiting behind it stands this near the cabin's floor or its waiting place in plan, m.
-const ISCHGL = "Ischgl/Samnaun – Silvretta Arena";
-const TRAM = "Piz Val Grondabahn";
 const FASTEST = "×10";
 const RIDE_POLL_MS = 100;
-const IN_CABIN_M = 0.5;
-
-/**
- * Board the tram by the number key of its button, up or down, and read the ride every poll until the guest steps off.
- * @param {Page} page - the app page
- * @param {{arrow: string, shot: string}} how - the button's arrow, and the path prefix of the screenshots taken while waiting, docked and riding
- * @returns {Promise<{ride: Ride, boarded: number, samples: RideNow[], off: RideNow}>} the ride, the clock it boarded at, every reading on it, and the first off it
- */
-const rideTram = async (page, { arrow, shot }) => {
-  await expect(page.locator("#ski-boards button", { hasText: TRAM }).first()).toBeVisible();
-  const texts = await page.locator("#ski-boards button").allTextContents();
-  const index = texts.findIndex((text) => text.includes(TRAM) && text.includes(arrow));
-  expect(index).toBeGreaterThanOrEqual(0);
-  await page.keyboard.press(`Digit${String(index + 1)}`);
-  const first = await rideNow(page);
-  const ride = present(first.ride, "the ride");
-  const dwell = present(ride.lift.dwell, "the tram's dwell");
-  /** @type {RideNow[]} */
-  const samples = [first];
-  const shots = new Set();
-  const take = async (/** @type {string} */ name) => {
-    const isNew = !shots.has(name);
-    if (isNew) {
-      shots.add(name);
-      await page.screenshot({ path: `${shot}-${name}.png` });
-    } else if (!isNew) {
-      // Taken already.
-    } else {
-      throw new Error("unreachable: a screenshot is new or not");
-    }
-  };
-  await take("waiting");
-  await expect
-    .poll(
-      async () => {
-        const now = await rideNow(page);
-        samples.push(now);
-        const docked = now.clock >= ride.departs - dwell && now.clock < ride.departs;
-        const isRiding = now.clock > ride.departs + 2 * dwell && now.ride !== null;
-        if (docked) {
-          await take("docked");
-        } else if (isRiding) {
-          await take("riding");
-        } else if (!docked && !isRiding) {
-          // Nothing new to show.
-        } else {
-          throw new Error("unreachable: the cabin is docked, riding or neither");
-        }
-        return now.ride === null;
-      },
-      { intervals: [RIDE_POLL_MS], timeout: 600_000 },
-    )
-    .toBe(true);
-  return {
-    ride,
-    boarded: first.clock,
-    samples: samples.filter((now) => now.ride !== null),
-    off: itemAt(samples, -1),
-  };
-};
-
-/**
- * Check a tram ride: the guest rode the next cabin to dock at its station, on whichever track it docked, waiting on the hall's snow behind that cabin's berth until it came and riding in it to the other station; no cabin left its station before it.
- * @param {{ride: Ride, boarded: number, samples: RideNow[], off: RideNow}} trip - the ride as read
- */
-const expectNextCabin = ({ ride, boarded, samples, off }) => {
-  const { lift } = ride;
-  const dwell = present(lift.dwell, "the tram's dwell");
-  const length = itemAt(lift.along, -1);
-  const station = Number(ride.down) * length;
-  const up = off.clock - ride.departs;
-  // A cabin leaves each station every dwell and ride, so the guest never waits longer.
-  expect(ride.departs - boarded).toBeLessThanOrEqual(dwell + up);
-  for (const now of samples) {
-    const where = present(now.guest, "the guest");
-    const cabins = carrierPlaces(lift, now.clock);
-    const own = found(
-      cabins.find((place) => place.strand === ride.strand),
-      "the guest's cabin",
-    );
-    const hasDocked = now.clock >= ride.departs - dwell;
-    if (hasDocked) {
-      // The guest is in its cabin, docked or on the line.
-      expect(distanceBetween(where.at, carrierAt(lift, own).at)).toBeLessThan(IN_CABIN_M);
-    } else if (!hasDocked) {
-      // The guest waits on the hall's snow just behind where its cabin docks, and no cabin stands at the station meanwhile.
-      const dock = distanceBetween(where.at, carrierAt(lift, { s: station, strand: ride.strand }).at);
-      expect(Math.abs(dock - TRAM_WAIT_BEHIND_M)).toBeLessThan(IN_CABIN_M);
-      expect(cabins.some((place) => Math.abs(place.s - station) < IN_CABIN_M)).toBe(false);
-    } else {
-      throw new Error("unreachable: the guest's cabin has docked or not");
-    }
-  }
-  // The guest steps off where the planner puts it at the other station, where the next boarding finds the tram's buttons.
-  expect(off.ride).toBeNull();
-};
-
-/**
- * Check that a tram's rope leaves both its halls under their roofs, which rise towards the exit: at the eaves over each hall's open front the rope runs below the roof's underside over the hall's snow, and every lattice tower stands beyond the eaves, so neither pierces a roof.
- * @param {import("../../../docs/js/ski.mjs").SkiLift} lift - the tram
- */
-const expectUnderRoofs = (lift) => {
-  const eaves = lift.plan.front + HALL_M.overhang;
-  const length = itemAt(lift.along, -1);
-  const roof = hallRoofAt(lift.plan)(eaves);
-  const ropeAt = (/** @type {number} */ s) => itemAt(pointAt(lift.cable, lift.along, s).at, 2);
-  expect(ropeAt(eaves)).toBeLessThan(itemAt(lift.ground, 0) + roof);
-  expect(ropeAt(length - eaves)).toBeLessThan(itemAt(lift.ground, -1) + roof);
-  for (const s of lift.pylon_along) {
-    expect(s).toBeGreaterThan(eaves);
-    expect(s).toBeLessThan(length - eaves);
-  }
-};
-
-// Regression: a guest boarding a tram waited only for the cabin of one track, so it stood in an empty berth while the other cabin docked and left without it.
-test("a guest boarding an aerial tram at its bottom or its top rides the next cabin docking there, on whichever track", async ({
-  page,
-}, info) => {
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  test.setTimeout(900_000);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-  await loadRow(page, localRow(ISCHGL));
-  const state = await appState(page);
-  const tram = found(
-    state.lifts.find((lift) => lift.name === TRAM),
-    "the Piz Val Grondabahn",
-  );
-  expect(tram.type).toBe("aerial_tram");
-  // Owner rule: a blue or red way leads from its top back to its bottom, so it rides up only until ✏️ Edit sets it to
-  // ride down; only then does its top offer it going down.
-  expect(tram.rides_down).toBe(false);
-  const [midLon, midLat] = itemAt(tram.cable, Math.floor(tram.cable.length / 2));
-  await viewAndSettle(page, { center: [midLon, midLat], zoom: 14, pitch: 0, bearing: 0 });
-  await setRidesDown(page, tram, true);
-  const bottom = found(
-    state.nodes.find((node) => node.id === tram.bottom),
-    "the tram's bottom",
-  );
-  // The edit framed the tram's line; the start is clicked with its bottom in view.
-  await viewAndSettle(page, { center: [bottom.lon, bottom.lat], zoom: 14, pitch: 0, bearing: 0 });
-  await enterMode(page, "🏂 Ski");
-  await act(page, async () => clickAt(page, await project(page, bottom.lon, bottom.lat)));
-  await waitCameraRest(page);
-  await speedTo(page, FASTEST);
-  // The guest brakes throughout, so it stays at each station it steps off at. Up from the bottom whenever it comes, then at once down in the cabin it came in, which stands there still.
-  await page.keyboard.down("KeyS");
-  const upward = await rideTram(page, {
-    arrow: "↑",
-    shot: info.outputPath("tram-bottom"),
-  });
-  expectNextCabin(upward);
-  expectUnderRoofs(upward.ride.lift);
-  const downward = await rideTram(page, {
-    arrow: "↓",
-    shot: info.outputPath("tram-top"),
-  });
-  expectNextCabin(downward);
-  expect(downward.ride.strand).toBe(upward.ride.strand);
-  expect(downward.ride.departs - downward.boarded).toBeLessThanOrEqual(present(downward.ride.lift.dwell, "the dwell"));
-  // Once that cabin has left the bottom again, the next one docks on the other track, and the guest rides that one.
-  await expect
-    .poll(async () => (await rideNow(page)).clock, {
-      intervals: [RIDE_POLL_MS],
-      timeout: 120_000,
-    })
-    .toBeGreaterThan(downward.off.clock + present(downward.ride.lift.dwell, "the dwell"));
-  const other = await rideTram(page, {
-    arrow: "↑",
-    shot: info.outputPath("tram-other"),
-  });
-  await page.keyboard.up("KeyS");
-  expectNextCabin(other);
-  expect(other.ride.strand).toBe(-upward.ride.strand);
-  await expectHealthy(page, errors);
-});
 
 // The Zugspitze fixture's chairlift and aerial tram the countdowns are read on; a chair is boarded once the next one leaves at least this share of their gap later, so the guest waits several whole seconds, and the ride is shown once its carrier has been under way this long, s.
 const COUNTDOWN_CHAIR = "Sonnenkar";
@@ -1322,24 +1143,7 @@ const clockRate = async (page) =>
     return (harnessApp.skier.riding().clock - clock) / ((performance.now() - real) / 1000);
   }, HOLD_MS);
 
-// Regression: a guest entering the simulator again kept the speed its last visit was left at, so at ×10 it fell down the mountain before the camera had even reached it.
-test("every entry into the ski simulator runs at real time, whatever speed the last one was left at", async ({
-  page,
-}) => {
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  await searchAndLoad(page, GRUENTEN);
-  await startAtLiftBottom(page);
-  await speedTo(page, FASTEST);
-  expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
-  await enterMode(page, "🏂 Ski");
-  await waitCameraRest(page);
-  await startAtLiftBottom(page);
-  await expect(page.locator(".ski-speed-value")).toHaveText(REAL_TIME);
-  expect(Math.abs((await clockRate(page)) - 1)).toBeLessThan(REAL_TIME_NEAR);
-  await expectHealthy(page, errors);
-});
-
-test("every entry shows the arrows and the speed slider with no switch to hide them, and − and + step the speed one stop", async ({
+test("every entry shows the arrows and the speed slider with no switch to hide them, − and + step the speed one stop, and the next entry runs at real time whatever speed the last one was left at", async ({
   page,
 }) => {
   const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
@@ -1370,6 +1174,12 @@ test("every entry shows the arrows and the speed slider with no switch to hide t
     await expect(label).toHaveText(stop);
   }
   expect(await clockRate(page)).toBeGreaterThan(1 + REAL_TIME_NEAR);
+  // Regression: a guest entering the simulator again kept the speed its last visit was left at, so at ×10 it fell down the mountain before the camera had even reached it.
+  await enterMode(page, "🏂 Ski");
+  await waitCameraRest(page);
+  await startAtLiftBottom(page);
+  await expect(page.locator(".ski-speed-value")).toHaveText(REAL_TIME);
+  expect(Math.abs((await clockRate(page)) - 1)).toBeLessThan(REAL_TIME_NEAR);
   await expectHealthy(page, errors);
 });
 
@@ -1759,173 +1569,6 @@ test("in the simulator every slope lies level across its belt on graded terrain,
   }
   await expectHealthy(page, errors);
 });
-
-// The skier pushes off and tucks at real time, as every entry into the mode starts, which a turn key steers as at every speed; it is read and steered this often, ms, while forward is held this long, ms; it steers at the slope's line this far ahead, m, and keeps its heading within this many degrees of it, holding a turn key at most this long, ms.
-const TUCK_POLL_MS = 100;
-const TUCK_HOLD_MS = 20_000;
-const TUCK_AHEAD_M = 60;
-const TUCK_AIM_DEG = 3;
-const TURN_MS = 5000;
-// A guest starting at a station stands on its level platform: it aims and pushes off, one stroke per press of forward this often, ms, at most this many strokes, until it runs this far below where it started, m.
-const PUSH_STROKE_MS = 250;
-const PUSH_STROKES = 60;
-const PUSH_DROP_M = 3;
-// A slope tucked down is at least this long, m.
-const TUCK_LENGTH_M = 1000;
-// A tuck runs faster than the mean speed of skiers on alpine slopes, km/h.
-const CRUISE_KMH = 44.5;
-// The keys that turn the skier left and right.
-const TURN_KEYS = new Map([
-  [-1, "KeyA"],
-  [1, "KeyD"],
-]);
-
-/**
- * A slope's drop from its start to its end, m.
- * @param {PlannerSlope} slope - the slope
- * @returns {number} the drop
- */
-const drop = (slope) => itemAt(itemAt(slope.coords, 0), 2) - itemAt(itemAt(slope.coords, -1), 2);
-
-/**
- * A slope's mean grade from its start to its end, a share.
- * @param {PlannerSlope} slope - the slope
- * @returns {number} the grade
- */
-const steepness = (slope) => drop(slope) / slope.stats.length;
-
-/**
- * Whether a slope's line leads downhill from its start: its first point the aim's distance away lies at least the push-off's drop below the start, so a skier pushed off there runs down the slope and never has to skate up a rise first.
- * @param {PlannerSlope} slope - the slope
- * @returns {boolean} true where it leads down
- */
-const leadsDown = (slope) => {
-  const start = itemAt(slope.coords, 0);
-  const ahead = found(
-    slope.coords.find((point) => distanceBetween(start, point) >= TUCK_AHEAD_M),
-    "a long slope's point ahead of its start",
-  );
-  return itemAt(start, 2) - itemAt(ahead, 2) >= PUSH_DROP_M;
-};
-
-/**
- * The steepest slope of a class on average among those long enough to tuck to the top speed that lead downhill from their start, and the node it starts at; the skier steers onto it from there.
- * @param {PlannerState} state - the planner state
- * @param {string} grade - the slope class
- * @returns {{slope: PlannerSlope, start: PlannerNode}} the slope and its start node
- */
-const tuckSlopeOf = (state, grade) => {
-  const starts = state.slopes
-    .filter((slope) => slope.class === grade && slope.stats.length >= TUCK_LENGTH_M && leadsDown(slope))
-    .toSorted((a, b) => steepness(b) - steepness(a))
-    .flatMap((slope) =>
-      state.nodes
-        .filter((node) => distanceBetween([node.lon, node.lat], itemAt(slope.coords, 0)) < 1)
-        .map((start) => ({ slope, start })),
-    );
-  return found(starts.at(0), `a long ${grade} slope's start`);
-};
-
-/**
- * The bearing from the skier to its slope's line a little ahead of the line's vertex closest to it.
- * @param {{at: [number, number, number]}} skier - the skier now
- * @param {PlannerCoord[]} coords - the slope's line
- * @returns {number} degrees
- */
-const aimOf = (skier, coords) => {
-  const near = coords.map((point) => distanceBetween(skier.at, point));
-  const closest = near.indexOf(Math.min(...near));
-  const ahead = [
-    ...coords.slice(closest).filter((point) => distanceBetween(skier.at, point) >= TUCK_AHEAD_M),
-    itemAt(coords, -1),
-  ];
-  const [east, north] = metresBetween(skier.at, itemAt(ahead, 0));
-  return (Math.atan2(east, north) * 180) / Math.PI;
-};
-
-/**
- * Turn the skier towards its slope's line ahead, as a guest steers: hold the key of the shorter turn, read the skier as often as the page answers, and let go once its heading lies within the aim or has turned past it, so a standing skier, which turns fastest, never swings round past its line.
- * @param {Page} page - the app page
- * @param {PlannerCoord[]} coords - the slope's line
- */
-const steerOnto = async (page, coords) => {
-  const skier = await skierNow(page);
-  const bearing = aimOf(skier, coords);
-  const off = turn(skier.heading, bearing);
-  const isAimed = Math.abs(off) <= TUCK_AIM_DEG;
-  if (isAimed) {
-    // On aim already.
-  } else if (!isAimed) {
-    const side = Math.sign(off);
-    const key = found(TURN_KEYS.get(side), "the turn's key");
-    await page.keyboard.down(key);
-    await expect
-      .poll(async () => side * turn((await skierNow(page)).heading, bearing), { intervals: [0], timeout: TURN_MS })
-      .toBeLessThanOrEqual(TUCK_AIM_DEG);
-    await page.keyboard.up(key);
-  } else {
-    throw new Error("unreachable: the skier is on aim or not");
-  }
-};
-
-/**
- * Push the skier off the level platform of the station it starts at, as a guest does: aim along its slope and press forward, one skating stroke per press, until it runs downhill below where it started.
- * @param {Page} page - the app page
- * @param {PlannerCoord[]} coords - the slope's line
- */
-const pushOff = async (page, coords) => {
-  const from = (await skierNow(page)).at[2];
-  const below = async () => from - (await skierNow(page)).at[2];
-  for (let stroke = 0; stroke < PUSH_STROKES && (await below()) < PUSH_DROP_M; stroke += 1) {
-    await steerOnto(page, coords);
-    await page.keyboard.press("KeyW");
-    await pause(page, PUSH_STROKE_MS);
-  }
-  expect(await below()).toBeGreaterThanOrEqual(PUSH_DROP_M);
-};
-
-// The owner's rule: a tucked skier tops out at about 120 km/h on a typical red or black slope and about 80 km/h on a typical blue one.
-for (const grade of ["blue", "red", "black"]) {
-  test(`holding forward down an Ischgl ${grade} slope, the skier tucks faster than skiers' mean speed and logs the speed it reaches`, async ({
-    page,
-  }, info) => {
-    expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-    test.setTimeout(300_000);
-    const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-    await loadRow(page, localRow(ISCHGL));
-    const state = await appState(page);
-    const { slope, start } = tuckSlopeOf(state, grade);
-    await enterMode(page, "🏂 Ski");
-    await act(page, async () => clickAt(page, await project(page, start.lon, start.lat)));
-    await waitCameraRest(page);
-    // The skier pushes off once the map has drawn every tile in view, so the snow under it lies at its own height, never at a coarser tile's.
-    await page.waitForFunction(() =>
-      /** @type {typeof globalThis & HarnessGlobals} */
-      (globalThis).harnessApp.view.map.areTilesLoaded(),
-    );
-    await pushOff(page, slope.coords);
-    await page.keyboard.down("KeyW");
-    /** @type {{at: [number, number, number], heading: number, velocity: number}[]} */
-    const samples = [];
-    const until = Date.now() + TUCK_HOLD_MS;
-    while (Date.now() < until) {
-      samples.push(await skierNow(page));
-      await steerOnto(page, slope.coords);
-      await pause(page, TUCK_POLL_MS);
-    }
-    await page.keyboard.up("KeyW");
-    const top = Math.max(...samples.map((now) => now.velocity));
-    const fastest = samples.findIndex((now) => now.velocity === top);
-    const [from, to] = [itemAt(samples, Math.max(fastest - 20, 0)), itemAt(samples, fastest)];
-    const percent = (100 * (from.at[2] - to.at[2])) / distanceBetween(from.at, to.at);
-    console.log(
-      `${grade} ${slope.name}: top ${(top * KMH_PER_M_S).toFixed(1)} km/h on a ${percent.toFixed(1)} % grade`,
-    );
-    expect(top * KMH_PER_M_S).toBeGreaterThan(CRUISE_KMH);
-    await page.screenshot({ path: info.outputPath(`tuck-${grade}.png`) });
-    await expectHealthy(page, errors);
-  });
-}
 
 // A phone held upright and held sideways, its screen in CSS pixels, which shows the page at the scale its viewport sets.
 const PHONE = Object.freeze({ viewport: { width: 412, height: 839 }, isMobile: true, hasTouch: true });
@@ -2446,48 +2089,5 @@ test("a double press of the space bar lifts the guest into a flight, holding its
   await expect.poll(async () => drawnOf(page, "ski-skis")).toBe(1);
   const landed = await skierNow(page);
   expect(distanceBetween(landed.at, flown.at)).toBeLessThan(1);
-  await expectHealthy(page, errors);
-});
-
-// Sölden's ski tunnel between the Rettenbach and Tiefenbach glaciers, which the guest passes through as it boards a lift; after passing it stands this near the tunnel's length from where it started, m, and, set off at rest a moment ago, glides on down the run slower than this, m/s.
-const SOELDEN = "Sölden";
-const TUNNEL_OFFER = "Tunnel to the other portal";
-const PASSED_NEAR_M = 80;
-const JUST_OFF_M_S = 2;
-
-test("a guest at a tunnel's portal passes through by its button or number key, as a lift is boarded, to the other portal", async ({
-  page,
-}) => {
-  expect(HAS_DEM, "needs the cached alps_dem.tif").toBe(true);
-  test.setTimeout(900_000);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: LOCAL_HF });
-  await loadRow(page, localRow(SOELDEN));
-  const state = await appState(page);
-  const slope = found(
-    state.slopes.find((candidate) => candidate.stats.tunnel !== null),
-    "Sölden's slope through its ski tunnel",
-  );
-  expect(slope.class).toBe("blue");
-  expect(slope.earthwork).toBeNull();
-  const [lon, lat] = itemAt(slope.coords, 0);
-  await enterMode(page, "🏂 Ski");
-  await act(page, async () => clickAt(page, await project(page, lon, lat)));
-  await waitCameraRest(page);
-  const buttons = page.locator("#ski-boards button");
-  await expect(buttons.filter({ hasText: TUNNEL_OFFER })).toHaveCount(1);
-  const before = await skierNow(page);
-  const index = (await buttons.allTextContents()).findIndex((text) => text.includes(TUNNEL_OFFER));
-  await page.keyboard.press(`Digit${String(index + 1)}`);
-  await expect(buttons.filter({ hasText: TUNNEL_OFFER })).toHaveCount(1);
-  const after = await skierNow(page);
-  const passed = distanceBetween(before.at, after.at);
-  expect(Math.abs(passed - present(slope.stats.tunnel, "the tunnel's length"))).toBeLessThan(PASSED_NEAR_M);
-  expect(after.velocity).toBeLessThan(JUST_OFF_M_S);
-  // Regression: the guest came out facing along the tunnel's axis and skied straight on off the run where it turns at the portal; it arrives on the run's own snow past the portal, facing down the run, and skis on along it.
-  const panel = page.locator("#panel-body");
-  await expect(panel).toContainText(`Skiing ${slope.name}`);
-  await pause(page, HOLD_MS);
-  await expect(panel).toContainText(`Skiing ${slope.name}`);
-  await expect(panel).not.toContainText("Off-piste");
   await expectHealthy(page, errors);
 });

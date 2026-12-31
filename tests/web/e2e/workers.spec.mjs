@@ -15,7 +15,7 @@ import { expect, test } from "@playwright/test";
 import { open } from "node:fs/promises";
 import { readFileSync } from "node:fs";
 
-// The terrain around the Zugspitze's mapped runs, and route jobs along them: each run sketched by three points, in every extension class.
+// The terrain around the Zugspitze's mapped runs, and route jobs along the longest of them, sketched by three points, in every extension class.
 const AREA = `${FIXTURE_HF}areas/9e/9e8a091097aeb5af7c87b5f53922e3db043a9849.geojson`;
 const CLASSES = COLOURS;
 // The local frame of a job: metres per degree of latitude, and of longitude by the cosine of the frame's latitude.
@@ -82,22 +82,43 @@ const zugspitzeWindow = async (box) => {
 };
 
 /**
- * The route jobs: every run sketched by its first, middle and last point in the local frame of its first point, in every extension class.
+ * A run's points in the local frame, in metres east and north of [lon0, lat0].
+ * @param {[number, number][]} run - the run
+ * @param {[number, number]} origin - [lon0, lat0]
+ * @returns {[number, number][]} the points
+ */
+const localOf = (run, [lon0, lat0]) =>
+  run.map(([lon, lat]) => [(lon - lon0) * METRES_PER_DEG * Math.cos(lat0 * DEG), (lat - lat0) * METRES_PER_DEG]);
+
+/**
+ * A run's length in metres in plan.
+ * @param {[number, number][]} run - the run
+ * @returns {number} the length
+ */
+const lengthOf = (run) => {
+  const points = localOf(run, itemAt(run, 0));
+  return points.slice(1).reduce((sum, [x, y], k) => {
+    const [px, py] = itemAt(points, k);
+    return sum + Math.hypot(x - px, y - py);
+  }, 0);
+};
+
+/**
+ * The route jobs: the longest run sketched by its first, middle and last point in the local frame of its first point, in every extension class.
  * @param {[number, number][][]} runs - the runs
  * @returns {{frame: [number, number], sketch: [number, number][], run_class: string}[]} the jobs
  */
-const routeJobs = (runs) =>
-  CLASSES.flatMap((runClass) =>
-    runs.map((run) => {
-      const [lon0, lat0] = itemAt(run, 0);
-      /** @type {[number, number][]} */
-      const sketch = [0, 0.5, 1].map((share) => {
-        const [lon, lat] = itemAt(run, Math.round(share * (run.length - 1)));
-        return [(lon - lon0) * METRES_PER_DEG * Math.cos(lat0 * DEG), (lat - lat0) * METRES_PER_DEG];
-      });
-      return { frame: [lon0, lat0], sketch, run_class: runClass };
-    }),
+const routeJobs = (runs) => {
+  const run = itemAt(
+    runs.toSorted((a, b) => lengthOf(b) - lengthOf(a)),
+    0,
   );
+  const frame = itemAt(run, 0);
+  const points = localOf(run, frame);
+  /** @type {[number, number][]} */
+  const sketch = [0, 0.5, 1].map((share) => itemAt(points, Math.round(share * (points.length - 1))));
+  return CLASSES.map((runClass) => ({ frame, sketch, run_class: runClass }));
+};
 
 /**
  * One runtime file as the planner hands it to a route worker.

@@ -488,7 +488,7 @@ def test_a_design_holding_a_lift_shorter_than_its_types_minimum_loads_without_it
             lift_type=x.lift_type,
             stations=np.vstack([fresh.model.nodes[x.bottom].lonlat, fresh.model.nodes[x.top].lonlat]),
         )
-        for x in hochzeiger.model.lifts.values()
+        for x in fresh.model.lifts.values()
     )
 
 

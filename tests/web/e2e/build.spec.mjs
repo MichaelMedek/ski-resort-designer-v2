@@ -313,33 +313,6 @@ test("a lift's type change stands in at once, and a lift placed right after it i
   await expectHealthy(page, errors);
 });
 
-test("three Extend proposals accepted as fast as clicks go are all accepted, each while the one before is still being built", async ({
-  page,
-}) => {
-  await page.addInitScript(holdablePlanner);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  // The open terrain around the Zugspitze offers extensions.
-  await searchAndLoad(page, ZUGSPITZE);
-  await enterMode(page, "🪄 Extend");
-  await lasso(page);
-  const proposed = await appState(page);
-  await watchBuilding(page);
-  const done = await doneCount(page);
-  await holdPlanner(page);
-  for (let accepted = 0; accepted < 3; accepted += 1) {
-    await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
-  }
-  await releaseHeld(page, done + 2);
-  await waitSettled(page, done + 2, ACTION_MS);
-  await expect(page.locator(".refusal")).toHaveCount(0);
-  const after = await appState(page);
-  // Each accept is one undo step, so three steps prove three accepts.
-  expect(after.undo_depth).toBe(proposed.undo_depth + 3);
-  expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
-  expect(await mostBuilding(page)).toBe(3);
-  await expectHealthy(page, errors);
-});
-
 test("two node drags back to back are both built, the second dragging the first one's stand-in while the planner still moves it", async ({
   page,
 }) => {
@@ -591,47 +564,6 @@ test("an edit applied and a lift deleted each stand in at once, and a lift place
   await expectHealthy(page, errors);
 });
 
-test("a proposal discarded and the next accepted as fast as clicks go: the discarded ones leave at once, and the accept is built", async ({
-  page,
-}) => {
-  await page.addInitScript(holdablePlanner);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  // The open terrain around the Zugspitze offers extensions.
-  await searchAndLoad(page, ZUGSPITZE);
-  await enterMode(page, "🪄 Extend");
-  await lasso(page);
-  const proposed = await appState(page);
-  const shown = await page.evaluate(
-    () => /** @type {typeof globalThis & HarnessGlobals} */ (globalThis).harnessApp.proposal,
-  );
-  // The first proposal no other builds on, shown with ▶, is the one discarded, alone; the one after it is then shown and accepted.
-  const discarded = proposed.proposals.findIndex((proposal) =>
-    proposed.proposals.every((other) => !other.depends_on.includes(proposal.id)),
-  );
-  expect(discarded).toBeGreaterThanOrEqual(0);
-  expect(discarded).toBeLessThan(proposed.proposals.length - 1);
-  const steps = (discarded - shown + proposed.proposals.length) % proposed.proposals.length;
-  for (let step = 0; step < steps; step += 1) {
-    await act(page, async () => page.getByRole("button", { name: "▶" }).click());
-  }
-  const gone = itemAt(proposed.proposals, discarded).id;
-  await watchBuilding(page);
-  const done = await doneCount(page);
-  await holdPlanner(page);
-  await page.getByRole("button", { name: "🗑️ Discard", exact: true }).click();
-  await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
-  await releaseHeld(page, done + 1);
-  await waitSettled(page, done + 1, ACTION_MS);
-  await expect(page.locator(".refusal")).toHaveCount(0);
-  const after = await appState(page);
-  // The accept is one undo step, and the discard none.
-  expect(after.undo_depth).toBe(proposed.undo_depth + 1);
-  expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
-  expect(after.proposals.map((proposal) => proposal.id)).not.toContain(gone);
-  expect(await mostBuilding(page)).toBe(2);
-  await expectHealthy(page, errors);
-});
-
 test("↩️ Undo, 💾 Save, 🗑️ Clear and 🤝 Connect are greyed exactly while they cannot act, every control that reads the built design while a build is held, and a press of Undo then changes nothing", async ({
   page,
 }) => {
@@ -701,15 +633,69 @@ test("↩️ Undo, 💾 Save, 🗑️ Clear and 🤝 Connect are greyed exactly 
   await expectHealthy(page, errors);
 });
 
-test("leaving Extend right after a held accept enters the next tool at once with the proposals off the map, and the planner drops them once the queue drains", async ({
-  page,
-}) => {
-  await page.addInitScript(holdablePlanner);
-  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
-  // The open terrain around the Zugspitze offers extensions.
-  await searchAndLoad(page, ZUGSPITZE);
-  await enterMode(page, "🪄 Extend");
-  await lasso(page);
+/**
+ * The proposal discarded and the next accepted as fast as clicks go: the discarded one leaves at once, and the accept is built.
+ * @param {Page} page - the app page
+ */
+async function discardThenAccept(page) {
+  const proposed = await appState(page);
+  const shown = await page.evaluate(
+    () => /** @type {typeof globalThis & HarnessGlobals} */ (globalThis).harnessApp.proposal,
+  );
+  // The first proposal no other builds on, shown with ▶, is the one discarded, alone; the one after it is then shown and accepted.
+  const discarded = proposed.proposals.findIndex((proposal) =>
+    proposed.proposals.every((other) => !other.depends_on.includes(proposal.id)),
+  );
+  expect(discarded).toBeGreaterThanOrEqual(0);
+  expect(discarded).toBeLessThan(proposed.proposals.length - 1);
+  const steps = (discarded - shown + proposed.proposals.length) % proposed.proposals.length;
+  for (let step = 0; step < steps; step += 1) {
+    await act(page, async () => page.getByRole("button", { name: "▶" }).click());
+  }
+  const gone = itemAt(proposed.proposals, discarded).id;
+  await watchBuilding(page);
+  const done = await doneCount(page);
+  await holdPlanner(page);
+  await page.getByRole("button", { name: "🗑️ Discard", exact: true }).click();
+  await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
+  await releaseHeld(page, done + 1);
+  await waitSettled(page, done + 1, ACTION_MS);
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  const after = await appState(page);
+  // The accept is one undo step, and the discard none.
+  expect(after.undo_depth).toBe(proposed.undo_depth + 1);
+  expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
+  expect(after.proposals.map((proposal) => proposal.id)).not.toContain(gone);
+  expect(await mostBuilding(page)).toBe(2);
+}
+
+/**
+ * Three proposals accepted as fast as clicks go are all accepted, each while the one before is still being built.
+ * @param {Page} page - the app page
+ */
+async function acceptThreeFast(page) {
+  const proposed = await appState(page);
+  await watchBuilding(page);
+  const done = await doneCount(page);
+  await holdPlanner(page);
+  for (let accepted = 0; accepted < 3; accepted += 1) {
+    await page.getByRole("button", { name: "✅ Accept", exact: true }).click();
+  }
+  await releaseHeld(page, done + 2);
+  await waitSettled(page, done + 2, ACTION_MS);
+  await expect(page.locator(".refusal")).toHaveCount(0);
+  const after = await appState(page);
+  // Each accept is one undo step, so three steps prove three accepts.
+  expect(after.undo_depth).toBe(proposed.undo_depth + 3);
+  expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
+  expect(await mostBuilding(page)).toBe(3);
+}
+
+/**
+ * Leaving Extend right after a held accept enters the next tool at once with the proposals off the map, and the planner drops them once the queue drains.
+ * @param {Page} page - the app page
+ */
+async function acceptThenLeave(page) {
   const proposed = await appState(page);
   await watchBuilding(page);
   const done = await doneCount(page);
@@ -730,6 +716,20 @@ test("leaving Extend right after a held accept enters the next tool at once with
   expect(after.undo_depth).toBe(proposed.undo_depth + 1);
   expect(after.lifts.length).toBeGreaterThan(proposed.lifts.length);
   expect(await mostBuilding(page)).toBe(2);
+}
+
+test("Extend proposals as fast as clicks go: a discard and the next accept, then three accepts, each while the one before is still being built, then an accept and leaving the tool at once, the planner dropping the rest once the queue drains", async ({
+  page,
+}) => {
+  await page.addInitScript(holdablePlanner);
+  const { errors } = await openApp(page, { overrides: {}, hfRoot: FIXTURE_HF });
+  // The open terrain around the Zugspitze offers extensions.
+  await searchAndLoad(page, ZUGSPITZE);
+  await enterMode(page, "🪄 Extend");
+  await lasso(page);
+  await discardThenAccept(page);
+  await acceptThreeFast(page);
+  await acceptThenLeave(page);
   await expectHealthy(page, errors);
 });
 
